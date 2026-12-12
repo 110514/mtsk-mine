@@ -127,7 +127,7 @@ struct SiteManagerReplicaView: View {
                     SourceImportPreviewSheet(
                         preview: preview,
                         isImporting: viewModel.isImporting,
-                        onDone: {
+                        onCancel: {
                             viewModel.cancelImportPreview()
                             isImportPreviewPresented = false
                         },
@@ -180,7 +180,7 @@ struct SiteManagerReplicaView: View {
                     totalCount: snapshot.filteredSources.count,
                     isChecking: viewModel.isCheckingSources,
                     checkProgress: viewModel.isCheckingSources ? viewModel.sourceCheckProgress : nil,
-                    onCancel: {
+                    onDone: {
                         withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
                             isEditingList = false
                             selectedSourceIDs.removeAll()
