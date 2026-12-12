@@ -44,7 +44,7 @@
 
 ## 开发与交流
 
-[GitHub 源码仓库](https://github.com/cloudmantou/mtsk-open-source) · [加入红笺墨语开发交流群（QQ）](https://qm.qq.com/q/izSWsOvSv0) · [开发者 X](https://x.com/cloud8813942671) · [开发者 B 站](https://space.bilibili.com/275649236?spm_id_from=333.1007.0.0)
+[GitHub 源码仓库](https://github.com/cloudmantou/mtsk-open-source) · [加入红笺墨语开发交流群（QQ）](https://qm.qq.com/q/izSWsOvSv0) · [开发者 X](https://x.com/cloud8813942671) · [墨点无痕的个人空间 · 哔哩哔哩](https://bili2233.cn/EQjJDx3)
 
 ### 本地构建
 
