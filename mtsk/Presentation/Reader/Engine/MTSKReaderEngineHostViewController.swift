@@ -32,6 +32,11 @@ public protocol MTSKReaderEngineHostDelegate: AnyObject {
     func readerHost(_ host: MTSKReaderEngineHostViewController, configureRole selection: ReaderRoleSelection)
     func readerHost(_ host: MTSKReaderEngineHostViewController, didPerformSelectionAction context: ReaderSelectionActionContext)
     func readerHostDidRequestSwipeUpExit(_ host: MTSKReaderEngineHostViewController)
+    func readerHost(
+        _ host: MTSKReaderEngineHostViewController,
+        didTriggerSwipeGesture direction: ReaderSwipeDirection,
+        action: ReaderSwipeGestureAction
+    )
 }
 
 public extension MTSKReaderEngineHostDelegate {
@@ -54,6 +59,11 @@ public extension MTSKReaderEngineHostDelegate {
     func readerHost(_ host: MTSKReaderEngineHostViewController, didChangePage pageIndex: Int, inChapter chapterIndex: Int, totalPages: Int, pageText: String) {}
     func readerHostDidBeginUserNavigation(_ host: MTSKReaderEngineHostViewController) {}
     func readerHostDidRequestSwipeUpExit(_ host: MTSKReaderEngineHostViewController) {}
+    func readerHost(
+        _ host: MTSKReaderEngineHostViewController,
+        didTriggerSwipeGesture direction: ReaderSwipeDirection,
+        action: ReaderSwipeGestureAction
+    ) {}
 }
 
 public final class MTSKReaderEngineHostViewController: UIViewController, MTSKReadPageContainerDelegate, MTSKReadScrollContainerDelegate {
@@ -495,6 +505,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         view.backgroundColor = backgroundSurfaceColor()
         rebuildContainers()
         setupSwipeUpExitGesture()
+        setupCustomSwipeGesture()
         NotificationCenter.default.addObserver(self, selector: #selector(viewportSceneDidActivate(_:)),
             name: UIScene.didActivateNotification, object: nil)
     }
@@ -512,6 +523,8 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         hasCompletedInitialAppearance = true
         view.setNeedsLayout()
         // 与正文翻页手势一致：系统左缘返回优先（navigationController 此时才可达）。
+        // customSwipeGesture 的优先级由 UIGestureRecognizerDelegate.shouldRequireFailureOf 动态决定，
+        // 避免用户把「右拉」改成其他功能后仍被系统右滑返回抢占。
         if let popGesture = navigationController?.interactivePopGestureRecognizer {
             swipeUpExitGesture?.require(toFail: popGesture)
         }
@@ -540,6 +553,40 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         pan.isEnabled = allowsSwipeUpExit
         view.addGestureRecognizer(pan)
         swipeUpExitGesture = pan
+    }
+
+    public var allowsCustomSwipeGestures = false {
+        didSet {
+            guard oldValue != allowsCustomSwipeGestures else { return }
+            customSwipeGesture?.isEnabled = allowsCustomSwipeGestures
+        }
+    }
+    /// 当前阅读器支持执行的四向自定义动作集合（本地书籍可排除换源/书签等在线专属动作）。
+    public var supportedCustomSwipeActions: Set<ReaderSwipeGestureAction> = Set(ReaderSwipeGestureAction.allCases)
+    private var customSwipeGesture: UIPanGestureRecognizer?
+
+    private func activeCustomSwipeConfiguration() -> ReaderSwipeGestureConfiguration {
+        ReaderSwipeGestureConfiguration.current().filtering(supportedActions: supportedCustomSwipeActions)
+    }
+
+    private func setupCustomSwipeGesture() {
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleCustomSwipe(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = self
+        pan.isEnabled = allowsCustomSwipeGestures
+        view.addGestureRecognizer(pan)
+        customSwipeGesture = pan
+    }
+
+    @objc private func handleCustomSwipe(_ gesture: UIPanGestureRecognizer) {
+        guard gesture.state == .ended, allowsCustomSwipeGestures else { return }
+        let config = activeCustomSwipeConfiguration()
+        guard let (direction, action) = ReaderSwipeGesturePolicy.resolvedAction(
+            translation: gesture.translation(in: view),
+            velocity: gesture.velocity(in: view),
+            configuration: config
+        ) else { return }
+        delegate?.readerHost(self, didTriggerSwipeGesture: direction, action: action)
     }
 
     @objc private func handleSwipeUpExit(_ gesture: UIPanGestureRecognizer) {
@@ -1888,8 +1935,20 @@ extension MTSKReaderEngineHostViewController: ReaderAutoReadEngine {
 
 extension MTSKReaderEngineHostViewController: UIGestureRecognizerDelegate {
     public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === customSwipeGesture {
+            guard allowsCustomSwipeGestures,
+                  !ReaderInlineMedia.isControlTouch(touch),
+                  activeCustomSwipeConfiguration().hasAnyAction else {
+                return false
+            }
+            return true
+        }
         guard gestureRecognizer === swipeUpExitGesture else { return true }
         swipeUpExitTouchInBand = false
+        // 若用户为「上拉」配置了自定义手势，避免与底部上滑退出重复触发。
+        if allowsCustomSwipeGestures, activeCustomSwipeConfiguration().up != .none {
+            return false
+        }
         guard allowsSwipeUpExit, !ReaderInlineMedia.isControlTouch(touch) else { return false }
         let bottomInset = resolvedViewportInsets.bottom
         swipeUpExitTouchInBand = ReaderSwipeUpExitPolicy.isInStartBand(
@@ -1900,12 +1959,27 @@ extension MTSKReaderEngineHostViewController: UIGestureRecognizerDelegate {
         return swipeUpExitTouchInBand
     }
 
-    /// 卷页和左右平移的内部 scroll pan 都可能先认领竖向拖动。
-    /// 仅底部带内的触摸让翻页 pan 等退出手势判方向；横滑和带外触摸照常翻页。
+    /// 卷页和左右平移的内部 scroll pan 都可能先认领拖动。
+    /// - 底部带内的触摸让翻页 pan 等退出手势判方向；
+    /// - 已配置四向自定义拉动手势时，让翻页/滚动 pan 先等自定义拉动手势判定方向（未配置方向会立即失败并放行原翻页）。
     public func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
         shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
+        if gestureRecognizer === customSwipeGesture {
+            guard allowsCustomSwipeGestures,
+                  activeCustomSwipeConfiguration().hasAnyAction,
+                  otherGestureRecognizer is UIPanGestureRecognizer,
+                  otherGestureRecognizer !== swipeUpExitGesture,
+                  let gestureView = otherGestureRecognizer.view else { return false }
+            if let pageView = pageContainer?.view, gestureView.isDescendant(of: pageView) {
+                return true
+            }
+            if let scrollView = scrollContainer?.view, gestureView.isDescendant(of: scrollView) {
+                return true
+            }
+            return false
+        }
         guard gestureRecognizer === swipeUpExitGesture,
               allowsSwipeUpExit, swipeUpExitTouchInBand,
               ReaderSwipeUpExitPolicy.supportsTurnPageType(turnPageType),
@@ -1916,6 +1990,17 @@ extension MTSKReaderEngineHostViewController: UIGestureRecognizerDelegate {
     }
 
     public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === customSwipeGesture,
+           let pan = gestureRecognizer as? UIPanGestureRecognizer {
+            guard allowsCustomSwipeGestures, !hasActiveTextSelection else { return false }
+            let config = activeCustomSwipeConfiguration()
+            guard config.hasAnyAction,
+                  let direction = ReaderSwipeGesturePolicy.detectedDirection(
+                    translation: pan.translation(in: view),
+                    velocity: pan.velocity(in: view)
+                  ) else { return false }
+            return config.action(for: direction) != .none
+        }
         guard gestureRecognizer === swipeUpExitGesture,
               let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
         guard allowsSwipeUpExit,
