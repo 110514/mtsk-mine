@@ -1,0 +1,923 @@
+//
+//  SiteManagerReplicaView.swift
+//  mtsk
+//
+//  Created by Codex on 2026/4/18.
+//
+
+import SwiftUI
+import UniformTypeIdentifiers
+import UIKit
+
+struct SiteManagerReplicaView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var viewModel: SourceLibraryViewModel
+
+    @State private var filterState: SiteReplicaStateFilter = .all
+    @State private var filterFormat: SiteReplicaFormatFilter = .all
+    @State private var searchText = ""
+    @State private var appliedSearchText = ""
+    @State private var projectionCache = SiteManagerProjectionCache()
+    @State private var isImportMenuPresented = false
+    @State private var isLocalFilePickerPresented = false
+    @State private var isURLImportPresented = false
+    @State private var importURLText = ""
+    @State private var isImportPreviewPresented = false
+    @State private var isEditingList = false
+    @State private var selectedSourceIDs: Set<String> = []
+    @State private var toastMessage: String?
+    @State private var exportDocument: SourceExportDocument?
+    /// 还没弹出保存的导出文件（选了两种书源时有两个，一个接一个弹）。
+    @State private var exportQueue: [SourceExportFile] = []
+    /// 选中的书源里有香色书源：先问导出成 `.xbs` 还是 JSON。
+    @State private var xiangseExportCandidates: [SourceSummary]?
+    @State private var isSourceExporterPresented = false
+    @State private var deleteConfirmation: SiteDeleteConfirmation?
+    @State private var selectedDetailSource: StoredSource?
+    @State private var isCheckSheetPresented = false
+    @State private var isDisableSearchFailingConfirmPresented = false
+    @State private var isDisableRedundantMirrorsConfirmPresented = false
+    @State private var pinnedTopIDs: Set<String> = {
+        let saved = UserDefaults.standard.stringArray(forKey: "site_manager_pinned_top_ids") ?? []
+        return Set(saved)
+    }()
+
+    var body: some View {
+        let snapshot = listSnapshot
+
+        ZStack(alignment: .bottom) {
+            InkPaper.groupedCanvas
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                SiteManagerHeader(
+                    totalCount: snapshot.displayedSiteCount,
+                    // 与 totalCount 同一范围（当前搜索 / 启用筛选后的结果），不会出现「共 2 个 · 已启用 169」。
+                    enabledCount: snapshot.filteredSources.reduce(0) { $0 + ($1.isEnabled ? 1 : 0) },
+                    onBack: { dismiss() },
+                    onImport: { isImportMenuPresented = true },
+                    moreMenu: { siteMoreMenuContent }
+                )
+
+                // 宽屏上过滤栏与列表一起限制宽度并居中；手机上无变化。
+                VStack(spacing: 0) {
+                    SiteManagerFilterPanel(
+                        filterState: $filterState,
+                        filterFormat: $filterFormat,
+                        formatCounts: projectionCache.formatCounts(
+                            owner: ObjectIdentifier(viewModel), revision: viewModel.sourcesRevision,
+                            sources: viewModel.sources, state: filterState, query: appliedSearchText
+                        ),
+                        searchText: $searchText,
+                        isEditingList: isEditingList,
+                        selectedCount: selectedSourceIDs.count,
+                        onExitEditing: {
+                            withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
+                                isEditingList = false
+                                selectedSourceIDs.removeAll()
+                            }
+                        }
+                    )
+
+                    if snapshot.displayedSiteCount == 0 && viewModel.sources.isEmpty {
+                        emptySourceState
+                    } else {
+                        SiteManagerTableView(
+                            sections: snapshot.sectionModels,
+                            isEditingList: isEditingList,
+                            selectedSourceIDs: selectedSourceIDs,
+                            pinnedTopIDs: pinnedTopIDs,
+                            searchFailingAliases: viewModel.searchFailingAliases,
+                            bottomPadding: siteListBottomPadding,
+                            onTap: { summary in
+                                Task { selectedDetailSource = await viewModel.loadSource(summary) }
+                            },
+                            onToggleEnabled: { source in
+                                Task { await viewModel.setSourcesEnabled([source], enabled: !source.isEnabled) }
+                            },
+                            onLongPress: { source in
+                                if !isEditingList {
+                                    withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
+                                        isEditingList = true
+                                        selectedSourceIDs.insert(source.id)
+                                    }
+                                }
+                            },
+                            onToggleTop: { source in
+                                toggleToTop(for: source)
+                            },
+                            onShare: { source in
+                                exportSources([source])
+                            },
+                            onDelete: { source in
+                                requestDelete(sources: [source], title: "删除站点")
+                            },
+                            onToggleSelection: { source in
+                                toggleSelection(for: source)
+                            }
+                        )
+                    }
+                }
+                .appReadableListWidth()
+            }
+            // 撑满整屏并顶部对齐：空列表时内容高度不足，ZStack(alignment: .bottom)
+            // 会把整个 VStack 压到屏幕下半部分，顶栏跑到屏幕中间。
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .onAppear { presentExternalImportPreviewIfPending() }
+            .onChangeCompat(of: viewModel.isExternalImportPreviewPending) { _ in presentExternalImportPreviewIfPending() }
+            .sheet(isPresented: importPreviewPresentation) {
+                if let preview = viewModel.importPreview {
+                    SourceImportPreviewSheet(
+                        preview: preview,
+                        isImporting: viewModel.isImporting,
+                        onCancel: {
+                            viewModel.cancelImportPreview()
+                            isImportPreviewPresented = false
+                        },
+                        onImport: { selectedAliases in
+                            Task {
+                                await viewModel.confirmImportPreview(selectedAliases: selectedAliases)
+                                if viewModel.importPreview == nil {
+                                    isImportPreviewPresented = false
+                                }
+                                showToast(viewModel.notice?.message ?? "导入已完成")
+                            }
+                        }
+                    )
+                }
+            }
+            .sheet(item: $selectedDetailSource) { source in
+                CompatibleNavigationRoot {
+                    SourceDetailView(viewModel: viewModel.makeSourceDetailViewModel(source: source))
+                        .toolbar {
+                            ToolbarItem(placement: .navigationBarLeading) {
+                                Button("关闭") {
+                                    selectedDetailSource = nil
+                                }
+                            }
+                        }
+                }
+            }
+
+            .sheet(isPresented: $isCheckSheetPresented) {
+                SiteCheckSheet(viewModel: viewModel, targets: currentCheckTargets)
+            }
+
+            if isEditingList {
+                SiteListBatchActionBar(
+                    selectedCount: snapshot.filteredSources.reduce(0) { count, source in
+                        count + (selectedSourceIDs.contains(source.id) ? 1 : 0)
+                    },
+                    totalCount: snapshot.filteredSources.count,
+                    isChecking: viewModel.isCheckingSources,
+                    checkProgress: viewModel.isCheckingSources ? viewModel.sourceCheckProgress : nil,
+                    onCancel: {
+                        withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
+                            isEditingList = false
+                            selectedSourceIDs.removeAll()
+                        }
+                    },
+                    onSelectAll: { selectAllFilteredSources() },
+                    onClearSelection: { clearSelectedSources() },
+                    onExport: { exportActionTargets() },
+                    onFlip: { invertFilteredSourceSelection() },
+                    onDelete: { requestDeleteSelectedSources() },
+                    onCheck: { checkActionTargets() }
+                )
+                .padding(.horizontal, 10)
+                .padding(.bottom, 14)
+                .transition(.appMoveFade(edge: .bottom))
+            }
+
+            if let toastMessage {
+                VStack {
+                    Spacer()
+                    AppToastBanner(message: toastMessage)
+                        .padding(.bottom, 26)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+        }
+        .animation(AppMotion.overlay(reduceMotion: reduceMotion), value: isEditingList)
+        .animation(AppMotion.overlay(reduceMotion: reduceMotion), value: viewModel.sourceCheckProgress != nil)
+        .hidesNavigationBarCompat()
+        .confirmationDialog(
+            "禁用搜索屡次失败的站点",
+            isPresented: $isDisableSearchFailingConfirmPresented,
+            titleVisibility: .visible
+        ) {
+            Button("禁用 \(viewModel.enabledSearchFailingSources.count) 个站点", role: .destructive) {
+                Task {
+                    await viewModel.disableSearchFailingSources()
+                    showToast(viewModel.notice?.message ?? "已禁用")
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(disableSearchFailingMessage)
+        }
+        .confirmationDialog(
+            "整理重复站点",
+            isPresented: $isDisableRedundantMirrorsConfirmPresented,
+            titleVisibility: .visible
+        ) {
+            Button("每组保留一个，禁用 \(viewModel.redundantMirrorSources.count) 个", role: .destructive) {
+                Task {
+                    await viewModel.disableRedundantMirrorSources()
+                    showToast(viewModel.notice?.message ?? "已禁用")
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(disableRedundantMirrorsMessage)
+        }
+        .confirmationDialog("导入书源", isPresented: $isImportMenuPresented, titleVisibility: .visible) {
+            Button("从本地文件选择") {
+                isLocalFilePickerPresented = true
+            }
+            Button("从 URL 导入") {
+                isURLImportPresented = true
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("本地文件会复制到 App 内读取，可直接从“文件”里的本机/下载目录选择，不需要先上传 iCloud。")
+        }
+        .sheet(isPresented: $isLocalFilePickerPresented) {
+            LocalDocumentImportPicker(
+                allowedContentTypes: supportedImportTypes,
+                allowsMultipleSelection: false,
+                onPick: { result in
+                    isLocalFilePickerPresented = false
+                    switch result {
+                    case .success(let urls):
+                        guard let url = urls.first else { return }
+                        Task {
+                            await viewModel.previewFileImport(at: url)
+                            if viewModel.importPreview != nil {
+                                presentImportPreviewAfterModalDismissal()
+                                showToast("已解析，请确认导入")
+                            } else {
+                                showToast(viewModel.notice?.message ?? "导入失败")
+                            }
+                        }
+                    case .failure(let error):
+                        viewModel.presentError(error.localizedDescription)
+                        showToast(error.localizedDescription)
+                    }
+                },
+                onCancel: {
+                    isLocalFilePickerPresented = false
+                }
+            )
+        }
+        .sheet(isPresented: $isURLImportPresented) {
+            SourceURLImportSheet(
+                urlText: $importURLText,
+                isImporting: viewModel.isImporting,
+                onCancel: {
+                    isURLImportPresented = false
+                },
+                onImport: {
+                    Task {
+                        await viewModel.importFromURL(importURLText)
+                        if viewModel.importPreview != nil {
+                            isURLImportPresented = false
+                            presentImportPreviewAfterModalDismissal()
+                            showToast("已解析，请确认导入")
+                        } else {
+                            showToast(viewModel.notice?.message ?? "URL 导入失败")
+                        }
+                    }
+                }
+            )
+        }
+        .fileExporter(
+            isPresented: $isSourceExporterPresented,
+            document: exportDocument,
+            contentType: exportDocument?.contentType ?? .json,
+            defaultFilename: exportDocument?.suggestedFilename ?? "book-sources.json"
+        ) { result in
+            switch result {
+            case .success:
+                if exportQueue.isEmpty {
+                    showToast("书源已导出")
+                } else {
+                    // 下一个文件（另一种格式），等这个保存面板收起再弹。
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { presentNextExport() }
+                }
+            case .failure(let error):
+                exportQueue.removeAll()
+                showToast("导出失败：\(error.localizedDescription)")
+            }
+            exportDocument = nil
+        }
+        .confirmationDialog(
+            xiangseExportTitle,
+            isPresented: Binding(get: { xiangseExportCandidates != nil }, set: { if !$0 { xiangseExportCandidates = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("香色 .xbs（推荐，可直接用香色或本 App 打开）") {
+                if let sources = xiangseExportCandidates { startExport(sources, xiangseFormat: .xbs) }
+                xiangseExportCandidates = nil
+            }
+            Button("JSON（不加密，便于编辑）") {
+                if let sources = xiangseExportCandidates { startExport(sources, xiangseFormat: .json) }
+                xiangseExportCandidates = nil
+            }
+            Button("取消", role: .cancel) { xiangseExportCandidates = nil }
+        } message: {
+            Text(xiangseExportMessage)
+        }
+        .alert(item: $deleteConfirmation) { request in
+            Alert(
+                title: Text(request.title),
+                message: Text(request.message),
+                primaryButton: .destructive(Text("删除")) {
+                    performDelete(ids: request.sourceIDs)
+                },
+                secondaryButton: .cancel(Text("取消"))
+            )
+        }
+        .overlay(alignment: .bottom) {
+            if let notice = viewModel.notice, notice.message != toastMessage {
+                AppNoticeView(notice: notice)
+                    .padding(.horizontal, AppSpacing.standard)
+                    .padding(.bottom, toastMessage == nil ? AppSpacing.small : 72)
+                    .allowsHitTesting(false)
+                    .transition(.appMoveFade(edge: .bottom))
+            }
+        }
+        .task { await viewModel.loadSources() }
+        .task(id: searchText) {
+            let query = searchText
+            if !query.isEmpty {
+                do { try await Task.sleep(nanoseconds: 250_000_000) }
+                catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            appliedSearchText = query
+        }
+        .pageLifecycleLog("SiteManagerReplicaView") {
+            "filter=\(filterState.rawValue) displayed=\(snapshot.displayedSiteCount) sources=\(viewModel.sources.count) editing=\(isEditingList)"
+        }
+    }
+
+    private struct ListSnapshot {
+        let filteredSources: SiteManagerSourceCollection
+        let sectionModels: [SiteManagerSectionModel]
+
+        var displayedSiteCount: Int {
+            filteredSources.count
+        }
+    }
+
+    private var listSnapshot: ListSnapshot {
+        let projection = projectionCache.project(
+            owner: ObjectIdentifier(viewModel), revision: viewModel.sourcesRevision,
+            sources: viewModel.sources, state: filterState, format: filterFormat, query: appliedSearchText, pinned: pinnedTopIDs)
+        return ListSnapshot(filteredSources: projection.sources, sectionModels: projection.sections)
+    }
+
+    private var supportedImportTypes: [UTType] {
+        SourceImportFileTypes.contentTypes
+    }
+
+    private var importPreviewPresentation: Binding<Bool> {
+        Binding(
+            get: {
+                isImportPreviewPresented && viewModel.importPreview != nil
+            },
+            set: { isPresented in
+                if !isPresented {
+                    isImportPreviewPresented = false
+                    viewModel.cancelImportPreview()
+                }
+            }
+        )
+    }
+
+    /// 外部打开的书源（文件、链接）解析完了：和本页「导入」一样弹出预览，由用户确认。
+    private func presentExternalImportPreviewIfPending() {
+        guard viewModel.isExternalImportPreviewPending else { return }
+        viewModel.isExternalImportPreviewPending = false
+        presentImportPreviewAfterModalDismissal()
+    }
+
+    private func presentImportPreviewAfterModalDismissal() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            if viewModel.importPreview != nil {
+                isImportPreviewPresented = true
+            }
+        }
+    }
+
+    private var filteredSources: [SourceSummary] {
+        Array(listSnapshot.filteredSources)
+    }
+
+    private func makeFilteredSources() -> SiteManagerSourceCollection {
+        SiteManagerSourceCollection(viewModel.sources).filtering(state: filterState, format: filterFormat, query: searchText)
+    }
+
+    private func makeSectionModels(from sources: SiteManagerSourceCollection) -> [SiteManagerSectionModel] {
+        sources.sectionModels(pinnedTopIDs: pinnedTopIDs)
+    }
+
+    private var siteListBottomPadding: CGFloat {
+        isEditingList ? 184 : 48
+    }
+
+    private var disableRedundantMirrorsMessage: String {
+        let targets = viewModel.redundantMirrorSources
+        let preview = targets.prefix(3).map(\.name).joined(separator: "、")
+        let suffix = targets.count > 3 ? "等" : ""
+        return "有 \(viewModel.redundantMirrorGroupCount) 组书源在搜索里返回的结果逐条完全相同，多半是同一个站换了域名。"
+            + "每组保留一个，禁用\(preview)\(suffix) \(targets.count) 个，搜索能少等这些页面加载。禁用后可随时在「禁用」里重新启用。"
+    }
+
+    private var disableSearchFailingMessage: String {
+        let targets = viewModel.enabledSearchFailingSources
+        let preview = targets.prefix(3).map(\.name).joined(separator: "、")
+        let suffix = targets.count > 3 ? "等" : ""
+        return "\(preview)\(suffix)在最近 \(SourceSearchHealthStore.flagThreshold) 次以上的搜索里都没有返回结果，"
+            + "每次搜索仍要等它们超时。禁用后可随时在「禁用」里重新启用。"
+    }
+
+    @ViewBuilder
+    private var siteMoreMenuContent: some View {
+        Button {
+            exportActionTargets()
+        } label: {
+            Label("导出站点", systemImage: "square.and.arrow.up")
+        }
+
+        Button {
+            isCheckSheetPresented = true
+        } label: {
+            Label("检测站点", systemImage: "checkmark.shield")
+        }
+
+        // 只在确实有这样的源时出现：大多数用户的菜单保持原样。
+        if !viewModel.enabledSearchFailingSources.isEmpty {
+            Button {
+                isDisableSearchFailingConfirmPresented = true
+            } label: {
+                Label(
+                    "禁用失效站点（\(viewModel.enabledSearchFailingSources.count)）",
+                    systemImage: "exclamationmark.triangle"
+                )
+            }
+        }
+
+        if !viewModel.redundantMirrorSources.isEmpty {
+            Button {
+                isDisableRedundantMirrorsConfirmPresented = true
+            } label: {
+                Label(
+                    "整理重复站点（\(viewModel.redundantMirrorGroupCount) 组）",
+                    systemImage: "square.on.square"
+                )
+            }
+        }
+
+        Button {
+            invertEnabledForTargets()
+        } label: {
+            Label("反转可用性", systemImage: "arrow.triangle.2.circlepath")
+        }
+
+        Button {
+            withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
+                isEditingList.toggle()
+                if !isEditingList {
+                    selectedSourceIDs.removeAll()
+                }
+            }
+        } label: {
+            Label(
+                isEditingList ? String(localized: "退出批量选择") : String(localized: "批量选择"),
+                systemImage: isEditingList ? "checkmark.circle.fill" : "checkmark.circle"
+            )
+        }
+
+        Divider()
+
+        Button(role: .destructive) {
+            requestDeleteSelectedSources()
+        } label: {
+            Label("删除被选中站点", systemImage: "trash")
+        }
+
+        Button(role: .destructive) {
+            requestDeleteDisabledSources()
+        } label: {
+            Label("删除被禁用站点", systemImage: "trash.slash")
+        }
+
+        Button(role: .destructive) {
+            deleteConfirmation = SiteDeleteConfirmation(
+                title: "重置站点",
+                message: "将删除全部 \(viewModel.sources.count) 个站点并清除对应置顶状态。书架、阅读进度和已下载内容会保留；联网阅读需重新导入书源。此操作无法撤销。",
+                sourceIDs: Set(viewModel.sources.map(\.id))
+            )
+        } label: {
+            Label("重置站点", systemImage: "arrow.counterclockwise")
+        }
+    }
+
+    private var emptySourceState: some View {
+        AppPageStateView(
+            kind: .empty,
+            title: viewModel.sources.isEmpty ? "还没有站点" : "没有匹配的站点",
+            message: viewModel.sources.isEmpty
+                ? "请从本地文件或 URL 导入站点，导入后会显示在这里。"
+                : "请调整搜索条件或启用状态筛选。",
+            systemImage: "books.vertical",
+            actionTitle: viewModel.sources.isEmpty ? "导入站点" : nil,
+            action: viewModel.sources.isEmpty ? { isImportMenuPresented = true } : nil
+        )
+        .frame(maxWidth: .infinity, minHeight: 300)
+    }
+
+    private func toggleToTop(for source: SourceSummary) {
+        if pinnedTopIDs.contains(source.id) {
+            pinnedTopIDs.remove(source.id)
+            showToast("已取消置顶")
+        } else {
+            pinnedTopIDs.insert(source.id)
+            showToast("已置顶站点")
+        }
+        UserDefaults.standard.set(Array(pinnedTopIDs), forKey: "site_manager_pinned_top_ids")
+    }
+
+    private func invertEnabledForTargets() {
+        let targets: [SourceSummary]
+        if isEditingList && !selectedSourceIDs.isEmpty {
+            targets = viewModel.sources.filter { selectedSourceIDs.contains($0.id) }
+        } else {
+            targets = Array(listSnapshot.filteredSources)
+        }
+        guard !targets.isEmpty else {
+            showToast("当前没有可操作的站点")
+            return
+        }
+        Task {
+            for source in targets {
+                await viewModel.setSourcesEnabled([source], enabled: !source.isEnabled)
+            }
+            showToast("已反转 \(targets.count) 个站点的可用性")
+        }
+    }
+
+    private func toggleSelection(for source: SourceSummary) {
+        toggleSelection(for: source.id)
+    }
+
+    private func toggleSelection(for id: String) {
+        withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
+            if selectedSourceIDs.contains(id) {
+                selectedSourceIDs.remove(id)
+            } else {
+                selectedSourceIDs.insert(id)
+            }
+        }
+    }
+
+    private var selectedRealSources: [SourceSummary] {
+        selectedRealSources(in: filteredSources)
+    }
+
+    private func selectedRealSources(in sources: [SourceSummary]) -> [SourceSummary] {
+        sources.filter { selectedSourceIDs.contains($0.id) }
+    }
+
+    private var currentExportTargets: [SourceSummary] {
+        isEditingList ? selectedRealSources : filteredSources
+    }
+
+    /// Single bottom container for check UI. Exactly one card renders from
+    /// the coordinator display state: parallel progress/toast/resume props
+    /// only feed content, never compete.
+    @ViewBuilder
+    private var checkDisplayCard: some View {
+        switch viewModel.checkDisplay {
+        case .idle:
+            EmptyView()
+        case .running, .paused, .cancelling:
+            if let checkProgress = viewModel.sourceCheckProgress {
+                VStack(spacing: AppSpacing.small) {
+                    Spacer()
+                    SiteCheckProgressBanner(progress: checkProgress)
+                        .padding(.horizontal, 14)
+                        .allowsHitTesting(false)
+                    HStack(spacing: AppSpacing.small) {
+                        if viewModel.isCheckPaused {
+                            Button("继续") { viewModel.resumeCheck() }
+                                .buttonStyle(SiteCheckControlButtonStyle())
+                            Button("取消", role: .cancel) { viewModel.cancelCheck() }
+                                .buttonStyle(SiteCheckControlButtonStyle())
+                        } else if !checkProgress.isFinished {
+                            Button("暂停") { viewModel.pauseCheck() }
+                                .buttonStyle(SiteCheckControlButtonStyle())
+                            Button("取消", role: .cancel) { viewModel.cancelCheck() }
+                                .buttonStyle(SiteCheckControlButtonStyle())
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 28)
+                }
+            }
+        case .completed(_, let passed, let failed, let timeout, let skipped, let cancelled, let disabled):
+            let total = passed + failed + timeout + skipped + cancelled
+            checkResultCard(
+                title: checkCompletionTitle(
+                    total: total, passed: passed, failed: failed,
+                    timeout: timeout, skipped: skipped, cancelled: cancelled,
+                    disabled: disabled
+                ),
+                primaryTitle: nil,
+                primaryAction: nil,
+                dismissTitle: "关闭"
+            )
+        case .cancelled(_, let done, let total):
+            checkResultCard(
+                title: "已取消检测（\(done)/\(total)）",
+                primaryTitle: "继续剩余",
+                primaryAction: {
+                    Task { await viewModel.resumePendingCheck() }
+                },
+                dismissTitle: "关闭"
+            )
+        case .resumable(_, let remaining):
+            checkResultCard(
+                title: viewModel.resumableCheckLine ?? "上次检测未完成（剩余 \(remaining) 个）",
+                primaryTitle: "继续",
+                primaryAction: {
+                    Task { await viewModel.resumePendingCheck() }
+                },
+                dismissTitle: "关闭"
+            )
+        }
+    }
+
+    private func checkCompletionTitle(
+        total: Int, passed: Int, failed: Int,
+        timeout: Int, skipped: Int, cancelled: Int, disabled: Int
+    ) -> String {
+        var segments = ["检测完成 \(total) 个", "通过 \(passed)", "失败 \(failed)"]
+        if timeout > 0 {
+            segments.append("超时 \(timeout)")
+        }
+        if skipped > 0 {
+            segments.append("跳过 \(skipped)")
+        }
+        if cancelled > 0 {
+            segments.append("取消 \(cancelled)")
+        }
+        var text = segments.joined(separator: "，")
+        if disabled > 0 {
+            text += "，已自动禁用 \(disabled) 个"
+        }
+        return text
+    }
+
+    private func checkResultCard(
+        title: String,
+        primaryTitle: String?,
+        primaryAction: (() -> Void)?,
+        dismissTitle: String
+    ) -> some View {
+        VStack {
+            Spacer()
+            HStack(spacing: 6) {
+                Text(title)
+                    .appFont(size: 12, weight: .semibold)
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(3)
+                Spacer(minLength: 8)
+                if let primaryTitle, let primaryAction {
+                    Button(primaryTitle, action: primaryAction)
+                        .appFont(size: 12, weight: .semibold)
+                        .foregroundStyle(Color.teal)
+                }
+                Button(dismissTitle) { viewModel.dismissCheckDisplay() }
+                    .appFont(size: 12, weight: .semibold)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color(uiColor: .systemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .stroke(AppPalette.hairline, lineWidth: 0.5)
+            }
+            .appFloatingShadow()
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 28)
+    }
+
+    private var currentCheckTargets: [SourceSummary] {
+        // Explicit selection (editing) and the disabled tab always run as
+        // shown, so banned sources can be re-verified on purpose. Everywhere
+        // else already-disabled sources are skipped: re-checking them each
+        // batch wastes the budget the auto-disable just saved.
+        if isEditingList {
+            return selectedRealSources
+        }
+        if filterState == .disabled {
+            return filteredSources
+        }
+        return filteredSources.filter(\.isEnabled)
+    }
+
+    private func selectAllFilteredSources() {
+        withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
+            selectedSourceIDs = Set(filteredSources.map(\.id))
+        }
+        if filteredSources.isEmpty {
+            showToast("当前筛选下没有可选择书源")
+        }
+    }
+
+    private func clearSelectedSources() {
+        withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
+            selectedSourceIDs.removeAll()
+        }
+    }
+
+    private func invertFilteredSourceSelection() {
+        let visibleIDs = Set(filteredSources.map(\.id))
+        guard !visibleIDs.isEmpty else {
+            showToast("当前筛选下没有可反选书源")
+            return
+        }
+
+        withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
+            let selectedVisibleIDs = selectedSourceIDs.intersection(visibleIDs)
+            selectedSourceIDs.subtract(visibleIDs)
+            selectedSourceIDs.formUnion(visibleIDs.subtracting(selectedVisibleIDs))
+        }
+    }
+
+    private func exportActionTargets() {
+        exportSources(currentExportTargets)
+    }
+
+    private func exportSources(_ sources: [SourceSummary]) {
+        guard !sources.isEmpty else {
+            showToast(isEditingList ? "请先长按并选中书源" : "没有可导出的书源")
+            return
+        }
+
+        if sources.contains(where: { $0.format == .xiangse }) {
+            xiangseExportCandidates = sources
+        } else {
+            startExport(sources, xiangseFormat: .xbs)
+        }
+    }
+
+    private var xiangseExportTitle: String { "导出香色书源" }
+
+    private var xiangseExportMessage: String {
+        let sources = xiangseExportCandidates ?? []
+        let xiangse = sources.filter { $0.format == .xiangse }.count
+        let legado = sources.count - xiangse
+        return legado > 0
+            ? "选中了香色书源 \(xiangse) 个、阅读书源 \(legado) 个，会分别导出两个文件（阅读书源为 JSON）。"
+            : "选中了香色书源 \(xiangse) 个。"
+    }
+
+    /// 每种书源一个文件，逐个弹出保存。
+    private func startExport(_ sources: [SourceSummary], xiangseFormat: SourceExportBuilder.XiangseFormat) {
+        Task {
+            do {
+                let loaded = try await viewModel.loadSourcesForAction(sources)
+                exportQueue = try SourceExportBuilder.files(for: loaded, xiangseFormat: xiangseFormat)
+                presentNextExport()
+            } catch {
+                exportQueue.removeAll()
+                showToast("导出失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func presentNextExport() {
+        guard !exportQueue.isEmpty else { return }
+        exportDocument = SourceExportDocument(file: exportQueue.removeFirst())
+        isSourceExporterPresented = true
+    }
+
+    private func checkActionTargets() {
+        let targets = currentCheckTargets
+        guard !targets.isEmpty else {
+            showToast(isEditingList ? "请先选中书源" : "当前筛选下没有可检测书源")
+            return
+        }
+
+        showToast("开始检测 \(targets.count) 个书源")
+        Task {
+            await viewModel.checkSources(targets, autoDisableInvalid: false)
+        }
+    }
+
+    private func requestDeleteSelectedSources() {
+        let targets = selectedRealSources
+        guard !targets.isEmpty else {
+            showToast("请先长按并选中书源")
+            return
+        }
+        requestDelete(sources: targets, title: "删除被选中书源")
+    }
+
+    private func requestDeleteDisabledSources() {
+        let targets = filteredSources.filter { !$0.isEnabled }
+        guard !targets.isEmpty else {
+            showToast("当前筛选下没有禁用书源")
+            return
+        }
+        requestDelete(sources: targets, title: "删除被禁用书源")
+    }
+
+    private func requestDelete(sources: [SourceSummary], title: String) {
+        guard !sources.isEmpty else { return }
+        let preview = sources.prefix(3).map(\.name).joined(separator: "、")
+        let suffix = sources.count > 3 ? "等" : ""
+        deleteConfirmation = SiteDeleteConfirmation(
+            title: title,
+            message: "将删除 \(sources.count) 个书源：\(preview)\(suffix)。此操作不可撤销。",
+            sourceIDs: Set(sources.map(\.id))
+        )
+    }
+
+    private func performDelete(ids: Set<String>) {
+        let targets = viewModel.sources.filter { ids.contains($0.id) }
+        guard !targets.isEmpty else {
+            showToast("书源已不存在")
+            return
+        }
+
+        Task {
+            await viewModel.deleteSources(targets)
+            let removedIDs = ids.subtracting(Set(viewModel.sources.map(\.id)))
+            pinnedTopIDs.subtract(removedIDs)
+            UserDefaults.standard.set(Array(pinnedTopIDs), forKey: "site_manager_pinned_top_ids")
+            selectedSourceIDs.subtract(removedIDs)
+            if selectedSourceIDs.isEmpty {
+                withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
+                    isEditingList = false
+                }
+            }
+            showToast(viewModel.notice?.message ?? "删除完成")
+        }
+    }
+
+    private func showToast(_ message: String) {
+        withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
+            toastMessage = message
+        }
+
+        Task {
+            try? await Task.sleep(nanoseconds: 1_900_000_000)
+            await MainActor.run {
+                withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
+                    toastMessage = nil
+                }
+            }
+        }
+    }
+}
+
+private struct SiteDeleteConfirmation: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+    let sourceIDs: Set<String>
+}
+
+private struct SourceExportDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json, SourceExportBuilder.xbsType] }
+
+    let data: Data
+    let suggestedFilename: String
+    let contentType: UTType
+
+    init(file: SourceExportFile) {
+        data = file.data
+        suggestedFilename = file.filename
+        contentType = file.contentType
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        data = configuration.file.regularFileContents ?? Data()
+        suggestedFilename = configuration.file.filename ?? "book-sources.json"
+        contentType = .json
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
