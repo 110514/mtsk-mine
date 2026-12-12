@@ -272,7 +272,7 @@ private struct ReaderSettingsPage: View {
                 }
                 HStack {
                     Text("行距")
-                    Slider(value: $lineSpacing, in: 2...16, step: 1)
+                    Slider(value: $lineSpacing, in: 0...20, step: 1)
                     Text("\(Int(lineSpacing))")
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
@@ -453,7 +453,7 @@ private struct ReaderSettingsPage: View {
                 Toggle("宽屏时双栏阅读", isOn: $iPadDoubleCol)
             }
 
-            Section("页脚信息") {
+            Section("页眉页脚") {
                 Toggle("显示章节标题", isOn: $showChapterTitle)
                 ReaderHeaderTypographyControls(fontSize: $headerFontSize, fontWeight: $headerFontWeight)
                 Toggle("显示章节页进度", isOn: $showChapterProgress)

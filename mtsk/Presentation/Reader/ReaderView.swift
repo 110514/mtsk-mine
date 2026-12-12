@@ -241,6 +241,7 @@ private struct ReaderScreen: View {
     @State private var cloudConsentApproved = false
     @State private var isShowingTTSConfigSheet = false
     @State private var listeningRequest: SpeechListeningRequest?
+    @State private var paibanSection: ReaderTypographySection = .body
     @State private var didRequestReaderExit = false
     @State private var isChromeClosingInteractive = false
     @State private var bookshelfSaveError: String?
@@ -2496,51 +2497,61 @@ private struct ReaderScreen: View {
 
     private var readerPaibanDrawer: some View {
         VStack(spacing: 0) {
+            ReaderTypographySectionPicker(selection: $paibanSection)
+                .padding(.horizontal, AppSpacing.large)
+                .padding(.vertical, AppSpacing.compact)
+
+            ReaderSettingsDivider()
 
             VStack(spacing: 0) {
-                // Section 1: 排版方案预设列表 (1:1 香色闺阁 TextReadPaibanList 样式)
-                ForEach(ReaderLayoutPreset.presets(for: ReaderPreferencesStore.defaultDeviceClass), id: \.id) { preset in
-                    let isSelected = layoutPresetID == preset.id
-                    Button {
-                        layoutPresetID = preset.id
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(preset.title)
-                                    .appChromeFont(size: 16, weight: isSelected ? .semibold : .regular)
-                                    .foregroundStyle(isSelected ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.88))
-                                Text("行距 \(Int(preset.lineSpacing)) · 段距 \(Int(preset.paragraphSpacing)) · 边距 \(Int(preset.horizontalMargin))")
-                                    .appChromeFont(size: 12)
-                                    .foregroundStyle(ReadingChromeStyle.onChrome(0.44))
+                if paibanSection == .body {
+                    // Section 1: 排版方案预设列表 (1:1 香色闺阁 TextReadPaibanList 样式)
+                    ForEach(ReaderLayoutPreset.presets(for: ReaderPreferencesStore.defaultDeviceClass), id: \.id) { preset in
+                        let isSelected = layoutPresetID == preset.id
+                        Button {
+                            layoutPresetID = preset.id
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(preset.title)
+                                        .appChromeFont(size: 16, weight: isSelected ? .semibold : .regular)
+                                        .foregroundStyle(isSelected ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.88))
+                                    Text("行距 \(Int(preset.lineSpacing)) · 段距 \(Int(preset.paragraphSpacing)) · 边距 \(Int(preset.horizontalMargin))")
+                                        .appChromeFont(size: 12)
+                                        .foregroundStyle(ReadingChromeStyle.onChrome(0.44))
+                                }
+                                Spacer()
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .appChromeFont(size: 15, weight: .bold)
+                                        .foregroundStyle(ReaderSettingsStyle.accent)
+                                }
                             }
-                            Spacer()
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .appChromeFont(size: 15, weight: .bold)
-                                    .foregroundStyle(ReaderSettingsStyle.accent)
-                            }
+                            .padding(.horizontal, AppSpacing.large)
+                            .padding(.vertical, AppSpacing.compact)
+                            .contentShape(Rectangle())
+                            .background(isSelected ? ReaderSettingsStyle.accent.opacity(0.08) : Color.clear)
                         }
-                        .padding(.horizontal, AppSpacing.large)
-                        .padding(.vertical, AppSpacing.compact)
-                        .contentShape(Rectangle())
-                        .background(isSelected ? ReaderSettingsStyle.accent.opacity(0.08) : Color.clear)
-                    }
-                    .buttonStyle(.plain)
+                        .buttonStyle(.plain)
 
-                    ReaderSettingsDivider()
+                        ReaderSettingsDivider()
+                    }
                 }
 
                 ReaderTypographyAdjustmentRows(preferences: readerPreferences, theme: readerTheme,
                                                bookID: viewModel.bookID, viewportInsets: viewportSafeAreaInsets,
-                                               allowsDialogueHighlight: allowsDialogueHighlight)
+                                               allowsDialogueHighlight: allowsDialogueHighlight,
+                                               selectedSection: $paibanSection)
                     .padding(.horizontal, AppSpacing.large)
                     .padding(.vertical, 8)
 
-                Text("字距控制文字之间的留白；可按加减按钮微调。调整后保留阅读位置。")
-                    .appChromeFont(size: 12)
-                    .foregroundStyle(ReadingChromeStyle.onChrome(0.44))
-                    .padding(.horizontal, AppSpacing.large)
-                    .padding(.bottom, AppSpacing.compact)
+                if paibanSection == .body {
+                    Text("字距控制文字之间的留白；可按加减按钮微调。调整后保留阅读位置。")
+                        .appChromeFont(size: 12)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.44))
+                        .padding(.horizontal, AppSpacing.large)
+                        .padding(.bottom, AppSpacing.compact)
+                }
             }
         }
         .frame(maxWidth: .infinity)
@@ -2699,7 +2710,7 @@ private struct ReaderScreen: View {
                     typographyStepRow(
                         title: "行距",
                         value: preferenceBinding(\.lineSpacing),
-                        range: 2...16,
+                        range: 0...20,
                         step: 1
                     )
                 }
@@ -2855,7 +2866,7 @@ private struct ReaderScreen: View {
                     )
                 }
 
-                panelSection("页内信息") {
+                panelSection("页眉页脚") {
                     ReaderHeaderTypographyControls(
                         fontSize: preferenceBinding(\.headerFontSize),
                         fontWeight: preferenceBinding(\.headerFontWeight)
