@@ -931,7 +931,7 @@ struct RootView: View {
                         onToggleDisplayMode: {
                             bookshelfDisplayModeRaw = (bookshelfDisplayMode == .cover ? BookshelfDisplayMode.list : .cover).rawValue
                         },
-                        onImport: { showsDocumentImport = true },
+                        importActions: homeImportActions,
                         onCreateGroupAndMoveOnline: { bookID in
                             quickGroupMoveTarget = .online(bookID)
                         },
@@ -1394,6 +1394,14 @@ struct RootView: View {
         }
     }
 
+    private var homeImportActions: HomeImportActions {
+        HomeImportActions(
+            onImportDocument: { showsDocumentImport = true },
+            onWiFiTransfer: { showsWiFiTransfer = true },
+            onManageSources: { navigationCoordinator.present(.siteManager) }
+        )
+    }
+
     @ViewBuilder
     private func homeHeaderTrailing(metrics: RootHomeHeaderMetrics, tint: Color = AppPalette.navigationTint) -> some View {
         AppTopBarIconButton(
@@ -1408,9 +1416,7 @@ struct RootView: View {
 
         if homeMode == .bookshelf {
             Menu {
-                Button { showsDocumentImport = true } label: { Label("导入书籍或书源", systemImage: "square.and.arrow.down") }
-                Button { showsWiFiTransfer = true } label: { Label("WiFi 传书与字体", systemImage: "wifi") }
-                Button { navigationCoordinator.present(.siteManager) } label: { Label("管理书源", systemImage: "globe") }
+                HomeImportMenuItems(actions: homeImportActions)
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: metrics.actionIconSize + 1, weight: .regular))
