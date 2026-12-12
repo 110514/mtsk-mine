@@ -323,7 +323,7 @@ struct DrawerSidebar: View {
         case .cloudBackup:
             return String(localized: "云备份")
         case .siteManager:
-            return String(localized: "站点管理")
+            return String(localized: "书源管理")
         case .coverMode:
             return String(localized: "书封模式")
         case .defaultShelf:
