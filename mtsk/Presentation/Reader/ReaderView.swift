@@ -222,7 +222,9 @@ private struct ReaderScreen: View {
     @State private var wallpaperPaywallFeature: PremiumFeature?
     @State private var wallpaperActionTask: Task<Void, Never>?
     @State private var showsContentFilter = false
+    @State private var showsTapZoneEditor = false
     @State private var showsBookFanjianDialog = false
+    @AppStorage("tr_useLongPress") private var longPressSelectText = true
     /// 听书进度与当前阅读位置不在同一章时，让用户选从哪里听（参照 Kindle/Audible 的 Whispersync 做法）。
     @State private var readAloudPositionChoice: ReadAloudPositionChoice?
     /// 最近一次请求开始听书的时间，只用来记录“点击到第一句朗读”的耗时。
@@ -463,11 +465,6 @@ private struct ReaderScreen: View {
     private var autoHideHomeIndicator: Bool {
         get { readerPreferences.autoHideHomeIndicator }
         nonmutating set { readerPreferences.autoHideHomeIndicator = newValue }
-    }
-
-    private var hapticsEnabled: Bool {
-        get { readerPreferences.hapticsEnabled }
-        nonmutating set { readerPreferences.hapticsEnabled = newValue }
     }
 
     private var statusBarStatus: Int {
@@ -835,6 +832,9 @@ private struct ReaderScreen: View {
         }
         .sheet(isPresented: $showsContentFilter, onDismiss: reloadContentAfterFilterEdit) {
             ReaderContentFilterView(bookScope: viewModel.readerFilterBookScope)
+        }
+        .sheet(isPresented: $showsTapZoneEditor) {
+            ReaderTapZoneEditor()
         }
         .sheet(item: $annotationController.activeNoteDraft) { draft in
             ReaderNoteEditorSheet(
@@ -1711,7 +1711,7 @@ private struct ReaderScreen: View {
             .init(id: "cache", title: "缓存", assetName: "target_yudu", selectedAssetName: "target_yudu_hl", isSelected: activePanel == .cache) {
                 togglePanel(.cache)
             },
-            .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl", isSelected: activePanel == .settings || activePanel == .typography || activePanel == .theme || activePanel == .paging || activePanel == .fonts) {
+            .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl", isSelected: activePanel == .settings || activePanel == .typography || activePanel == .theme || activePanel == .paging || activePanel == .fonts || activePanel == .interaction) {
                 togglePanel(.settings)
             },
             .init(id: "sourceSwitch", title: "换源", assetName: "target_shuaxin", selectedAssetName: "target_shuaxin_hl", isSelected: activePanel == .sourceSwitch) {
@@ -1764,7 +1764,7 @@ private struct ReaderScreen: View {
                     togglePanel(.cache)
                 }
                 InkReaderBarIcon(systemImage: nil, text: "A", accessibilityLabel: "设置",
-                                 isSelected: activePanel == .settings || activePanel == .typography || activePanel == .theme || activePanel == .paging || activePanel == .fonts) {
+                                 isSelected: activePanel == .settings || activePanel == .typography || activePanel == .theme || activePanel == .paging || activePanel == .fonts || activePanel == .interaction) {
                     togglePanel(.settings)
                 }
                 InkReaderBarIcon(systemImage: "arrow.triangle.2.circlepath", accessibilityLabel: "换源",
@@ -1834,7 +1834,7 @@ private struct ReaderScreen: View {
                     .init(id: "cache", title: "缓存", assetName: "target_yudu", selectedAssetName: "target_yudu_hl", isSelected: activePanel == .cache) {
                         togglePanel(.cache)
                     },
-                    .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl", isSelected: activePanel == .settings || activePanel == .typography || activePanel == .theme || activePanel == .paging || activePanel == .fonts) {
+                    .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl", isSelected: activePanel == .settings || activePanel == .typography || activePanel == .theme || activePanel == .paging || activePanel == .fonts || activePanel == .interaction) {
                         togglePanel(.settings)
                     },
                     .init(id: "sourceSwitch", title: "换源", assetName: "target_shuaxin", selectedAssetName: "target_shuaxin_hl", isSelected: activePanel == .sourceSwitch) {
@@ -1894,7 +1894,7 @@ private struct ReaderScreen: View {
 
     private func readerBackdropOpacity(for panel: ReaderPanel) -> Double {
         switch panel {
-        case .settings, .paging, .typography, .fonts, .theme, .tools, .sourceSwitch, .speech, .cache, .reviews:
+        case .settings, .paging, .typography, .fonts, .theme, .interaction, .tools, .sourceSwitch, .speech, .cache, .reviews:
             return 0.10
         case .catalog:
             return 0.28
@@ -2088,7 +2088,7 @@ private struct ReaderScreen: View {
                 }
             case .tutorial:
                 tutorialPanelOverlay
-            case .settings, .paging, .theme, .tools, .speech, .cache, .reviews, .typography, .fonts, .sourceSwitch:
+            case .settings, .paging, .theme, .interaction, .tools, .speech, .cache, .reviews, .typography, .fonts, .sourceSwitch:
                 toolbarExtensionOverlay(for: renderedPanel)
             default:
                 // .catalog/.tutorial are handled by dedicated branches above.
@@ -2297,6 +2297,8 @@ private struct ReaderScreen: View {
             } else {
                 readerThemeToolbarPanel
             }
+        case .interaction:
+            readerInteractionToolbarPanel
         case .tools:
             readerToolsToolbarPanel
         case .speech:
@@ -2327,8 +2329,10 @@ private struct ReaderScreen: View {
             return 348
         case .theme:
             return ReaderChromeAppearanceKind.active.themePanelHeight
-        case .tools:
+        case .interaction:
             return 320
+        case .tools:
+            return 264
         case .speech:
             return 214
         case .cache:
@@ -2460,7 +2464,7 @@ private struct ReaderScreen: View {
                 openPanel(.fonts)
             },
             onOpenMoreSettings: {
-                openPanel(.tools)
+                openPanel(.interaction)
             },
             onBrightnessChange: applyReaderBrightness(_:)
         )
@@ -3005,29 +3009,17 @@ private struct ReaderScreen: View {
                     closeActivePanel()
                     Task { _ = await viewModel.reload() }
                 }
-                toolbarActionButton(title: "目录", systemImage: "list.bullet") {
-                    openPanel(.catalog)
-                }
-                toolbarActionButton(title: "换源", systemImage: "arrow.triangle.2.circlepath") {
-                    presentSourceSwitchPanel()
-                }
                 toolbarActionButton(title: "全文搜索", systemImage: "text.magnifyingglass") {
                     closeActivePanel()
                     showsBookSearch = true
                 }
-                toolbarActionButton(title: "段评", systemImage: "bubble.left.and.bubble.right") {
-                    openReviewsPanel()
+                toolbarActionButton(title: "过滤", systemImage: "line.3.horizontal.decrease") {
+                    closeActivePanel()
+                    contentFilterRevisionAtOpen = ReaderContentFilterSnapshot.shared.currentRevision
+                    showsContentFilter = true
                 }
-                toolbarActionButton(title: "缓存", systemImage: "square.and.arrow.down") {
-                    openPanel(.cache)
-                }
-                toolbarActionButton(title: "朗读", systemImage: "speaker.wave.2") {
-                    chooseListeningMode { startReadAloudDefault(); openPanel(.speech) }
-                }
-                if readAloudResumeProgress != nil {
-                    toolbarActionButton(title: "跳到听书进度", systemImage: "arrow.uturn.backward") {
-                        jumpToSavedListeningPosition()
-                    }
+                toolbarActionButton(title: "繁简", systemImage: "character.book.closed") {
+                    showsBookFanjianDialog = true
                 }
                 toolbarActionButton(title: "TXT", systemImage: "doc.text") {
                     exportBook(format: .txt)
@@ -3035,16 +3027,8 @@ private struct ReaderScreen: View {
                 toolbarActionButton(title: "EPUB", systemImage: "book") {
                     exportBook(format: .epub)
                 }
-                toolbarActionButton(title: "过滤", systemImage: "line.3.horizontal.decrease") {
-                    closeActivePanel()
-                    contentFilterRevisionAtOpen = ReaderContentFilterSnapshot.shared.currentRevision
-                    showsContentFilter = true
-                }
-                toolbarActionButton(title: "手势", systemImage: "hand.tap") {
-                    openTutorialPanel()
-                }
-                toolbarActionButton(title: "繁简", systemImage: "character.book.closed") {
-                    showsBookFanjianDialog = true
+                toolbarActionButton(title: "诊断", systemImage: "doc.on.clipboard") {
+                    copyDiagnosticsToPasteboard()
                 }
             }
             .padding(.top, AppSpacing.small)
@@ -3060,38 +3044,16 @@ private struct ReaderScreen: View {
             ReaderSettingsDivider()
 
             HStack(spacing: 0) {
-                toolbarTextButton("字体排版", isSelected: false) {
-                    openPanel(.typography)
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("主题", isSelected: false) {
-                    openPanel(.theme)
-                }
-                ReaderSettingsVerticalDivider()
                 toolbarTextButton("常亮", isSelected: keepScreenOn) {
                     keepScreenOn.toggle()
                 }
                 ReaderSettingsVerticalDivider()
-                toolbarTextButton("诊断", isSelected: false) {
-                    copyDiagnosticsToPasteboard()
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-
-            ReaderSettingsDivider()
-
-            HStack(spacing: 0) {
                 toolbarTextButton("自动深色", isSelected: autoDarkMode) {
                     autoDarkMode.toggle()
                 }
                 ReaderSettingsVerticalDivider()
                 toolbarTextButton("隐藏小横条", isSelected: autoHideHomeIndicator) {
                     autoHideHomeIndicator.toggle()
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("震动反馈", isSelected: hapticsEnabled) {
-                    hapticsEnabled.toggle()
                 }
                 if viewModel.catalogNotice != nil {
                     ReaderSettingsVerticalDivider()
@@ -3105,6 +3067,89 @@ private struct ReaderScreen: View {
         }
         .frame(maxWidth: .infinity)
         .background(ReaderSettingsStyle.panelBackground)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(ReadingChromeStyle.wellFill)
+                .frame(height: 1)
+        }
+    }
+
+    private var readerInteractionToolbarPanel: some View {
+        VStack(spacing: 0) {
+            Button {
+                showsTapZoneEditor = true
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "square.grid.3x3")
+                        .appChromeFont(size: 16, weight: .medium)
+                        .foregroundStyle(ReaderSettingsStyle.accent)
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("点击区域设置")
+                            .appChromeFont(size: 15, weight: .medium)
+                            .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
+                        Text("自定义点按翻页与呼出菜单区域")
+                            .appChromeFont(size: 12)
+                            .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .appChromeFont(size: 12, weight: .semibold)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
+                }
+                .padding(.horizontal, AppSpacing.large)
+                .padding(.vertical, 12)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("reader.tapZones.settings")
+
+            ReaderSettingsDivider()
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle(isOn: $longPressSelectText) {
+                    Label("长按选择文字", systemImage: "selection.pin.in.out")
+                        .appChromeFont(size: 15, weight: .medium)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
+                }
+                .toggleStyle(.switch)
+                .tint(ReaderSettingsStyle.accent)
+                .accessibilityIdentifier("reader.interaction.longPressSelectText")
+                Text("关闭后长按正文不会弹出选字菜单，点按翻页与滑动保持正常。")
+                    .appChromeFont(size: 11)
+                    .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
+            }
+            .padding(.horizontal, AppSpacing.large)
+            .padding(.vertical, 10)
+
+            ReaderSettingsDivider()
+
+            Button {
+                openTutorialPanel()
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "questionmark.circle")
+                        .appChromeFont(size: 16, weight: .medium)
+                        .foregroundStyle(ReaderSettingsStyle.accent)
+                        .frame(width: 24)
+                    Text("阅读手势说明")
+                        .appChromeFont(size: 15, weight: .medium)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .appChromeFont(size: 12, weight: .semibold)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
+                }
+                .padding(.horizontal, AppSpacing.large)
+                .padding(.vertical, 12)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("reader.interaction.tutorial")
+        }
+        .frame(maxWidth: .infinity)
+        .background(ReaderSettingsStyle.panelBackground)
+        .environment(\.colorScheme, AppSkinBehavior.active.readerFollowsThemeColorScheme ? (readerTheme.isDark ? .dark : .light) : .dark)
         .overlay(alignment: .top) {
             Rectangle()
                 .fill(ReadingChromeStyle.wellFill)
@@ -3205,6 +3250,9 @@ private struct ReaderScreen: View {
                 .padding(.horizontal, 18)
                 .padding(.vertical, AppSpacing.small)
                 ReaderSettingsDivider()
+            }
+
+            if readAloudResumeProgress != nil {
                 toolbarTextButton("跳到听书进度", isSelected: false) {
                     jumpToSavedListeningPosition()
                 }
@@ -6504,7 +6552,6 @@ private struct ReaderScreen: View {
 
 
 struct ReaderPagingPanel: View {
-    @State private var showsTapZoneEditor = false
     let progress: Double
     let totalPages: Int
     let currentPage: Int
@@ -6608,15 +6655,6 @@ struct ReaderPagingPanel: View {
                     onTurnPageTypeChange(MTSKReadPageContainer.waterRippleTurnPageType)
                 }
                 .accessibilityIdentifier("reader.turnPage.waterRipple")
-                ReaderSettingsVerticalDivider()
-                pagingModeButton(
-                    title: "区域",
-                    subtitle: "设置",
-                    isSelected: false,
-                    action: { showsTapZoneEditor = true }
-                )
-                .accessibilityIdentifier("reader.tapZones.settings")
-                .sheet(isPresented: $showsTapZoneEditor) { ReaderTapZoneEditor() }
             }
             .padding(.horizontal, AppSpacing.compact)
             .padding(.vertical, AppSpacing.compact)
