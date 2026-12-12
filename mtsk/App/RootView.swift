@@ -217,6 +217,7 @@ struct RootView: View {
     @StateObject private var localBookLibrary: LocalBookLibrary
     @State private var showsDocumentImport = false
     @State private var showsWiFiTransfer = false
+    @State private var showsQRSourceScanner = false
     @State private var externalSourceFiles: [(url: URL, didAccess: Bool)] = []
     @State private var externalSourceImportTask: Task<Void, Never>?
     @SceneStorage("root.navigation.path.snapshot") private var rootNavigationPathSnapshot = ""
@@ -637,6 +638,21 @@ struct RootView: View {
                 case .failure(let error): appState.showToast(String(localized: "文件选择失败：\(error.localizedDescription)"))
                 }
             }, onCancel: { showsDocumentImport = false })
+    }
+    .sheet(isPresented: $showsQRSourceScanner) {
+        SourceQRCodeScannerSheet { scannedText in
+            navigationCoordinator.resetPath()
+            navigationCoordinator.present(.siteManager)
+            Task { @MainActor in
+                appState.showToast(String(localized: "正在解析二维码书源…"))
+                guard let parsed = await sourceLibraryViewModel.importFromScannedText(scannedText) else { return }
+                if parsed {
+                    sourceLibraryViewModel.isExternalImportPreviewPending = true
+                } else {
+                    appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "二维码书源解析失败"))
+                }
+            }
+        }
     }
     .sheet(isPresented: $showsWiFiTransfer) {
         LocalWiFiTransferSheet(
@@ -1408,6 +1424,7 @@ struct RootView: View {
 
         if homeMode == .bookshelf {
             Menu {
+                Button { showsQRSourceScanner = true } label: { Label("扫码导入书源", systemImage: "qrcode.viewfinder") }
                 Button { showsDocumentImport = true } label: { Label("导入书籍或书源", systemImage: "square.and.arrow.down") }
                 Button { showsWiFiTransfer = true } label: { Label("WiFi 传书与字体", systemImage: "wifi") }
                 Button { navigationCoordinator.present(.siteManager) } label: { Label("管理书源", systemImage: "globe") }
@@ -1561,6 +1578,23 @@ struct RootView: View {
             }
             return
         }
+        // 统一支持 yuedu://booksource/importonline?src=...、legado://import/bookSource?src=...、
+        // xiangse://...、xsreader://...、mtsk://import?src=... 及直接书源文件链接。
+        if let remoteSourceURL = SourceImportLinkParser.extractRemoteURL(fromDeepLink: url)
+            ?? (SourceImportLinkParser.isDirectSourceFileURL(url) ? url.absoluteString : nil) {
+            navigationCoordinator.resetPath()
+            navigationCoordinator.present(.siteManager)
+            Task { @MainActor in
+                appState.showToast(String(localized: "正在下载书源…"))
+                guard let parsed = await sourceLibraryViewModel.importFromURL(remoteSourceURL) else { return }
+                if parsed {
+                    sourceLibraryViewModel.isExternalImportPreviewPending = true
+                } else {
+                    appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "书源下载失败"))
+                }
+            }
+            return
+        }
         let routeKey = (url.host ?? url.pathComponents.dropFirst().first ?? "").lowercased()
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let queryItems = components?.queryItems ?? []
@@ -1612,8 +1646,8 @@ struct RootView: View {
             navigationCoordinator.present(.siteManager)
             Task { @MainActor in
                 appState.showToast(String(localized: "正在下载书源…"))
-                await sourceLibraryViewModel.importFromURL(src)
-                if sourceLibraryViewModel.importPreview != nil {
+                guard let parsed = await sourceLibraryViewModel.importFromURL(src) else { return }
+                if parsed {
                     sourceLibraryViewModel.isExternalImportPreviewPending = true
                 } else {
                     appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "书源下载失败"))
@@ -1742,10 +1776,10 @@ struct RootView: View {
                     navigationCoordinator.resetPath()
                     navigationCoordinator.present(.siteManager)
                     appState.showToast(String(localized: "正在解析共享的书源文件…"))
-                    await sourceLibraryViewModel.previewFileImport(at: file.url)
-                    if sourceLibraryViewModel.importPreview != nil {
+                    let parsed = await sourceLibraryViewModel.previewFileImport(at: file.url)
+                    if parsed == true {
                         sourceLibraryViewModel.isExternalImportPreviewPending = true
-                    } else {
+                    } else if parsed == false {
                         appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "书源文件解析失败"))
                     }
                 } else {
