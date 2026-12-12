@@ -1289,32 +1289,79 @@ private struct CacheManagementPage: View {
 
     var body: some View {
         List {
-            Section("缓存概览") {
-                statRow(String(localized: "正文缓存"), value: String(localized: "\(viewModel.cacheSummary.chapterCacheCount) 章 · \(ByteCountFormatter.string(fromByteCount: viewModel.cacheSummary.chapterCacheBytes, countStyle: .file))"))
-                statRow(String(localized: "封面缓存"), value: String(localized: "\(viewModel.cacheSummary.coverCacheCount) 张"))
-                statRow(String(localized: "封面大小"), value: ByteCountFormatter.string(fromByteCount: viewModel.cacheSummary.coverCacheBytes, countStyle: .file))
-                statRow(String(localized: "漫画图片"), value: ByteCountFormatter.string(fromByteCount: viewModel.cacheSummary.comicImageBytes, countStyle: .file))
-                statRow(String(localized: "正文图片"), value: ByteCountFormatter.string(fromByteCount: viewModel.cacheSummary.contentImageBytes, countStyle: .file))
-                statRow(String(localized: "朗读音频缓存"), value: ByteCountFormatter.string(fromByteCount: viewModel.cacheSummary.speechCacheBytes, countStyle: .file))
-                statRow(String(localized: "搜索历史"), value: String(localized: "\(viewModel.cacheSummary.searchHistoryCount) 条"))
+            Section {
+                statRow(
+                    String(localized: "封面缓存"),
+                    value: String(localized: "\(viewModel.cacheSummary.coverCacheCount) 张 · \(ByteCountFormatter.string(fromByteCount: viewModel.cacheSummary.coverCacheBytes, countStyle: .file))")
+                )
+                statRow(
+                    String(localized: "朗读音频缓存"),
+                    value: ByteCountFormatter.string(fromByteCount: viewModel.cacheSummary.speechCacheBytes, countStyle: .file)
+                )
+                actionButton(String(localized: "清理封面缓存"), role: .destructive) { pendingClear = .covers }
+                actionButton(String(localized: "清理朗读音频缓存"), role: .destructive) { pendingClear = .speechAudio }
+            } header: {
+                Text("临时缓存")
+            } footer: {
+                Text("封面和朗读音频为临时缓存，清理后会在需要时重新下载或生成（正在使用的朗读音频会保留）。")
             }
 
             Section {
-                actionButton(String(localized: "清理正文缓存"), role: .destructive) { pendingClear = .chapters }
-                actionButton(String(localized: "清理封面缓存"), role: .destructive) { pendingClear = .covers }
-                actionButton(String(localized: "清理漫画图片缓存"), role: .destructive) { pendingClear = .comicImages }
-                actionButton(String(localized: "清理朗读音频缓存"), role: .destructive) { pendingClear = .speechAudio }
-                actionButton(String(localized: "清理搜索历史"), role: .destructive) { pendingClear = .searchHistory }
-                actionButton(String(localized: "全部清理"), role: .destructive) { pendingClear = .all }
+                statRow(
+                    String(localized: "正文缓存"),
+                    value: String(localized: "\(viewModel.cacheSummary.chapterCacheCount) 章 · \(ByteCountFormatter.string(fromByteCount: viewModel.cacheSummary.chapterCacheBytes, countStyle: .file))")
+                )
+                statRow(
+                    String(localized: "正文图片"),
+                    value: ByteCountFormatter.string(fromByteCount: viewModel.cacheSummary.contentImageBytes, countStyle: .file)
+                )
+                statRow(
+                    String(localized: "漫画图片"),
+                    value: ByteCountFormatter.string(fromByteCount: viewModel.cacheSummary.comicImageBytes, countStyle: .file)
+                )
+                actionButton(
+                    String(localized: "清理正文缓存"),
+                    subtitle: String(localized: "含离线下载章节与正文图片"),
+                    role: .destructive
+                ) { pendingClear = .chapters }
+                actionButton(
+                    String(localized: "清理漫画图片缓存"),
+                    subtitle: String(localized: "含离线下载漫画图片"),
+                    role: .destructive
+                ) { pendingClear = .comicImages }
             } header: {
-                Text("清理操作")
+                Text("离线下载与阅读缓存")
             } footer: {
-                Text("漫画图片缓存超过 512 MB 会自动清理较早的页；手动清理会连同离线下载的漫画一起删除。清理正文缓存时，正文里的图片也会一起清掉。")
+                Text("正文与漫画缓存同时包含离线下载内容，清理后再次阅读需要重新联网下载。漫画图片缓存超过 512 MB 会自动清理较早的页。")
+            }
+
+            Section {
+                statRow(
+                    String(localized: "搜索历史"),
+                    value: String(localized: "\(viewModel.cacheSummary.searchHistoryCount) 条")
+                )
+                actionButton(String(localized: "清理搜索历史"), role: .destructive) { pendingClear = .searchHistory }
+            } header: {
+                Text("搜索历史")
+            } footer: {
+                Text("仅清空本机搜索记录，不影响书架、书源与离线下载内容。")
+            }
+
+            Section {
+                actionButton(
+                    String(localized: "全部清理"),
+                    subtitle: String(localized: "包含临时缓存、离线下载与搜索历史"),
+                    role: .destructive
+                ) { pendingClear = .all }
+            } header: {
+                Text("一键清理")
+            } footer: {
+                Text("将一次性清理临时缓存（封面、朗读音频）、离线下载（正文与漫画图片）以及搜索历史；正在使用的朗读音频会保留。")
             }
         }
         .appReadableListWidth()
         .inkScrollBackground()
-        .navigationTitle("缓存管理")
+        .navigationTitle("存储与缓存")
         .task { await viewModel.loadSummary() }
         .alert(
             pendingClear?.title ?? "",
@@ -1363,10 +1410,17 @@ private struct CacheManagementPage: View {
     }
 
     @ViewBuilder
-    private func actionButton(_ title: String, role: ButtonRole?, action: @escaping () -> Void) -> some View {
+    private func actionButton(_ title: String, subtitle: String? = nil, role: ButtonRole?, action: @escaping () -> Void) -> some View {
         Button(role: role, action: action) {
             HStack {
-                Text(title)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 Spacer()
                 if viewModel.isClearing {
                     ProgressView()
@@ -1405,7 +1459,7 @@ struct CloudBackupPage: View {
         backupList
         .appReadableListWidth()
         .inkScrollBackground()
-        .navigationTitle("云备份")
+        .navigationTitle("备份与同步")
         .navigationBarTitleDisplayMode(.inline)
         .hidesNavigationBarCompat(false)
         .disabled(isICloudWorking)
@@ -1510,248 +1564,237 @@ struct CloudBackupPage: View {
 
     private var backupList: some View {
         List {
-            ICloudBackupSection(controller: container.iCloudBackupController)
-                .disabled(viewModel.isSyncingBackup)
-            CloudReadingSyncSection()
-                .disabled(viewModel.isSyncingBackup)
-            Section {
-                NavigationLink {
-                    CloudBackupCategoryPage(
-                        viewModel: viewModel,
-                        category: .sources,
-                        count: viewModel.librarySummary.sourceCount
-                    )
-                } label: {
-                    cloudCategoryRow(.sources, count: viewModel.librarySummary.sourceCount)
-                }
-                NavigationLink {
-                    CloudBackupCategoryPage(
-                        viewModel: viewModel,
-                        category: .bookshelf,
-                        count: viewModel.librarySummary.bookshelfCount
-                    )
-                } label: {
-                    cloudCategoryRow(.bookshelf, count: viewModel.librarySummary.bookshelfCount)
-                }
-                NavigationLink {
-                    CloudBackupCategoryPage(
-                        viewModel: viewModel,
-                        category: .readingHistory,
-                        count: viewModel.librarySummary.readingHistoryCount
-                    )
-                } label: {
-                    cloudCategoryRow(.readingHistory, count: viewModel.librarySummary.readingHistoryCount)
-                }
-            } header: {
-                Text("分类备份")
-            } footer: {
-                Text("站点、书架和阅读足迹可分别导入或导出。导出文件可保存到 iCloud Drive。上方的 iCloud 备份负责整套数据。")
-            }
-
-            if let localLibrary {
-                LocalLibraryBackupSection(library: localLibrary) { viewModel.actionMessage = $0 }
-            }
-
-            Section("备份操作") {
-                Button {
-                    Task {
-                        do {
-                            let artifact = try await viewModel.exportBackupData()
-                            exportDocument = BackupFileDocument(
-                                data: artifact.data,
-                                suggestedFilename: artifact.suggestedFilename
-                            )
-                            isExporterPresented = true
-                        } catch {
-                            handleExportError(error, prefix: String(localized: "备份生成失败"))
-                        }
-                    }
-                } label: {
-                    Label("导出备份到文件", systemImage: "square.and.arrow.up")
-                }
-                .disabled(viewModel.isSyncingBackup)
-
-                Button {
-                    isImporterPresented = true
-                } label: {
-                    Label("从备份文件恢复", systemImage: "square.and.arrow.down")
-                }
-                .disabled(viewModel.isSyncingBackup)
-
-                Button {
-                    Task {
-                        do {
-                            let artifact = try await viewModel.exportBookshelfIndexData()
-                            bookshelfIndexDocument = PlainTextFileDocument(
-                                data: artifact.data,
-                                suggestedFilename: artifact.suggestedFilename
-                            )
-                            isBookshelfIndexExporterPresented = true
-                        } catch {
-                            handleExportError(error, prefix: String(localized: "书架清单导出失败"))
-                        }
-                    }
-                } label: {
-                    Label("导出书架清单 TXT", systemImage: "books.vertical")
-                }
-            }
-
+            cloudSyncGroup
+            bookshelfAndSourceBackupGroup
+            webDAVGroup
             bookshelfBatchExportSection
+        }
+    }
 
-            Section {
-                TextField("WebDAV 地址", text: $webDAVEndpoint)
-                    .textInputAutocapitalization(.never)
-                    .disableAutocorrection(true)
-                    .keyboardType(.URL)
-                TextField("用户名", text: $webDAVUsername)
-                    .textInputAutocapitalization(.never)
-                    .disableAutocorrection(true)
-                SecureField("密码", text: $webDAVPassword)
-                    .textContentType(.password)
-                Toggle("自动同步到 WebDAV", isOn: $webDAVAutoSync)
-                if webDAVAutoSync {
-                    Stepper("同步间隔 \(webDAVAutoSyncIntervalHours) 小时", value: $webDAVAutoSyncIntervalHours, in: 1...168)
-                }
-                Picker("恢复冲突策略", selection: webDAVRestoreStrategyBinding) {
-                    ForEach(BackupRestoreMergeStrategy.allCases) { strategy in
-                        Text(strategy.title).tag(strategy)
-                    }
-                }
+    @ViewBuilder
+    private var cloudSyncGroup: some View {
+        CloudReadingSyncSection()
+            .disabled(viewModel.isSyncingBackup)
+        ICloudBackupSection(controller: container.iCloudBackupController)
+            .disabled(viewModel.isSyncingBackup)
+    }
 
-                Button {
-                    Task {
-                        do {
-                            try await PremiumBackupAccess.requireExport(using: container.premiumGate)
-                            WebDAVCredentialStore.save(password: webDAVPassword, for: webDAVEndpoint)
-                            await viewModel.uploadBackupToWebDAV(configuration: webDAVConfiguration)
-                        } catch { handleExportError(error, prefix: String(localized: "WebDAV 备份未执行")) }
-                    }
-                } label: {
-                    Label("上传备份到 WebDAV", systemImage: "icloud.and.arrow.up")
-                }
-                .disabled(viewModel.isSyncingBackup || !webDAVConfigurationIsUsable)
-
-                Button {
-                    WebDAVCredentialStore.save(password: webDAVPassword, for: webDAVEndpoint)
-                    Task {
-                        await viewModel.refreshWebDAVBackups(configuration: webDAVConfiguration)
-                    }
-                } label: {
-                    if viewModel.isRefreshingWebDAV {
-                        HStack(spacing: AppSpacing.small) {
-                            ProgressView()
-                            Text("正在读取云端列表…")
-                        }
-                    } else {
-                        Label("读取云端备份列表", systemImage: "list.bullet.rectangle")
-                    }
-                }
-                .disabled(viewModel.isRefreshingWebDAV || !webDAVConfigurationIsUsable)
-            } header: {
-                Text("WebDAV")
-            } footer: {
-                Text("地址填写到目录即可，上传时会自动使用当前备份文件名。密码存入系统钥匙串，不进入备份文件；自动同步会注册 iOS 后台刷新任务，进入本页时也会按间隔补触发一次。")
+    @ViewBuilder
+    private var bookshelfAndSourceBackupGroup: some View {
+        Section {
+            NavigationLink {
+                CloudBackupCategoryPage(
+                    viewModel: viewModel,
+                    category: .sources,
+                    count: viewModel.librarySummary.sourceCount
+                )
+            } label: {
+                cloudCategoryRow(.sources, count: viewModel.librarySummary.sourceCount)
+            }
+            NavigationLink {
+                CloudBackupCategoryPage(
+                    viewModel: viewModel,
+                    category: .bookshelf,
+                    count: viewModel.librarySummary.bookshelfCount
+                )
+            } label: {
+                cloudCategoryRow(.bookshelf, count: viewModel.librarySummary.bookshelfCount)
+            }
+            NavigationLink {
+                CloudBackupCategoryPage(
+                    viewModel: viewModel,
+                    category: .readingHistory,
+                    count: viewModel.librarySummary.readingHistoryCount
+                )
+            } label: {
+                cloudCategoryRow(.readingHistory, count: viewModel.librarySummary.readingHistoryCount)
             }
 
-            Section("云端备份") {
-                if viewModel.webDAVRemoteFiles.isEmpty {
-                    Label("尚未读取云端备份列表", systemImage: "tray")
+            Button {
+                Task {
+                    do {
+                        let artifact = try await viewModel.exportBackupData()
+                        exportDocument = BackupFileDocument(
+                            data: artifact.data,
+                            suggestedFilename: artifact.suggestedFilename
+                        )
+                        isExporterPresented = true
+                    } catch {
+                        handleExportError(error, prefix: String(localized: "备份生成失败"))
+                    }
+                }
+            } label: {
+                Label("导出完整备份到文件", systemImage: "square.and.arrow.up")
+            }
+            .disabled(viewModel.isSyncingBackup)
+
+            Button {
+                isImporterPresented = true
+            } label: {
+                Label("从备份文件恢复", systemImage: "square.and.arrow.down")
+            }
+            .disabled(viewModel.isSyncingBackup)
+
+            if let lastBackupAt = viewModel.lastBackupAt {
+                infoRow(String(localized: "最近备份"), value: lastBackupAt.formatted(date: .abbreviated, time: .shortened))
+            } else {
+                Label("尚未导出备份", systemImage: "icloud.slash")
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("书架与书源备份")
+        } footer: {
+            Text("站点、书架和阅读足迹可分别导入或导出，也可导出完整备份文件。恢复会合并书源与书架记录，并覆盖已备份的阅读设置、搜索历史与书签。")
+        }
+
+        if let localLibrary {
+            LocalLibraryBackupSection(library: localLibrary) { viewModel.actionMessage = $0 }
+        }
+    }
+
+    @ViewBuilder
+    private var webDAVGroup: some View {
+        Section {
+            TextField("WebDAV 地址", text: $webDAVEndpoint)
+                .textInputAutocapitalization(.never)
+                .disableAutocorrection(true)
+                .keyboardType(.URL)
+            TextField("用户名", text: $webDAVUsername)
+                .textInputAutocapitalization(.never)
+                .disableAutocorrection(true)
+            SecureField("密码", text: $webDAVPassword)
+                .textContentType(.password)
+            Toggle("自动同步到 WebDAV", isOn: $webDAVAutoSync)
+            if webDAVAutoSync {
+                Stepper("同步间隔 \(webDAVAutoSyncIntervalHours) 小时", value: $webDAVAutoSyncIntervalHours, in: 1...168)
+            }
+            Picker("恢复冲突策略", selection: webDAVRestoreStrategyBinding) {
+                ForEach(BackupRestoreMergeStrategy.allCases) { strategy in
+                    Text(strategy.title).tag(strategy)
+                }
+            }
+
+            Button {
+                Task {
+                    do {
+                        try await PremiumBackupAccess.requireExport(using: container.premiumGate)
+                        WebDAVCredentialStore.save(password: webDAVPassword, for: webDAVEndpoint)
+                        await viewModel.uploadBackupToWebDAV(configuration: webDAVConfiguration)
+                    } catch { handleExportError(error, prefix: String(localized: "WebDAV 备份未执行")) }
+                }
+            } label: {
+                Label("上传备份到 WebDAV", systemImage: "icloud.and.arrow.up")
+            }
+            .disabled(viewModel.isSyncingBackup || !webDAVConfigurationIsUsable)
+
+            Button {
+                WebDAVCredentialStore.save(password: webDAVPassword, for: webDAVEndpoint)
+                Task {
+                    await viewModel.refreshWebDAVBackups(configuration: webDAVConfiguration)
+                }
+            } label: {
+                if viewModel.isRefreshingWebDAV {
+                    HStack(spacing: AppSpacing.small) {
+                        ProgressView()
+                        Text("正在读取云端列表…")
+                    }
+                } else {
+                    Label("读取云端备份列表", systemImage: "list.bullet.rectangle")
+                }
+            }
+            .disabled(viewModel.isRefreshingWebDAV || !webDAVConfigurationIsUsable)
+        } header: {
+            Text("WebDAV")
+        } footer: {
+            Text("地址填写到目录即可，上传时会自动使用当前备份文件名。密码存入系统钥匙串，不进入备份文件；自动同步会注册 iOS 后台刷新任务，进入本页时也会按间隔补触发一次。")
+        }
+
+        Section("WebDAV 云端文件") {
+            if viewModel.webDAVRemoteFiles.isEmpty {
+                Label("尚未读取云端备份列表", systemImage: "tray")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(viewModel.webDAVRemoteFiles) { file in
+                    remoteFileRow(file)
+                }
+            }
+        }
+
+        if let preview = viewModel.webDAVRestorePreview {
+            Section("WebDAV 恢复预览") {
+                Text(preview.file.name)
+                    .font(.subheadline.weight(.semibold))
+                Text(preview.conflictSummary)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                infoRow(String(localized: "本地较新"), value: "\(preview.localNewerCount)")
+                infoRow(String(localized: "云端较新"), value: "\(preview.remoteNewerCount)")
+                infoRow(String(localized: "云端新增"), value: "\(preview.onlyRemoteCount)")
+                if preview.conflictDetails.isEmpty {
+                    Text("没有需要人工判断的书架冲突。")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(viewModel.webDAVRemoteFiles) { file in
-                        remoteFileRow(file)
+                    DisclosureGroup("逐条冲突 \(preview.conflictDetails.count)") {
+                        ForEach(preview.conflictDetails.prefix(80)) { detail in
+                            webDAVConflictRow(detail)
+                        }
+                        if preview.conflictDetails.count > 80 {
+                            Text("仅显示前 80 条，其余会按当前恢复策略自动处理。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
+        }
 
-            if let preview = viewModel.webDAVRestorePreview {
-                Section("恢复预览") {
-                    Text(preview.file.name)
-                        .font(.subheadline.weight(.semibold))
-                    Text(preview.conflictSummary)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    infoRow(String(localized: "本地较新"), value: "\(preview.localNewerCount)")
-                    infoRow(String(localized: "云端较新"), value: "\(preview.remoteNewerCount)")
-                    infoRow(String(localized: "云端新增"), value: "\(preview.onlyRemoteCount)")
-                    if preview.conflictDetails.isEmpty {
-                        Text("没有需要人工判断的书架冲突。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        DisclosureGroup("逐条冲突 \(preview.conflictDetails.count)") {
-                            ForEach(preview.conflictDetails.prefix(80)) { detail in
-                                webDAVConflictRow(detail)
-                            }
-                            if preview.conflictDetails.count > 80 {
-                                Text("仅显示前 80 条，其余会按当前恢复策略自动处理。")
+        if !viewModel.webDAVRetryQueue.isEmpty {
+            Section("WebDAV 失败重试") {
+                ForEach(viewModel.webDAVRetryQueue) { item in
+                    HStack(alignment: .top, spacing: 10) {
+                        VStack(alignment: .leading, spacing: AppSpacing.xSmall) {
+                            Text(item.kind.title)
+                                .font(.subheadline.weight(.semibold))
+                            if let file = item.file {
+                                Text(file.name)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
+                            Text(item.message)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
                         }
+                        Spacer()
+                        Button("重试") {
+                            Task {
+                                await viewModel.retryWebDAVOperation(item, configuration: webDAVConfiguration)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(viewModel.isSyncingBackup || viewModel.isRefreshingWebDAV || !webDAVConfigurationIsUsable)
                     }
                 }
             }
+        }
 
-            if !viewModel.webDAVRetryQueue.isEmpty {
-                Section("失败重试") {
-                    ForEach(viewModel.webDAVRetryQueue) { item in
+        if !viewModel.webDAVSyncHistory.isEmpty {
+            Section {
+                DisclosureGroup("WebDAV 同步历史 \(viewModel.webDAVSyncHistory.count)", isExpanded: $webDAVHistoryExpanded) {
+                    ForEach(viewModel.webDAVSyncHistory) { entry in
                         HStack(alignment: .top, spacing: 10) {
-                            VStack(alignment: .leading, spacing: AppSpacing.xSmall) {
-                                Text(item.kind.title)
-                                    .font(.subheadline.weight(.semibold))
-                                if let file = item.file {
-                                    Text(file.name)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Text(item.message)
-                                    .font(.caption2)
+                            Image(systemName: entry.success ? "checkmark.circle" : "exclamationmark.triangle")
+                                .foregroundStyle(entry.success ? .green : .orange)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(entry.operation.title)
+                                Text(entry.message)
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(2)
-                            }
-                            Spacer()
-                            Button("重试") {
-                                Task {
-                                    await viewModel.retryWebDAVOperation(item, configuration: webDAVConfiguration)
-                                }
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(viewModel.isSyncingBackup || viewModel.isRefreshingWebDAV || !webDAVConfigurationIsUsable)
-                        }
-                    }
-                }
-            }
-
-            Section("同步状态") {
-                if let lastBackupAt = viewModel.lastBackupAt {
-                    infoRow(String(localized: "最近备份"), value: lastBackupAt.formatted(date: .abbreviated, time: .shortened))
-                } else {
-                    Label("尚未导出备份", systemImage: "icloud.slash")
-                        .foregroundStyle(.secondary)
-                }
-                Text("恢复会合并书源与书架记录，并覆盖已备份的阅读设置、搜索历史与书签。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-
-            if !viewModel.webDAVSyncHistory.isEmpty {
-                Section {
-                    DisclosureGroup("同步历史 \(viewModel.webDAVSyncHistory.count)", isExpanded: $webDAVHistoryExpanded) {
-                        ForEach(viewModel.webDAVSyncHistory) { entry in
-                            HStack(alignment: .top, spacing: 10) {
-                                Image(systemName: entry.success ? "checkmark.circle" : "exclamationmark.triangle")
-                                    .foregroundStyle(entry.success ? .green : .orange)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(entry.operation.title)
-                                    Text(entry.message)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                    Text(entry.date.formatted(date: .abbreviated, time: .shortened))
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                }
+                                Text(entry.date.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
                             }
                         }
                     }
@@ -1762,7 +1805,24 @@ struct CloudBackupPage: View {
 
     private var bookshelfBatchExportSection: some View {
         Section {
-            Picker("导出格式", selection: batchExportFormatBinding) {
+            Button {
+                Task {
+                    do {
+                        let artifact = try await viewModel.exportBookshelfIndexData()
+                        bookshelfIndexDocument = PlainTextFileDocument(
+                            data: artifact.data,
+                            suggestedFilename: artifact.suggestedFilename
+                        )
+                        isBookshelfIndexExporterPresented = true
+                    } catch {
+                        handleExportError(error, prefix: String(localized: "书架清单导出失败"))
+                    }
+                }
+            } label: {
+                Label("导出书架清单 TXT", systemImage: "books.vertical")
+            }
+
+            Picker("整本导出格式", selection: batchExportFormatBinding) {
                 ForEach(ReaderExportFormat.allCases) { format in
                     Text(format.title).tag(format)
                 }
@@ -1832,9 +1892,9 @@ struct CloudBackupPage: View {
             }
             .disabled(viewModel.isSyncingBackup || viewModel.selectedBookshelfExportIDs.isEmpty)
         } header: {
-            Text("书架整本导出")
+            Text("批量导出")
         } footer: {
-            Text("可多选书架书籍，逐本刷新目录并导出整本 TXT 或 EPUB，最终打包为 ZIP。导出中可取消，失败项会保留用于重试。")
+            Text("可导出书架清单 TXT，或多选书架书籍逐本刷新目录并导出整本 TXT 或 EPUB，最终打包为 ZIP。导出中可取消，失败项会保留用于重试。")
         }
     }
 
