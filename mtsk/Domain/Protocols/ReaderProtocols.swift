@@ -317,9 +317,13 @@ protocol BookshelfRemovalRepositoryProtocol: Sendable {
 
 protocol BookmarkRepositoryProtocol: Sendable {
     func fetch(bookID: String) async throws -> [BookmarkEntry]
+    /// 本章任意位置是否有书签（章节级判断，不区分页码）。
     func exists(bookID: String, chapterURL: String) async throws -> Bool
     func save(_ entry: BookmarkEntry) async throws
+    /// 删除本章任意位置的书签。
     func remove(bookID: String, chapterURL: String) async throws
+    /// 只针对「具体第几页」的判断：书签是按页存的，同一章翻到别的页不该显示已收藏。
+    func exists(bookID: String, chapterURL: String, pageIndex: Int) async throws -> Bool
 }
 
 protocol BookAnnotationRepositoryProtocol: Sendable {

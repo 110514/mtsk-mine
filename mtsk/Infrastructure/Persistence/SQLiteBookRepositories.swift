@@ -259,6 +259,27 @@ actor SQLiteBookmarkRepository: BookmarkRepositoryProtocol {
         )
     }
 
+    func exists(bookID: String, chapterURL: String, pageIndex: Int) async throws -> Bool {
+        let rows = try await database.query(
+            "SELECT 1 AS exists_flag FROM bookmarks WHERE id = ? AND page_index = ? LIMIT 1;",
+            bindings: [
+                .text(BookmarkEntry.id(bookID: bookID, chapterURL: chapterURL)),
+                .integer(Int64(max(pageIndex, 0)))
+            ]
+        )
+        return rows.isEmpty == false
+    }
+
+    func remove(bookID: String, chapterURL: String, pageIndex: Int) async throws {
+        try await database.execute(
+            "DELETE FROM bookmarks WHERE id = ? AND page_index = ?;",
+            bindings: [
+                .text(BookmarkEntry.id(bookID: bookID, chapterURL: chapterURL)),
+                .integer(Int64(max(pageIndex, 0)))
+            ]
+        )
+    }
+
     private func makeBookmarkEntry(from row: [String: SQLiteValue]) -> BookmarkEntry {
         let updatedAt = Date(timeIntervalSince1970: row.double("updated_at"))
         return BookmarkEntry(

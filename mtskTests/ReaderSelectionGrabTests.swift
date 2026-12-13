@@ -6,6 +6,57 @@ import UIKit
 
 @Suite("Reader long-press word selection")
 struct ReaderSelectionGrabTests {
+    @Test func bookmarkOnlyMarksTheExactPageItWasAddedOn() {
+        let entry = ReaderBookmarkController.makeEntry(
+            bookID: "book-1", bookTitle: "书", chapterURL: "https://example.com/c2",
+            chapterTitle: "第二章", pageIndex: 3
+        )
+        // 同一章的其他页没有书签，右上角必须是「添加书签」。
+        #expect(ReaderBookmarkController.containsPage(entry, pageIndex: 3))
+        #expect(!ReaderBookmarkController.containsPage(entry, pageIndex: 0))
+        #expect(!ReaderBookmarkController.containsPage(entry, pageIndex: 4))
+        #expect(!ReaderBookmarkController.containsPage(nil, pageIndex: 0))
+        #expect(ReaderBookmarkController.toggleAction(isCurrentPageBookmarked: true) == .remove)
+        #expect(ReaderBookmarkController.toggleAction(isCurrentPageBookmarked: false) == .add)
+
+        // 目录里跳到书签页：页码一致才算这一页有书签。
+        let bookmarks = [entry]
+        #expect(ReaderBookmarkController.entry(
+            in: bookmarks, chapterURL: "https://example.com/c2", pageIndex: 3,
+            currentChapterURL: "https://example.com/c2"
+        ) != nil)
+        #expect(ReaderBookmarkController.entry(
+            in: bookmarks, chapterURL: "https://example.com/c2", pageIndex: 1,
+            currentChapterURL: "https://example.com/c2"
+        ) == nil)
+        // 别的章节不继承本章的已收藏状态。
+        #expect(ReaderBookmarkController.entry(
+            in: bookmarks, chapterURL: "https://example.com/c3", pageIndex: 3,
+            currentChapterURL: "https://example.com/c3"
+        ) == nil)
+    }
+
+    @Test func bookmarkExistsAndRemoveAreScopedToPage() async throws {
+        let db = Database(filename: "bookmarks-page-\(UUID().uuidString).sqlite")
+        let repo = SQLiteBookmarkRepository(database: db)
+        try await repo.save(ReaderBookmarkController.makeEntry(
+            bookID: "book-1", bookTitle: "书", chapterURL: "https://example.com/c1",
+            chapterTitle: "第一章", pageIndex: 4
+        ))
+
+        #expect(try await repo.exists(bookID: "book-1", chapterURL: "https://example.com/c1", pageIndex: 4))
+        #expect(!(try await repo.exists(bookID: "book-1", chapterURL: "https://example.com/c1", pageIndex: 0)))
+        // 章节级判断仍然成立（本章有书签）。
+        #expect(try await repo.exists(bookID: "book-1", chapterURL: "https://example.com/c1"))
+
+        // 删除别的页不该动这条书签。
+        try await repo.remove(bookID: "book-1", chapterURL: "https://example.com/c1", pageIndex: 0)
+        #expect(try await repo.fetch(bookID: "book-1").count == 1)
+
+        try await repo.remove(bookID: "book-1", chapterURL: "https://example.com/c1", pageIndex: 4)
+        #expect(try await repo.fetch(bookID: "book-1").isEmpty)
+    }
+
     private func substring(_ range: NSRange, _ text: String) -> String {
         (text as NSString).substring(with: range)
     }

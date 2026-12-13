@@ -45,6 +45,13 @@ private struct ReaderPageState: Equatable {
     let total: Int
 }
 
+/// 书签状态关心的「正在显示哪一页」：章节 ID / URL 与页码。
+private struct ReaderBookmarkAnchor: Equatable {
+    let chapterID: String
+    let chapterURL: String
+    let page: Int
+}
+
 private struct ReaderPaginationLayoutInputs: Equatable {
     let width: Int
     let height: Int
@@ -252,6 +259,8 @@ private struct ReaderScreen: View {
     @State private var currentPageLocationChapterID: String?
     @State private var pendingJumpToLastPage = false
     @State private var isBookmarked = false
+    /// 刚点完书签按钮、数据库还没回写的目标页；只在 `isBookmarked` 落定时用来压住短暂的状态抖动。
+    @State private var pendingBookmarkPage: (chapterURL: String, pageIndex: Int)?
     @State private var currentVisiblePageText = ""
     @State private var speechFollowMode: ReaderSpeechFollowMode = .following
     /// 上一次处理朗读位置时朗读所在的章；用来区分“朗读自己换章了”和“用户把阅读器翻到别的章”。
@@ -319,6 +328,8 @@ private struct ReaderScreen: View {
     @State private var lastPageTurnAcceleration: (page: Int, at: Date)?
     @State private var visibleChapterContext: ReaderVisibleChapterContext?
     @State private var pageWindowRecenterTask: Task<Void, Never>?
+    /// 从目录点了某条书签后，等目标章节落定再把阅读位置摆回书签页码。
+    @State private var bookmarkRestoreTask: Task<Void, Never>?
     @State private var pendingEdgeRecenter: ReaderEdgeRecenterRequest?
     @State private var lastVisiblePageSelectionKey = ""
     @State private var panelNavigation = ReaderPanelNavigation()
@@ -889,6 +900,8 @@ private struct ReaderScreen: View {
             }
             pageWindowRecenterTask?.cancel()
             pageWindowRecenterTask = nil
+            bookmarkRestoreTask?.cancel()
+            bookmarkRestoreTask = nil
             pendingEdgeRecenter = nil
             sourceSwitchTask?.cancel()
             sourceSwitchTask = nil
@@ -944,6 +957,14 @@ private struct ReaderScreen: View {
             lastVisiblePageSelectionKey = ""
             syncBookmarkState()
             showTutorialNudge = false
+        }
+        // 书签按「章 + 页」定位：章节或页码一变，右上角图标就按新的一页重新判断「添加 / 取消」。
+        .readerOnChange(of: ReaderBookmarkAnchor(
+            chapterID: visibleChapterID,
+            chapterURL: currentVisibleChapterContext.chapterURL,
+            page: currentPage
+        )) { _ in
+            syncBookmarkState()
         }
         .readerOnChange(of: readAloudSession.activeSpeechPosition) { position in
             handleReadAloudSpeechPositionChange(position)
@@ -1492,9 +1513,9 @@ private struct ReaderScreen: View {
                 .accessibilityIdentifier("reader.back.button")
                 Spacer(minLength: 0)
                 inkTopIconButton(
-                    systemImage: isBookmarked ? "bookmark.fill" : "bookmark",
-                    tint: isBookmarked ? InkReader.accent : InkReader.text.opacity(0.88),
-                    accessibilityLabel: isBookmarked ? "取消书签" : "添加书签",
+                    systemImage: isCurrentPageBookmarked ? "bookmark.fill" : "bookmark",
+                    tint: isCurrentPageBookmarked ? InkReader.accent : InkReader.text.opacity(0.88),
+                    accessibilityLabel: bookmarkToggleAccessibilityLabel,
                     action: toggleBookmark
                 )
                 inkTopIconButton(systemImage: "ellipsis", accessibilityLabel: "更多") {
@@ -1548,9 +1569,9 @@ private struct ReaderScreen: View {
                 .accessibilityValue(visibleChapterTitle)
 
             readerChromeIconButton(
-                assetName: isBookmarked ? "target_shoucang_hl" : "target_shoucang",
+                assetName: isCurrentPageBookmarked ? "target_shoucang_hl" : "target_shoucang",
                 highlightedAssetName: "target_shoucang_hl",
-                accessibilityLabel: isBookmarked ? "取消书签" : "添加书签",
+                accessibilityLabel: bookmarkToggleAccessibilityLabel,
                 action: toggleBookmark
             )
 
@@ -3653,6 +3674,8 @@ private struct ReaderScreen: View {
         .task(id: catalogSegmentSelection) {
             if catalogSegmentSelection == 1 {
                 await loadBookmarks()
+                // 书签列表可能是打开阅读器后第一次从库里读到，读完按当前页重算右上角图标。
+                syncBookmarkState()
             } else if catalogSegmentSelection == 2 {
                 await annotationController.load(bookID: viewModel.bookID, repository: container.bookAnnotationRepository)
             }
@@ -3729,7 +3752,29 @@ private struct ReaderScreen: View {
             return
         }
         pendingJumpToLastPage = false
-        currentPage = max(bookmark.pageIndex, 0)
+        // 回到书签所在页：跳章时 `resetReaderPageStateForChapter` 会把 currentPage 清成 0，
+        // 所以等目标章节真正显示出来后再落一次目标页；用户中途自己翻页/换章则作废。
+        let targetPage = max(bookmark.pageIndex, 0)
+        let targetChapterKey = normalizedChapterURLMatchText(bookmark.chapterURL)
+        bookmarkRestoreTask?.cancel()
+        guard targetPage > 0 else {
+            jumpFromCatalogOverlay(chapter)
+            return
+        }
+        bookmarkRestoreTask = Task { @MainActor in
+            defer { bookmarkRestoreTask = nil }
+            for _ in 0 ..< 15 {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled else { return }
+                guard normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL) == targetChapterKey else {
+                    continue
+                }
+                // 已经翻到别的页（用户自己翻的）就不动它。
+                guard currentPage == 0, totalPages > 1 else { return }
+                currentPage = targetPage
+                return
+            }
+        }
         jumpFromCatalogOverlay(chapter)
     }
 
@@ -6506,46 +6551,111 @@ private struct ReaderScreen: View {
     }
 
     private func toggleBookmark() {
-        let wasBookmarked = isBookmarked
-        isBookmarked.toggle()
+        // 书签按「章 + 页」定位：只用正在显示的那一页判断，否则同章翻页后会误删/误加。
+        let context = currentVisibleChapterContext
+        let pageIndex = currentBookmarkPageIndex
+        let wasBookmarked = isPageBookmarked(chapterURL: context.chapterURL, pageIndex: pageIndex)
+        setPageBookmarked(wasBookmarked == false, chapterURL: context.chapterURL, pageIndex: pageIndex)
         Task {
             do {
-                if wasBookmarked {
+                switch ReaderBookmarkController.toggleAction(isCurrentPageBookmarked: wasBookmarked) {
+                case .remove:
                     try await container.bookmarkRepository.remove(
                         bookID: viewModel.bookID,
-                        chapterURL: viewModel.currentChapter.url
+                        chapterURL: context.chapterURL,
+                        pageIndex: pageIndex
                     )
                     await loadBookmarks()
                     await showToast("已移除书签")
-                } else {
+                    syncBookmarkState()
+                case .add:
                     try await container.bookmarkRepository.save(
                         ReaderBookmarkController.makeEntry(
                             bookID: viewModel.bookID,
                             bookTitle: viewModel.bookTitle,
-                            chapterURL: viewModel.currentChapter.url,
-                            chapterTitle: viewModel.currentChapter.title,
-                            pageIndex: currentPage
+                            chapterURL: context.chapterURL,
+                            chapterTitle: context.chapterTitle,
+                            pageIndex: pageIndex
                         )
                     )
                     await loadBookmarks()
                     await showToast("已添加书签")
+                    syncBookmarkState()
                 }
             } catch {
                 await MainActor.run {
-                    isBookmarked = wasBookmarked
+                    setPageBookmarked(wasBookmarked, chapterURL: context.chapterURL, pageIndex: pageIndex)
                 }
                 await showToast("书签保存失败：\(error.localizedDescription)")
             }
         }
     }
 
+    /// 正在显示的书签页码：与「添加到目录」用的是同一个页码，这样从目录跳回来能回到原位。
+    private var currentBookmarkPageIndex: Int {
+        max(currentPage, 0)
+    }
+
+    /// 右上角图标只看当前这一页：同章别的页加过书签不算。
+    private var isCurrentPageBookmarked: Bool {
+        let context = currentVisibleChapterContext
+        return isPageBookmarked(chapterURL: context.chapterURL, pageIndex: currentBookmarkPageIndex)
+    }
+
+    private var bookmarkToggleAccessibilityLabel: String {
+        isCurrentPageBookmarked ? "取消书签" : "添加书签"
+    }
+
+    private func isPageBookmarked(chapterURL: String, pageIndex: Int) -> Bool {
+        if let pending = pendingBookmarkPage,
+           pending.chapterURL == normalizedChapterURLMatchText(chapterURL),
+           pending.pageIndex == pageIndex {
+            return true
+        }
+        return ReaderBookmarkController.entry(
+            in: bookmarks,
+            chapterURL: chapterURL,
+            pageIndex: pageIndex,
+            currentChapterURL: viewModel.currentChapter.url
+        ) != nil
+    }
+
+    /// 点在按钮上后立即改图标，不等数据库往返；落库后 `syncBookmarkState` 会清掉这里的临时值。
+    private func setPageBookmarked(_ bookmarked: Bool, chapterURL: String, pageIndex: Int) {
+        pendingBookmarkPage = bookmarked
+            ? (chapterURL: normalizedChapterURLMatchText(chapterURL), pageIndex: pageIndex)
+            : nil
+        isBookmarked = bookmarked
+    }
+
+    /// 页码、章节变化后重新对齐图标；书签列表还没加载时先读一次库。
     private func syncBookmarkState() {
+        let context = currentVisibleChapterContext
+        let pageIndex = currentBookmarkPageIndex
+        let cached = ReaderBookmarkController.entry(
+            in: bookmarks,
+            chapterURL: context.chapterURL,
+            pageIndex: pageIndex,
+            currentChapterURL: viewModel.currentChapter.url
+        )
+        pendingBookmarkPage = nil
+        isBookmarked = cached != nil
+        let bookID = viewModel.bookID
+        let chapterURL = context.chapterURL
+        let chapterKey = normalizedChapterURLMatchText(chapterURL)
+        let currentChapterKey = normalizedChapterURLMatchText(viewModel.currentChapter.url)
+        guard cached == nil, !chapterKey.isEmpty, chapterKey == currentChapterKey else { return }
         Task {
             let exists = (try? await container.bookmarkRepository.exists(
-                bookID: viewModel.bookID,
-                chapterURL: viewModel.currentChapter.url
+                bookID: bookID,
+                chapterURL: chapterURL,
+                pageIndex: pageIndex
             )) ?? false
             await MainActor.run {
+                // 读库期间用户已经翻页/换章：这次结果作废，等状态变化后重新同步。
+                guard bookID == viewModel.bookID,
+                      chapterKey == normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL),
+                      pageIndex == currentBookmarkPageIndex else { return }
                 isBookmarked = exists
             }
         }
