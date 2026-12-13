@@ -63,9 +63,43 @@ enum ReaderSelectionGrab {
         return text.rangeOfComposedCharacterSequence(at: clamped)
     }
 
+    /// 命中位置所在的完整字符（字形簇）范围。
+    ///
+    /// UTF-16 下标可能落在代理对的中间（`𠮷` 占两个码元），任何按「单个码元」做的
+    /// 判定都会把扩展区汉字读成孤立代理码元。所有边界判定都先经过这里取整，
+    /// 再拿完整字符去判定。
+    static func glyphRange(at index: Int, in text: NSString) -> NSRange {
+        let length = text.length
+        guard length > 0 else { return NSRange(location: 0, length: 0) }
+        let clamped = min(max(index, 0), length - 1)
+        return text.rangeOfComposedCharacterSequence(at: clamped)
+    }
+
     /// 正文字符（非空白、非标点），用于判断词边界。
+    ///
+    /// 按完整字符判定：代理对（扩展区汉字）必须整体看，否则两个代理码元都不满足
+    /// `UnicodeScalar`，会被误判成非正文。
+    static func isContentCharacter(_ glyphRange: NSRange, in text: NSString) -> Bool {
+        let length = text.length
+        guard glyphRange.length > 0, glyphRange.location >= 0, NSMaxRange(glyphRange) <= length else { return false }
+        // 取首个标量：单个 ASCII／BMP 字符即其本身；代理对取的是组合后的完整标量。
+        let first = text.substring(with: glyphRange).unicodeScalars.first
+        guard let scalar = first else { return false }
+        if CharacterSet.whitespacesAndNewlines.contains(scalar) { return false }
+        if CharacterSet.punctuationCharacters.contains(scalar) { return false }
+        if CharacterSet.symbols.contains(scalar) { return false }
+        return true
+    }
+
+    /// 单码元便捷版本，保留给既有调用方与测试。
+    ///
+    /// 落在代理码元上时无法单独判定，按命中位置取完整字符再判。
     static func isContentCharacter(_ unit: unichar) -> Bool {
-        guard let scalar = UnicodeScalar(UInt32(unit)) else { return false }
+        guard let scalar = UnicodeScalar(UInt32(unit)) else {
+            // 孤立代理码元：交给调用方按字形簇处理；这里保守地当作正文之外，
+            // 真正的判定路径一律走 `isContentCharacter(_:in:)`。
+            return false
+        }
         if CharacterSet.whitespacesAndNewlines.contains(scalar) { return false }
         if CharacterSet.punctuationCharacters.contains(scalar) { return false }
         if CharacterSet.symbols.contains(scalar) { return false }
@@ -121,35 +155,60 @@ enum ReaderSelectionGrab {
 
     /// 系统分词器给出的词范围；分词器拒绝该位置（空白、标点、缩进）时返回 `nil`，交给兜底切分。
     private static func tokenizerRange(at index: Int, in text: NSString) -> NSRange? {
-        guard isContentCharacter(text.character(at: index)) else { return nil }
+        let glyph = glyphRange(at: index, in: text)
+        guard isContentCharacter(glyph, in: text) else { return nil }
         let string = text as String
         let tokenizer = NLTokenizer(unit: .word)
         tokenizer.string = string
-        let glyph = text.rangeOfComposedCharacterSequence(at: index)
         let token = tokenizer.tokenRange(at: String.Index(utf16Offset: glyph.location, in: string))
         let range = NSRange(token, in: string)
-        return NSLocationInRange(index, range) ? range : nil
+        return NSLocationInRange(glyph.location, range) ? range : nil
     }
 
     private static func fallbackRange(at index: Int, in text: NSString) -> NSRange? {
         let length = text.length
-        var probe = index
-        if !isContentCharacter(text.character(at: probe)) {
-            while probe >= 0, !isContentCharacter(text.character(at: probe)) { probe -= 1 }
+        var probe = glyphRange(at: index, in: text).location
+        if !isContentCharacter(glyphRange(at: probe, in: text), in: text) {
+            // 按字形簇步进，避免把代理对切成半个码元。
+            while probe >= 0 {
+                let glyph = glyphRange(at: probe, in: text)
+                if isContentCharacter(glyph, in: text) { probe = glyph.location; break }
+                let previous = glyph.location
+                guard previous > 0 else { probe = -1; break }
+                probe = glyphRange(at: previous - 1, in: text).location
+            }
             if probe < 0 {
-                probe = index
-                while probe < length, !isContentCharacter(text.character(at: probe)) { probe += 1 }
+                probe = glyphRange(at: index, in: text).location
+                while probe < length {
+                    let glyph = glyphRange(at: probe, in: text)
+                    if isContentCharacter(glyph, in: text) { probe = glyph.location; break }
+                    let next = NSMaxRange(glyph)
+                    guard next < length else { probe = length; break }
+                    probe = glyphRange(at: next, in: text).location
+                }
             }
         }
-        guard probe >= 0, probe < length else { return nil }
-        if probe != index, let token = tokenizerRange(at: probe, in: text) {
+        guard probe >= 0, probe < length, isContentCharacter(glyphRange(at: probe, in: text), in: text) else {
+            return nil
+        }
+        if probe != glyphRange(at: index, in: text).location, let token = tokenizerRange(at: probe, in: text) {
             return token
         }
 
-        var start = probe
-        var end = probe
-        while start > 0, isContentCharacter(text.character(at: start - 1)) { start -= 1 }
-        while end + 1 < length, isContentCharacter(text.character(at: end + 1)) { end += 1 }
-        return NSRange(location: start, length: end - start + 1)
+        var start = glyphRange(at: probe, in: text).location
+        var end = NSMaxRange(glyphRange(at: probe, in: text))
+        // 向左扩展：每次退一个字形的宽度。
+        while start > 0 {
+            let previous = glyphRange(at: start - 1, in: text)
+            guard isContentCharacter(previous, in: text) else { break }
+            start = previous.location
+        }
+        // 向右扩展：每次前进一个字形的宽度。
+        while end < length {
+            let next = glyphRange(at: end, in: text)
+            guard isContentCharacter(next, in: text) else { break }
+            end = NSMaxRange(next)
+        }
+        return NSRange(location: start, length: end - start)
     }
 }

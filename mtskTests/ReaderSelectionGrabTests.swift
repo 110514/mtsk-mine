@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 import UIKit
 @testable import mtsk
@@ -84,6 +85,77 @@ struct ReaderSelectionGrabTests {
         #expect(!ReaderSelectionGrab.isContentCharacter(("，" as NSString).character(at: 0)))
         #expect(!ReaderSelectionGrab.isContentCharacter((" " as NSString).character(at: 0)))
         #expect(!ReaderSelectionGrab.isContentCharacter(("\n" as NSString).character(at: 0)))
+    }
+
+    // MARK: - 代理对（扩展区汉字）
+
+    /// `𠮷` 占两个 UTF-16 码元。两个代理码元都必须按完整字符判定为正文，
+    /// 否则会跳过该字和左侧空格、吸附到左边的 `甲`。
+    @Test func wordRangeCoversGraphemeAtBothSurrogateOffsets() {
+        let text = "甲 𠮷 乙" as NSString
+        // 甲=0，空格=1，𠮷=2..3，空格=4，乙=5
+        let jiyi = text.range(of: "𠮷")
+        #expect(jiyi.location == 2 && jiyi.length == 2, "测试前提：𠮷 位于偏移 2，占两个码元")
+
+        for offset in [jiyi.location, jiyi.location + 1] {
+            let glyph = ReaderSelectionGrab.glyphRange(at: offset, in: text)
+            #expect(glyph == jiyi, "偏移 \(offset) 应归到 𠮷 的完整范围")
+            #expect(ReaderSelectionGrab.isContentCharacter(glyph, in: text), "扩展区汉字应判定为正文")
+
+            let range = ReaderSelectionGrab.wordRange(at: offset, in: text)
+            #expect(NSLocationInRange(jiyi.location, range), "选区必须覆盖 𠮷")
+            #expect(NSLocationInRange(jiyi.location + 1, range), "选区必须覆盖 𠮷 的第二个码元")
+            #expect(range.location != 0, "不应吸附到左侧的 甲")
+        }
+    }
+
+    /// 拖动时手指落在代理对中间，不能把选区掉回锚点词之外。
+    @Test func dragRangeExtendsAcrossSupplementaryPlaneCharacter() {
+        let text = "甲 𠮷 乙" as NSString
+        let jiyi = text.range(of: "𠮷")
+        let anchor = ReaderSelectionGrab.wordRange(at: 0, in: text)
+
+        for offset in [jiyi.location, jiyi.location + 1] {
+            let range = ReaderSelectionGrab.dragRange(wordRange: anchor, hitIndex: offset, text: text)
+            #expect(NSLocationInRange(jiyi.location, range))
+            #expect(NSLocationInRange(jiyi.location + 1, range))
+            #expect(NSMaxRange(range) <= text.length)
+        }
+    }
+
+    // MARK: - 覆盖层下拉关闭
+
+    /// 手势被系统取消时不按松手判定：下拉 110 pt 后取消，目录必须仍在。
+    @Test func panelDismissDragIgnoresCancelledGesture() {
+        #expect(!PanelDismissDrag.shouldDismiss(
+            translation: CGSize(width: 0, height: 110),
+            predicted: CGSize(width: 0, height: 110),
+            velocity: .zero,
+            completed: false
+        ), "取消的手势即便位移越过阈值也不能关闭")
+        #expect(!PanelDismissDrag.shouldDismiss(
+            translation: CGSize(width: 0, height: 110),
+            predicted: CGSize(width: 0, height: 110),
+            velocity: CGPoint(x: 0, y: 2000),
+            completed: false
+        ), "取消的手势即便带下甩速度也不能关闭")
+
+        // 同样位移正常松手：关闭。
+        #expect(PanelDismissDrag.shouldDismiss(
+            translation: CGSize(width: 0, height: 110),
+            predicted: CGSize(width: 0, height: 110),
+            velocity: .zero,
+            completed: true
+        ))
+    }
+
+    @Test func panelDismissDragKeepsSmallDragOpenOnRelease() {
+        #expect(!PanelDismissDrag.shouldDismiss(
+            translation: CGSize(width: 0, height: 40),
+            predicted: CGSize(width: 0, height: 40),
+            velocity: CGPoint(x: 0, y: 100),
+            completed: true
+        ), "位移和速度都没到阈值时松手应回弹")
     }
 
     // MARK: - 手势状态机

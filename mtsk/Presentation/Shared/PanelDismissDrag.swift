@@ -12,6 +12,7 @@ import UIKit
 ///
 /// 这里只在「关闭」这一层模拟系统 sheet 的下拉手势：
 /// - 手指跟随移动，越过位移阈值或向下快速甩动即关闭，否则回弹；
+/// - 手势被系统取消／失败（来电、通知中心下拉、多任务切换）一律回弹，不按松手判定；
 /// - 内容未滚到顶部时不下手，纵向手势仍归列表；
 /// - 横向优先的拖动直接放弃，交给段切换与系统返回手势。
 struct PanelDismissDrag: ViewModifier {
@@ -28,6 +29,20 @@ struct PanelDismissDrag: ViewModifier {
     private static let dismissPredictedDistance: CGFloat = 180
     /// 向下位移超过该值才接管手势，避免顶部轻微抖动吃掉点击。
     private static let startSlop: CGFloat = 12
+
+    /// 松手后是否关闭：位移、预测位置或下甩速度任一越过阈值即关闭。
+    ///
+    /// 手势被系统取消／失败时 `completed` 为 false，位移停在取消前的位置，
+    /// 这种情况必须直接回弹，不能走这里的判定。
+    static func shouldDismiss(translation: CGSize,
+                              predicted: CGSize,
+                              velocity: CGPoint,
+                              completed: Bool) -> Bool {
+        guard completed else { return false }
+        return translation.height > dismissDistance
+            || predicted.height > dismissPredictedDistance
+            || velocity.y > 900
+    }
 
     func body(content: Content) -> some View {
         content
@@ -66,12 +81,13 @@ struct PanelDismissDrag: ViewModifier {
             : dy
     }
 
-    private func handleEnded(translation: CGSize, predicted: CGSize, velocity: CGPoint) {
+    private func handleEnded(translation: CGSize, predicted: CGSize, velocity: CGPoint, completed: Bool) {
         guard isActive, isDragging else { return }
         isDragging = false
-        let shouldDismiss = translation.height > Self.dismissDistance
-            || predicted.height > Self.dismissPredictedDistance
-            || velocity.y > 900
+        // 只有用户真正松手（.ended）才判定关闭。手势被系统取消／失败（来电、通知中心下拉、
+        // 多任务切换）时位移停在取消前的位置，若一并走阈值判定会把面板误收起。
+        let shouldDismiss = Self.shouldDismiss(
+            translation: translation, predicted: predicted, velocity: velocity, completed: completed)
         if shouldDismiss {
             withAnimation(.easeIn(duration: 0.18)) { dragOffset = 0 }
             onDismiss()
@@ -94,7 +110,7 @@ extension View {
 private struct PanelDismissProbe: UIViewRepresentable {
     let isActive: Bool
     let onChanged: (CGSize, CGPoint) -> Void
-    let onEnded: (CGSize, CGSize, CGPoint) -> Void
+    let onEnded: (CGSize, CGSize, CGPoint, Bool) -> Void
 
     func makeUIView(context: Context) -> ProbeView {
         let view = ProbeView()
@@ -121,7 +137,7 @@ private struct PanelDismissProbe: UIViewRepresentable {
     final class ProbeView: UIView, UIGestureRecognizerDelegate {
         var isActive = true
         var onChanged: ((CGSize, CGPoint) -> Void)?
-        var onEnded: ((CGSize, CGSize, CGPoint) -> Void)?
+        var onEnded: ((CGSize, CGSize, CGPoint, Bool) -> Void)?
         private var pan: UIPanGestureRecognizer?
         private weak var attachedTo: UIView?
 
@@ -217,7 +233,8 @@ private struct PanelDismissProbe: UIViewRepresentable {
                 onEnded?(
                     CGSize(width: translation.x, height: translation.y),
                     CGSize(width: 0, height: projected),
-                    velocity
+                    velocity,
+                    gesture.state == .ended
                 )
             default:
                 break
