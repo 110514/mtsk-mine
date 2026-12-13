@@ -534,11 +534,17 @@ struct RootView: View {
                     SourceDetailLoader(alias: alias, library: sourceLibraryViewModel)
                         .environmentObject(container)
                 case .meSettings(let initialDestination):
-                    MeTabView(
-                        viewModel: makeMeViewModel(),
-                        initialDestination: initialDestination,
-                        localLibrary: localBookLibrary
-                    )
+                    if initialDestination == .rssSubscriptions {
+                        RSSSubscriptionsPage(container: container)
+                            .navigationBarTitleDisplayMode(.inline)
+                            .hidesNavigationBarCompat(false)
+                    } else {
+                        MeTabView(
+                            viewModel: makeMeViewModel(),
+                            initialDestination: initialDestination,
+                            localLibrary: localBookLibrary
+                        )
+                    }
                 case .readingHistory:
                     makeReadingHistoryView()
                 case .cloudBackup:
@@ -1536,6 +1542,8 @@ struct RootView: View {
             navigationCoordinator.present(.cloudBackup)
         case .siteManager:
             navigationCoordinator.present(.siteManager)
+        case .rssSubscriptions:
+            navigationCoordinator.present(.meSettings(initialDestination: .rssSubscriptions))
         case .coverMode:
             isBookshelfEditing = false
             let nextMode: BookshelfDisplayMode = (bookshelfDisplayMode == .cover ? .list : .cover)
@@ -1686,6 +1694,8 @@ struct RootView: View {
             navigationCoordinator.present(.meSettings(initialDestination: nil))
         case "reading-history", "reading_history", "history", "footprint":
             navigationCoordinator.present(.readingHistory)
+        case "rss", "rss-subscriptions", "rss_subscriptions":
+            navigationCoordinator.present(.meSettings(initialDestination: .rssSubscriptions))
         case "cloudbackup", "cloud-backup", "cloud_backup":
             navigationCoordinator.present(.cloudBackup)
         case "about":
