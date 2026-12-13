@@ -840,6 +840,8 @@ final class MeViewModel: ObservableObject {
     private let imageCaches: ImageCacheMaintenance?
     private let speechCache: TTSAudioCache
     private let premiumGate: PremiumGate?
+    private let webDAVOperations: WebDAVOperations
+    private let now: () -> Date
     private var shouldCancelBookshelfBatchExport = false
     private var bookshelfExportBookTask: Task<ReaderExportDocument, Error>?
 
@@ -858,7 +860,9 @@ final class MeViewModel: ObservableObject {
         bookDataStore: BackupBookDataStore? = nil,
         imageCaches: ImageCacheMaintenance? = nil,
         premiumGate: PremiumGate? = nil,
-        speechCache: TTSAudioCache = .shared
+        speechCache: TTSAudioCache = .shared,
+        webDAVOperations: WebDAVOperations = .live,
+        now: @escaping () -> Date = Date.init
     ) {
         self.sourceRepository = sourceRepository
         self.cacheRepository = cacheRepository
@@ -875,6 +879,8 @@ final class MeViewModel: ObservableObject {
         self.imageCaches = imageCaches
         self.premiumGate = premiumGate
         self.speechCache = speechCache
+        self.webDAVOperations = webDAVOperations
+        self.now = now
     }
 
     func loadSummary() async {
@@ -1247,6 +1253,30 @@ final class MeViewModel: ObservableObject {
         URL(string: configuration.endpoint)?.host ?? "unknown-host"
     }
 
+    struct WebDAVOperations {
+        var upload: (Data, String, WebDAVBackupConfiguration) async throws -> WebDAVBackupUploadResult
+        var listBackups: (WebDAVBackupConfiguration) async throws -> [WebDAVBackupRemoteFile]
+        var delete: (WebDAVBackupRemoteFile, WebDAVBackupConfiguration) async throws -> Void
+
+        static var live: WebDAVOperations {
+            WebDAVOperations(
+                upload: { data, filename, configuration in
+                    try await WebDAVBackupClient().upload(
+                        data: data,
+                        suggestedFilename: filename,
+                        configuration: configuration
+                    )
+                },
+                listBackups: { configuration in
+                    try await WebDAVBackupClient().listBackups(configuration: configuration)
+                },
+                delete: { file, configuration in
+                    try await WebDAVBackupClient().delete(file: file, configuration: configuration)
+                }
+            )
+        }
+    }
+
     enum WebDAVAutoSyncOutcome: Equatable, Sendable {
         case uploaded
         case skipped
@@ -1259,16 +1289,24 @@ final class MeViewModel: ObservableObject {
 
     @discardableResult
     func uploadBackupToWebDAV(configuration: WebDAVBackupConfiguration) async -> Bool {
+        await uploadBackupToWebDAV(configuration: configuration, onUploadSucceeded: nil)
+    }
+
+    private func uploadBackupToWebDAV(
+        configuration: WebDAVBackupConfiguration,
+        onUploadSucceeded: (() -> Void)?
+    ) async -> Bool {
         guard !isSyncingBackup else { return false }
 
         do {
             let artifact = try await exportBackupData()
-            let result = try await WebDAVBackupClient().upload(
-                data: artifact.data,
-                suggestedFilename: artifact.suggestedFilename,
-                configuration: configuration
+            let result = try await webDAVOperations.upload(
+                artifact.data,
+                artifact.suggestedFilename,
+                configuration
             )
             markBackupExported()
+            onUploadSucceeded?()
             actionMessage = String(localized: "WebDAV 上传完成：\(result.finalURL.lastPathComponent)")
             let pruned = await pruneOldWebDAVBackups(configuration: configuration, keeping: result.finalURL)
             if pruned > 0 {
@@ -1314,10 +1352,11 @@ final class MeViewModel: ObservableObject {
     /// Keeps only the newest `retainCount` app-generated backups. Foreign files
     /// (plain `.json`, other names) are never touched. Failures are non-fatal.
     private func pruneOldWebDAVBackups(configuration: WebDAVBackupConfiguration, keeping latest: URL) async -> Int {
+        guard !Task.isCancelled else { return 0 }
         let stored = userDefaults.integer(forKey: BackupConstants.webDAVRetainCountKey)
         let retain = stored > 0 ? stored : BackupConstants.defaultWebDAVRetainCount
-        let client = WebDAVBackupClient()
-        guard let files = try? await client.listBackups(configuration: configuration) else { return 0 }
+        guard let files = try? await webDAVOperations.listBackups(configuration) else { return 0 }
+        guard !Task.isCancelled else { return 0 }
         // 只认 App 自动上传的全量备份名（`mtsk-backup-<时间>.mtskbackup`）：同目录里用户自己留的、
         // 或分类导出的 `.mtskbackup` 不算「旧备份」，不会被清掉。
         let owned = files.filter { Self.isAutoUploadedBackupName($0.name) }
@@ -1328,10 +1367,12 @@ final class MeViewModel: ObservableObject {
         let stale = sorted.dropFirst(retain).filter { $0.url != latest }
         var removed = 0
         for file in stale {
+            guard !Task.isCancelled else { break }
             do {
-                try await client.delete(file: file, configuration: configuration)
+                try await webDAVOperations.delete(file, configuration)
                 removed += 1
             } catch {
+                if Task.isCancelled { break }
                 logBackup("backup prune failed: file=\(file.name) error=\(error.localizedDescription)", level: .error)
             }
         }
@@ -1534,24 +1575,30 @@ final class MeViewModel: ObservableObject {
         }
         let interval = TimeInterval(max(intervalHours, 1) * 3600)
         let lastTimestamp = userDefaults.double(forKey: "webdav.lastAutoSyncAt")
-        if lastTimestamp > 0, Date().timeIntervalSince1970 - lastTimestamp < interval {
+        if lastTimestamp > 0, now().timeIntervalSince1970 - lastTimestamp < interval {
             return .skipped
         }
         // 新装/重置后的空数据不能自动传上去：它会排在恢复列表第一位，
         // 再按保留份数清理几轮，云端原来的正常备份就被挤掉了。
         if await isLocalBackupDataEmpty() {
-            let remoteFiles = try? await WebDAVBackupClient().listBackups(configuration: configuration)
+            let remoteFiles = try? await webDAVOperations.listBackups(configuration)
+            guard !Task.isCancelled else { return .failed }
             if Self.shouldSkipAutoUploadOfEmptyData(remoteFiles: remoteFiles) {
                 actionMessage = String(localized: "本机还没有书源和阅读记录，已跳过自动备份，避免覆盖云端已有备份。可先从云端恢复。")
                 logBackup("backup auto upload skipped: local data empty, remote listing=\(remoteFiles.map { "\($0.count)" } ?? "unavailable")")
                 return .skipped
             }
         }
-        let uploaded = await uploadBackupToWebDAV(configuration: configuration)
+        guard !Task.isCancelled else { return .failed }
+        let uploaded = await uploadBackupToWebDAV(
+            configuration: configuration,
+            onUploadSucceeded: { [userDefaults, now] in
+                userDefaults.set(now().timeIntervalSince1970, forKey: "webdav.lastAutoSyncAt")
+            }
+        )
         guard uploaded, !Task.isCancelled else {
             return .failed
         }
-        userDefaults.set(Date().timeIntervalSince1970, forKey: "webdav.lastAutoSyncAt")
         return .uploaded
     }
 
