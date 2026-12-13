@@ -212,6 +212,33 @@ enum ReaderPageRestoreResolver {
     }
 }
 
+/// 当前章的分页坐标：`ReaderScreen` 对外暴露给书签跳转用（页码↔字符偏移的换算依据）。
+struct ReaderPageLayout: Equatable, Sendable {
+    let chapterURL: String
+    let pageRanges: [ReaderPageRange]
+
+    /// 第 `page` 页的文本区间；越界返回 nil。
+    func range(at page: Int) -> ReaderPageRange? {
+        pageRanges.indices.contains(page) ? pageRanges[page] : nil
+    }
+
+    /// 偏移落在第几页。
+    func page(containing offset: Int) -> Int {
+        BookmarkPageResolver.page(containing: offset, in: pageRanges)
+    }
+}
+
+/// 内容坐标与页码之间的换算（书签共用）。
+enum BookmarkPageResolver {
+    static func page(containing offset: Int, in pageRanges: [ReaderPageRange]) -> Int {
+        guard !pageRanges.isEmpty else { return 0 }
+        for (index, range) in pageRanges.enumerated() {
+            if offset < range.endLocation { return index }
+        }
+        return max(pageRanges.count - 1, 0)
+    }
+}
+
 private struct ReaderScreen: View {
     @Environment(\.windowMetrics) private var windowMetrics
     @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
@@ -277,6 +304,8 @@ private struct ReaderScreen: View {
     @State private var bookmarks: [BookmarkEntry] = []
     /// 本书书签是否已经完整读过一次；读过后图标判定只走本地列表，翻页不再逐页查库。
     @State private var bookmarksDidLoaded = false
+    /// 阅读器回传的当前章分页坐标；旧书签回填与内容坐标换算都靠它。
+    @State private var currentBookmarkPageRangeSnapshot = ReaderPageLayout(chapterURL: "", pageRanges: [])
     @StateObject private var annotationController = ReaderAnnotationController()
     @State private var pendingAnnotationJump: (chapterID: String, offset: Int)?
     @State private var annotationJumpRevision = 0
@@ -960,6 +989,8 @@ private struct ReaderScreen: View {
             visibleChapterContext = nil
             pendingEdgeRecenter = nil
             lastVisiblePageSelectionKey = ""
+            // 旧章节的分页坐标作废，等新章节分页后再回传。
+            currentBookmarkPageRangeSnapshot = ReaderPageLayout(chapterURL: "", pageRanges: [])
             syncBookmarkState()
             showTutorialNudge = false
         }
@@ -1297,6 +1328,16 @@ private struct ReaderScreen: View {
                         totalPages: $totalPages,
                         onConsumeJumpToLast: { pendingJumpToLastPage = false },
                         onPageSelectionChange: handleVisiblePageSelection(_:),
+                        onPageRangesChange: { chapterURL, ranges in
+                            // 分页坐标回传给 `ReaderScreen`：书签跳转与旧书签回填靠它换算页码。
+                            let layout = ReaderPageLayout(
+                                chapterURL: normalizedChapterURLMatchText(chapterURL),
+                                pageRanges: ranges
+                            )
+                            if currentBookmarkPageRangeSnapshot != layout {
+                                currentBookmarkPageRangeSnapshot = layout
+                            }
+                        },
                         onPaginationComplete: { pageCount in
                             logReaderPageEvent("paginationReady totalPages=\(pageCount)")
                             viewModel.openingTrace?.mark("paginationReady", count: pageCount)
@@ -3616,7 +3657,7 @@ private struct ReaderScreen: View {
                 jumpFromCatalogOverlay(chapter)
             },
             onSelectBookmark: { bookmark in
-                jumpToBookmark(bookmark)
+                jumpToBookmark(bookmark, pageRanges: currentBookmarkPageRanges, text: readerDisplayText)
             },
             onRefresh: {
                 Task {
@@ -3753,26 +3794,33 @@ private struct ReaderScreen: View {
         }
     }
 
-    private func jumpToBookmark(_ bookmark: BookmarkEntry) {
+    // 书签跳转见 `ReaderScreen.jumpToBookmark`：分页坐标属于阅读器内部，不在这一层。
+    /// 当前章分页坐标的快照（为空表示还没分页）；书签跳转与回填都靠它换算。
+    private var currentBookmarkPageRanges: [ReaderPageRange] {
+        guard currentBookmarkPageRangeSnapshot.chapterURL == normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL) else {
+            return []
+        }
+        return currentBookmarkPageRangeSnapshot.pageRanges
+    }
+
+    /// 从目录点了某条书签：已锚定的按内容坐标换算页码，旧书签先按页码兜底并在落定后回填。
+    private func jumpToBookmark(_ bookmark: BookmarkEntry, pageRanges: [ReaderPageRange], text: String) {
         guard let chapter = viewModel.catalogSnapshot.firstURLMatch(bookmark.chapterURL, includingEmpty: true) else {
             Task { await showToast("书签章节不存在") }
             return
         }
         pendingJumpToLastPage = false
-        // 目标页：已锚定的书签按内容坐标解析（对排版免疫）；旧书签只有页码，先用页码兜底。
-        let alreadyInChapter = normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL)
+        let sameChapter = normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL)
             == normalizedChapterURLMatchText(bookmark.chapterURL)
-            && pageRangesBelongToCurrentContent
-        if alreadyInChapter {
-            // 已经在目标章：直接落页，不需要等换章。
-            materializeBookmarkAnchorIfNeeded(bookmark)
-            if let page = jumpPage(for: bookmark), pageRanges.indices.contains(page) {
+        if sameChapter, !pageRanges.isEmpty {
+            // 已经在目标章：直接用当前分页落页，不需要等换章。
+            materializeBookmarkAnchorIfNeeded(bookmark, pageRanges: pageRanges, text: text)
+            if let page = jumpPage(for: bookmark, pageRanges: pageRanges, text: text) {
                 currentPage = page
-                return
             }
+            return
         }
-        // 换章时 `resetReaderPageStateForChapter` 会把 currentPage 清成 0，所以等目标章节真正显示出来后再落页；
-        // 用户中途自己翻页/换章则作废。
+        // 换章时阅读器会把页码清成 0，所以等目标章节落定后再落页；用户中途自己翻页/换章则作废。
         let targetPage = max(bookmark.pageIndex, 0)
         let targetChapterKey = normalizedChapterURLMatchText(bookmark.chapterURL)
         bookmarkRestoreTask?.cancel()
@@ -3784,10 +3832,12 @@ private struct ReaderScreen: View {
                 guard normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL) == targetChapterKey else {
                     continue
                 }
-                // 章已落定：先按新分页解析锚点（旧书签顺手回填），再落页。
-                let page = jumpPage(for: bookmark) ?? targetPage
-                materializeBookmarkAnchorIfNeeded(bookmark)
-                guard pageRanges.indices.contains(page) else { continue }
+                let ranges = currentBookmarkPageRanges
+                guard !ranges.isEmpty else { continue }
+                let displayText = readerDisplayText
+                let page = jumpPage(for: bookmark, pageRanges: ranges, text: displayText) ?? targetPage
+                materializeBookmarkAnchorIfNeeded(bookmark, pageRanges: ranges, text: displayText)
+                guard ranges.indices.contains(page) else { continue }
                 // 已经翻到别的页（用户自己翻的）就不动它。
                 guard currentPage == 0 else { return }
                 currentPage = page
@@ -3797,29 +3847,30 @@ private struct ReaderScreen: View {
         jumpFromCatalogOverlay(chapter)
     }
 
-    /// 书签在当前分页下的目标页：优先用内容坐标，锚点解析失败或未锚定时退回原页码。
-    private func jumpPage(for bookmark: BookmarkEntry) -> Int? {
-        guard pageRangesBelongToCurrentContent else {
-            return pageRanges.indices.contains(bookmark.pageIndex) ? bookmark.pageIndex : nil
-        }
+    /// 书签在当前分页下的目标页：优先内容坐标，锚点解析失败或未锚定时退回原页码。
+    private func jumpPage(for bookmark: BookmarkEntry, pageRanges: [ReaderPageRange], text: String) -> Int? {
         if bookmark.anchor.isResolved,
-           let offset = BookmarkAnchorResolver.resolve(bookmark.anchor, in: readerDisplayText) {
-            return pageIndex(containingUTF16Offset: offset, in: pageRanges)
+           let offset = BookmarkAnchorResolver.resolve(bookmark.anchor, in: text) {
+            return BookmarkPageResolver.page(containing: offset, in: pageRanges)
         }
-        guard pageRanges.indices.contains(bookmark.pageIndex) else { return nil }
-        return bookmark.pageIndex
+        return pageRanges.indices.contains(bookmark.pageIndex) ? bookmark.pageIndex : nil
     }
 
-    /// 旧书签（迁移后 `utf16Offset == -1`）打开时回填：用目标章当前的分页把页码换算成页首偏移。
-    /// 回填前旧书签仍按页码跳，行为与升级前一致；回填后即对排版免疫。
-    private func materializeBookmarkAnchorIfNeeded(_ bookmark: BookmarkEntry) {
+    /// 旧书签（迁移后 `utf16Offset == -1`）打开时回填：用目标章当前分页把页码换算成页首偏移。
+    /// 回填前仍按页码跳，与升级前一致；回填后即对排版免疫。
+    private func materializeBookmarkAnchorIfNeeded(
+        _ bookmark: BookmarkEntry,
+        pageRanges: [ReaderPageRange],
+        text: String
+    ) {
         guard !bookmark.anchor.isResolved,
               normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL)
                 == normalizedChapterURLMatchText(bookmark.chapterURL),
-              pageRangesBelongToCurrentContent,
               pageRanges.indices.contains(bookmark.pageIndex) else { return }
-        let offset = pageRanges[bookmark.pageIndex].location
-        let anchor = BookmarkAnchorResolver.capture(in: readerDisplayText, utf16Offset: offset)
+        let anchor = BookmarkAnchorResolver.capture(
+            in: text,
+            utf16Offset: pageRanges[bookmark.pageIndex].location
+        )
         guard anchor.isResolved else { return }
         let bookID = viewModel.bookID
         let pageIndex = bookmark.pageIndex
@@ -7535,6 +7586,8 @@ struct PagedTextReaderView: View {
     @Binding var totalPages: Int
     let onConsumeJumpToLast: () -> Void
     let onPageSelectionChange: (ReaderVisiblePageSelection) -> Void
+    /// 分页坐标变化时回调（章节 URL + 每页字符区间）：书签按内容坐标定位需要它。
+    var onPageRangesChange: (String, [ReaderPageRange]) -> Void = { _, _ in }
     let onPaginationComplete: (Int) -> Void
     let onCenterTap: () -> Void
     let onReachLeadingEdge: () -> Void
@@ -9015,6 +9068,8 @@ struct PagedTextReaderView: View {
     private func markPageRangesForCurrentContent() {
         pageRangesChapterID = chapterID
         pageRangesTextFingerprint = ReaderContentFingerprint.make(for: text)
+        // 书签按内容坐标定位：把本次分页结果交给 `ReaderScreen`（它负责书签跳转与回填）。
+        onPageRangesChange(chapterURL, pageRanges)
     }
 
     private func utf16Offset(beforePage page: Int, in pageRanges: [ReaderPageRange]) -> Int {
