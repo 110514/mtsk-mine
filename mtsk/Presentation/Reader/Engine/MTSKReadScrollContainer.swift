@@ -142,14 +142,14 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
     private var isDraggingCursor = false
     private var draggingLeftCursor = false
 
-    /// 长按进入「拖动按词」状态后的锚点：按下时的词范围、起点，以及长按初始选中的整段。
+    /// 长按进入「拖动按词」状态后的锚点：按下时的文本视图、文本、起点，以及拖动状态机。
     /// 为空表示还停在「静止长按选整段」阶段。
     private struct LongPressWordDrag {
         let textView: MTSKTextReadTV
         let text: NSString
-        let wordRange: NSRange
         let startPoint: CGPoint
         let paragraphRange: NSRange
+        var dragState: ReaderSelectionDragState
     }
 
     private var longPressWordDrag: LongPressWordDrag?
@@ -529,13 +529,15 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
                 localRange: trimmed,
                 editingAnnotation: nil, localAnchor: hit.anchor
             )
-            // 静止长按仍选整段；手指一动就换成「从按下的词开始按词吸附」。
+            // 静止长按仍选整段；手指越过阈值后才换成「从按下的词开始按词吸附」。
             longPressWordDrag = LongPressWordDrag(
                 textView: cell.textView,
                 text: text as NSString,
-                wordRange: ReaderSelectionGrab.wordRange(at: hit.anchor, in: text as NSString),
                 startPoint: pointInView,
-                paragraphRange: trimmed
+                paragraphRange: trimmed,
+                dragState: ReaderSelectionDragState(
+                    anchorWord: ReaderSelectionGrab.wordRange(at: hit.anchor, in: text as NSString)
+                )
             )
             cell.textView.selectedRange = trimmed
             updateSelectionCursors(for: cell.textView, range: trimmed)
@@ -546,24 +548,25 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
                var state = activeSelection,
                let cell = activeScrollCell(for: state),
                let frame = cell.textView.frameRef {
-                // 越过阈值才把整段换成按词选区：长按期间的手抖不会把整段打散成一个词。
-                if state.localRange == drag.paragraphRange,
-                   hypot(pointInView.x - drag.startPoint.x, pointInView.y - drag.startPoint.y)
-                    <= ReaderSelectionGrab.dragThreshold {
-                    selectionOverlay?.showMagnifier(at: pointInView, backgroundColor: selectionMagnifierBackgroundColor)
-                    return
-                }
                 let hitIndex = MTSKCoreTextUtil.shared.nearestCharacterIndex(
                     at: gesture.location(in: cell.textView),
                     in: frame,
                     viewHeight: cell.textView.bounds.height,
                     layout: cell.textView.laidOutLines
                 )
-                let newRange = ReaderSelectionGrab.dragRange(
-                    wordRange: drag.wordRange,
-                    hitIndex: hitIndex,
-                    text: drag.text
+                let translation = CGSize(
+                    width: pointInView.x - drag.startPoint.x,
+                    height: pointInView.y - drag.startPoint.y
                 )
+                guard let newRange = longPressWordDrag?.dragState.update(
+                    hitIndex: hitIndex,
+                    translation: translation,
+                    text: drag.text
+                ) else {
+                    // 仍在防抖窗口内：选区维持长按时的整段。
+                    selectionOverlay?.showMagnifier(at: pointInView, backgroundColor: selectionMagnifierBackgroundColor)
+                    return
+                }
                 if state.localRange != newRange {
                     state.localRange = newRange
                     state.localAnchor = nil

@@ -11,10 +11,39 @@
 import Foundation
 import NaturalLanguage
 
+/// 长按取词的手势状态机：负责「静止长按选整段、越过阈值后按词吸附」的判定与锁存。
+///
+/// 之所以单独成类型：这个状态**不能用选区数据推断**。段落只有两个词时，
+/// 拖到词尾的选区恰好等于整段，若拿「选区 == 整段」当「还没开始拖动」的判据，
+/// 拖回锚点附近就会卡死在整段。这里改用一次性的 `hasStartedDragging` 锁存。
+struct ReaderSelectionDragState {
+    /// 手指位移超过该距离才认为「开始拖动」，避免长按期间的手抖把整段打散成一个词。
+    static let dragThreshold: CGFloat = 6
+
+    /// 长按按下的词（锚点词）。
+    let anchorWord: NSRange
+    private(set) var hasStartedDragging = false
+
+    init(anchorWord: NSRange) {
+        self.anchorWord = anchorWord
+    }
+
+    /// 处理一次 `.changed`，返回需要更新的选区；返回 `nil` 表示仍在防抖窗口内，选区不变。
+    ///
+    /// 一旦本方法曾经返回过非 `nil` 的选区，后续调用不再应用位移阈值。
+    mutating func update(hitIndex: Int?, translation: CGSize, text: NSString) -> NSRange? {
+        if !hasStartedDragging {
+            guard hypot(translation.width, translation.height) > Self.dragThreshold else { return nil }
+            hasStartedDragging = true
+        }
+        return ReaderSelectionGrab.dragRange(wordRange: anchorWord, hitIndex: hitIndex, text: text)
+    }
+}
+
 /// 长按进入拖动后的选区计算。
 enum ReaderSelectionGrab {
     /// 手指位移超过该距离才认为「开始拖动」，避免长按期间的手抖把整段打散成一个词。
-    static let dragThreshold: CGFloat = 6
+    static let dragThreshold: CGFloat = ReaderSelectionDragState.dragThreshold
 
     /// 命中的字符所在的词。
     ///

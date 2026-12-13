@@ -85,4 +85,50 @@ struct ReaderSelectionGrabTests {
         #expect(!ReaderSelectionGrab.isContentCharacter((" " as NSString).character(at: 0)))
         #expect(!ReaderSelectionGrab.isContentCharacter(("\n" as NSString).character(at: 0)))
     }
+
+    // MARK: - 手势状态机
+
+    /// 拖动状态不能用「选区是否等于整段」推断：两词短段落拖到词尾时，选区恰好等于整段。
+    /// 如果这时再拖回锚点附近，必须缩回锚点词，而不是卡在整段。
+    @Test func draggingBackToAnchorAfterSelectingWholeParagraphShrinksToAnchorWord() {
+        let text = "alpha beta" as NSString
+        let anchorStart = ReaderSelectionGrab.wordRange(at: 0, in: text)
+        let fullRange = NSRange(location: 0, length: text.length)
+        var state = ReaderSelectionDragState(anchorWord: anchorStart)
+
+        // 1. 长按后手指未动：仍在防抖窗口内，不产生选区。
+        #expect(state.update(hitIndex: 0, translation: CGSize(width: 2, height: 1), text: text) == nil)
+
+        // 2. 拖到词尾：越过阈值，选中整段。
+        let toEnd = state.update(hitIndex: text.length - 1, translation: CGSize(width: 60, height: 0), text: text)
+        #expect(toEnd == fullRange, "拖到词尾时应覆盖整段，这一步的选区恰好等于整段")
+
+        // 3. 快速拖回锚点附近（位移回到阈值内）：不应被防抖拦下，选区必须缩回锚点词。
+        let backToAnchor = state.update(hitIndex: 0, translation: CGSize(width: 2, height: 1), text: text)
+        #expect(backToAnchor == anchorStart, "拖回锚点附近后选区应缩回锚点词，而不是卡在整段")
+    }
+
+    @Test func dragStateLatchesOnceThresholdIsCrossed() {
+        let text = "他缓缓抬起头来。" as NSString
+        let anchor = ReaderSelectionGrab.wordRange(at: 1, in: text)
+        var state = ReaderSelectionDragState(anchorWord: anchor)
+
+        #expect(!state.hasStartedDragging)
+        #expect(state.update(hitIndex: 1, translation: .zero, text: text) == nil)
+        #expect(!state.hasStartedDragging)
+
+        _ = state.update(hitIndex: 1, translation: CGSize(width: 8, height: 0), text: text)
+        #expect(state.hasStartedDragging, "越过阈值后应锁存")
+
+        // 锁存后即使位移归零，也继续返回选区而不是回到防抖分支。
+        #expect(state.update(hitIndex: 1, translation: .zero, text: text) == anchor)
+    }
+
+    @Test func dragStateIgnoresHitFailureBeforeThreshold() {
+        let text = "短短一句。" as NSString
+        let anchor = ReaderSelectionGrab.wordRange(at: 0, in: text)
+        var state = ReaderSelectionDragState(anchorWord: anchor)
+        #expect(state.update(hitIndex: nil, translation: CGSize(width: 1, height: 1), text: text) == nil)
+        #expect(!state.hasStartedDragging, "未越过阈值前不应锁存")
+    }
 }
