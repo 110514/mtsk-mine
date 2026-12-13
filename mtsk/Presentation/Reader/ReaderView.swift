@@ -2062,6 +2062,11 @@ private struct ReaderScreen: View {
                 if isRenderedPanelVisible {
                     catalogFullScreenOverlay
                         .transition(AppSkinBehavior.active.readerCatalogSlidesUp ? .appMove(edge: .bottom) : .appMove(edge: .leading))
+                        // 下拉关闭：内容在顶部时向下拖动即可收起目录，与系统 sheet 手感一致。
+                        .panelDismissDrag(isActive: isRenderedPanelVisible) {
+                            cancelCatalogJump()
+                            closeActivePanel()
+                        }
                 }
             case .tutorial:
                 tutorialPanelOverlay
