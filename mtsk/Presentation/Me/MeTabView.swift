@@ -21,6 +21,7 @@ struct MeTabView: View {
     let localLibrary: LocalBookLibrary?
     @State private var selectedDestination: MeDestination?
     @State private var showsDictionaryRules = false
+    @AppStorage(ReadingStatsHomePreference.key) private var showHomeReadingStats = ReadingStatsHomePreference.defaultValue
     @AppStorage("bs_autoAddOnRead") private var autoAddOnRead = false
     @AppStorage("bs_shiDu") private var showTrialHint = false
     @AppStorage("changLiang") private var keepScreenOn = false
@@ -63,6 +64,8 @@ struct MeTabView: View {
                 Toggle("阅读时屏幕常亮", isOn: $keepScreenOn)
                 Toggle("文本阅读界面长按选择文字", isOn: $longPressSelectText)
                 settingsRow(title: String(localized: "阅读统计"), destination: .readingStats)
+                Toggle(String(localized: "首页显示统计"), isOn: $showHomeReadingStats)
+                    .accessibilityIdentifier("settings.home.readingStatsTab")
             }
 
             Section("书架与搜索") {
