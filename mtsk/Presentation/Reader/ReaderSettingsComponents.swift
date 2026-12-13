@@ -98,10 +98,11 @@ struct ReaderQuickSettingsPanel: View {
                 onSelect: onThemeSelect
             )
 
-            HStack(spacing: 10) {
-                inkPill("字体样式", action: onOpenFontSettings)
+            HStack(spacing: 8) {
+                inkPill("翻页", action: onOpenPageSettings)
                 inkPill("排版", action: onOpenLayoutSettings)
-                inkPill("翻页方式", action: onOpenPageSettings)
+                inkPill("字体", action: onOpenFontSettings)
+                inkPill("交互", action: onOpenMoreSettings)
             }
 
             InkCapsuleSlider(
@@ -132,6 +133,8 @@ struct ReaderQuickSettingsPanel: View {
             HStack(spacing: 3) {
                 Text(title)
                     .appChromeFont(size: 14, weight: .medium)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 Image(systemName: "chevron.right")
                     .appChromeFont(size: 10, weight: .bold)
                     .foregroundStyle(InkReader.tertiary)
@@ -643,7 +646,7 @@ struct ReaderSettingsModeRow: View {
                 inkTile(title: "翻页", systemImage: "book.pages", action: onOpenPageSettings)
                 inkTile(title: "排版", systemImage: "text.alignleft", action: onOpenLayoutSettings)
                 inkTile(title: "字体", systemImage: "textformat", action: onOpenFontSettings)
-                inkTile(title: "更多", systemImage: "slider.horizontal.3", action: onOpenMoreSettings)
+                inkTile(title: "交互", systemImage: "hand.tap", action: onOpenMoreSettings)
             }
         } else {
             classicBody
@@ -681,7 +684,7 @@ struct ReaderSettingsModeRow: View {
             ReaderSettingsVerticalDivider()
             segmentButton(title: "字体", accent: false, action: onOpenFontSettings)
             ReaderSettingsVerticalDivider()
-            segmentButton(title: "更多>", accent: true, action: onOpenMoreSettings)
+            segmentButton(title: "交互", accent: false, action: onOpenMoreSettings)
         }
         .frame(height: 48)
         .background(
