@@ -204,7 +204,9 @@ final class SourceLibraryViewModel: ObservableObject {
     private var pendingImportPayload: PendingImportPayload?
     private var activeRuleTraceRecorder: SourceRuleDebugTraceRecorder?
 
-    private struct PendingImportPayload {
+    private var previewTask: Task<(PendingImportPayload, SourceImportPreview), Error>?
+
+    private struct PendingImportPayload: Sendable {
         let rawData: Data
         let fileExtension: String?
     }
@@ -658,6 +660,7 @@ final class SourceLibraryViewModel: ObservableObject {
     }
 
     func importCurrentText() async {
+        guard !isImporting else { return }
         clearFeedback()
         let trimmed = importText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -678,29 +681,18 @@ final class SourceLibraryViewModel: ObservableObject {
         }
     }
 
-    func previewFileImport(at url: URL) async {
-        clearFeedback()
-        isImporting = true
-        defer { isImporting = false }
-
-        let didAccess = url.startAccessingSecurityScopedResource()
-        defer {
-            if didAccess {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
-
-        do {
+    @discardableResult
+    func previewFileImport(at url: URL) async -> Bool? {
+        await runImportPreview {
+            let didAccess = url.startAccessingSecurityScopedResource()
+            defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
             let data = try await Self.loadImportData(from: url)
-            try await prepareImportPreview(rawData: data, fileExtension: url.pathExtension)
-        } catch {
-            logger.log("file import preview failed: \(error.localizedDescription)", category: "source")
-            clearPendingImportPreview()
-            presentFailure(presentableImportError(error))
+            return PendingImportPayload(rawData: data, fileExtension: url.pathExtension)
         }
     }
 
     func importFile(at url: URL) async {
+        guard !isImporting else { return }
         clearFeedback()
         isImporting = true
         defer { isImporting = false }
@@ -723,42 +715,107 @@ final class SourceLibraryViewModel: ObservableObject {
         }
     }
 
-    func importFromURL(_ urlString: String) async {
-        clearFeedback()
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            presentFailure("请输入书源 URL。")
-            return
-        }
-        guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              ["http", "https"].contains(scheme) else {
-            presentFailure("URL 格式不正确，需要 http 或 https 开头。")
-            return
-        }
-
-        isImporting = true
-        defer { isImporting = false }
-
-        do {
-            let (data, response) = try await URLSession.shared.data(from: url)
-            guard let httpResponse = response as? HTTPURLResponse,
-                  (200...299).contains(httpResponse.statusCode) else {
-                let status = (response as? HTTPURLResponse).map { String($0.statusCode) } ?? "non-http"
-                logger.log("url import failed: status=\(status) url=\(DiagnosticDescription.url(url.absoluteString))", category: "source")
-                clearPendingImportPreview()
-                presentFailure("URL 请求失败，请检查网络或链接。")
-                return
+    @discardableResult
+    func importFromURL(_ urlString: String) async -> Bool? {
+        await runImportPreview {
+            guard let payload = SourceImportLinkParser.parse(urlString) else {
+                throw ReaderError.invalidSource("请输入有效的书源网址、导入链接或 JSON。")
             }
-            try await prepareImportPreview(rawData: data, fileExtension: url.pathExtension.isEmpty ? "json" : url.pathExtension)
-        } catch {
-            logger.log("url import failed: url=\(DiagnosticDescription.url(url.absoluteString)) error=\(DiagnosticDescription.error(error))", category: "source")
-            clearPendingImportPreview()
-            presentFailure("URL 导入失败：\(error.localizedDescription)")
+            switch payload {
+            case .inlineJSON(let json):
+                return PendingImportPayload(rawData: Data(json.utf8), fileExtension: "json")
+            case .remoteURL(let resolvedURLString):
+                guard let url = URL(string: resolvedURLString) else {
+                    throw ReaderError.invalidSource("URL 格式不正确，需要 http 或 https 开头。")
+                }
+                let (data, response) = try await Self.fetchRemoteSourceData(
+                    from: url, fallbackUserAgent: HTTPUserAgent.mobileSafari
+                )
+                guard (200...299).contains(response.statusCode) else {
+                    throw ReaderError.networkFailure(Self.httpStatusFailureMessage(statusCode: response.statusCode))
+                }
+                let ext = SourceImportLinkParser.resolvedFileExtension(url: response.url ?? url, response: response, data: data)
+                return PendingImportPayload(rawData: data, fileExtension: ext)
+            }
         }
     }
 
+    nonisolated static func makeRemoteImportRequest(
+        for url: URL,
+        userAgent: String = HTTPUserAgent.legado,
+        accept: String = "application/json, text/plain, */*",
+        referer: String? = nil
+    ) -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        if let referer {
+            request.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        return request
+    }
+
+    nonisolated static func fetchRemoteSourceData(
+        from url: URL,
+        fallbackUserAgent: String = HTTPUserAgent.desktopSafari,
+        transport: @Sendable (URLRequest) async throws -> (Data, URLResponse) = {
+            try await URLSession.shared.data(for: $0)
+        }
+    ) async throws -> (Data, HTTPURLResponse) {
+        let primaryRequest = makeRemoteImportRequest(for: url)
+        let (primaryData, primaryResponse) = try await transport(primaryRequest)
+        guard let primaryHTTP = primaryResponse as? HTTPURLResponse else {
+            throw ReaderError.networkFailure("服务器未返回有效的 HTTP 响应。")
+        }
+        if (200...299).contains(primaryHTTP.statusCode) {
+            return (primaryData, primaryHTTP)
+        }
+
+        // 部分书源托管站 / CDN / 防盗链会拦截桌面 UA 或要求带站点 Referer，降级重试一次移动 Safari 请求头。
+        let retryableStatuses: Set<Int> = [403, 406, 412, 418, 429, 503]
+        guard retryableStatuses.contains(primaryHTTP.statusCode) else {
+            return (primaryData, primaryHTTP)
+        }
+
+        let originReferer: String? = {
+            guard let scheme = url.scheme, let host = url.host else { return nil }
+            if let port = url.port {
+                return "\(scheme)://\(host):\(port)/"
+            }
+            return "\(scheme)://\(host)/"
+        }()
+        let fallbackRequest = makeRemoteImportRequest(
+            for: url,
+            userAgent: fallbackUserAgent,
+            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            referer: originReferer
+        )
+        let (fallbackData, fallbackResponse) = try await transport(fallbackRequest)
+        if let fallbackHTTP = fallbackResponse as? HTTPURLResponse {
+            return (fallbackData, fallbackHTTP)
+        }
+        return (primaryData, primaryHTTP)
+    }
+
+    nonisolated static func httpStatusFailureMessage(statusCode: Int) -> String {
+        switch statusCode {
+        case 403:
+            return "URL 请求被拒绝（HTTP 403），该链接可能需要浏览器验证或开启了防盗链。"
+        case 404:
+            return "书源链接不存在或已失效（HTTP 404），请确认二维码或网址是否有效。"
+        default:
+            return "URL 请求失败（HTTP \(statusCode)），请检查网络或链接。"
+        }
+    }
+
+    @discardableResult
+    func importFromScannedText(_ scannedText: String) async -> Bool? {
+        await importFromURL(scannedText)
+    }
+
     func confirmImportPreview(selectedAliases: Set<String>) async {
+        guard !isImporting else { return }
         clearFeedback()
         guard !selectedAliases.isEmpty || importPreview?.replacementRules?.rules.isEmpty == false else {
             presentFailure("请至少选择一个书源。")
@@ -788,6 +845,11 @@ final class SourceLibraryViewModel: ObservableObject {
     }
 
     func cancelImportPreview() {
+        if let previewTask {
+            previewTask.cancel()
+            self.previewTask = nil
+            isImporting = false
+        }
         clearPendingImportPreview()
     }
 
@@ -828,26 +890,50 @@ final class SourceLibraryViewModel: ObservableObject {
         presentFailure(message)
     }
 
-    private func prepareImportPreview(rawData: Data, fileExtension: String?) async throws {
-        let preview = try await importSourcesUseCase.previewImport(
-            rawData: rawData,
-            fileExtension: fileExtension
-        )
-        guard !preview.items.isEmpty || preview.replacementRules != nil else {
-            clearPendingImportPreview()
-            presentFailure("没有可导入的书源，请检查文件或链接内容。")
-            return
+    /// 新请求接管正在下载的预览。已显示的预览和正在写库的导入需要先完成。
+    /// 返回 nil 表示请求已被取代，调用方无需更新界面。
+    private func runImportPreview(
+        load: @escaping @MainActor () async throws -> PendingImportPayload
+    ) async -> Bool? {
+        guard importPreview == nil, !isImporting || previewTask != nil else {
+            presentFailure("请先完成或取消当前导入。")
+            return false
         }
-        pendingImportPayload = PendingImportPayload(
-            rawData: rawData,
-            fileExtension: fileExtension
-        )
-        importPreview = preview
-        importReport = nil
+        previewTask?.cancel()
         clearFeedback()
+        isImporting = true
+        let task = Task {
+            let payload = try await load()
+            try Task.checkCancellation()
+            let preview = try await importSourcesUseCase.previewImport(
+                rawData: payload.rawData, fileExtension: payload.fileExtension
+            )
+            return (payload, preview)
+        }
+        previewTask = task
+        let result = await task.result
+        guard previewTask == task else { return nil }
+        previewTask = nil
+        defer { isImporting = false }
+        switch result {
+        case .success(let (payload, preview)):
+            guard !preview.items.isEmpty || preview.replacementRules != nil else {
+                presentFailure("没有可导入的书源，请检查文件或链接内容。")
+                return false
+            }
+            pendingImportPayload = payload
+            importPreview = preview
+            importReport = nil
+            return true
+        case .failure(let error):
+            logger.log("import preview failed: \(DiagnosticDescription.error(error))", category: "source")
+            presentFailure(presentableImportError(error))
+            return false
+        }
     }
 
     private func clearPendingImportPreview() {
+        isExternalImportPreviewPending = false
         pendingImportPayload = nil
         importPreview = nil
     }
