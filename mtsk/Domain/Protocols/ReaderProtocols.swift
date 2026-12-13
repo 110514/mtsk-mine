@@ -324,6 +324,21 @@ protocol BookmarkRepositoryProtocol: Sendable {
     func remove(bookID: String, chapterURL: String) async throws
     /// 只针对「具体第几页」的判断：书签是按页存的，同一章翻到别的页不该显示已收藏。
     func exists(bookID: String, chapterURL: String, pageIndex: Int) async throws -> Bool
+    /// 只删除落在这一页、且锚点就是该偏移的那条书签。
+    func remove(bookID: String, chapterURL: String, pageIndex: Int, utf16Offset: Int) async throws
+    /// 按内容坐标删除：同章的其它书签不受影响。
+    func remove(bookID: String, chapterURL: String, utf16Offset: Int) async throws
+}
+
+extension BookmarkRepositoryProtocol {
+    /// 旧数据（未锚定）没有偏移，退回按页删除。
+    func remove(bookID: String, chapterURL: String, pageIndex: Int, utf16Offset: Int) async throws {
+        guard utf16Offset >= 0 else {
+            try await remove(bookID: bookID, chapterURL: chapterURL, pageIndex: pageIndex)
+            return
+        }
+        try await remove(bookID: bookID, chapterURL: chapterURL, utf16Offset: utf16Offset)
+    }
 }
 
 protocol BookAnnotationRepositoryProtocol: Sendable {

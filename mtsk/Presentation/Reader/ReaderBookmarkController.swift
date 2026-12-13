@@ -1,8 +1,9 @@
 import Foundation
 
-/// 书签以「章 + 页」定位：同一条记录（章节 URL 唯一）里存的是用户加书签时的那一页。
-/// 因此右上角按钮的亮灭、以及点下去是「添加」还是「删除」，都只能看当前这一页，
-/// 不能只看本章有没有书签 —— 否则翻到同章其他页仍会显示「取消书签」。
+/// 书签以「章 + 内容坐标」定位：记录的是页首字在章节正文里的 UTF-16 偏移（`BookmarkContentAnchor`），
+/// 而不是第几页。页码只对当时的排版成立，偏移对重新分页免疫。
+///
+/// 右上角按钮的亮灭、以及点下去是「添加」还是「删除」，都要看**当前这一页的文本区间**里是否有书签锚点。
 enum ReaderBookmarkController {
     enum TapAction: Equatable {
         case add
@@ -14,7 +15,8 @@ enum ReaderBookmarkController {
         bookTitle: String,
         chapterURL: String,
         chapterTitle: String,
-        pageIndex: Int
+        pageIndex: Int,
+        anchor: BookmarkContentAnchor
     ) -> BookmarkEntry {
         BookmarkEntry(
             bookID: bookID,
@@ -23,27 +25,41 @@ enum ReaderBookmarkController {
             chapterTitle: chapterTitle,
             pageIndex: pageIndex,
             createdAt: Date(),
-            updatedAt: Date()
+            updatedAt: Date(),
+            anchor: anchor
         )
     }
 
-    /// 当前这一页是否已经加了书签。
-    static func containsPage(_ entry: BookmarkEntry?, pageIndex: Int) -> Bool {
+    /// 当前这一页（文本区间 `[pageStart, pageEnd]`）是否已经加了书签。
+    ///
+    /// - 已锚定的书签：偏移落在本页区间内即命中（重排后依然成立）；
+    /// - 未锚定的旧书签：只有页码相等才算命中，回填前的行为与升级前一致。
+    static func containsPage(
+        _ entry: BookmarkEntry?,
+        pageIndex: Int,
+        pageRange: ReaderPageRange?
+    ) -> Bool {
         guard let entry else { return false }
+        if entry.anchor.isResolved, let pageRange, pageRange.length > 0 {
+            return entry.anchor.utf16Offset >= pageRange.location
+                && entry.anchor.utf16Offset < pageRange.endLocation
+        }
         return max(entry.pageIndex, 0) == max(pageIndex, 0)
     }
 
-    /// 在本章书签记录里挑出与正在显示的章节、页码一致的那条；章节不同或页码不同都算「这一页没有书签」。
+    /// 在本章书签记录里挑出命中「正在显示的章节 + 当前页」的那条。
     ///
     /// - Parameters:
     ///   - chapterURL: 正在显示的章节 URL（`ReaderVisibleChapterContext.chapterURL`）。
     ///   - pageIndex: 正在显示的页码。
+    ///   - pageRange: 当前页的文本区间；为空时退化为按页码判断。
     ///   - currentChapterURL: 视图模型当前章节 URL。翻到相邻章预览时它可能还停在上一章，
     ///     这时不能用它的书签记录来判断。
     static func entry(
         in bookmarks: [BookmarkEntry],
         chapterURL: String,
         pageIndex: Int,
+        pageRange: ReaderPageRange?,
         currentChapterURL: String
     ) -> BookmarkEntry? {
         let key = normalizedChapterURLMatchText(chapterURL)
@@ -53,7 +69,22 @@ enum ReaderBookmarkController {
         // 避免把上一章的已收藏状态显示到别的章节上。
         guard key == currentKey else { return nil }
         return bookmarks.first {
-            normalizedChapterURLMatchText($0.chapterURL) == key && containsPage($0, pageIndex: pageIndex)
+            normalizedChapterURLMatchText($0.chapterURL) == key
+                && containsPage($0, pageIndex: pageIndex, pageRange: pageRange)
+        }
+    }
+
+    /// 这一页上已锚定的书签（用于删除时精确指定偏移）。
+    static func anchoredEntry(
+        in bookmarks: [BookmarkEntry],
+        chapterURL: String,
+        pageRange: ReaderPageRange?
+    ) -> BookmarkEntry? {
+        let key = normalizedChapterURLMatchText(chapterURL)
+        guard !key.isEmpty, let pageRange, pageRange.length > 0 else { return nil }
+        return bookmarks.first {
+            guard normalizedChapterURLMatchText($0.chapterURL) == key, $0.anchor.isResolved else { return false }
+            return $0.anchor.utf16Offset >= pageRange.location && $0.anchor.utf16Offset < pageRange.endLocation
         }
     }
 

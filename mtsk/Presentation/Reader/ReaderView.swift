@@ -45,11 +45,14 @@ private struct ReaderPageState: Equatable {
     let total: Int
 }
 
-/// 书签状态关心的「正在显示哪一页」：章节 ID / URL 与页码。
+/// 书签状态关心的「正在显示哪一页」：章节 ID / URL、页码，以及这一页的内容区间。
+/// 内容区间也参与比较：重新分页后即使页码没变，页首偏移变了，图标也要重新判定。
 private struct ReaderBookmarkAnchor: Equatable {
     let chapterID: String
     let chapterURL: String
     let page: Int
+    let pageStart: Int
+    let pageEnd: Int
 }
 
 private struct ReaderPaginationLayoutInputs: Equatable {
@@ -272,6 +275,8 @@ private struct ReaderScreen: View {
     @State private var catalogSegmentSelection = 0
     @State private var catalogSearchText = ""
     @State private var bookmarks: [BookmarkEntry] = []
+    /// 本书书签是否已经完整读过一次；读过后图标判定只走本地列表，翻页不再逐页查库。
+    @State private var bookmarksDidLoaded = false
     @StateObject private var annotationController = ReaderAnnotationController()
     @State private var pendingAnnotationJump: (chapterID: String, offset: Int)?
     @State private var annotationJumpRevision = 0
@@ -958,11 +963,13 @@ private struct ReaderScreen: View {
             syncBookmarkState()
             showTutorialNudge = false
         }
-        // 书签按「章 + 页」定位：章节或页码一变，右上角图标就按新的一页重新判断「添加 / 取消」。
+        // 书签按「页首内容偏移」定位：章节、页码或页内容区间一变，右上角图标就重新判断「添加 / 取消」。
         .readerOnChange(of: ReaderBookmarkAnchor(
             chapterID: visibleChapterID,
             chapterURL: currentVisibleChapterContext.chapterURL,
-            page: currentPage
+            page: currentPage,
+            pageStart: currentBookmarkPageRange?.location ?? -1,
+            pageEnd: currentBookmarkPageRange?.endLocation ?? -1
         )) { _ in
             syncBookmarkState()
         }
@@ -3752,15 +3759,27 @@ private struct ReaderScreen: View {
             return
         }
         pendingJumpToLastPage = false
-        // 回到书签所在页：跳章时 `resetReaderPageStateForChapter` 会把 currentPage 清成 0，
-        // 所以等目标章节真正显示出来后再落一次目标页；用户中途自己翻页/换章则作废。
-        let targetPage = max(bookmark.pageIndex, 0)
+        // 目标页：已锚定的书签按内容坐标解析（对排版免疫）；旧书签只有页码，先用页码兜底。
+        let alreadyInChapter = normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL)
+            == normalizedChapterURLMatchText(bookmark.chapterURL)
+            && pageRangesBelongToCurrentContent
+        let resolvedPage: Int? = alreadyInChapter
+            ? jumpPage(for: bookmark, pageRanges: pageRanges)
+            : nil
+        let immediatePage = resolvedPage ?? bookmark.pageIndex
+        if alreadyInChapter, let resolvedPage {
+            // 已经在目标章：直接落页，不需要等换章。
+            materializeBookmarkAnchorIfNeeded(bookmark)
+            if pageRanges.indices.contains(resolvedPage) {
+                currentPage = resolvedPage
+                return
+            }
+        }
+        // 换章时 `resetReaderPageStateForChapter` 会把 currentPage 清成 0，所以等目标章节真正显示出来后再落页；
+        // 用户中途自己翻页/换章则作废。
+        let targetPage = max(immediatePage, 0)
         let targetChapterKey = normalizedChapterURLMatchText(bookmark.chapterURL)
         bookmarkRestoreTask?.cancel()
-        guard targetPage > 0 else {
-            jumpFromCatalogOverlay(chapter)
-            return
-        }
         bookmarkRestoreTask = Task { @MainActor in
             defer { bookmarkRestoreTask = nil }
             for _ in 0 ..< 15 {
@@ -3769,13 +3788,61 @@ private struct ReaderScreen: View {
                 guard normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL) == targetChapterKey else {
                     continue
                 }
+                // 章已落定：先按新分页解析锚点（旧书签顺手回填），再落页。
+                let page = jumpPage(for: bookmark, pageRanges: pageRanges) ?? targetPage
+                materializeBookmarkAnchorIfNeeded(bookmark)
+                guard pageRanges.indices.contains(page) else { continue }
                 // 已经翻到别的页（用户自己翻的）就不动它。
-                guard currentPage == 0, totalPages > 1 else { return }
-                currentPage = targetPage
+                guard currentPage == 0 else { return }
+                currentPage = page
                 return
             }
         }
         jumpFromCatalogOverlay(chapter)
+    }
+
+    /// 书签在当前分页下的目标页：优先用内容坐标，锚点解析失败或未锚定时退回原页码。
+    private func jumpPage(for bookmark: BookmarkEntry, pageRanges: [ReaderPageRange]) -> Int? {
+        guard !pageRanges.isEmpty else { return nil }
+        if bookmark.anchor.isResolved,
+           let offset = BookmarkAnchorResolver.resolve(bookmark.anchor, in: readerDisplayText) {
+            return pageIndex(containingUTF16Offset: offset, in: pageRanges)
+        }
+        guard pageRanges.indices.contains(bookmark.pageIndex) else { return nil }
+        return bookmark.pageIndex
+    }
+
+    /// 旧书签（迁移后 `utf16Offset == -1`）打开时回填：用目标章当前的分页把页码换算成页首偏移。
+    /// 回填前旧书签仍按页码跳，行为与升级前一致；回填后即对排版免疫。
+    private func materializeBookmarkAnchorIfNeeded(_ bookmark: BookmarkEntry) {
+        guard !bookmark.anchor.isResolved,
+              normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL)
+                == normalizedChapterURLMatchText(bookmark.chapterURL),
+              pageRangesBelongToCurrentContent,
+              pageRanges.indices.contains(bookmark.pageIndex) else { return }
+        let offset = pageRanges[bookmark.pageIndex].location
+        let anchor = BookmarkAnchorResolver.capture(in: readerDisplayText, utf16Offset: offset)
+        guard anchor.isResolved else { return }
+        let bookID = viewModel.bookID
+        Task {
+            let entry = ReaderBookmarkController.makeEntry(
+                bookID: bookID,
+                bookTitle: bookmark.bookTitle,
+                chapterURL: bookmark.chapterURL,
+                chapterTitle: bookmark.chapterTitle,
+                pageIndex: bookmark.pageIndex,
+                anchor: anchor
+            )
+            try? await container.bookmarkRepository.save(entry)
+            try? await container.bookmarkRepository.remove(
+                bookID: bookID,
+                chapterURL: bookmark.chapterURL,
+                pageIndex: bookmark.pageIndex,
+                utf16Offset: BookmarkContentAnchor.unresolved
+            )
+            await loadBookmarks()
+            await MainActor.run { syncBookmarkState() }
+        }
     }
 
     private func jumpFromCatalogOverlay(_ chapter: ChapterItem) {
@@ -6551,31 +6618,44 @@ private struct ReaderScreen: View {
     }
 
     private func toggleBookmark() {
-        // 书签按「章 + 页」定位：只用正在显示的那一页判断，否则同章翻页后会误删/误加。
+        // 书签定位到「页首字」的内容坐标：只用正在显示的那一页判断，翻页/重排后都不会误删误加。
         let context = currentVisibleChapterContext
         let pageIndex = currentBookmarkPageIndex
+        let pageRange = currentBookmarkPageRange
         let wasBookmarked = isPageBookmarked(chapterURL: context.chapterURL, pageIndex: pageIndex)
         setPageBookmarked(wasBookmarked == false, chapterURL: context.chapterURL, pageIndex: pageIndex)
         Task {
             do {
                 switch ReaderBookmarkController.toggleAction(isCurrentPageBookmarked: wasBookmarked) {
                 case .remove:
+                    let anchored = ReaderBookmarkController.anchoredEntry(
+                        in: bookmarks,
+                        chapterURL: context.chapterURL,
+                        pageRange: pageRange
+                    )
                     try await container.bookmarkRepository.remove(
                         bookID: viewModel.bookID,
                         chapterURL: context.chapterURL,
-                        pageIndex: pageIndex
+                        pageIndex: pageIndex,
+                        utf16Offset: anchored?.anchor.utf16Offset ?? BookmarkContentAnchor.unresolved
                     )
                     await loadBookmarks()
                     await showToast("已移除书签")
                     syncBookmarkState()
                 case .add:
+                    // 锚点取页首首字符；`capture` 会把偏移对齐到字素簇边界。
+                    let anchor = BookmarkAnchorResolver.capture(
+                        in: readerDisplayText,
+                        utf16Offset: pageRange?.location ?? currentPageLocation.textOffset
+                    )
                     try await container.bookmarkRepository.save(
                         ReaderBookmarkController.makeEntry(
                             bookID: viewModel.bookID,
                             bookTitle: viewModel.bookTitle,
                             chapterURL: context.chapterURL,
                             chapterTitle: context.chapterTitle,
-                            pageIndex: pageIndex
+                            pageIndex: pageIndex,
+                            anchor: anchor
                         )
                     )
                     await loadBookmarks()
@@ -6596,7 +6676,14 @@ private struct ReaderScreen: View {
         max(currentPage, 0)
     }
 
-    /// 右上角图标只看当前这一页：同章别的页加过书签不算。
+    /// 当前页的文本区间（内容坐标）；分页未就绪时为 nil，退回按页码判断。
+    private var currentBookmarkPageRange: ReaderPageRange? {
+        guard pageRanges.indices.contains(currentPage) else { return nil }
+        let range = pageRanges[currentPage]
+        return range.length > 0 ? range : nil
+    }
+
+    /// 右上角图标只看当前这一页的文本区间：同章别的页加过书签不算。
     private var isCurrentPageBookmarked: Bool {
         let context = currentVisibleChapterContext
         return isPageBookmarked(chapterURL: context.chapterURL, pageIndex: currentBookmarkPageIndex)
@@ -6616,6 +6703,7 @@ private struct ReaderScreen: View {
             in: bookmarks,
             chapterURL: chapterURL,
             pageIndex: pageIndex,
+            pageRange: currentBookmarkPageRange,
             currentChapterURL: viewModel.currentChapter.url
         ) != nil
     }
@@ -6628,43 +6716,54 @@ private struct ReaderScreen: View {
         isBookmarked = bookmarked
     }
 
-    /// 页码、章节变化后重新对齐图标；书签列表还没加载时先读一次库。
+    /// 页码、章节变化后重新对齐图标；本章书签还没进本地列表时先读一次库。
     private func syncBookmarkState() {
         let context = currentVisibleChapterContext
         let pageIndex = currentBookmarkPageIndex
+        let pageRange = currentBookmarkPageRange
+        let chapterKey = normalizedChapterURLMatchText(context.chapterURL)
         let cached = ReaderBookmarkController.entry(
             in: bookmarks,
             chapterURL: context.chapterURL,
             pageIndex: pageIndex,
+            pageRange: pageRange,
             currentChapterURL: viewModel.currentChapter.url
         )
         pendingBookmarkPage = nil
         isBookmarked = cached != nil
+        let currentChapterKey = normalizedChapterURLMatchText(viewModel.currentChapter.url)
+        guard !chapterKey.isEmpty, chapterKey == currentChapterKey else { return }
+        guard !bookmarksDidLoaded else {
+            // 列表已加载：本地就能判定，不再逐页读库。
+            return
+        }
         let bookID = viewModel.bookID
         let chapterURL = context.chapterURL
-        let chapterKey = normalizedChapterURLMatchText(chapterURL)
-        let currentChapterKey = normalizedChapterURLMatchText(viewModel.currentChapter.url)
-        guard cached == nil, !chapterKey.isEmpty, chapterKey == currentChapterKey else { return }
         Task {
-            let exists = (try? await container.bookmarkRepository.exists(
-                bookID: bookID,
-                chapterURL: chapterURL,
-                pageIndex: pageIndex
-            )) ?? false
+            let entries = (try? await container.bookmarkRepository.fetch(bookID: bookID)) ?? []
+            let exists = entries.contains {
+                normalizedChapterURLMatchText($0.chapterURL) == chapterKey
+                    && ReaderBookmarkController.containsPage($0, pageIndex: pageIndex, pageRange: pageRange)
+            }
             await MainActor.run {
-                // 读库期间用户已经翻页/换章：这次结果作废，等状态变化后重新同步。
+                bookmarks = entries
+                bookmarksDidLoaded = true
+                // 读库期间用户已经换章：这次结果作废，等状态变化后重新同步。
                 guard bookID == viewModel.bookID,
-                      chapterKey == normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL),
-                      pageIndex == currentBookmarkPageIndex else { return }
+                      chapterKey == normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL) else { return }
                 isBookmarked = exists
             }
         }
     }
 
     private func loadBookmarks() async {
-        let entries = (try? await container.bookmarkRepository.fetch(bookID: viewModel.bookID)) ?? []
+        let bookID = viewModel.bookID
+        let entries = (try? await container.bookmarkRepository.fetch(bookID: bookID)) ?? []
         await MainActor.run {
+            // 读库期间换了书：旧书的书签不能覆盖当前列表。
+            guard bookID == viewModel.bookID else { return }
             bookmarks = entries
+            bookmarksDidLoaded = true
         }
     }
 
