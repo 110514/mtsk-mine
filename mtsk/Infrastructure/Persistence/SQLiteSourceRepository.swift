@@ -306,62 +306,80 @@ actor SQLiteSourceRepository: SourceRepositoryProtocol {
 
     // MARK: - 书源管理（对标 Android menu_disable_source / menu_delete_source）
 
-    /// 禁用书源：将 enable 设为 0
-    /// 对标 Android: `bookSource.enable = false; AppDb.dbBookSourceDao.update(bookSource)`
-    ///
-    /// ★ P1-7 修正：通知传的 key 是 bookSourceUrl/sourceUrl（LegadoRuleEngine __sourceKey），
-    /// 但数据库主键是 id。改为同时匹配 id 和 source_url，确保两种 key 都能命中。
+    /// Legado 使用独立的网址索引。不能回退到 source_url，同站的香色源也会命中。
+    func sourceIDForLegadoAction(_ key: String) async throws -> String {
+        let value = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { throw ReaderError.invalidSource("缺少书源标识。") }
+        let rows = try await database.query(
+            "SELECT id FROM sources WHERE book_source_url <> '' AND (book_source_url = ? OR id = ?) LIMIT 2;",
+            bindings: [.text(value), .text(value)]
+        )
+        guard rows.count == 1, let first = rows.first else {
+            throw ReaderError.invalidSource("无法唯一确定书源，请在书源管理中操作。")
+        }
+        return first.string("id")
+    }
+
     func disableSource(_ alias: String) async throws {
         try await setSourceEnabled(alias, enabled: false)
+    }
+
+    func disableSourceByID(_ id: String) async throws {
+        try await setSourceEnabled(id, enabled: false)
     }
 
     /// Explicit enable/disable flip. This is the only writer of the `enable`
     /// column besides `upsert` for fresh rows; `upsert` never changes the
     /// flag of an existing row.
     func setSourceEnabled(_ alias: String, enabled: Bool) async throws {
-        let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !alias.isEmpty else { return }
         defer { invalidateExecutionIndex() }
         try await database.execute(
-            "UPDATE sources SET enable = ?, updated_at = ? WHERE id = ? OR source_url = ?;",
-            bindings: [.integer(enabled ? 1 : 0), .double(Date().timeIntervalSince1970), .text(trimmed), .text(trimmed)]
+            "UPDATE sources SET enable = ?, updated_at = ? WHERE id = ?;",
+            bindings: [.integer(enabled ? 1 : 0), .double(Date().timeIntervalSince1970), .text(alias)]
         )
     }
 
-    /// 删除书源：从数据库完全移除
-    /// 对标 Android: `AppDb.dbBookSourceDao.delete(bookSource)`
-    /// ★ P1-7 同上，支持 id 或 source_url 匹配
     func deleteSource(_ alias: String) async throws {
-        let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        try await deleteSourceByID(alias)
+    }
+
+    /// 仅按唯一主键 id 删除单个书源，避免同 source_url 的其他别名书源被连带删除。
+    func deleteSourceByID(_ id: String) async throws {
+        guard !id.isEmpty else { return }
         defer { invalidateExecutionIndex() }
         try await database.execute(
-            "DELETE FROM sources WHERE id = ? OR source_url = ?;",
-            bindings: [.text(trimmed), .text(trimmed)]
+            "DELETE FROM sources WHERE id = ?;",
+            bindings: [.text(id)]
         )
     }
 
-    /// 批量删除。`id` 是主键、`source_url` 没有索引，逐条 `WHERE id = ? OR source_url = ?`
-    /// 会让每一条都做一次全表扫描并各自提交一次事务；这里把别名分块放进 IN 列表，整体一个事务。
+    /// 批量按唯一主键 `id` 删除，避免同一 `source_url` 的其他别名书源被连带删除。
     func deleteSources(_ aliases: [String]) async throws {
         let unique = Array(Set(aliases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }))
         guard !unique.isEmpty else { return }
         defer { invalidateExecutionIndex() }
-        // 每个别名绑定两次（id 与 source_url），SQLite 默认变量上限 999。
-        let chunkSize = 400
+        // SQLite 默认变量上限 999，这里每批绑定一次 id，安全取 900。
+        let chunkSize = 900
         var statements: [SQLiteStatement] = []
         var start = 0
         while start < unique.count {
             let chunk = Array(unique[start..<min(start + chunkSize, unique.count)])
             let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
-            let bindings = (chunk + chunk).map(SQLiteValue.text)
+            let bindings = chunk.map(SQLiteValue.text)
             statements.append(SQLiteStatement(
-                "DELETE FROM sources WHERE id IN (\(placeholders)) OR source_url IN (\(placeholders));",
+                "DELETE FROM sources WHERE id IN (\(placeholders));",
                 bindings: bindings
             ))
             start += chunkSize
         }
         try await database.executeTransaction(statements)
+    }
+
+    func fetchSourceByID(_ id: String) async throws -> StoredSource? {
+        let rows = try await database.query("SELECT * FROM sources WHERE id = ?;", bindings: [.text(id)])
+        guard let row = rows.first else { return nil }
+        return try decodeStoredSource(row: row)
     }
 
     func fetchSource(alias: String) async throws -> StoredSource? {

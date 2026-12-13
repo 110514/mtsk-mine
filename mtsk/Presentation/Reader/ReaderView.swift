@@ -207,7 +207,6 @@ private struct ReaderScreen: View {
     @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.bookCloseAction) private var bookCloseAction
-    @Environment(\.bookInteractiveCloseAction) private var bookInteractiveCloseAction
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var container: DependencyContainer
@@ -222,7 +221,10 @@ private struct ReaderScreen: View {
     @State private var wallpaperPaywallFeature: PremiumFeature?
     @State private var wallpaperActionTask: Task<Void, Never>?
     @State private var showsContentFilter = false
+    @State private var showsTapZoneEditor = false
+    @State private var showsSwipeGestureEditor = false
     @State private var showsBookFanjianDialog = false
+    @AppStorage("tr_useLongPress") private var longPressSelectText = true
     /// 听书进度与当前阅读位置不在同一章时，让用户选从哪里听（参照 Kindle/Audible 的 Whispersync 做法）。
     @State private var readAloudPositionChoice: ReadAloudPositionChoice?
     /// 最近一次请求开始听书的时间，只用来记录“点击到第一句朗读”的耗时。
@@ -241,8 +243,8 @@ private struct ReaderScreen: View {
     @State private var cloudConsentApproved = false
     @State private var isShowingTTSConfigSheet = false
     @State private var listeningRequest: SpeechListeningRequest?
+    @State private var paibanSection: ReaderTypographySection = .body
     @State private var didRequestReaderExit = false
-    @State private var isChromeClosingInteractive = false
     @State private var bookshelfSaveError: String?
     @State private var currentPage = 0
     @State private var totalPages = 1
@@ -465,19 +467,9 @@ private struct ReaderScreen: View {
         nonmutating set { readerPreferences.autoHideHomeIndicator = newValue }
     }
 
-    private var hapticsEnabled: Bool {
-        get { readerPreferences.hapticsEnabled }
-        nonmutating set { readerPreferences.hapticsEnabled = newValue }
-    }
-
     private var statusBarStatus: Int {
         get { readerPreferences.statusBarStatus }
         nonmutating set { readerPreferences.statusBarStatus = newValue }
-    }
-
-    private var popGestureType: Int {
-        get { readerPreferences.popGestureType }
-        nonmutating set { readerPreferences.popGestureType = newValue }
     }
 
     private var showTime: Bool {
@@ -629,35 +621,12 @@ private struct ReaderScreen: View {
                 .zIndex(0)
 
             if !barsHidden && activePanel == nil && blockingIssue == nil {
-                ReaderChromeInteractionSurface(
-                    allowsReturn: allowsReaderBackGesture,
-                    onHideChrome: closeChrome,
-                    onReturn: { exitReader(reason: "toolbarLeftRegion") },
-                    onReturnProgress: { progress in
-                        guard let action = bookInteractiveCloseAction else { return false }
-                        if !isChromeClosingInteractive {
-                            guard action.canBegin(), action.begin() else { return false }
-                            isChromeClosingInteractive = true
-                        }
-                        action.update(progress)
-                        return true
-                    },
-                    onReturnEnd: { shouldReturn in
-                        guard isChromeClosingInteractive, let action = bookInteractiveCloseAction else { return }
-                        isChromeClosingInteractive = false
-                        if shouldReturn {
-                            didRequestReaderExit = true
-                            logReaderEvent("exitRequest reason=toolbarInteractive")
-                            viewModel.cancelReaderLoads()
-                            AppHaptics.light()
-                            action.commit()
-                        } else {
-                            action.cancel()
-                        }
-                    }
-                )
-                    .transition(.opacity)
-                    .zIndex(1)
+                TextReaderChromeSurface(onHideChrome: closeChrome) { direction, action in
+                    guard !barsHidden, canHandleReaderSwipe else { return }
+                    handleCustomSwipeGesture(direction, action: action)
+                }
+                .transition(.opacity)
+                .zIndex(1)
             }
 
             AnyView(readerChrome)
@@ -836,6 +805,20 @@ private struct ReaderScreen: View {
         .sheet(isPresented: $showsContentFilter, onDismiss: reloadContentAfterFilterEdit) {
             ReaderContentFilterView(bookScope: viewModel.readerFilterBookScope)
         }
+        .sheet(isPresented: $showsTapZoneEditor) {
+            ReaderTapZoneEditor()
+        }
+        .sheet(isPresented: $showsSwipeGestureEditor) {
+            CompatibleNavigationRoot {
+                ReaderSwipeGestureEditor(
+                    showsDoneButton: true,
+                    onShowTutorial: {
+                        showsSwipeGestureEditor = false
+                        openTutorialPanel()
+                    }
+                )
+            }
+        }
         .sheet(item: $annotationController.activeNoteDraft) { draft in
             ReaderNoteEditorSheet(
                 draft: draft,
@@ -865,13 +848,7 @@ private struct ReaderScreen: View {
                 Task { await showToast("已复制") }
             }
         }
-        // 工具栏显示时，正文区域手势负责返回（包括最左侧边缘）。
-        // 关闭系统 pop，避免同一滑动又 pop 又 dismiss 而跨过原入口。
-        // 不另盖一层视图截手势，左边缘的点按照常翻页。
-        .hidesNavigationBarCompat(
-            allowsBackGesture: allowsReaderBackGesture && barsHidden,
-            interactiveClose: bookInteractiveCloseAction
-        )
+        .hidesNavigationBarCompat(allowsBackGesture: false)
         .alert("加入书架失败", isPresented: Binding(
             get: { bookshelfSaveError != nil },
             set: { if !$0 { bookshelfSaveError = nil } }
@@ -902,10 +879,6 @@ private struct ReaderScreen: View {
             chapterCacheTask?.cancel()
             exportFollowUp = nil
             exportPrompt = nil
-            if isChromeClosingInteractive {
-                isChromeClosingInteractive = false
-                bookInteractiveCloseAction?.cancel()
-            }
             logReaderEvent("disappear flushProgress+cancelPrefetch page=\(currentPage + 1)/\(max(totalPages, 1))")
             dismissRecap()
             progressCommitTask?.cancel()
@@ -981,10 +954,6 @@ private struct ReaderScreen: View {
         }
         .readerOnChange(of: scenePhase) { phase in
             if phase != .active { autoReadSession.pause() }
-            if phase != .active, isChromeClosingInteractive {
-                isChromeClosingInteractive = false
-                bookInteractiveCloseAction?.cancel()
-            }
             if phase == .active {
                 viewModel.resumeAutomaticChapterWork()
                 if let handle = readingSessionHandle { ReadingSessionTracker.shared.resume(handle) }
@@ -1333,11 +1302,12 @@ private struct ReaderScreen: View {
                         viewportInsets: activeWindowSafeAreaInsets,
                         isViewportReady: hasMeasuredViewport,
                         defersAdjacentPagination: readerPreferences.isAdjustingTypography,
-                        allowsSwipeUpExit: allowsReaderSwipeUpExit,
-                        onSwipeUpExit: {
-                            // 回调是异步投递的，抬手后状态可能已变（唤出菜单、开面板）。
-                            guard allowsReaderSwipeUpExit else { return }
-                            exitReader(reason: "swipeUpFromBottom")
+                        allowsSwipeUpExit: false,
+                        onSwipeUpExit: {},
+                        allowsCustomSwipeGestures: allowsCustomReaderSwipeGestures,
+                        onCustomSwipeGesture: { direction, action in
+                            guard allowsCustomReaderSwipeGestures else { return }
+                            handleCustomSwipeGesture(direction, action: action)
                         },
                         onReadFromSelection: startReadAloudFromSelection,
                         annotations: annotationController.annotations,
@@ -1542,9 +1512,6 @@ private struct ReaderScreen: View {
         .overlay(alignment: .bottom) {
             Rectangle().fill(InkReader.hairline).frame(height: 0.5)
         }
-        .readerHeaderPullDown(isEnabled: allowsReaderBackGesture && !barsHidden) {
-            exitReader(reason: "headerPullDown")
-        }
     }
 
     private func inkTopIconButton(systemImage: String, tint: Color = InkReader.text.opacity(0.88),
@@ -1603,9 +1570,6 @@ private struct ReaderScreen: View {
                 .fill(Color.black.opacity(0.55))
                 .frame(height: 1)
         }
-        .readerHeaderPullDown(isEnabled: allowsReaderBackGesture && !barsHidden) {
-            exitReader(reason: "headerPullDown")
-        }
     }
 
     private func saveToBookshelf() {
@@ -1639,28 +1603,41 @@ private struct ReaderScreen: View {
         dismiss()
     }
 
-    /// 底部上滑退出：只在工具栏收起、左右平移/仿真模式下生效，见 ReaderSwipeUpExitPolicy。
-    private var allowsReaderSwipeUpExit: Bool {
-        ReaderSwipeUpExitPolicy.isEnabled(
-            isChromeVisible: !barsHidden,
-            hasActivePanel: activePanel != nil || renderedPanel != nil,
-            hasBlockingIssue: blockingIssue != nil,
-            isBusy: viewModel.isSwitchingSource || isPreparingReaderExport,
-            didRequestExit: didRequestReaderExit,
-            popGestureMode: ReaderPopGestureMode(rawValue: popGestureType) ?? .always,
-            turnPageType: readerPreferences.turnPageType
-        )
+    private var allowsCustomReaderSwipeGestures: Bool {
+        barsHidden && canHandleReaderSwipe
     }
 
-    private var allowsReaderBackGesture: Bool {
-        guard activePanel == nil, blockingIssue == nil,
-              !viewModel.isSwitchingSource, !viewModel.isAddingToBookshelf,
-              !isPreparingReaderExport,
-              !didRequestReaderExit else { return false }
-        switch ReaderPopGestureMode(rawValue: popGestureType) ?? .always {
-        case .disabled: return false
-        case .guarded: return !barsHidden
-        case .always: return true
+    private var canHandleReaderSwipe: Bool {
+        activePanel == nil
+            && !viewModel.isAddingToBookshelf
+            && renderedPanel == nil
+            && blockingIssue == nil
+            && !viewModel.isLoading
+            && !viewModel.isSwitchingSource
+            && !isPreparingReaderExport
+            && !didRequestReaderExit
+    }
+
+    private func handleCustomSwipeGesture(_ direction: ReaderSwipeDirection, action: ReaderSwipeGestureAction) {
+        guard action != .none else { return }
+        AppHaptics.light()
+        switch action {
+        case .none:
+            break
+        case .exitReader:
+            exitReader(reason: "customSwipe_\(direction.rawValue)")
+        case .toggleBookmark:
+            toggleBookmark()
+        case .openCatalog:
+            openPanel(.catalog)
+        case .openSourceSwitch:
+            openPanel(.sourceSwitch)
+        case .toggleNightMode:
+            toggleReaderNightTheme()
+        case .toggleReadAloud:
+            chooseListeningMode { startReadAloudDefault(); openPanel(.speech) }
+        case .toggleMenu:
+            toggleChrome()
         }
     }
 
@@ -1711,7 +1688,7 @@ private struct ReaderScreen: View {
             .init(id: "cache", title: "缓存", assetName: "target_yudu", selectedAssetName: "target_yudu_hl", isSelected: activePanel == .cache) {
                 togglePanel(.cache)
             },
-            .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl", isSelected: activePanel == .settings || activePanel == .typography || activePanel == .theme || activePanel == .paging || activePanel == .fonts) {
+            .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl", isSelected: activePanel == .settings || activePanel == .typography || activePanel == .theme || activePanel == .paging || activePanel == .fonts || activePanel == .interaction) {
                 togglePanel(.settings)
             },
             .init(id: "sourceSwitch", title: "换源", assetName: "target_shuaxin", selectedAssetName: "target_shuaxin_hl", isSelected: activePanel == .sourceSwitch) {
@@ -1764,7 +1741,7 @@ private struct ReaderScreen: View {
                     togglePanel(.cache)
                 }
                 InkReaderBarIcon(systemImage: nil, text: "A", accessibilityLabel: "设置",
-                                 isSelected: activePanel == .settings || activePanel == .typography || activePanel == .theme || activePanel == .paging || activePanel == .fonts) {
+                                 isSelected: activePanel == .settings || activePanel == .typography || activePanel == .theme || activePanel == .paging || activePanel == .fonts || activePanel == .interaction) {
                     togglePanel(.settings)
                 }
                 InkReaderBarIcon(systemImage: "arrow.triangle.2.circlepath", accessibilityLabel: "换源",
@@ -1834,7 +1811,7 @@ private struct ReaderScreen: View {
                     .init(id: "cache", title: "缓存", assetName: "target_yudu", selectedAssetName: "target_yudu_hl", isSelected: activePanel == .cache) {
                         togglePanel(.cache)
                     },
-                    .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl", isSelected: activePanel == .settings || activePanel == .typography || activePanel == .theme || activePanel == .paging || activePanel == .fonts) {
+                    .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl", isSelected: activePanel == .settings || activePanel == .typography || activePanel == .theme || activePanel == .paging || activePanel == .fonts || activePanel == .interaction) {
                         togglePanel(.settings)
                     },
                     .init(id: "sourceSwitch", title: "换源", assetName: "target_shuaxin", selectedAssetName: "target_shuaxin_hl", isSelected: activePanel == .sourceSwitch) {
@@ -1894,7 +1871,7 @@ private struct ReaderScreen: View {
 
     private func readerBackdropOpacity(for panel: ReaderPanel) -> Double {
         switch panel {
-        case .settings, .paging, .typography, .fonts, .theme, .tools, .sourceSwitch, .speech, .cache, .reviews:
+        case .settings, .paging, .typography, .fonts, .theme, .interaction, .tools, .sourceSwitch, .speech, .cache, .reviews:
             return 0.10
         case .catalog:
             return 0.28
@@ -2088,7 +2065,7 @@ private struct ReaderScreen: View {
                 }
             case .tutorial:
                 tutorialPanelOverlay
-            case .settings, .paging, .theme, .tools, .speech, .cache, .reviews, .typography, .fonts, .sourceSwitch:
+            case .settings, .paging, .theme, .interaction, .tools, .speech, .cache, .reviews, .typography, .fonts, .sourceSwitch:
                 toolbarExtensionOverlay(for: renderedPanel)
             default:
                 // .catalog/.tutorial are handled by dedicated branches above.
@@ -2297,6 +2274,8 @@ private struct ReaderScreen: View {
             } else {
                 readerThemeToolbarPanel
             }
+        case .interaction:
+            readerInteractionToolbarPanel
         case .tools:
             readerToolsToolbarPanel
         case .speech:
@@ -2327,8 +2306,10 @@ private struct ReaderScreen: View {
             return 348
         case .theme:
             return ReaderChromeAppearanceKind.active.themePanelHeight
-        case .tools:
+        case .interaction:
             return 320
+        case .tools:
+            return 264
         case .speech:
             return 214
         case .cache:
@@ -2460,7 +2441,7 @@ private struct ReaderScreen: View {
                 openPanel(.fonts)
             },
             onOpenMoreSettings: {
-                openPanel(.tools)
+                openPanel(.interaction)
             },
             onBrightnessChange: applyReaderBrightness(_:)
         )
@@ -2496,51 +2477,61 @@ private struct ReaderScreen: View {
 
     private var readerPaibanDrawer: some View {
         VStack(spacing: 0) {
+            ReaderTypographySectionPicker(selection: $paibanSection)
+                .padding(.horizontal, AppSpacing.large)
+                .padding(.vertical, AppSpacing.compact)
+
+            ReaderSettingsDivider()
 
             VStack(spacing: 0) {
-                // Section 1: 排版方案预设列表 (1:1 香色闺阁 TextReadPaibanList 样式)
-                ForEach(ReaderLayoutPreset.presets(for: ReaderPreferencesStore.defaultDeviceClass), id: \.id) { preset in
-                    let isSelected = layoutPresetID == preset.id
-                    Button {
-                        layoutPresetID = preset.id
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(preset.title)
-                                    .appChromeFont(size: 16, weight: isSelected ? .semibold : .regular)
-                                    .foregroundStyle(isSelected ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.88))
-                                Text("行距 \(Int(preset.lineSpacing)) · 段距 \(Int(preset.paragraphSpacing)) · 边距 \(Int(preset.horizontalMargin))")
-                                    .appChromeFont(size: 12)
-                                    .foregroundStyle(ReadingChromeStyle.onChrome(0.44))
+                if paibanSection == .body {
+                    // Section 1: 排版方案预设列表 (1:1 香色闺阁 TextReadPaibanList 样式)
+                    ForEach(ReaderLayoutPreset.presets(for: ReaderPreferencesStore.defaultDeviceClass), id: \.id) { preset in
+                        let isSelected = layoutPresetID == preset.id
+                        Button {
+                            layoutPresetID = preset.id
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(preset.title)
+                                        .appChromeFont(size: 16, weight: isSelected ? .semibold : .regular)
+                                        .foregroundStyle(isSelected ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.88))
+                                    Text("行距 \(Int(preset.lineSpacing)) · 段距 \(Int(preset.paragraphSpacing)) · 边距 \(Int(preset.horizontalMargin))")
+                                        .appChromeFont(size: 12)
+                                        .foregroundStyle(ReadingChromeStyle.onChrome(0.44))
+                                }
+                                Spacer()
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .appChromeFont(size: 15, weight: .bold)
+                                        .foregroundStyle(ReaderSettingsStyle.accent)
+                                }
                             }
-                            Spacer()
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .appChromeFont(size: 15, weight: .bold)
-                                    .foregroundStyle(ReaderSettingsStyle.accent)
-                            }
+                            .padding(.horizontal, AppSpacing.large)
+                            .padding(.vertical, AppSpacing.compact)
+                            .contentShape(Rectangle())
+                            .background(isSelected ? ReaderSettingsStyle.accent.opacity(0.08) : Color.clear)
                         }
-                        .padding(.horizontal, AppSpacing.large)
-                        .padding(.vertical, AppSpacing.compact)
-                        .contentShape(Rectangle())
-                        .background(isSelected ? ReaderSettingsStyle.accent.opacity(0.08) : Color.clear)
-                    }
-                    .buttonStyle(.plain)
+                        .buttonStyle(.plain)
 
-                    ReaderSettingsDivider()
+                        ReaderSettingsDivider()
+                    }
                 }
 
                 ReaderTypographyAdjustmentRows(preferences: readerPreferences, theme: readerTheme,
                                                bookID: viewModel.bookID, viewportInsets: viewportSafeAreaInsets,
-                                               allowsDialogueHighlight: allowsDialogueHighlight)
+                                               allowsDialogueHighlight: allowsDialogueHighlight,
+                                               selectedSection: $paibanSection)
                     .padding(.horizontal, AppSpacing.large)
                     .padding(.vertical, 8)
 
-                Text("字距控制文字之间的留白；可按加减按钮微调。调整后保留阅读位置。")
-                    .appChromeFont(size: 12)
-                    .foregroundStyle(ReadingChromeStyle.onChrome(0.44))
-                    .padding(.horizontal, AppSpacing.large)
-                    .padding(.bottom, AppSpacing.compact)
+                if paibanSection == .body {
+                    Text("字距控制文字之间的留白；可按加减按钮微调。调整后保留阅读位置。")
+                        .appChromeFont(size: 12)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.44))
+                        .padding(.horizontal, AppSpacing.large)
+                        .padding(.bottom, AppSpacing.compact)
+                }
             }
         }
         .frame(maxWidth: .infinity)
@@ -2699,7 +2690,7 @@ private struct ReaderScreen: View {
                     typographyStepRow(
                         title: "行距",
                         value: preferenceBinding(\.lineSpacing),
-                        range: 2...16,
+                        range: 0...20,
                         step: 1
                     )
                 }
@@ -2855,7 +2846,7 @@ private struct ReaderScreen: View {
                     )
                 }
 
-                panelSection("页内信息") {
+                panelSection("页眉页脚") {
                     ReaderHeaderTypographyControls(
                         fontSize: preferenceBinding(\.headerFontSize),
                         fontWeight: preferenceBinding(\.headerFontWeight)
@@ -3005,29 +2996,17 @@ private struct ReaderScreen: View {
                     closeActivePanel()
                     Task { _ = await viewModel.reload() }
                 }
-                toolbarActionButton(title: "目录", systemImage: "list.bullet") {
-                    openPanel(.catalog)
-                }
-                toolbarActionButton(title: "换源", systemImage: "arrow.triangle.2.circlepath") {
-                    presentSourceSwitchPanel()
-                }
                 toolbarActionButton(title: "全文搜索", systemImage: "text.magnifyingglass") {
                     closeActivePanel()
                     showsBookSearch = true
                 }
-                toolbarActionButton(title: "段评", systemImage: "bubble.left.and.bubble.right") {
-                    openReviewsPanel()
+                toolbarActionButton(title: "过滤", systemImage: "line.3.horizontal.decrease") {
+                    closeActivePanel()
+                    contentFilterRevisionAtOpen = ReaderContentFilterSnapshot.shared.currentRevision
+                    showsContentFilter = true
                 }
-                toolbarActionButton(title: "缓存", systemImage: "square.and.arrow.down") {
-                    openPanel(.cache)
-                }
-                toolbarActionButton(title: "朗读", systemImage: "speaker.wave.2") {
-                    chooseListeningMode { startReadAloudDefault(); openPanel(.speech) }
-                }
-                if readAloudResumeProgress != nil {
-                    toolbarActionButton(title: "跳到听书进度", systemImage: "arrow.uturn.backward") {
-                        jumpToSavedListeningPosition()
-                    }
+                toolbarActionButton(title: "繁简", systemImage: "character.book.closed") {
+                    showsBookFanjianDialog = true
                 }
                 toolbarActionButton(title: "TXT", systemImage: "doc.text") {
                     exportBook(format: .txt)
@@ -3035,16 +3014,8 @@ private struct ReaderScreen: View {
                 toolbarActionButton(title: "EPUB", systemImage: "book") {
                     exportBook(format: .epub)
                 }
-                toolbarActionButton(title: "过滤", systemImage: "line.3.horizontal.decrease") {
-                    closeActivePanel()
-                    contentFilterRevisionAtOpen = ReaderContentFilterSnapshot.shared.currentRevision
-                    showsContentFilter = true
-                }
-                toolbarActionButton(title: "手势", systemImage: "hand.tap") {
-                    openTutorialPanel()
-                }
-                toolbarActionButton(title: "繁简", systemImage: "character.book.closed") {
-                    showsBookFanjianDialog = true
+                toolbarActionButton(title: "诊断", systemImage: "doc.on.clipboard") {
+                    copyDiagnosticsToPasteboard()
                 }
             }
             .padding(.top, AppSpacing.small)
@@ -3060,38 +3031,16 @@ private struct ReaderScreen: View {
             ReaderSettingsDivider()
 
             HStack(spacing: 0) {
-                toolbarTextButton("字体排版", isSelected: false) {
-                    openPanel(.typography)
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("主题", isSelected: false) {
-                    openPanel(.theme)
-                }
-                ReaderSettingsVerticalDivider()
                 toolbarTextButton("常亮", isSelected: keepScreenOn) {
                     keepScreenOn.toggle()
                 }
                 ReaderSettingsVerticalDivider()
-                toolbarTextButton("诊断", isSelected: false) {
-                    copyDiagnosticsToPasteboard()
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-
-            ReaderSettingsDivider()
-
-            HStack(spacing: 0) {
                 toolbarTextButton("自动深色", isSelected: autoDarkMode) {
                     autoDarkMode.toggle()
                 }
                 ReaderSettingsVerticalDivider()
                 toolbarTextButton("隐藏小横条", isSelected: autoHideHomeIndicator) {
                     autoHideHomeIndicator.toggle()
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("震动反馈", isSelected: hapticsEnabled) {
-                    hapticsEnabled.toggle()
                 }
                 if viewModel.catalogNotice != nil {
                     ReaderSettingsVerticalDivider()
@@ -3105,6 +3054,96 @@ private struct ReaderScreen: View {
         }
         .frame(maxWidth: .infinity)
         .background(ReaderSettingsStyle.panelBackground)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(ReadingChromeStyle.wellFill)
+                .frame(height: 1)
+        }
+    }
+
+    private var readerInteractionToolbarPanel: some View {
+        VStack(spacing: 0) {
+            Button("手势操作") {
+                showsSwipeGestureEditor = true
+            }
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .padding(.horizontal, AppSpacing.large)
+            .accessibilityIdentifier("reader.swipeGestures.settings")
+            Button {
+                showsTapZoneEditor = true
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "square.grid.3x3")
+                        .appChromeFont(size: 16, weight: .medium)
+                        .foregroundStyle(ReaderSettingsStyle.accent)
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("点击区域设置")
+                            .appChromeFont(size: 15, weight: .medium)
+                            .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
+                        Text("自定义点按翻页与呼出菜单区域")
+                            .appChromeFont(size: 12)
+                            .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .appChromeFont(size: 12, weight: .semibold)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
+                }
+                .padding(.horizontal, AppSpacing.large)
+                .padding(.vertical, 12)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("reader.tapZones.settings")
+
+            ReaderSettingsDivider()
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle(isOn: $longPressSelectText) {
+                    Label("长按选择文字", systemImage: "selection.pin.in.out")
+                        .appChromeFont(size: 15, weight: .medium)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
+                }
+                .toggleStyle(.switch)
+                .tint(ReaderSettingsStyle.accent)
+                .accessibilityIdentifier("reader.interaction.longPressSelectText")
+                Text("关闭后长按正文不会弹出选字菜单，点按翻页与滑动保持正常。")
+                    .appChromeFont(size: 11)
+                    .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
+            }
+            .padding(.horizontal, AppSpacing.large)
+            .padding(.vertical, 10)
+
+            ReaderSettingsDivider()
+
+            Button {
+                openTutorialPanel()
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "questionmark.circle")
+                        .appChromeFont(size: 16, weight: .medium)
+                        .foregroundStyle(ReaderSettingsStyle.accent)
+                        .frame(width: 24)
+                    Text("阅读手势说明")
+                        .appChromeFont(size: 15, weight: .medium)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .appChromeFont(size: 12, weight: .semibold)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
+                }
+                .padding(.horizontal, AppSpacing.large)
+                .padding(.vertical, 12)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("reader.interaction.tutorial")
+        }
+        .frame(maxWidth: .infinity)
+        .background(ReaderSettingsStyle.panelBackground)
+        .environment(\.colorScheme, AppSkinBehavior.active.readerFollowsThemeColorScheme ? (readerTheme.isDark ? .dark : .light) : .dark)
         .overlay(alignment: .top) {
             Rectangle()
                 .fill(ReadingChromeStyle.wellFill)
@@ -3205,6 +3244,9 @@ private struct ReaderScreen: View {
                 .padding(.horizontal, 18)
                 .padding(.vertical, AppSpacing.small)
                 ReaderSettingsDivider()
+            }
+
+            if readAloudResumeProgress != nil {
                 toolbarTextButton("跳到听书进度", isSelected: false) {
                     jumpToSavedListeningPosition()
                 }
@@ -3720,6 +3762,7 @@ private struct ReaderScreen: View {
             currentSourceID: viewModel.currentChapter.sourceID,
             bookTitle: viewModel.bookTitle,
             availableSources: viewModel.availableSources,
+            unmatchedSources: viewModel.unmatchedAlternativeSources,
             isLoadingSources: viewModel.isLoadingSources,
             isSwitchingSource: viewModel.isSwitchingSource,
             switchingSourceID: sourceSwitchingSourceID,
@@ -3784,6 +3827,41 @@ private struct ReaderScreen: View {
                     do {
                         try await viewModel.disableAlternativeSource(source)
                         await showToast("已禁用 \(source.sourceName)")
+                    } catch {
+                        await showToast("禁用失败：\(error.localizedDescription)")
+                    }
+                }
+            },
+            onLoginSource: { sourceID, preferredURL in
+                SourceSwitchAuthLauncher.openLogin(
+                    sourceID: sourceID,
+                    preferredURL: preferredURL,
+                    container: container,
+                    onMessage: { message in Task { await showToast(message) } },
+                    onCompleted: {
+                        await viewModel.loadAlternativeSources(forceRefresh: true)
+                    }
+                )
+            },
+            onOpenOriginWebPage: { sourceID, preferredURL in
+                SourceSwitchAuthLauncher.openOriginWebPage(
+                    sourceID: sourceID,
+                    preferredURL: preferredURL,
+                    container: container,
+                    onMessage: { message in Task { await showToast(message) } },
+                    onDisableSource: {
+                        try await viewModel.disableAlternativeSource(sourceID: sourceID)
+                    },
+                    onCompleted: {
+                        await viewModel.loadAlternativeSources(forceRefresh: true)
+                    }
+                )
+            },
+            onDisableUnmatchedSource: { item in
+                Task {
+                    do {
+                        try await viewModel.disableAlternativeSource(sourceID: item.sourceID)
+                        await showToast("已禁用 \(item.sourceName)")
                     } catch {
                         await showToast("禁用失败：\(error.localizedDescription)")
                     }
@@ -3988,11 +4066,11 @@ private struct ReaderScreen: View {
         [
             ReaderTutorialStep(
                 title: "中间轻触显示工具栏",
-                message: "正文阅读时，左右区域和左右滑动用于翻页。轻触中间区域显示工具栏后，从正文左侧约三分之一区域向右滑可退出阅读，返回打开阅读器的页面；轻点正文可收起工具栏。"
+                message: "轻触正文中间显示或收起工具栏，轻点左上角返回。滑动正文按「手势操作」执行，只有指定为「退出阅读」的方向才会退出。"
             ),
             ReaderTutorialStep(
                 title: "底部入口只做真实动作",
-                message: "目录、缓存、设置、换源都在底部直达。右上角的更多里可以刷新正文、重新查看说明和复制诊断，不会出现看起来能点却没有反馈的假交互。"
+                message: "目录、缓存、设置、换源都在底部直达。右上角的更多里可以刷新正文、全文搜索和复制诊断，手势与点击区域可在设置→交互中调整。"
             ),
             ReaderTutorialStep(
                 title: "出错后还能继续读",
@@ -4978,17 +5056,6 @@ private struct ReaderScreen: View {
         guard activePanel == nil else { return nil }
         guard let issue = viewModel.issue, issue.presentation == .banner else { return nil }
         return issue
-    }
-
-    private var popGestureTypeTitle: String {
-        switch popGestureType {
-        case 0:
-            return "禁用"
-        case 1:
-            return "工具栏显示后返回"
-        default:
-            return "始终允许边缘返回"
-        }
     }
 
     @ViewBuilder
@@ -6504,7 +6571,6 @@ private struct ReaderScreen: View {
 
 
 struct ReaderPagingPanel: View {
-    @State private var showsTapZoneEditor = false
     let progress: Double
     let totalPages: Int
     let currentPage: Int
@@ -6608,15 +6674,6 @@ struct ReaderPagingPanel: View {
                     onTurnPageTypeChange(MTSKReadPageContainer.waterRippleTurnPageType)
                 }
                 .accessibilityIdentifier("reader.turnPage.waterRipple")
-                ReaderSettingsVerticalDivider()
-                pagingModeButton(
-                    title: "区域",
-                    subtitle: "设置",
-                    isSelected: false,
-                    action: { showsTapZoneEditor = true }
-                )
-                .accessibilityIdentifier("reader.tapZones.settings")
-                .sheet(isPresented: $showsTapZoneEditor) { ReaderTapZoneEditor() }
             }
             .padding(.horizontal, AppSpacing.compact)
             .padding(.vertical, AppSpacing.compact)
