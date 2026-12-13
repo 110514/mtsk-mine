@@ -1,0 +1,95 @@
+name: Build mtsk IPA (Unsigned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '要编译的分支或提交（默认编译当前 main）'
+        required: true
+        default: main
+      upload_diagnostics:
+        description: '失败时是否上传完整日志'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+    steps:
+      - name: Checkout ${{ inputs.ref }}
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Show Xcode and ref
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          git log --oneline -1
+          git status --short
+
+      - name: Resolve Swift packages
+        shell: bash
+        run: |
+          mkdir -p build/diagnostics
+          xcodebuild -resolvePackageDependencies \
+            -project mtsk.xcodeproj \
+            -scheme mtsk-SelfSigned 2>&1 | tee build/diagnostics/packages.log
+
+      - name: Archive unsigned app
+        shell: bash
+        run: |
+          if xcodebuild archive \
+            -project mtsk.xcodeproj \
+            -scheme mtsk-SelfSigned \
+            -configuration SelfSigned \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/mtsk.xcarchive \
+            -resultBundlePath build/diagnostics/archive.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO 2>&1 | tee build/diagnostics/archive.log; then
+            exit 0
+          else
+            status=$?
+          fi
+
+          printf '::group::Archive failure diagnostics\n'
+          grep -inE 'error:|fatal error|undefined symbols|command .* failed|build commands failed|archive failed' \
+            build/diagnostics/archive.log | cut -c1-500 | tail -n 60 || true
+          printf '::endgroup::\n'
+          exit "$status"
+
+      - name: Package IPA
+        working-directory: build
+        run: |
+          mkdir -p Payload
+          ditto mtsk.xcarchive/Products/Applications/mtsk.app Payload/mtsk.app
+          # 未签名包：Sideloadly 会用自己的 Apple ID 重新签名并嵌入描述文件
+          rm -rf Payload/mtsk.app/_CodeSignature
+          zip -qry mtsk-unsigned.ipa Payload
+          unzip -tq mtsk-unsigned.ipa
+          echo "IPA size: $(( $(stat -f%z mtsk-unsigned.ipa) / 1024 / 1024 )) MB"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v6
+        with:
+          name: mtsk-unsigned-ipa
+          path: build/mtsk-unsigned.ipa
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload build diagnostics
+        if: failure() && inputs.upload_diagnostics
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-log
+          path: build/diagnostics/
+          if-no-files-found: ignore
