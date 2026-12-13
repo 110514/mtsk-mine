@@ -3763,21 +3763,17 @@ private struct ReaderScreen: View {
         let alreadyInChapter = normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL)
             == normalizedChapterURLMatchText(bookmark.chapterURL)
             && pageRangesBelongToCurrentContent
-        let resolvedPage: Int? = alreadyInChapter
-            ? jumpPage(for: bookmark, pageRanges: pageRanges)
-            : nil
-        let immediatePage = resolvedPage ?? bookmark.pageIndex
-        if alreadyInChapter, let resolvedPage {
+        if alreadyInChapter {
             // 已经在目标章：直接落页，不需要等换章。
             materializeBookmarkAnchorIfNeeded(bookmark)
-            if pageRanges.indices.contains(resolvedPage) {
-                currentPage = resolvedPage
+            if let page = jumpPage(for: bookmark), pageRanges.indices.contains(page) {
+                currentPage = page
                 return
             }
         }
         // 换章时 `resetReaderPageStateForChapter` 会把 currentPage 清成 0，所以等目标章节真正显示出来后再落页；
         // 用户中途自己翻页/换章则作废。
-        let targetPage = max(immediatePage, 0)
+        let targetPage = max(bookmark.pageIndex, 0)
         let targetChapterKey = normalizedChapterURLMatchText(bookmark.chapterURL)
         bookmarkRestoreTask?.cancel()
         bookmarkRestoreTask = Task { @MainActor in
@@ -3789,7 +3785,7 @@ private struct ReaderScreen: View {
                     continue
                 }
                 // 章已落定：先按新分页解析锚点（旧书签顺手回填），再落页。
-                let page = jumpPage(for: bookmark, pageRanges: pageRanges) ?? targetPage
+                let page = jumpPage(for: bookmark) ?? targetPage
                 materializeBookmarkAnchorIfNeeded(bookmark)
                 guard pageRanges.indices.contains(page) else { continue }
                 // 已经翻到别的页（用户自己翻的）就不动它。
@@ -3802,8 +3798,10 @@ private struct ReaderScreen: View {
     }
 
     /// 书签在当前分页下的目标页：优先用内容坐标，锚点解析失败或未锚定时退回原页码。
-    private func jumpPage(for bookmark: BookmarkEntry, pageRanges: [ReaderPageRange]) -> Int? {
-        guard !pageRanges.isEmpty else { return nil }
+    private func jumpPage(for bookmark: BookmarkEntry) -> Int? {
+        guard pageRangesBelongToCurrentContent else {
+            return pageRanges.indices.contains(bookmark.pageIndex) ? bookmark.pageIndex : nil
+        }
         if bookmark.anchor.isResolved,
            let offset = BookmarkAnchorResolver.resolve(bookmark.anchor, in: readerDisplayText) {
             return pageIndex(containingUTF16Offset: offset, in: pageRanges)
@@ -3824,20 +3822,22 @@ private struct ReaderScreen: View {
         let anchor = BookmarkAnchorResolver.capture(in: readerDisplayText, utf16Offset: offset)
         guard anchor.isResolved else { return }
         let bookID = viewModel.bookID
+        let pageIndex = bookmark.pageIndex
         Task {
             let entry = ReaderBookmarkController.makeEntry(
                 bookID: bookID,
                 bookTitle: bookmark.bookTitle,
                 chapterURL: bookmark.chapterURL,
                 chapterTitle: bookmark.chapterTitle,
-                pageIndex: bookmark.pageIndex,
+                pageIndex: pageIndex,
                 anchor: anchor
             )
+            // 先写新记录再删旧的：中途失败也只会多一条，不会凭空丢掉书签。
             try? await container.bookmarkRepository.save(entry)
             try? await container.bookmarkRepository.remove(
                 bookID: bookID,
                 chapterURL: bookmark.chapterURL,
-                pageIndex: bookmark.pageIndex,
+                pageIndex: pageIndex,
                 utf16Offset: BookmarkContentAnchor.unresolved
             )
             await loadBookmarks()

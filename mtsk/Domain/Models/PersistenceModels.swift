@@ -462,6 +462,41 @@ struct BookmarkEntry: Codable, Hashable, Identifiable, Sendable {
         // 旧备份没有 anchor：视为未锚定，等打开时回填。
         anchor = try container.decodeIfPresent(BookmarkContentAnchor.self, forKey: .anchor) ?? .empty
     }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(bookID, forKey: .bookID)
+        try container.encode(bookTitle, forKey: .bookTitle)
+        try container.encode(chapterURL, forKey: .chapterURL)
+        try container.encode(chapterTitle, forKey: .chapterTitle)
+        try container.encode(pageIndex, forKey: .pageIndex)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(updatedAt, forKey: .updatedAt)
+        // 未锚定时不写 anchor，旧版本 App 仍能读回这份备份。
+        if anchor.isResolved {
+            try container.encode(anchor, forKey: .anchor)
+        }
+    }
+
+    static func == (lhs: BookmarkEntry, rhs: BookmarkEntry) -> Bool {
+        lhs.bookID == rhs.bookID
+            && lhs.bookTitle == rhs.bookTitle
+            && lhs.chapterURL == rhs.chapterURL
+            && lhs.chapterTitle == rhs.chapterTitle
+            && lhs.pageIndex == rhs.pageIndex
+            && lhs.createdAt == rhs.createdAt
+            && lhs.updatedAt == rhs.updatedAt
+            && lhs.anchor == rhs.anchor
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(bookID)
+        hasher.combine(chapterURL)
+        hasher.combine(pageIndex)
+        hasher.combine(createdAt)
+        hasher.combine(updatedAt)
+        hasher.combine(anchor.utf16Offset)
+    }
 }
 
 /// 听书进度（speech-resume）：与文字阅读进度彻底解耦。

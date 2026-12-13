@@ -333,11 +333,11 @@ protocol BookmarkRepositoryProtocol: Sendable {
 extension BookmarkRepositoryProtocol {
     /// 旧数据（未锚定）没有偏移，退回按页删除。
     func remove(bookID: String, chapterURL: String, pageIndex: Int, utf16Offset: Int) async throws {
-        guard utf16Offset >= 0 else {
-            try await remove(bookID: bookID, chapterURL: chapterURL, pageIndex: pageIndex)
+        if utf16Offset >= 0 {
+            try await remove(bookID: bookID, chapterURL: chapterURL, utf16Offset: utf16Offset)
             return
         }
-        try await remove(bookID: bookID, chapterURL: chapterURL, utf16Offset: utf16Offset)
+        try await remove(bookID: bookID, chapterURL: chapterURL, pageIndex: pageIndex)
     }
 }
 
