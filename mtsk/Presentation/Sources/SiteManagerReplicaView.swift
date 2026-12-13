@@ -567,8 +567,6 @@ struct SiteManagerReplicaView: View {
                         systemImage: "exclamationmark.triangle"
                     )
                 }
-            } label: {
-                Label(String(localized: "批量选择"), systemImage: "checkmark.circle")
             }
 
             if !viewModel.redundantMirrorSources.isEmpty {
