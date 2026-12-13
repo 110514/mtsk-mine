@@ -330,7 +330,7 @@ struct DrawerSidebar: View {
         case .cloudBackup:
             return String(localized: "云备份")
         case .siteManager:
-            return String(localized: "站点管理")
+            return String(localized: "书源管理")
         case .rssSubscriptions:
             return String(localized: "RSS 订阅")
         case .coverMode:
