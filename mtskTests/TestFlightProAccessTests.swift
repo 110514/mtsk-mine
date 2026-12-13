@@ -37,6 +37,13 @@ private actor DistributionPurchaseClient: PremiumStoreClient {
     nonisolated func transactionUpdates() -> AsyncStream<PremiumTransactionDelivery> { AsyncStream { $0.finish() } }
 }
 
+private final class DistributionTransactionHistory: LifetimeEntitlementRecordStore {
+    private var data: Data?
+
+    func load() throws -> Data? { data }
+    func save(_ data: Data) throws { self.data = data }
+}
+
 @Suite("TestFlight and App Store purchase requirements")
 @MainActor
 struct TestFlightProAccessTests {
@@ -125,6 +132,44 @@ struct TestFlightProAccessTests {
         #expect(store.purchasedEntitlements.isEmpty)
         #expect(!store.has(.pro))
         #expect(store.proAccessSource == .none)
+    }
+
+    @Test("a saved purchase does not unlock Pro without a current StoreKit entitlement")
+    func cachedPurchaseRequiresCurrentEntitlement() async throws {
+        let client = DistributionPurchaseClient()
+        let history = DistributionTransactionHistory()
+        let cache = LifetimeEntitlementCache(store: history)
+        let now = Date()
+        let record = LifetimePurchaseRecord(
+            productID: PremiumProduct.proLifetime.rawValue,
+            transactionID: 1, originalTransactionID: 1, appTransactionID: nil,
+            purchaseDate: now, signedDate: now, revocationDate: nil,
+            environment: "production", signedTransactionJWS: "verified-test-fixture"
+        )
+        let snapshot = PremiumTransactionSnapshot(productID: record.productID, lifetimeRecord: record)
+        await client.configure(snapshots: [snapshot])
+        let previous = EntitlementStore(client: client, lifetimeCache: cache)
+        await previous.restorePurchases()
+        #expect(previous.has(.pro))
+        let persisted = try history.load()
+        _ = try #require(persisted)
+
+        await client.configure()
+        await previous.refreshEntitlements()
+        #expect(!previous.has(.pro))
+
+        let relaunched = EntitlementStore(client: client, lifetimeCache: LifetimeEntitlementCache(store: history))
+        await relaunched.restorePurchases()
+        #expect(relaunched.message?.contains("没有找到") == true)
+        let gate = PremiumGate(entitlements: relaunched)
+        for feature in PremiumFeature.features(for: .pro) {
+            #expect(!gate.allows(feature))
+        }
+
+        await client.configure(snapshots: [snapshot])
+        await relaunched.restorePurchases()
+        #expect(relaunched.has(.pro))
+        #expect(relaunched.message == "已恢复：Pro 终身版。")
     }
 
     @Test("existing preferences do not grant Pro or get deleted")
