@@ -235,7 +235,6 @@ private struct ReaderSettingsPage: View {
     @AppStorage("changLiang") private var keepScreenOn = false
     @AppStorage("tr_autoDarkModel") private var autoDarkMode = false
     @AppStorage("tr_autoHomeIndicator") private var autoHideHomeIndicator = true
-    @AppStorage("r_popGestureType") private var popGestureType = ReaderPopGestureMode.guarded.rawValue
     @AppStorage("reader.page.turn.animation") private var pageTurnAnimationEnabled = true
     @State private var showsTapZoneEditor = false
     @AppStorage(ReaderPrefetchPolicy.forwardCountKey) private var prefetchForwardCount = ReaderPrefetchPolicy.normalForwardCount
@@ -327,14 +326,6 @@ private struct ReaderSettingsPage: View {
                 Text("控制系统状态栏的时间、信号和电量。章节标题、阅读进度、时间与电池请在下方「页眉页脚」中调整。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Picker("阅读时侧滑返回方式", selection: $popGestureType) {
-                    ForEach(ReaderPopGestureMode.allCases) { mode in
-                        Text(mode.title).tag(mode.rawValue)
-                    }
-                }
-                Text("默认先轻点正文中间显示工具栏，再从正文左侧约三分之一区域向右滑，返回打开阅读器的页面。工具栏顶部下滑也可退出阅读；隐藏工具栏后滑动用于翻页。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
                 Toggle("轻点翻页动画", isOn: $pageTurnAnimationEnabled)
                 Text("关闭后，轻点直接翻页，手指滑动仍跟手翻页。")
                     .font(.caption)
@@ -363,6 +354,10 @@ private struct ReaderSettingsPage: View {
                     showsTapZoneEditor = true
                 }
                 .accessibilityIdentifier("reader.settings.tapZones")
+                NavigationLink("手势操作") {
+                    ReaderSwipeGestureEditor()
+                }
+                .accessibilityIdentifier("reader.settings.swipeGestures")
                 Toggle("显示阅读提示按钮", isOn: Binding(
                     get: { !hidesReaderTutorial },
                     set: { hidesReaderTutorial = !$0 }
@@ -479,7 +474,7 @@ private struct BookshelfSettingsPage: View {
 }
 
 private struct ComicReaderSettingsPage: View {
-    @AppStorage("r_popGestureType") private var popGestureType = ReaderPopGestureMode.guarded.rawValue
+    @AppStorage(ReaderPopGestureMode.comicPopGestureKey) private var popGestureType = ReaderPopGestureMode.guarded.rawValue
     @AppStorage("comic.chapter.fontSize") private var chapterFontSize = 15.0
     @AppStorage("comic.chapter.fontWeight") private var chapterFontWeight = 2.0
     @AppStorage("cr_showCpTitle") private var showChapterTitle = true

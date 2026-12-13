@@ -207,7 +207,6 @@ private struct ReaderScreen: View {
     @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.bookCloseAction) private var bookCloseAction
-    @Environment(\.bookInteractiveCloseAction) private var bookInteractiveCloseAction
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var container: DependencyContainer
@@ -223,6 +222,7 @@ private struct ReaderScreen: View {
     @State private var wallpaperActionTask: Task<Void, Never>?
     @State private var showsContentFilter = false
     @State private var showsTapZoneEditor = false
+    @State private var showsSwipeGestureEditor = false
     @State private var showsBookFanjianDialog = false
     @AppStorage("tr_useLongPress") private var longPressSelectText = true
     /// 听书进度与当前阅读位置不在同一章时，让用户选从哪里听（参照 Kindle/Audible 的 Whispersync 做法）。
@@ -245,7 +245,6 @@ private struct ReaderScreen: View {
     @State private var listeningRequest: SpeechListeningRequest?
     @State private var paibanSection: ReaderTypographySection = .body
     @State private var didRequestReaderExit = false
-    @State private var isChromeClosingInteractive = false
     @State private var bookshelfSaveError: String?
     @State private var currentPage = 0
     @State private var totalPages = 1
@@ -473,11 +472,6 @@ private struct ReaderScreen: View {
         nonmutating set { readerPreferences.statusBarStatus = newValue }
     }
 
-    private var popGestureType: Int {
-        get { readerPreferences.popGestureType }
-        nonmutating set { readerPreferences.popGestureType = newValue }
-    }
-
     private var showTime: Bool {
         get { readerPreferences.showTime }
         nonmutating set { readerPreferences.showTime = newValue }
@@ -627,35 +621,12 @@ private struct ReaderScreen: View {
                 .zIndex(0)
 
             if !barsHidden && activePanel == nil && blockingIssue == nil {
-                ReaderChromeInteractionSurface(
-                    allowsReturn: allowsReaderBackGesture,
-                    onHideChrome: closeChrome,
-                    onReturn: { exitReader(reason: "toolbarLeftRegion") },
-                    onReturnProgress: { progress in
-                        guard let action = bookInteractiveCloseAction else { return false }
-                        if !isChromeClosingInteractive {
-                            guard action.canBegin(), action.begin() else { return false }
-                            isChromeClosingInteractive = true
-                        }
-                        action.update(progress)
-                        return true
-                    },
-                    onReturnEnd: { shouldReturn in
-                        guard isChromeClosingInteractive, let action = bookInteractiveCloseAction else { return }
-                        isChromeClosingInteractive = false
-                        if shouldReturn {
-                            didRequestReaderExit = true
-                            logReaderEvent("exitRequest reason=toolbarInteractive")
-                            viewModel.cancelReaderLoads()
-                            AppHaptics.light()
-                            action.commit()
-                        } else {
-                            action.cancel()
-                        }
-                    }
-                )
-                    .transition(.opacity)
-                    .zIndex(1)
+                TextReaderChromeSurface(onHideChrome: closeChrome) { direction, action in
+                    guard !barsHidden, canHandleReaderSwipe else { return }
+                    handleCustomSwipeGesture(direction, action: action)
+                }
+                .transition(.opacity)
+                .zIndex(1)
             }
 
             AnyView(readerChrome)
@@ -837,6 +808,17 @@ private struct ReaderScreen: View {
         .sheet(isPresented: $showsTapZoneEditor) {
             ReaderTapZoneEditor()
         }
+        .sheet(isPresented: $showsSwipeGestureEditor) {
+            CompatibleNavigationRoot {
+                ReaderSwipeGestureEditor(
+                    showsDoneButton: true,
+                    onShowTutorial: {
+                        showsSwipeGestureEditor = false
+                        openTutorialPanel()
+                    }
+                )
+            }
+        }
         .sheet(item: $annotationController.activeNoteDraft) { draft in
             ReaderNoteEditorSheet(
                 draft: draft,
@@ -866,13 +848,7 @@ private struct ReaderScreen: View {
                 Task { await showToast("已复制") }
             }
         }
-        // 工具栏显示时，正文区域手势负责返回（包括最左侧边缘）。
-        // 关闭系统 pop，避免同一滑动又 pop 又 dismiss 而跨过原入口。
-        // 不另盖一层视图截手势，左边缘的点按照常翻页。
-        .hidesNavigationBarCompat(
-            allowsBackGesture: allowsReaderBackGesture && barsHidden,
-            interactiveClose: bookInteractiveCloseAction
-        )
+        .hidesNavigationBarCompat(allowsBackGesture: false)
         .alert("加入书架失败", isPresented: Binding(
             get: { bookshelfSaveError != nil },
             set: { if !$0 { bookshelfSaveError = nil } }
@@ -903,10 +879,6 @@ private struct ReaderScreen: View {
             chapterCacheTask?.cancel()
             exportFollowUp = nil
             exportPrompt = nil
-            if isChromeClosingInteractive {
-                isChromeClosingInteractive = false
-                bookInteractiveCloseAction?.cancel()
-            }
             logReaderEvent("disappear flushProgress+cancelPrefetch page=\(currentPage + 1)/\(max(totalPages, 1))")
             dismissRecap()
             progressCommitTask?.cancel()
@@ -982,10 +954,6 @@ private struct ReaderScreen: View {
         }
         .readerOnChange(of: scenePhase) { phase in
             if phase != .active { autoReadSession.pause() }
-            if phase != .active, isChromeClosingInteractive {
-                isChromeClosingInteractive = false
-                bookInteractiveCloseAction?.cancel()
-            }
             if phase == .active {
                 viewModel.resumeAutomaticChapterWork()
                 if let handle = readingSessionHandle { ReadingSessionTracker.shared.resume(handle) }
@@ -1334,11 +1302,12 @@ private struct ReaderScreen: View {
                         viewportInsets: activeWindowSafeAreaInsets,
                         isViewportReady: hasMeasuredViewport,
                         defersAdjacentPagination: readerPreferences.isAdjustingTypography,
-                        allowsSwipeUpExit: allowsReaderSwipeUpExit,
-                        onSwipeUpExit: {
-                            // 回调是异步投递的，抬手后状态可能已变（唤出菜单、开面板）。
-                            guard allowsReaderSwipeUpExit else { return }
-                            exitReader(reason: "swipeUpFromBottom")
+                        allowsSwipeUpExit: false,
+                        onSwipeUpExit: {},
+                        allowsCustomSwipeGestures: allowsCustomReaderSwipeGestures,
+                        onCustomSwipeGesture: { direction, action in
+                            guard allowsCustomReaderSwipeGestures else { return }
+                            handleCustomSwipeGesture(direction, action: action)
                         },
                         onReadFromSelection: startReadAloudFromSelection,
                         annotations: annotationController.annotations,
@@ -1543,9 +1512,6 @@ private struct ReaderScreen: View {
         .overlay(alignment: .bottom) {
             Rectangle().fill(InkReader.hairline).frame(height: 0.5)
         }
-        .readerHeaderPullDown(isEnabled: allowsReaderBackGesture && !barsHidden) {
-            exitReader(reason: "headerPullDown")
-        }
     }
 
     private func inkTopIconButton(systemImage: String, tint: Color = InkReader.text.opacity(0.88),
@@ -1604,9 +1570,6 @@ private struct ReaderScreen: View {
                 .fill(Color.black.opacity(0.55))
                 .frame(height: 1)
         }
-        .readerHeaderPullDown(isEnabled: allowsReaderBackGesture && !barsHidden) {
-            exitReader(reason: "headerPullDown")
-        }
     }
 
     private func saveToBookshelf() {
@@ -1640,28 +1603,41 @@ private struct ReaderScreen: View {
         dismiss()
     }
 
-    /// 底部上滑退出：只在工具栏收起、左右平移/仿真模式下生效，见 ReaderSwipeUpExitPolicy。
-    private var allowsReaderSwipeUpExit: Bool {
-        ReaderSwipeUpExitPolicy.isEnabled(
-            isChromeVisible: !barsHidden,
-            hasActivePanel: activePanel != nil || renderedPanel != nil,
-            hasBlockingIssue: blockingIssue != nil,
-            isBusy: viewModel.isSwitchingSource || isPreparingReaderExport,
-            didRequestExit: didRequestReaderExit,
-            popGestureMode: ReaderPopGestureMode(rawValue: popGestureType) ?? .always,
-            turnPageType: readerPreferences.turnPageType
-        )
+    private var allowsCustomReaderSwipeGestures: Bool {
+        barsHidden && canHandleReaderSwipe
     }
 
-    private var allowsReaderBackGesture: Bool {
-        guard activePanel == nil, blockingIssue == nil,
-              !viewModel.isSwitchingSource, !viewModel.isAddingToBookshelf,
-              !isPreparingReaderExport,
-              !didRequestReaderExit else { return false }
-        switch ReaderPopGestureMode(rawValue: popGestureType) ?? .always {
-        case .disabled: return false
-        case .guarded: return !barsHidden
-        case .always: return true
+    private var canHandleReaderSwipe: Bool {
+        activePanel == nil
+            && !viewModel.isAddingToBookshelf
+            && renderedPanel == nil
+            && blockingIssue == nil
+            && !viewModel.isLoading
+            && !viewModel.isSwitchingSource
+            && !isPreparingReaderExport
+            && !didRequestReaderExit
+    }
+
+    private func handleCustomSwipeGesture(_ direction: ReaderSwipeDirection, action: ReaderSwipeGestureAction) {
+        guard action != .none else { return }
+        AppHaptics.light()
+        switch action {
+        case .none:
+            break
+        case .exitReader:
+            exitReader(reason: "customSwipe_\(direction.rawValue)")
+        case .toggleBookmark:
+            toggleBookmark()
+        case .openCatalog:
+            openPanel(.catalog)
+        case .openSourceSwitch:
+            openPanel(.sourceSwitch)
+        case .toggleNightMode:
+            toggleReaderNightTheme()
+        case .toggleReadAloud:
+            chooseListeningMode { startReadAloudDefault(); openPanel(.speech) }
+        case .toggleMenu:
+            toggleChrome()
         }
     }
 
@@ -3087,6 +3063,13 @@ private struct ReaderScreen: View {
 
     private var readerInteractionToolbarPanel: some View {
         VStack(spacing: 0) {
+            Button("手势操作") {
+                showsSwipeGestureEditor = true
+            }
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .padding(.horizontal, AppSpacing.large)
+            .accessibilityIdentifier("reader.swipeGestures.settings")
             Button {
                 showsTapZoneEditor = true
             } label: {
@@ -4083,11 +4066,11 @@ private struct ReaderScreen: View {
         [
             ReaderTutorialStep(
                 title: "中间轻触显示工具栏",
-                message: "正文阅读时，左右区域和左右滑动用于翻页。轻触中间区域显示工具栏后，从正文左侧约三分之一区域向右滑可退出阅读，返回打开阅读器的页面；轻点正文可收起工具栏。"
+                message: "轻触正文中间显示或收起工具栏，轻点左上角返回。滑动正文按「手势操作」执行，只有指定为「退出阅读」的方向才会退出。"
             ),
             ReaderTutorialStep(
                 title: "底部入口只做真实动作",
-                message: "目录、缓存、设置、换源都在底部直达。右上角的更多里可以刷新正文、重新查看说明和复制诊断，不会出现看起来能点却没有反馈的假交互。"
+                message: "目录、缓存、设置、换源都在底部直达。右上角的更多里可以刷新正文、全文搜索和复制诊断，手势与点击区域可在设置→交互中调整。"
             ),
             ReaderTutorialStep(
                 title: "出错后还能继续读",
@@ -5073,17 +5056,6 @@ private struct ReaderScreen: View {
         guard activePanel == nil else { return nil }
         guard let issue = viewModel.issue, issue.presentation == .banner else { return nil }
         return issue
-    }
-
-    private var popGestureTypeTitle: String {
-        switch popGestureType {
-        case 0:
-            return "禁用"
-        case 1:
-            return "工具栏显示后返回"
-        default:
-            return "始终允许边缘返回"
-        }
     }
 
     @ViewBuilder

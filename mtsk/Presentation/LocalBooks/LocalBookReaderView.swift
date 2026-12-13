@@ -24,6 +24,7 @@ struct LocalBookReaderView: View {
     @State private var tutorialPresented = false
     @State private var showsTapZoneEditor = false
     @AppStorage("tr_useLongPress") private var longPressSelectText = true
+    @State private var showsSwipeGestureEditor = false
     @ObservedObject private var speechSession = ReadAloudSessionStore.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.bookCloseAction) private var bookCloseAction
@@ -160,11 +161,6 @@ struct LocalBookReaderView: View {
         usesPageControls ? Double(chapter) / Double(max(chapterCount - 1, 1)) :
             (Double(chapter) + progression) / Double(max(chapterCount, 1))
     }
-    private var allowsReturn: Bool {
-        let mode = ReaderPopGestureMode(rawValue: preferences.popGestureType) ?? .guarded
-        return mode != .disabled && (mode == .always || barsVisible)
-    }
-
     @State private var viewportSafeAreaInsets = EdgeInsets()
     @State private var hasMeasuredViewport = false
 
@@ -194,8 +190,13 @@ struct LocalBookReaderView: View {
                         .allowsHitTesting(false)
                 }
                 if barsVisible && panel == nil {
-                    ReaderChromeInteractionSurface(allowsReturn: allowsReturn,
-                        onHideChrome: { setBars(false) }, onReturn: finish)
+                    TextReaderChromeSurface(
+                        supportedActions: Self.supportedCustomSwipeActions,
+                        onHideChrome: { setBars(false) }
+                    ) { direction, action in
+                        guard barsVisible, panel == nil, !isClosingEPUB else { return }
+                        handleCustomSwipeGesture(direction, action: action)
+                    }
                 }
                 if !usesOriginalEPUB && !barsVisible && panel == nil {
                     ReaderAutoReadControls(session: autoReadSession, onStart: startAutoRead)
@@ -205,7 +206,6 @@ struct LocalBookReaderView: View {
                 VStack(spacing: 0) {
                     topBar.padding(.leading, geometry.safeAreaInsets.leading)
                         .padding(.trailing, geometry.safeAreaInsets.trailing).padding(.top, safeTop).background(ReadingChromeStyle.background)
-                        .readerHeaderPullDown(isEnabled: allowsReturn && chromeVisible, onExit: finish)
                         .offset(y: chromeVisible || reduceMotion ? 0 : -topBarHeight)
                         .opacity(chromeVisible ? 1 : 0)
                         .animation(AppMotion.panel(reduceMotion: reduceMotion), value: chromeVisible)
@@ -494,7 +494,20 @@ struct LocalBookReaderView: View {
         .onChangeCompat(of: navigationRevision) { _ in originalImageInToolbar = nil }
         .alert("翻页区域", isPresented: $tutorialPresented) {
             Button("知道了", role: .cancel) {}
-        } message: { Text("轻触中间显示工具栏；轻触左侧翻上一页、右侧翻下一页。工具栏打开后，从左侧向右滑动可退出阅读。") }
+        } message: { Text("轻触中间显示工具栏，轻点左上角返回。滑动正文按「手势操作」执行。") }
+        .sheet(isPresented: $showsSwipeGestureEditor) {
+            CompatibleNavigationRoot {
+                ReaderSwipeGestureEditor(
+                    showsDoneButton: true,
+                    allowsSourceSwitch: false,
+                    allowsBookmark: false,
+                    onShowTutorial: {
+                        showsSwipeGestureEditor = false
+                        tutorialPresented = true
+                    }
+                )
+            }
+        }
         .sheet(isPresented: $showsTapZoneEditor) {
             ReaderTapZoneEditor()
         }
@@ -852,6 +865,12 @@ struct LocalBookReaderView: View {
                 bottom: viewportSafeAreaInsets.bottom, right: viewportSafeAreaInsets.trailing),
             isViewportReady: hasMeasuredViewport,
             defersAdjacentPagination: preferences.isAdjustingTypography,
+            allowsCustomSwipeGestures: allowsCustomLocalSwipeGestures,
+            supportedCustomSwipeActions: Self.supportedCustomSwipeActions,
+            onCustomSwipeGesture: { direction, action in
+                guard allowsCustomLocalSwipeGestures else { return }
+                handleCustomSwipeGesture(direction, action: action)
+            },
             onReadFromSelection: { selection, _ in
                 followsSpeech = true
                 speech.start(book: book, currentChapter: selection.chapterIndex, pdfPageCount: pdf?.pageCount ?? 0,
@@ -1169,6 +1188,14 @@ struct LocalBookReaderView: View {
     private var interactionPanel: some View {
         VStack(spacing: 0) {
             if !usesOriginalEPUB {
+                interactionActionRow(
+                    "手势操作",
+                    subtitle: "自定义正文的上下左右滑动动作",
+                    accessibilityID: "local.reader.interaction.swipeGestures"
+                ) {
+                    closePanel()
+                    showsSwipeGestureEditor = true
+                }
                 interactionActionRow(
                     "点击区域设置",
                     subtitle: "自定义 3×3 轻点翻页与菜单区域",
@@ -1603,6 +1630,37 @@ struct LocalBookReaderView: View {
             finishBackgroundTask()
         }
     }
+    private static let supportedCustomSwipeActions: Set<ReaderSwipeGestureAction> = [
+        .exitReader, .openCatalog, .toggleNightMode, .toggleReadAloud, .toggleMenu
+    ]
+
+    private var allowsCustomLocalSwipeGestures: Bool {
+        !barsVisible && panel == nil && !usesOriginalEPUB && !isClosingEPUB
+    }
+
+    private func handleCustomSwipeGesture(_ direction: ReaderSwipeDirection, action: ReaderSwipeGestureAction) {
+        guard Self.supportedCustomSwipeActions.contains(action) else { return }
+        AppHaptics.light()
+        switch action {
+        case .exitReader:
+            finish()
+        case .openCatalog:
+            open(.contents)
+        case .toggleNightMode:
+            toggleNight()
+        case .toggleReadAloud:
+            if speechSession.readAloudBookID == LocalBookReadAloudSource.bookID(for: book) && speechSession.isPlaying {
+                speechSession.pause()
+            } else if !speech.isStarting && chapterCount > 0 {
+                chooseListeningMode()
+            }
+        case .toggleMenu:
+            setBars(!barsVisible)
+        case .none, .toggleBookmark, .openSourceSwitch:
+            break
+        }
+    }
+
     private func finish() {
         autoReadSession.end()
         if book.format == .epub {
