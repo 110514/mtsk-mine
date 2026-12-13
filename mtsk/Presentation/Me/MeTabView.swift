@@ -22,6 +22,7 @@ struct MeTabView: View {
     @State private var selectedDestination: MeDestination?
     @State private var showsDictionaryRules = false
     @AppStorage(ReadingStatsHomePreference.key) private var showHomeReadingStats = ReadingStatsHomePreference.defaultValue
+    @AppStorage("bs_notifyOnUpdate") private var notifyOnUpdate = false
     @AppStorage("bs_autoAddOnRead") private var autoAddOnRead = false
     @AppStorage("bs_shiDu") private var showTrialHint = false
     @AppStorage("changLiang") private var keepScreenOn = false
@@ -79,6 +80,16 @@ struct MeTabView: View {
                         Text(policy.title).tag(policy.rawValue)
                     }
                 }
+                .onChangeCompat(of: updateTypeRaw) { _ in
+                    BookshelfBackgroundRefreshScheduler.shared.scheduleFromCurrentSettings()
+                }
+                Toggle("新章节通知", isOn: $notifyOnUpdate)
+                    .accessibilityIdentifier("settings.bookshelf.notifyOnUpdate")
+                    .onChangeCompat(of: notifyOnUpdate) { enabled in
+                        if enabled {
+                            BookshelfUpdateNotificationService.shared.requestAuthorizationIfNeeded()
+                        }
+                    }
                 Toggle("启动后继续上次阅读", isOn: $autoRead)
                 Toggle("点击书封进入详情页", isOn: $tapCoverOpensDetail)
                     .accessibilityIdentifier("settings.bookshelf.tapDetail")
@@ -627,23 +638,24 @@ private struct BookshelfSettingsPage: View {
                         Text(policy.title).tag(policy.rawValue)
                     }
                 }
-                .onChange(of: updateTypeRaw) { _ in
+                .onChangeCompat(of: updateTypeRaw) { _ in
                     BookshelfBackgroundRefreshScheduler.shared.scheduleFromCurrentSettings()
                 }
-                Toggle("更新提醒", isOn: $notifyOnUpdate)
-                    .onChange(of: notifyOnUpdate) { enabled in
+                Toggle("新章节通知", isOn: $notifyOnUpdate)
+                    .accessibilityIdentifier("settings.bookshelf.notifyOnUpdate")
+                    .onChangeCompat(of: notifyOnUpdate) { enabled in
                         if enabled { BookshelfUpdateNotificationService.shared.requestAuthorizationIfNeeded() }
                     }
                 Toggle("启动后继续上次阅读", isOn: $autoRead)
             } header: {
                 Text("书架界面")
             } footer: {
-                Text("列表模式书架可左滑置顶以达到手动排序功能\n‘按更新排’需站点规则中的‘最后一章节更新时间’配合\n更新提醒：按上面的更新策略检查到新章节时发系统通知，点击直达该书")
+                Text("列表模式书架可左滑置顶以达到手动排序功能\n‘按更新排’需站点规则中的‘最后一章节更新时间’配合\n新章节通知：按上面的更新策略检查到新章节时发系统通知，点击直达该书")
             }
         }
         .appReadableListWidth()
         .inkScrollBackground()
-        .navigationTitle("设置")
+        .navigationTitle("书架设置")
         .pageLifecycleLog("BookshelfSettingsPage") {
             "autoRead=\(autoRead) sort=\(sortTypeRaw) update=\(updateTypeRaw) notify=\(notifyOnUpdate)"
         }

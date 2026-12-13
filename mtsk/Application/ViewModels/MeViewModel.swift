@@ -437,6 +437,7 @@ enum BackupConstants {
         "bs_updateType": .string,
         "bs_showUpdateBadge": .bool,
         ReadingStatsHomePreference.key: .bool,
+        "bs_notifyOnUpdate": .bool,
         "bookshelf.display.mode": .string,
         "bookshelf.customGroups": .string,
         "bookshelf.filter.finishedOnly": .bool,
