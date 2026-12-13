@@ -1,0 +1,88 @@
+import Foundation
+import Testing
+import UIKit
+@testable import mtsk
+
+@Suite("Reader long-press word selection")
+struct ReaderSelectionGrabTests {
+    private func substring(_ range: NSRange, _ text: String) -> String {
+        (text as NSString).substring(with: range)
+    }
+
+    @Test func wordRangeSelectsMoreThanOneCharacterInChinese() {
+        let text = "他缓缓抬起头来，望向远处的山峦。" as NSString
+        let range = ReaderSelectionGrab.wordRange(at: 1, in: text)
+        #expect(range.location <= 1)
+        #expect(NSMaxRange(range) > 1, "选中应覆盖到按下的字之后，而不是只选一个字")
+        #expect(NSMaxRange(range) <= text.length)
+    }
+
+    @Test func wordRangeOnWhitespaceSnapsToNeighbouringWord() {
+        let text = "第五章\n\n  山雨欲来风满楼" as NSString
+        let newlineIndex = text.range(of: "\n").location
+        let range = ReaderSelectionGrab.wordRange(at: newlineIndex, in: text)
+        #expect(range.length > 0)
+        #expect(!substring(range, text as String).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    @Test func wordRangeClampsOutOfBoundsIndices() {
+        let text = "正文内容" as NSString
+        #expect(ReaderSelectionGrab.wordRange(at: -5, in: text).length > 0)
+        #expect(ReaderSelectionGrab.wordRange(at: 999, in: text).length > 0)
+        #expect(ReaderSelectionGrab.wordRange(at: 0, in: "" as NSString).length == 0)
+    }
+
+    @Test func dragRightKeepsAnchorStartAndExtends() {
+        let text = "他缓缓抬起头来，望向远处。" as NSString
+        let anchor = ReaderSelectionGrab.wordRange(at: 1, in: text)
+        let unchanged = ReaderSelectionGrab.dragRange(wordRange: anchor, hitIndex: 1, text: text)
+        #expect(unchanged == anchor, "手指还在锚点词内时选区不跳变")
+
+        let extended = ReaderSelectionGrab.dragRange(wordRange: anchor, hitIndex: 9, text: text)
+        #expect(extended.location == anchor.location, "向右拖动时起点固定在锚点词起点")
+        #expect(NSMaxRange(extended) > NSMaxRange(anchor))
+        #expect(NSMaxRange(extended) <= text.length)
+    }
+
+    @Test func dragLeftKeepsAnchorEndAndMovesStart() {
+        let text = "他缓缓抬起头来，望向远处。" as NSString
+        let anchor = ReaderSelectionGrab.wordRange(at: 5, in: text)
+        let extended = ReaderSelectionGrab.dragRange(wordRange: anchor, hitIndex: 0, text: text)
+        #expect(extended.location < anchor.location)
+        #expect(NSMaxRange(extended) >= NSMaxRange(anchor) - 1)
+    }
+
+    @Test func dragRangeIgnoresNilHitAndClampsToTextBounds() {
+        let text = "短短一句。" as NSString
+        let anchor = NSRange(location: 0, length: 2)
+        #expect(ReaderSelectionGrab.dragRange(wordRange: anchor, hitIndex: nil, text: text) == anchor)
+
+        let clamped = ReaderSelectionGrab.clamp(NSRange(location: 3, length: 999), in: text)
+        #expect(clamped.location == 3)
+        #expect(NSMaxRange(clamped) == text.length)
+
+        #expect(ReaderSelectionGrab.clamp(NSRange(location: 0, length: 5), in: "" as NSString).length == 0)
+    }
+
+    @Test func dragRangeBoundariesStayInsideTextAndOffWhitespace() {
+        let text = "张青衫缓缓抬起头，笑道：“原来如此。”" as NSString
+        let anchor = ReaderSelectionGrab.wordRange(at: 1, in: text)
+        for hit in 0..<text.length {
+            let range = ReaderSelectionGrab.dragRange(wordRange: anchor, hitIndex: hit, text: text)
+            #expect(range.length > 0)
+            #expect(range.location >= 0)
+            #expect(NSMaxRange(range) <= text.length)
+            let first = text.character(at: range.location)
+            #expect(!CharacterSet.whitespacesAndNewlines.contains(UnicodeScalar(UInt32(first))!))
+            #expect(!CharacterSet.punctuationCharacters.contains(UnicodeScalar(UInt32(first))!))
+        }
+    }
+
+    @Test func contentCharacterClassifiesPunctuationAndWhitespace() {
+        #expect(ReaderSelectionGrab.isContentCharacter(("中" as NSString).character(at: 0)))
+        #expect(ReaderSelectionGrab.isContentCharacter(("a" as NSString).character(at: 0)))
+        #expect(!ReaderSelectionGrab.isContentCharacter(("，" as NSString).character(at: 0)))
+        #expect(!ReaderSelectionGrab.isContentCharacter((" " as NSString).character(at: 0)))
+        #expect(!ReaderSelectionGrab.isContentCharacter(("\n" as NSString).character(at: 0)))
+    }
+}

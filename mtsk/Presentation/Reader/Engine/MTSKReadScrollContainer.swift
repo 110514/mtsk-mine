@@ -142,6 +142,18 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
     private var isDraggingCursor = false
     private var draggingLeftCursor = false
 
+    /// 长按进入「拖动按词」状态后的锚点：按下时的词范围、起点，以及长按初始选中的整段。
+    /// 为空表示还停在「静止长按选整段」阶段。
+    private struct LongPressWordDrag {
+        let textView: MTSKTextReadTV
+        let text: NSString
+        let wordRange: NSRange
+        let startPoint: CGPoint
+        let paragraphRange: NSRange
+    }
+
+    private var longPressWordDrag: LongPressWordDrag?
+
     var hasTextSelection: Bool {
         activeSelection != nil
             || (selectionOverlay?.isShowingCursors ?? false)
@@ -163,6 +175,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
     public func clearSelection() {
         activeSelection = nil
         isDraggingCursor = false
+        longPressWordDrag = nil
         tableView.isScrollEnabled = true
         selectionOverlay?.clearAll()
         for cell in tableView.visibleCells {
@@ -483,6 +496,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         let pointInView = gesture.location(in: view)
         switch gesture.state {
         case .began:
+            longPressWordDrag = nil
             let tablePoint = gesture.location(in: tableView)
             guard let path = tableView.indexPathForRow(at: tablePoint),
                   let cell = tableView.cellForRow(at: path) as? MTSKReadScrollCell,
@@ -515,16 +529,55 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
                 localRange: trimmed,
                 editingAnnotation: nil, localAnchor: hit.anchor
             )
+            // 静止长按仍选整段；手指一动就换成「从按下的词开始按词吸附」。
+            longPressWordDrag = LongPressWordDrag(
+                textView: cell.textView,
+                text: text as NSString,
+                wordRange: ReaderSelectionGrab.wordRange(at: hit.anchor, in: text as NSString),
+                startPoint: pointInView,
+                paragraphRange: trimmed
+            )
             cell.textView.selectedRange = trimmed
             updateSelectionCursors(for: cell.textView, range: trimmed)
             selectionOverlay?.showMagnifier(at: pointInView, backgroundColor: selectionMagnifierBackgroundColor)
 
         case .changed:
+            if let drag = longPressWordDrag,
+               var state = activeSelection,
+               let cell = activeScrollCell(for: state),
+               let frame = cell.textView.frameRef {
+                // 越过阈值才把整段换成按词选区：长按期间的手抖不会把整段打散成一个词。
+                if state.localRange == drag.paragraphRange,
+                   hypot(pointInView.x - drag.startPoint.x, pointInView.y - drag.startPoint.y)
+                    <= ReaderSelectionGrab.dragThreshold {
+                    selectionOverlay?.showMagnifier(at: pointInView, backgroundColor: selectionMagnifierBackgroundColor)
+                    return
+                }
+                let hitIndex = MTSKCoreTextUtil.shared.nearestCharacterIndex(
+                    at: gesture.location(in: cell.textView),
+                    in: frame,
+                    viewHeight: cell.textView.bounds.height,
+                    layout: cell.textView.laidOutLines
+                )
+                let newRange = ReaderSelectionGrab.dragRange(
+                    wordRange: drag.wordRange,
+                    hitIndex: hitIndex,
+                    text: drag.text
+                )
+                if state.localRange != newRange {
+                    state.localRange = newRange
+                    state.localAnchor = nil
+                    activeSelection = state
+                    cell.textView.selectedRange = newRange
+                    updateSelectionCursors(for: cell.textView, range: newRange)
+                }
+            }
             if activeSelection != nil {
                 selectionOverlay?.showMagnifier(at: pointInView, backgroundColor: selectionMagnifierBackgroundColor)
             }
 
         case .ended, .cancelled:
+            longPressWordDrag = nil
             selectionOverlay?.hideMagnifier()
             if activeSelection != nil {
                 presentSelectionMenu()

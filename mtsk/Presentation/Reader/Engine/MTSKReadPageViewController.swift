@@ -201,6 +201,18 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
     private var isDraggingCursor = false
     private var draggingLeftCursor = false
 
+    /// 长按进入「拖动按词」状态后的锚点：按下时的词范围、起点，以及长按初始选中的整段。
+    /// 为空表示还停在「静止长按选整段」阶段。
+    private struct LongPressWordDrag {
+        let canvas: MTSKTextReadTV
+        let text: NSString
+        let wordRange: NSRange
+        let startPoint: CGPoint
+        let paragraphRange: NSRange
+    }
+
+    private var longPressWordDrag: LongPressWordDrag?
+
     public override func viewDidLoad() {
         super.viewDidLoad()
         setupUI()
@@ -568,6 +580,8 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
 
         switch gesture.state {
         case .began:
+            // 新的一次长按开始，先丢掉上一轮的拖动锚点（未命中任何文字时也不能留旧锚点）。
+            longPressWordDrag = nil
             guard let canvas, let frameRef = canvas.frameRef else { return }
             editingAnnotation = nil
             selectionOverlay?.hideMenu()
@@ -586,16 +600,50 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
                 let range = MTSKCoreTextUtil.shared.trimmedSelectionRange(hit.range, in: fullString)
                 selectionAnchor = hit.anchor
                 canvas.selectedRange = range
+                // 静止长按仍选整段；手指一动就换成「从按下的词开始按词吸附」。
+                longPressWordDrag = LongPressWordDrag(
+                    canvas: canvas,
+                    text: fullString as NSString,
+                    wordRange: ReaderSelectionGrab.wordRange(at: hit.anchor, in: fullString as NSString),
+                    startPoint: point,
+                    paragraphRange: range
+                )
                 updateCursors(for: canvas, range: range)
                 showMagnifier(at: point)
             }
 
         case .changed:
+            if let drag = longPressWordDrag, let frameRef = drag.canvas.frameRef {
+                // 越过阈值才把整段换成按词选区：长按期间的手抖不会把整段打散成一个词。
+                if drag.canvas.selectedRange == drag.paragraphRange,
+                   hypot(point.x - drag.startPoint.x, point.y - drag.startPoint.y) <= ReaderSelectionGrab.dragThreshold {
+                    showMagnifier(at: point)
+                    return
+                }
+                let canvasPoint = gesture.location(in: drag.canvas)
+                let hitIndex = MTSKCoreTextUtil.shared.nearestCharacterIndex(
+                    at: canvasPoint,
+                    in: frameRef,
+                    viewHeight: drag.canvas.bounds.height,
+                    layout: drag.canvas.laidOutLines
+                )
+                let range = ReaderSelectionGrab.dragRange(
+                    wordRange: drag.wordRange,
+                    hitIndex: hitIndex,
+                    text: drag.text
+                )
+                if drag.canvas.selectedRange != range {
+                    selectionAnchor = nil
+                    drag.canvas.selectedRange = range
+                    updateCursors(for: drag.canvas, range: range)
+                }
+            }
             if currentActiveCanvas?.selectedRange != nil {
                 showMagnifier(at: point)
             }
 
         case .ended, .cancelled:
+            longPressWordDrag = nil
             if currentActiveCanvas?.selectedRange != nil {
                 Self.lastSelectionGestureEnd = Date()
                 hideMagnifier()
@@ -748,6 +796,7 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
         selectionOverlay?.clearAll()
         currentActiveCanvas = nil
         selectionAnchor = nil
+        longPressWordDrag = nil
     }
 
     public func updateSpeakingRanges(left: NSRange?, right: NSRange?) {
