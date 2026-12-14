@@ -30,12 +30,31 @@ jobs:
           xcrun simctl list devices available | head -40
           xcodebuild -project mtsk.xcodeproj -scheme mtsk -showdestinations 2>/dev/null | grep "iOS Simulator" | head -20
 
+      # 闪退设备是 iOS 16.5.1：下载对应 runtime 精确复现；下载失败则回退预装 runtime。
+      - name: Install iOS 16.5.1 simulator runtime
+        run: |
+          for v in 16.5.1 16.4; do
+            if xcodebuild -downloadPlatform iOS -buildVersion "$v"; then
+              echo "installed iOS $v runtime"
+              break
+            fi
+          done
+          xcrun simctl list runtimes available
+
       - name: Run discover-to-detail crash reproduction test
         run: |
           set -o pipefail
+          if xcrun simctl list runtimes available | grep -q "iOS 16.5.1"; then
+            DEST='platform=iOS Simulator,name=iPhone SE (3rd generation),OS=16.5.1'
+          elif xcrun simctl list runtimes available | grep -q "iOS 16.4"; then
+            DEST='platform=iOS Simulator,name=iPhone SE (3rd generation),OS=16.4'
+          else
+            DEST='platform=iOS Simulator,name=iPhone SE (3rd generation)'
+          fi
+          echo "Using destination: $DEST"
           xcodebuild test -project mtsk.xcodeproj -scheme mtsk \
             -configuration Debug \
-            -destination 'platform=iOS Simulator,name=iPhone SE (3rd generation)' \
+            -destination "$DEST" \
             -only-testing:mtskUITests/DiscoverBookDetailSmokeTests \
             -only-testing:mtskUITests/RealSourceSearchDetailSmokeTests \
             -resultBundlePath "$RUNNER_TEMP/ui-test.xcresult" \
