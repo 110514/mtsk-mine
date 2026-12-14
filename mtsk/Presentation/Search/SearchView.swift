@@ -991,9 +991,9 @@ private struct SearchOriginsSheet<Detail: View>: View {
 /// 的情况——表现就是搜索结果出来了，点书没反应。
 ///
 /// 三条通路：
-/// - iOS 16.4+：`navigationDestination(item:)`（该 API 16.4 才加入），嵌套 push 可靠。
-/// - iOS 16.0–16.3：嵌套 `navigationDestination(isPresented:)` 不 push（原 bug），而在
-///   `NavigationStack` 内挂 `NavigationLink(isActive:)` 会在进入详情约 1 秒后闪退
+/// - iOS 17+：`navigationDestination(item:)`，嵌套 push 可靠。
+/// - iOS 16.0–16.x：嵌套 `navigationDestination(isPresented:)` 在 16.0–16.3 不 push（原 bug），
+///   而在 `NavigationStack` 内挂 `NavigationLink(isActive:)` 会在进入详情约 1 秒后闪退
 ///   （NavigationStack 官方不支持与遗留 NavigationLink 混用）。这两个都不能用，
 ///   改走栈根路由 `pushDetailLegacy`（与书架/发现页开书同一通路，`NavigationStack(path:)`
 ///   数组驱动在 iOS 16 上可靠）。
@@ -1005,7 +1005,7 @@ private struct SearchDetailPush<Detail: View>: ViewModifier {
     var pushDetailLegacy: ((SearchBookItem) -> Void)? = nil
 
     func body(content: Content) -> some View {
-        if #available(iOS 16.4, *) {
+        if #available(iOS 17.0, *) {
             content.navigationDestination(item: $item) { value in
                 detailFactory(value)
             }
