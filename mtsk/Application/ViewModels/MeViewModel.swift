@@ -2076,13 +2076,13 @@ final class MeViewModel: ObservableObject {
             case .string:
                 guard let value = object as? String else { return nil }
                 if key == ReaderPreferencesStore.globalAppearanceStorageKey,
-                   let data = value.data(using: .utf8),
-                   let profile = try? JSONDecoder().decode(ReaderBookAppearanceProfile.self, from: data) {
+                   let profile = ReaderPreferencesStore.decodeAppearanceProfile(defaults: userDefaults, key: key) {
                     let stamped = ReaderPreferencesStore.stampingCustomThemeIDs(
                         on: profile,
                         using: resolvedAppearanceLibrary
                     )
-                    if let encoded = try? JSONEncoder().encode(stamped),
+                    if stamped != profile,
+                       let encoded = try? JSONEncoder().encode(stamped),
                        let json = String(data: encoded, encoding: .utf8) {
                         return BackupSettingRecord(key: key, kind: kind, value: json)
                     }
@@ -2159,26 +2159,11 @@ final class MeViewModel: ObservableObject {
            let mode = Int(legacy.value) {
             userDefaults.set(mode, forKey: comicKey)
         }
+        var hasGlobalAppearanceSetting = false
         for item in ordinarySettings where item.key != "r_popGestureType" {
             switch item.kind {
             case .string:
-                if item.key == ReaderPreferencesStore.globalAppearanceStorageKey,
-                   let data = item.value.data(using: .utf8),
-                   let decoded = try? JSONDecoder().decode(ReaderBookAppearanceProfile.self, from: data) {
-                    let reconciled = ReaderPreferencesStore.reconcileGlobalAppearanceForRestore(
-                        decoded,
-                        using: resolvedAppearanceLibrary
-                    )
-                    globalAppearanceFallback = reconciled.fallback
-                    if let encoded = try? JSONEncoder().encode(reconciled.profile),
-                       let json = String(data: encoded, encoding: .utf8) {
-                        userDefaults.set(json, forKey: item.key)
-                    } else {
-                        userDefaults.set(item.value, forKey: item.key)
-                    }
-                } else {
-                    userDefaults.set(item.value, forKey: item.key)
-                }
+                userDefaults.set(item.value, forKey: item.key)
             case .bool:
                 userDefaults.set(item.value == "true", forKey: item.key)
             case .int:
@@ -2196,13 +2181,31 @@ final class MeViewModel: ObservableObject {
                 }
             }
             if item.key == ReaderPreferencesStore.globalAppearanceStorageKey {
-                ReaderPreferencesStore.notifyGlobalAppearanceReloaded(in: userDefaults)
+                hasGlobalAppearanceSetting = true
             }
             if item.key == ReaderLayoutPresetStore.storageKey {
                 ReaderLayoutPresetStore.notifyReloaded(in: userDefaults)
             }
         }
         if !ordinarySettings.isEmpty {
+            if hasGlobalAppearanceSetting {
+                if let decoded = ReaderPreferencesStore.decodeAppearanceProfile(
+                    defaults: userDefaults,
+                    key: ReaderPreferencesStore.globalAppearanceStorageKey
+                ) {
+                    let reconciled = ReaderPreferencesStore.reconcileGlobalAppearanceForRestore(
+                        decoded,
+                        using: resolvedAppearanceLibrary
+                    )
+                    globalAppearanceFallback = reconciled.fallback
+                    if reconciled.profile != decoded,
+                       let encoded = try? JSONEncoder().encode(reconciled.profile),
+                       let json = String(data: encoded, encoding: .utf8) {
+                        userDefaults.set(json, forKey: ReaderPreferencesStore.globalAppearanceStorageKey)
+                    }
+                }
+                ReaderPreferencesStore.notifyGlobalAppearanceReloaded(in: userDefaults)
+            }
             ReaderPreferencesStore.notifyStandardLayoutReloaded(in: userDefaults)
         }
         if rssSubscriptions != nil || rssArticles != nil {
