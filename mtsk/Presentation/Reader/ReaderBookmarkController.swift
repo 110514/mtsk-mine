@@ -1,5 +1,38 @@
 import Foundation
 
+/// 正文定位不设超时。首次排版读取坐标，只有对应请求的目标章返回有效文本区间才确认落页。
+struct ReaderTextNavigation {
+    struct Request {
+        let chapterID: String
+        let offset: Int
+        let anchor: BookmarkContentAnchor?
+
+        func resolvedOffset(in text: String) -> Int {
+            anchor.flatMap { ReaderBookmarkController.textOffset(for: $0, in: text) } ?? offset
+        }
+    }
+
+    private(set) var pending: Request?
+    private(set) var revision = 0
+
+    mutating func begin(chapterID: String, offset: Int, anchor: BookmarkContentAnchor? = nil) {
+        revision += 1
+        pending = Request(chapterID: chapterID, offset: offset, anchor: anchor)
+    }
+
+    mutating func cancel() {
+        pending = nil
+    }
+
+    @discardableResult
+    mutating func confirm(chapterID: String, renderedRevision: Int, offset: Int, ranges: [ReaderPageRange]) -> Int? {
+        guard let pending, pending.chapterID == chapterID, revision == renderedRevision,
+              let page = ranges.firstIndex(where: { $0.location <= offset && offset < $0.endLocation }) else { return nil }
+        self.pending = nil
+        return page
+    }
+}
+
 /// 书签以「章 + 内容坐标」定位：记录的是页首字在章节正文里的 UTF-16 偏移（`BookmarkContentAnchor`），
 /// 而不是第几页。页码只对当时的排版成立，偏移对重新分页免疫。
 ///
@@ -8,6 +41,30 @@ enum ReaderBookmarkController {
     enum TapAction: Equatable {
         case add
         case remove
+    }
+
+    struct Destination: Equatable {
+        let pageIndex: Int
+        let offset: Int
+    }
+
+    /// 与划线一样，拿到正文即可定位，无需等待分页。繁简转换后引文可能不同，坐标仍然有效。
+    static func textOffset(for anchor: BookmarkContentAnchor, in text: String) -> Int? {
+        guard anchor.isResolved, !text.isEmpty else { return nil }
+        let offset = BookmarkAnchorResolver.resolve(anchor, in: text) ?? anchor.utf16Offset
+        return min(max(0, offset), text.utf16.count - 1)
+    }
+
+    /// 页码只用于显示，导航始终传给阅读器正文坐标。旧书签先按原页码粗估。
+    static func destination(for entry: BookmarkEntry, layout: ReaderBookmarkPageLayout, text: String) -> Destination? {
+        guard !layout.chapterURL.isEmpty, layout.chapterURL == normalizedChapterURLMatchText(entry.chapterURL),
+              !layout.pageRanges.isEmpty, !text.isEmpty else { return nil }
+        if let offset = textOffset(for: entry.anchor, in: text) {
+            return Destination(pageIndex: layout.page(containing: offset), offset: offset)
+        }
+        let page = min(max(entry.pageIndex, 0), layout.pageRanges.count - 1)
+        guard let range = layout.range(at: page), range.length > 0, range.location < text.utf16.count else { return nil }
+        return Destination(pageIndex: page, offset: range.location)
     }
 
     static func makeEntry(
