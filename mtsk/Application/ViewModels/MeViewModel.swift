@@ -340,6 +340,12 @@ struct BackupPackage: Codable, Sendable {
     ) -> Bool {
         switch setting.kind {
         case .string:
+            if setting.key == ReaderPreferencesStore.globalAppearanceStorageKey {
+                guard let data = setting.value.data(using: .utf8),
+                      (try? JSONDecoder().decode(ReaderBookAppearanceProfile.self, from: data)) != nil else {
+                    return false
+                }
+            }
             if setting.key == BackupConstants.rssSubscriptionsKey {
                 guard let data = setting.value.data(using: .utf8),
                       (try? JSONDecoder.rssBackupDecoder.decode([RSSSubscription].self, from: data)) != nil else {
@@ -392,10 +398,12 @@ enum BackupConstants {
 
     static let settingKinds: [String: BackupSettingKind] = [
         "reader.theme.index": .int,
+        "reader.globalAppearance": .string,
         "tr_fontName": .string,
         "tr_fontSize": .double,
         "reader.line.spacing": .double,
         "reader.typography.headIndentCharacters": .double,
+        "reader.typography.titleParagraphSpacing": .double,
         "reader.alignment": .int,
         "tr_speakType": .int,
         "tr_speechRate": .double,
@@ -2110,6 +2118,9 @@ final class MeViewModel: ObservableObject {
                    let value = try? JSONDecoder().decode([String].self, from: data) {
                     userDefaults.set(value, forKey: item.key)
                 }
+            }
+            if item.key == ReaderPreferencesStore.globalAppearanceStorageKey {
+                ReaderPreferencesStore.notifyGlobalAppearanceReloaded(in: userDefaults)
             }
         }
         if rssSubscriptions != nil || rssArticles != nil {

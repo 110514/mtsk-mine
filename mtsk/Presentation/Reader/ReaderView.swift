@@ -217,7 +217,8 @@ private struct ReaderScreen: View {
     @StateObject private var autoReadSession = ReaderAutoReadSession()
     @ObservedObject private var appearance = ReaderAppearanceLibrary.shared
     @State private var allowsDialogueHighlight = PremiumGate.current?.allows(.dialogueHighlight) ?? true
-    @State private var showsAppearanceManager = false
+    @State private var appearanceManagerMode: ReaderAppearanceManagerMode?
+    @State private var bookAppearanceDraft: ReaderBookAppearanceDraft?
     @State private var wallpaperPaywallFeature: PremiumFeature?
     @State private var wallpaperActionTask: Task<Void, Never>?
     @State private var showsContentFilter = false
@@ -767,9 +768,12 @@ private struct ReaderScreen: View {
                 ReaderChapterCacheFailuresSheet(failures: failures)
             }
         }
-        .sheet(isPresented: $showsAppearanceManager) {
+        .sheet(item: $appearanceManagerMode) { mode in
             ReaderAppearanceManager(fontName: preferenceBinding(\.fontName), themeIndex: preferenceBinding(\.themeIndex),
-                                    bookPreferences: readerPreferences)
+                                    mode: mode)
+        }
+        .sheet(item: $bookAppearanceDraft) { draft in
+            ReaderBookAppearanceEditor(draft: draft, preferences: readerPreferences, appearance: appearance)
         }
         .sheet(isPresented: $showsReviewSources) {
             ReaderReviewSourcesSheet(viewModel: viewModel) {
@@ -2264,11 +2268,9 @@ private struct ReaderScreen: View {
                     },
                     imported: appearance.themeOptions.filter { $0.isCustom },
                     onSelect: selectReaderTheme,
-                    onImport: {
-                        performWallpaperAction {
-                            try await appearance.requireWallpaperAccess()
-                            showsAppearanceManager = true
-                        }
+                    scopeNotice: readerPreferences.activeEditingScopeNotice,
+                    onError: { message in
+                        Task { await showToast(message) }
                     }
                 )
             } else {
@@ -2443,7 +2445,13 @@ private struct ReaderScreen: View {
             onOpenMoreSettings: {
                 openPanel(.interaction)
             },
-            onBrightnessChange: applyReaderBrightness(_:)
+            onBrightnessChange: applyReaderBrightness(_:),
+            isBookAppearanceEnabled: readerPreferences.isBookAppearanceEnabled,
+            bookAppearanceStatus: readerPreferences.appearanceSchemeSummary,
+            editingScopeNotice: readerPreferences.activeEditingScopeNotice,
+            onOpenBookAppearance: readerPreferences.isBookAppearanceAvailable ? {
+                openBookAppearanceEditor()
+            } : nil
         )
     }
 
@@ -2550,7 +2558,7 @@ private struct ReaderScreen: View {
     /// 新版字体页：每种字体一张卡片，直接用该字体写一句样张；选中的卡片朱砂描边并带勾。
     private var inkFontDrawer: some View {
         VStack(spacing: 12) {
-            appearanceManagementButton
+            fontManagementButton
 
             ReaderSettingsFontWeightStepper(fontWeight: preferenceBinding(\.fontWeight))
 
@@ -2611,7 +2619,7 @@ private struct ReaderScreen: View {
 
     private var classicFontDrawer: some View {
         VStack(spacing: 0) {
-            appearanceManagementButton
+            fontManagementButton
 
             ReaderSettingsFontWeightStepper(fontWeight: preferenceBinding(\.fontWeight))
                 .padding(.horizontal, AppSpacing.large)
@@ -2664,7 +2672,7 @@ private struct ReaderScreen: View {
     private var typographyPanelContent: some View {
         ScrollView(showsIndicators: true) {
             VStack(alignment: .leading, spacing: 18) {
-                appearanceManagementButton
+                fontManagementButton
                 panelSection("字体") {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 14) {
@@ -2827,8 +2835,9 @@ private struct ReaderScreen: View {
                     typographyStepRow(
                         title: "标题段距",
                         value: preferenceBinding(\.titleParagraphSpacing),
-                        range: 0...28,
-                        step: 1
+                        range: ReaderTypographyLimits.titleParagraphSpacingSlider,
+                        step: ReaderTypographyLimits.titleParagraphSpacingStep,
+                        customInputRange: ReaderTypographyLimits.titleParagraphSpacingInput
                     )
 
                     typographyStepRow(
@@ -2906,7 +2915,7 @@ private struct ReaderScreen: View {
     private var themePanelContent: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: AppSpacing.standard) {
-                appearanceManagementButton
+                backgroundManagementButton
                 panelSection("主题") {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: AppSpacing.standard) {
@@ -2930,7 +2939,13 @@ private struct ReaderScreen: View {
 
     private var readerThemeToolbarPanel: some View {
         VStack(spacing: 0) {
-            appearanceManagementButton
+            Text(readerPreferences.activeEditingScopeNotice)
+                .appChromeFont(size: 11.5)
+                .foregroundStyle(readerPreferences.isBookAppearanceEnabled ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.58))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+            backgroundManagementButton
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 17) {
                     ForEach(appearance.themeOptions) { theme in
@@ -4040,10 +4055,18 @@ private struct ReaderScreen: View {
         title: String,
         value: Binding<Double>,
         range: ClosedRange<Double>,
-        step: Double
+        step: Double,
+        customInputRange: ClosedRange<Double>? = nil
     ) -> some View {
-        ReaderTypographyStepperRow(title: title, value: value.wrappedValue, range: range, step: step,
-            onCommit: { value.wrappedValue = $0 }, onEditingChanged: readerPreferences.setTypographyEditing)
+        ReaderTypographyStepperRow(
+            title: title,
+            value: value.wrappedValue,
+            range: range,
+            step: step,
+            onCommit: { value.wrappedValue = $0 },
+            onEditingChanged: readerPreferences.setTypographyEditing,
+            customInputRange: customInputRange
+        )
     }
 
     private func toastOverlay(message: String) -> some View {
@@ -4079,13 +4102,28 @@ private struct ReaderScreen: View {
         ]
     }
 
-    private var appearanceManagementButton: some View {
-        Button("导入与管理字体、背景", systemImage: "square.and.arrow.down") {
-            showsAppearanceManager = true
+    private var fontManagementButton: some View {
+        Button("导入与管理字体", systemImage: "square.and.arrow.down") {
+            appearanceManagerMode = .fonts
         }
         .appChromeFont(size: 14).foregroundStyle(ReaderSettingsStyle.accent)
         .padding(AppSpacing.compact).frame(maxWidth: .infinity)
         .accessibilityIdentifier("reader.appearance.manage")
+    }
+
+    private var backgroundManagementButton: some View {
+        Button("导入与管理自定义背景", systemImage: "square.and.arrow.down") {
+            appearanceManagerMode = .backgrounds
+        }
+        .appChromeFont(size: 14).foregroundStyle(ReaderSettingsStyle.accent)
+        .padding(AppSpacing.compact).frame(maxWidth: .infinity)
+        .accessibilityIdentifier("reader.appearance.manageBackgrounds")
+    }
+
+    private func openBookAppearanceEditor() {
+        performWallpaperAction {
+            bookAppearanceDraft = try await readerPreferences.editBookAppearance(using: appearance)
+        }
     }
 
     private func selectReaderFont(_ option: ReaderFontOption) {
@@ -6921,19 +6959,23 @@ private struct ReaderPageContentBlock: View, Equatable {
         let displayPageText = pageText(for: pageRange)
         VStack(alignment: .leading, spacing: 0) {
             if showChapterTitle, index == 0 {
+                let safeTitleParagraphSpacing = ReaderTypographyLimits.safeTitleParagraphSpacing(
+                    typography.titleParagraphSpacing,
+                    availableHeight: layoutMetrics.contentHeight
+                )
                 Text(bookTitle)
                     .font(.system(size: max(fontSize - 1, 12), weight: .regular))
                     .tracking(typography.titleWordSpacing)
                     .lineSpacing(typography.titleLineSpacing)
                     .foregroundStyle(textColor.opacity(0.42))
-                    .padding(.bottom, max(typography.titleParagraphSpacing, 0))
+                    .padding(.bottom, safeTitleParagraphSpacing)
 
                 Text(chapterTitle)
                     .font(.system(size: max(fontSize + typography.titleFontSizeOffset, 12), weight: titleFontWeight))
                     .tracking(typography.titleWordSpacing)
                     .lineSpacing(typography.titleLineSpacing)
                     .foregroundStyle(textColor.opacity(0.95))
-                    .padding(.bottom, max(typography.titleParagraphSpacing, 0))
+                    .padding(.bottom, safeTitleParagraphSpacing)
             } else if showChapterTitle, index > 0 {
                 Text(chapterTitle)
                     .font(.system(size: max(fontSize - 8, 10), weight: titleFontWeight))
@@ -7724,15 +7766,23 @@ struct PagedTextReaderView: View {
         typography: ReaderTypographySettings,
         fontSize: CGFloat
     ) -> ReaderPageLayoutMetrics {
-        ReaderPageLayoutMetrics(
-            pageSize: CGSize(width: max(size.width, 1), height: max(size.height, 1)),
+        let pageSize = CGSize(width: max(size.width, 1), height: max(size.height, 1))
+        let contentHeight = max(pageSize.height - topMargin - bottomMargin - widgetBottom, 1)
+        let safeTitleParagraphSpacing = ReaderTypographyLimits.safeTitleParagraphSpacing(
+            typography.titleParagraphSpacing,
+            availableHeight: contentHeight
+        )
+        let rawFirstPageReserve = max(widgetTitleTop + fontSize * 2 + safeTitleParagraphSpacing, 1)
+        let maxFirstPageReserve = max(contentHeight - max(fontSize * 2.5, 44), 1)
+        return ReaderPageLayoutMetrics(
+            pageSize: pageSize,
             horizontalPadding: min(max(horizontalPadding, 0), max(0, (size.width - max(60, fontSize * 3)) / 2)),
             topPadding: topMargin,
             bottomPadding: bottomMargin,
             bottomWidgetReserve: widgetBottom,
             widgetTitleLeft: widgetTitleLeft,
             widgetTitleTop: widgetTitleTop,
-            titleFirstPageReserve: max(widgetTitleTop + fontSize * 2 + CGFloat(typography.titleParagraphSpacing), 1),
+            titleFirstPageReserve: min(rawFirstPageReserve, maxFirstPageReserve),
             titleContinuingPageReserve: max(fontSize + CGFloat(typography.titleLineSpacing), 1),
             columnSpacing: 18
         )

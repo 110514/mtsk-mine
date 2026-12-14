@@ -221,7 +221,12 @@ struct MeTabView: View {
 
 private struct ReaderSettingsPage: View {
     @ObservedObject private var appearance = ReaderAppearanceLibrary.shared
-    @State private var showsAppearanceManager = false
+    @StateObject private var appearancePreferences = ReaderPreferencesStore()
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var appearanceManagerMode: ReaderAppearanceManagerMode?
+    @State private var globalAppearanceDraft: ReaderBookAppearanceDraft?
+    @State private var paywallFeature: PremiumFeature?
+    @State private var themeSelectionTask: Task<Void, Never>?
     @AppStorage("reader.theme.index") private var themeIndex = 0
     @AppStorage("tr_fontName") private var fontName = ""
     @AppStorage("tr_fontSize") private var fontSize = 20.0
@@ -233,7 +238,6 @@ private struct ReaderSettingsPage: View {
     @AppStorage("fanjianZi") private var fanjianMode = 0
     @AppStorage("tr_iPadDoubleCol") private var iPadDoubleCol = false
     @AppStorage("changLiang") private var keepScreenOn = false
-    @AppStorage("tr_autoDarkModel") private var autoDarkMode = false
     @AppStorage("tr_autoHomeIndicator") private var autoHideHomeIndicator = true
     @AppStorage("reader.page.turn.animation") private var pageTurnAnimationEnabled = true
     @State private var showsTapZoneEditor = false
@@ -252,12 +256,60 @@ private struct ReaderSettingsPage: View {
     var body: some View {
         Form {
             Section {
-                Button("导入与管理字体、背景") { showsAppearanceManager = true }
+                Button {
+                    themeSelectionTask?.cancel()
+                    appearancePreferences.syncStandardPreferencesFromDefaults()
+                    themeSelectionTask = Task {
+                        do {
+                            globalAppearanceDraft = try await appearancePreferences.editGlobalAppearance(
+                                using: appearance,
+                                systemIsDark: colorScheme == .dark
+                            )
+                        } catch is CancellationError {
+                        } catch let required as PremiumRequiredError {
+                            paywallFeature = required.feature
+                        } catch {}
+                    }
+                } label: {
+                    HStack {
+                        Text("全局昼夜阅读方案")
+                        Spacer()
+                        Text(appearancePreferences.hasEnabledGlobalAppearance ? "已启用" : "未启用")
+                            .foregroundStyle(appearancePreferences.hasEnabledGlobalAppearance ? XiangseStyle.accent : .secondary)
+                    }
+                }
+                .accessibilityIdentifier("reader.settings.globalAppearance")
+                Picker("默认背景", selection: Binding(
+                    get: { appearance.theme(for: themeIndex).storageIndex },
+                    set: { nextIndex in
+                        let option = appearance.theme(for: nextIndex)
+                        guard option.storageIndex != themeIndex else { return }
+                        themeSelectionTask?.cancel()
+                        themeSelectionTask = Task {
+                            do {
+                                try await appearance.requireThemeSelection(option)
+                                themeIndex = option.storageIndex
+                            } catch is CancellationError {
+                            } catch let required as PremiumRequiredError {
+                                paywallFeature = required.feature
+                            } catch {}
+                        }
+                    }
+                )) {
+                    ForEach(appearance.themeOptions) { option in
+                        Text(option.title).tag(option.storageIndex)
+                    }
+                }
+                .accessibilityIdentifier("reader.settings.defaultBackground")
+                Button("自定义背景与 XMS 主题") { appearanceManagerMode = .backgrounds }
+                    .accessibilityIdentifier("reader.settings.manageBackgrounds")
                 Picker("字体", selection: $fontName) {
                     ForEach(appearance.fontOptions.filter { $0.fontName.isEmpty || UIFont(name: $0.fontName, size: 20) != nil }) { option in
                         Text(option.title).tag(option.fontName)
                     }
                 }
+                Button("字体管理") { appearanceManagerMode = .fonts }
+                    .accessibilityIdentifier("reader.settings.manageFonts")
                 HStack {
                     Text("字号")
                     Slider(value: $fontSize, in: ReaderTypographyLimits.fontSize, step: 1)
@@ -303,7 +355,7 @@ private struct ReaderSettingsPage: View {
             } header: {
                 Text("字体与排版（默认值）")
             } footer: {
-                Text("此处为全局默认外观与排版设置；若单本书启用了独立外观，将优先使用该书设置。")
+                Text("此处为默认阅读设置；优先级：单书独立方案 > 全局昼夜方案 > 默认阅读设置。关闭对应方案后自动恢复下一层设置。")
             }
 
             Section {
@@ -320,7 +372,15 @@ private struct ReaderSettingsPage: View {
 
             Section("设备行为") {
                 Toggle("阅读时屏幕常亮", isOn: $keepScreenOn)
-                Toggle("阅读时自动深色模式", isOn: $autoDarkMode)
+                Toggle("阅读时自动深色模式", isOn: Binding(
+                    get: { appearancePreferences.globalOrStandardAutoDarkMode },
+                    set: { appearancePreferences.setGlobalOrStandardAutoDarkMode($0, systemIsDark: colorScheme == .dark) }
+                ))
+                if appearancePreferences.hasEnabledGlobalAppearance {
+                    Text("当前已启用全局昼夜方案，此开关同步控制全局方案是否跟随系统切换。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Toggle("阅读时自动隐藏小横条", isOn: $autoHideHomeIndicator)
                 ReaderStatusBarSettings()
                 Text("控制系统状态栏的时间、信号和电量。章节标题、阅读进度、时间与电池请在下方「页眉页脚」中调整。")
@@ -366,12 +426,18 @@ private struct ReaderSettingsPage: View {
             }
         }
         .appReadableListWidth()
-        .sheet(isPresented: $showsAppearanceManager) {
-            ReaderAppearanceManager(fontName: $fontName, themeIndex: $themeIndex)
+        .sheet(item: $appearanceManagerMode) { mode in
+            ReaderAppearanceManager(fontName: $fontName, themeIndex: $themeIndex, mode: mode)
+        }
+        .sheet(item: $globalAppearanceDraft) { draft in
+            ReaderBookAppearanceEditor(draft: draft, preferences: appearancePreferences, appearance: appearance)
         }
         .sheet(isPresented: $showsTapZoneEditor) {
             ReaderTapZoneEditor()
         }
+        .premiumPaywallSheet(feature: $paywallFeature)
+        .onAppear { appearancePreferences.syncStandardPreferencesFromDefaults() }
+        .onDisappear { themeSelectionTask?.cancel() }
         .inkScrollBackground()
         .navigationTitle("文本阅读")
         .pageLifecycleLog("ReaderSettingsPage") {

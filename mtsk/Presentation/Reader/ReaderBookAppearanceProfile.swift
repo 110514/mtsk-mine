@@ -1,14 +1,14 @@
 import Foundation
 
-struct ReaderBookAppearanceScope: Equatable {
+struct ReaderBookAppearanceScope: Equatable, Sendable {
     let bookID: String
     let systemIsDark: Bool
 
     static func onlineBookID(_ bookID: String) -> String { "online-book::" + bookID }
 }
 
-struct ReaderBookAppearanceProfile: Codable, Equatable {
-    enum Mode: String, Codable, CaseIterable {
+struct ReaderBookAppearanceProfile: Codable, Equatable, Sendable {
+    enum Mode: String, Codable, CaseIterable, Sendable {
         case system, day, night
 
         var title: String {
@@ -28,7 +28,7 @@ struct ReaderBookAppearanceProfile: Codable, Equatable {
         }
     }
 
-    struct Variant: Codable, Equatable {
+    struct Variant: Codable, Equatable, Sendable {
         var themeIndex: Int
         var layout: ReaderLayoutPreferences
     }
@@ -47,10 +47,28 @@ struct ReaderBookAppearanceProfile: Codable, Equatable {
     }
 }
 
-struct ReaderBookAppearanceDraft: Identifiable {
-    let bookID: String
+struct ReaderBookAppearanceDraft: Identifiable, Sendable {
+    enum ScopeTab: String, CaseIterable, Identifiable, Sendable {
+        case global
+        case book
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .global: return String(localized: "全部书籍")
+            case .book: return String(localized: "仅当前书")
+            }
+        }
+    }
+
+    let bookID: String?
     let systemIsDark: Bool
-    let profileAtOpen: ReaderBookAppearanceProfile?
-    var profile: ReaderBookAppearanceProfile
-    var id: String { bookID }
+    let globalProfileAtOpen: ReaderBookAppearanceProfile?
+    var globalProfile: ReaderBookAppearanceProfile
+    let bookProfileAtOpen: ReaderBookAppearanceProfile?
+    var bookProfile: ReaderBookAppearanceProfile
+    var initialTab: ScopeTab
+
+    var id: String { bookID ?? "global" }
 }
