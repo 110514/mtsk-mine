@@ -1,0 +1,351 @@
+//
+//  ConfigTransferView.swift
+//  mtsk
+//
+//  「配置导入导出」页面：把各项功能开关打包成一个文件带走。
+//
+//  交互刻意做成两步：先选文件 → 看差异清单 → 再确认写入。
+//  开关被批量覆盖是"小事但烦人"，预览能避免误操作。
+//
+
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - 文件类型
+
+extension UTType {
+    /// 导出文件使用 `.mtskconfig` 扩展名，自定义 UTI 便于系统按应用打开。
+    static let appConfigTransfer = UTType(exportedAs: "com.mtsk.config-transfer", conformingTo: .json)
+}
+
+// MARK: - 文件文档
+
+/// 导出用的内存文档。配置文件很小，直接整体持有即可。
+struct ConfigTransferDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.appConfigTransfer, .json] }
+
+    let data: Data
+    let suggestedFilename: String
+
+    init(data: Data, suggestedFilename: String) {
+        self.data = data
+        self.suggestedFilename = suggestedFilename
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else {
+            throw ConfigTransferError.malformed(String(localized: "文件内容为空。"))
+        }
+        self.data = data
+        self.suggestedFilename = "import.mtskconfig"
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
+// MARK: - 页面
+
+struct ConfigTransferView: View {
+    /// 目标存储。默认 App 标准域，单元测试与实际重定向都可注入。
+    private let defaults: UserDefaults
+
+    @State private var exportDocument: ConfigTransferDocument?
+    @State private var isExporterPresented = false
+    @State private var isImporterPresented = false
+    @State private var preview: ConfigTransferPreview?
+    @State private var pendingPackage: ConfigTransferPackage?
+    @State private var selectedKeys = Set<String>()
+    @State private var lastResultMessage: String?
+    @State private var undoSnapshot: [String: ConfigTransferValue?]?
+    @State private var errorMessage: String?
+    @State private var showOnlyChanges = true
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    var body: some View {
+        Form {
+            exportSection
+            importSection
+            if let preview {
+                previewSection(preview)
+            }
+            undoSection
+        }
+        .appReadableListWidth()
+        .navigationTitle("配置导入导出")
+        .navigationBarTitleDisplayMode(.inline)
+        .fileExporter(
+            isPresented: $isExporterPresented,
+            document: exportDocument,
+            contentType: .appConfigTransfer,
+            defaultFilename: exportDocument?.suggestedFilename ?? "mtsk-config.mtskconfig"
+        ) { result in
+            switch result {
+            case .success:
+                lastResultMessage = String(localized: "配置已导出，可在另一台设备用「导入配置」载入。")
+            case .failure(let error):
+                errorMessage = String(localized: "导出失败：\(error.localizedDescription)")
+            }
+            exportDocument = nil
+        }
+        .fileImporter(
+            isPresented: $isImporterPresented,
+            allowedContentTypes: [.appConfigTransfer, .json],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                loadPreview(from: url)
+            case .failure(let error):
+                errorMessage = String(localized: "打开配置失败：\(error.localizedDescription)")
+            }
+        }
+        .alert(
+            String(localized: "配置导入导出"),
+            isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            ),
+            actions: { Button(String(localized: "好")) { errorMessage = nil } },
+            message: { Text(errorMessage ?? "") }
+        )
+    }
+
+    // MARK: 导出
+
+    private var exportSection: some View {
+        Section {
+            Button {
+                export()
+            } label: {
+                Label("导出配置", systemImage: "square.and.arrow.up")
+            }
+            .accessibilityIdentifier("configTransfer.export")
+
+            LabeledContent(String(localized: "本次将导出"), value: String(localized: "\(configuredCount) 项已修改的开关"))
+                .foregroundStyle(.secondary)
+        } header: {
+            Text("导出")
+        } footer: {
+            Text("只导出你改动过的功能开关与界面偏好。书籍、书源、阅读进度、书签、RSS 订阅和登录凭据都不会写入文件。")
+        }
+    }
+
+    /// 用户真正设置过的开关数量（未设置过的走默认值，不进文件）。
+    private var configuredCount: Int {
+        ConfigTransferService.collectCurrent(from: defaults).count
+    }
+
+    // MARK: 导入
+
+    private var importSection: some View {
+        Section {
+            Button {
+                isImporterPresented = true
+            } label: {
+                Label("导入配置", systemImage: "square.and.arrow.down")
+            }
+            .accessibilityIdentifier("configTransfer.import")
+
+            if let lastResultMessage {
+                Text(lastResultMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("导入")
+        } footer: {
+            Text("导入前会先列出差异，确认后才会写入。文件里未登记的键会被忽略。")
+        }
+    }
+
+    // MARK: 预览
+
+    @ViewBuilder
+    private func previewSection(_ preview: ConfigTransferPreview) -> some View {
+        Section {
+            LabeledContent(String(localized: "文件"), value: preview.fileName)
+            LabeledContent(
+                String(localized: "导出时间"),
+                value: preview.exportedAt.formatted(date: .abbreviated, time: .shortened)
+            )
+            LabeledContent(String(localized: "将修改"), value: "\(preview.changedCount) " + String(localized: "项"))
+            LabeledContent(String(localized: "将新增"), value: "\(preview.addedCount) " + String(localized: "项"))
+            LabeledContent(String(localized: "保持不变"), value: "\(preview.unchangedCount) " + String(localized: "项"))
+
+            if !preview.ignoredKeys.isEmpty {
+                Text(String(localized: "已忽略 \(preview.ignoredKeys.count) 个未知键"))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("导入预览")
+        }
+
+        Section {
+            Toggle(String(localized: "只看会变动的项"), isOn: $showOnlyChanges)
+
+            ForEach(preview.presentGroups) { group in
+                let items = preview.differences(in: group).filter { !showOnlyChanges || $0.change != .unchanged }
+                if !items.isEmpty {
+                    DisclosureGroup(String(localized: "\(group.title)（\(items.count)）")) {
+                        ForEach(items) { difference in
+                            differenceRow(difference)
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("差异清单")
+        }
+
+        Section {
+            Button {
+                applySelected()
+            } label: {
+                Text(String(localized: "导入选中的 \(selectedKeys.count) 项"))
+                    .frame(maxWidth: .infinity)
+            }
+            .disabled(selectedKeys.isEmpty)
+            .accessibilityIdentifier("configTransfer.apply")
+
+            Button(role: .cancel) {
+                discardPreview()
+            } label: {
+                Text(String(localized: "取消"))
+                    .frame(maxWidth: .infinity)
+            }
+        }
+    }
+
+    private func differenceRow(_ difference: ConfigTransferDifference) -> some View {
+        let isSelectable = difference.change != .unchanged
+        return Button {
+            guard isSelectable else { return }
+            if selectedKeys.contains(difference.key) {
+                selectedKeys.remove(difference.key)
+            } else {
+                selectedKeys.insert(difference.key)
+            }
+        } label: {
+            HStack(alignment: .top, spacing: AppSpacing.small) {
+                Image(systemName: selectedKeys.contains(difference.key) ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selectedKeys.contains(difference.key) ? XiangseStyle.accent : .secondary)
+                    .opacity(isSelectable ? 1 : 0.25)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(difference.title)
+                        .foregroundStyle(isSelectable ? .primary : .secondary)
+                    Text("\(difference.local?.displayText ?? String(localized: "未设置")) → \(difference.incoming.displayText)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(difference.changeTitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(!isSelectable)
+    }
+
+    // MARK: 撤销
+
+    @ViewBuilder
+    private var undoSection: some View {
+        if let undoSnapshot, !undoSnapshot.isEmpty {
+            Section {
+                Button(role: .destructive) {
+                    ConfigTransferService.revert(undoSnapshot: undoSnapshot, in: defaults)
+                    self.undoSnapshot = nil
+                    lastResultMessage = String(localized: "已撤销上一次导入，设置恢复到导入前的状态。")
+                } label: {
+                    Text(String(localized: "撤销上一次导入（\(undoSnapshot.count) 项）"))
+                }
+                .accessibilityIdentifier("configTransfer.undo")
+            } footer: {
+                Text("撤销只在本次打开页面时可用；离开页面后如需回滚，请导入一份导入前的配置。")
+            }
+        }
+    }
+
+    // MARK: 动作
+
+    private func export() {
+        do {
+            let package = try ConfigTransferService.makePackage(from: defaults)
+            let data = try package.encodedData()
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyyMMdd-HHmmss"
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            exportDocument = ConfigTransferDocument(
+                data: data,
+                suggestedFilename: "mtsk-config-\(formatter.string(from: package.exportedAt)).\(ConfigTransferPackage.fileExtension)"
+            )
+            isExporterPresented = true
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func loadPreview(from url: URL) {
+        // 外部文件可能来自"文件"App 的其它位置，需要安全作用域访问。
+        let needsScoped = url.startAccessingSecurityScopedResource()
+        defer { if needsScoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let data = try Data(contentsOf: url)
+            let package = try ConfigTransferPackage.decode(from: data)
+            let preview = try ConfigTransferService.preview(
+                package,
+                against: defaults,
+                fileName: url.lastPathComponent
+            )
+            self.pendingPackage = package
+            self.preview = preview
+            self.selectedKeys = Set(preview.changes.map(\.key))
+            self.lastResultMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func applySelected() {
+        guard let pendingPackage else { return }
+        do {
+            let result = try ConfigTransferService.apply(
+                pendingPackage,
+                to: defaults,
+                selectedKeys: selectedKeys
+            )
+            undoSnapshot = result.undoSnapshot
+            lastResultMessage = String(localized: "已导入 \(result.writtenCount) 项，\(result.skippedCount) 项本来就一致。")
+            discardPreview(keepMessage: true)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func discardPreview(keepMessage: Bool = false) {
+        preview = nil
+        pendingPackage = nil
+        selectedKeys = []
+        if !keepMessage { lastResultMessage = nil }
+    }
+}
+
+// MARK: - Preview
+
+#if DEBUG
+struct ConfigTransferView_Previews: PreviewProvider {
+    static var previews: some View {
+        NavigationStack {
+            ConfigTransferView(defaults: UserDefaults(suiteName: "config.transfer.preview") ?? .standard)
+        }
+    }
+}
+#endif

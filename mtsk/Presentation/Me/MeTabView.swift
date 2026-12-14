@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import Combine
 import UniformTypeIdentifiers
 import JavaScriptCore
 import UIKit
@@ -115,10 +116,11 @@ struct MeTabView: View {
             Section {
                 settingsRow(title: String(localized: "搜索设置"), destination: .searchSettings)
                 settingsRow(title: String(localized: "存储与缓存管理"), destination: .cacheManagement)
+                settingsRow(title: String(localized: "配置导入导出"), destination: .configTransfer)
             } header: {
                 Text("搜索与存储")
             } footer: {
-                Text("管理搜索历史、结果过滤方式，以及临时缓存、离线下载与搜索历史占用的存储空间。")
+                Text("管理搜索历史、结果过滤方式，以及临时缓存、离线下载与搜索历史占用的存储空间。配置导入导出可把各项功能开关打包带走，换机时一键恢复。")
             }
         }
         .appReadableListWidth()
@@ -132,6 +134,11 @@ struct MeTabView: View {
         .hidesNavigationBarCompat(false)
         .task {
             await viewModel.loadSummary()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .appConfigurationDidImport)) { _ in
+            // 导入配置只改了 UserDefaults，后台任务不会自己重排——这里补一次。
+            WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
+            BookshelfBackgroundRefreshScheduler.shared.scheduleFromCurrentSettings()
         }
         .onAppear {
             if selectedDestination == nil {
@@ -208,6 +215,8 @@ struct MeTabView: View {
                 CacheManagementPage(viewModel: viewModel)
             case .cloudBackup:
                 CloudBackupPage(viewModel: viewModel, localLibrary: localLibrary)
+            case .configTransfer:
+                ConfigTransferView()
             case .about:
                 AboutPage(viewModel: viewModel)
             case .readingStats:
