@@ -306,8 +306,14 @@ struct SearchBooksUseCase {
         let perSourceTimeout = max(environment.requestTimeout, 30)
         do {
             let (items, report) = try await withSearchSourceTimeout(seconds: perSourceTimeout) {
-                try await XBSSearchKeywordFilter.$isEnabled.withValue(resultFilter != .noFilter) {
-                    try await runner.runSearch(source: storedSource.normalized, keyword: trimmed, page: max(page, 1))
+                // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission.withPermit 注释）。
+                // 老系统跳过：搜索结果不做关键字过滤（isEnabled 默认 true），功能降级不崩。
+                if #available(iOS 16.4, *) {
+                    return try await XBSSearchKeywordFilter.$isEnabled.withValue(resultFilter != .noFilter) {
+                        try await runner.runSearch(source: storedSource.normalized, keyword: trimmed, page: max(page, 1))
+                    }
+                } else {
+                    return try await runner.runSearch(source: storedSource.normalized, keyword: trimmed, page: max(page, 1))
                 }
             }
             return (items, report)
@@ -472,8 +478,13 @@ struct SearchBooksUseCase {
                         }
                         try Task.checkCancellation()
                         let success = try await withSearchSourceTimeout(seconds: timeout) {
-                            try await XBSSearchKeywordFilter.$isEnabled.withValue(resultFilter != .noFilter) {
-                                try await runner.runSearch(source: stored.normalized, keyword: trimmed, page: searchPage)
+                            // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission 注释）。
+                            if #available(iOS 16.4, *) {
+                                return try await XBSSearchKeywordFilter.$isEnabled.withValue(resultFilter != .noFilter) {
+                                    try await runner.runSearch(source: stored.normalized, keyword: trimmed, page: searchPage)
+                                }
+                            } else {
+                                return try await runner.runSearch(source: stored.normalized, keyword: trimmed, page: searchPage)
                             }
                         }
                         try Task.checkCancellation()
@@ -1395,7 +1406,9 @@ struct SourceCheckService {
         let itemKind = (item.sourceType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let kind = runtimeKind ?? (["audio", "comic", "video"].contains(itemKind) ? itemKind : normalized.sourceType.lowercased())
         try Task.checkCancellation()
-        let contentOutput = try await ChapterContentManifestOptions.$decodeInlineImages.withValue(kind != "comic") {
+        // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission 注释）。
+        // 老系统跳过：正文按默认 decodeInlineImages（true）解析，漫画封面探测行为略有差异但不崩。
+        let runChapterContentForProbe: () async throws -> (ChapterContentModel, SourceRunReport) = {
             try await runner.runChapterContent(
                 source: normalized,
                 inputURL: firstChapter.url,
@@ -1405,6 +1418,14 @@ struct SourceCheckService {
                 book: bookContext,
                 chapterVariables: firstChapter.ruleVariables
             )
+        }
+        let contentOutput: (ChapterContentModel, SourceRunReport)
+        if #available(iOS 16.4, *) {
+            contentOutput = try await ChapterContentManifestOptions.$decodeInlineImages.withValue(kind != "comic") {
+                try await runChapterContentForProbe()
+            }
+        } else {
+            contentOutput = try await runChapterContentForProbe()
         }
         try Task.checkCancellation()
         let readable: Bool
