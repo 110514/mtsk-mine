@@ -619,6 +619,11 @@ private struct ReaderScreen: View {
 
             AnyView(readerBody)
                 .zIndex(0)
+                .overlay(alignment: .top) {
+                    if viewModel.isLoading && viewModel.content != nil && barsHidden && activePanel == nil && renderedPanel == nil {
+                        readerInlineLoadingOverlay
+                    }
+                }
 
             if !barsHidden && activePanel == nil && blockingIssue == nil {
                 TextReaderChromeSurface(onHideChrome: closeChrome) { direction, action in
@@ -669,11 +674,6 @@ private struct ReaderScreen: View {
                 )
                 .zIndex(45)
                 .transition(.opacity)
-            }
-
-            if viewModel.isLoading && viewModel.content != nil {
-                readerInlineLoadingOverlay
-                    .zIndex(3)
             }
 
             if let bannerIssue {
@@ -1325,8 +1325,30 @@ private struct ReaderScreen: View {
                         .tint(readerTextColor)
                 }
             } else if viewModel.isLoading {
-                ProgressView("加载正文中…")
-                    .tint(readerTextColor)
+                VStack(spacing: AppSpacing.large) {
+                    ProgressView("加载正文中…")
+                        .tint(readerTextColor)
+                    Button {
+                        presentSourceSwitchPanel()
+                    } label: {
+                        Text("换源")
+                            .appChromeFont(size: 14, weight: .medium)
+                            .foregroundStyle(readerTextColor)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 8)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(readerTextColor.opacity(0.08))
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .stroke(readerTextColor.opacity(0.18), lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(AppPressableButtonStyle())
+                    .disabled(viewModel.isSwitchingSource)
+                    .accessibilityIdentifier("reader.loading.switch_source.button")
+                }
             } else {
                 Text("暂无正文")
                     .foregroundStyle(readerSubTextColor)
@@ -1968,7 +1990,7 @@ private struct ReaderScreen: View {
     }
 
     private var readerInlineLoadingOverlay: some View {
-        VStack {
+        HStack(spacing: AppSpacing.small) {
             HStack(spacing: AppSpacing.small) {
                 ProgressView()
                     .controlSize(.small)
@@ -1977,14 +1999,44 @@ private struct ReaderScreen: View {
                     .appChromeFont(size: 13, weight: .medium)
                     .foregroundStyle(readerSubTextColor.opacity(0.92))
             }
-            .padding(.horizontal, AppSpacing.compact)
-            .padding(.vertical, AppSpacing.small)
-            .background(readerBackgroundColor.opacity(0.86))
-            .clipShape(Capsule())
-            .padding(.top, 18)
-            Spacer()
+            .allowsHitTesting(false)
+
+            Button {
+                presentSourceSwitchPanel()
+            } label: {
+                Text("换源")
+                    .appChromeFont(size: 12, weight: .medium)
+                    .foregroundStyle(readerTextColor)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(readerTextColor.opacity(0.08))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(readerTextColor.opacity(0.18), lineWidth: 1)
+                    )
+                    .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .disabled(viewModel.isSwitchingSource)
+            .accessibilityLabel("换源")
+            .accessibilityIdentifier("reader.inlineLoading.switch_source.button")
         }
-        .allowsHitTesting(false)
+        .padding(.leading, AppSpacing.compact)
+        .padding(.trailing, AppSpacing.small)
+        .padding(.vertical, 6)
+        .background {
+            Capsule(style: .continuous)
+                .fill(readerBackgroundColor.opacity(0.86))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(readerTextColor.opacity(0.12), lineWidth: 0.5)
+                )
+                .allowsHitTesting(false)
+        }
+        .padding(.top, 18)
         .transition(.opacity)
     }
 
@@ -6289,6 +6341,7 @@ private struct ReaderScreen: View {
 
         // PR-D：阅读器内翻章不打断全局听书（调用方如需跟随，见听书面板上一章/下一章）
         logReaderEvent("switchChapter start direction=\(previous ? "previous" : "next")")
+        let initialBookID = viewModel.bookID
         let previousPage = currentPage
         let previousTotalPages = totalPages
         let previousPageLocation = currentPageLocation
@@ -6312,14 +6365,16 @@ private struct ReaderScreen: View {
             showTutorialNudge = false
         } else {
             logReaderEvent("switchChapter failed direction=\(previous ? "previous" : "next")")
-            pendingJumpToLastPage = previousPendingJump
-            restoreReaderPageState(
-                page: previousPage,
-                totalPages: previousTotalPages,
-                location: previousPageLocation,
-                locationChapterID: previousPageLocationChapterID,
-                visiblePageText: previousVisiblePageText
-            )
+            if viewModel.bookID == initialBookID {
+                pendingJumpToLastPage = previousPendingJump
+                restoreReaderPageState(
+                    page: previousPage,
+                    totalPages: previousTotalPages,
+                    location: previousPageLocation,
+                    locationChapterID: previousPageLocationChapterID,
+                    visiblePageText: previousVisiblePageText
+                )
+            }
         }
         return succeeded
     }
@@ -6555,9 +6610,6 @@ private struct ReaderScreen: View {
 
     private func presentSourceSwitchPanel() {
         openPanel(.sourceSwitch)
-        Task {
-            await viewModel.loadAlternativeSources()
-        }
     }
 
     private func openReviewsPanel() {
