@@ -2586,7 +2586,6 @@ struct RootView: View {
             }
             let resolvedSourceType = BookRuntimeKindStore.shared.sourceType(
                 sourceID: sourceID,
-                bookID: bookID,
                 urls: [detailURL, chapterURL].compactMap { $0 }
             ) ?? item.sourceType
             let kind = ReaderDestinationKind(sourceType: resolvedSourceType)
@@ -2684,18 +2683,13 @@ struct RootView: View {
                 index: locator?.chapterIndex ?? 0
             )
             let isBookshelf = bookshelfViewModel.books.contains(where: { $0.bookID == bookID })
-            let resolvedSourceType = BookRuntimeKindStore.shared.sourceType(
-                sourceID: sourceID,
-                bookID: bookID,
-                urls: [resolvedDetailURL, chapterURL]
-            ) ?? item.sourceType ?? "text"
             let vm = ReaderViewModel(
                 bookID: bookID,
                 bookTitle: item.title,
                 bookAuthor: item.author == String(localized: "未知作者") ? nil : item.author,
                 bookCoverURL: item.coverURL,
                 bookDetailURL: resolvedDetailURL,
-                sourceType: resolvedSourceType,
+                sourceType: item.sourceType ?? "text",
                 chapter: chapter,
                 chapterListLoader: { forceRefresh, refreshContext in
                     guard let resolvedDetailURL else { return [] }
@@ -2756,12 +2750,9 @@ struct RootView: View {
     }
 
     private func readerDestinationKind(for item: BookshelfItemViewData) -> ReaderDestinationKind {
-        BookRuntimeKindStore.shared.resolvedDestinationKind(
-            sourceID: item.sourceID,
-            bookID: item.bookID,
-            urls: [item.detailURL],
-            fallbackSourceType: item.sourceType
-        )
+        ReaderDestinationKind(sourceType: BookRuntimeKindStore.shared.sourceType(
+            sourceID: item.sourceID, urls: [item.detailURL]
+        ) ?? item.sourceType)
     }
 
     /// 有声书统一由根视图全屏呈现（与悬浮球、详情页、目录同一入口）。返回 false 时照常推阅读页。
