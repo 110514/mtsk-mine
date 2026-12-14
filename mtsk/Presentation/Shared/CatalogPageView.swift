@@ -53,6 +53,8 @@ struct CatalogPageView: View {
     /// 顶部要补的带：状态栏 + iOS 26 那根「透明但仍占位」的导航栏高度。
     @State private var topBand: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// 本页是不是 sheet 里呈现的（本地/漫画/有声书的目录）：那里没有推入，底部本来就没有 tab bar。
+    @Environment(\.presentationMode) private var presentationMode
 
     private var readingColor: Color { accent }
 
@@ -70,12 +72,6 @@ struct CatalogPageView: View {
     /// 不管它是系统状态栏，还是 iOS 26 那根透明但仍占位的导航栏。
     static func topBand(windowHeight: CGFloat, laidOutHeight: CGFloat) -> CGFloat {
         max(0, windowHeight - laidOutHeight)
-    }
-
-    /// 窗口里这一页实际占到的尺寸：被安全区裁掉的部分就是状态栏/顶栏/底部横条。
-    private struct CatalogLayoutProbe: Equatable {
-        var height: CGFloat
-        var bottomInset: CGFloat
     }
 
     var body: some View {
