@@ -575,13 +575,7 @@ struct RootView: View {
                         initialQuery: query,
                         initialScope: scopeID.map { .single(sourceID: $0, sourceName: sourceDisplayName(for: $0)) },
                         detailFactory: { makeBookDetailView($0) },
-                        pushDetailLegacy: { item in
-                            // iOS 16.0–16.3：搜索页内嵌套 destination 不可用（不 push 或闪退），
-                            // 走栈根路由（NavigationStack(path:) 驱动，与书架/发现页同一通路）。
-                            navigationCoordinator.push(
-                                .bookDetail(sourceID: item.sourceID, detailURL: item.detailUrl, bookID: nil)
-                            )
-                        }
+                        pushDetailLegacy: { pushSearchDetailLegacy($0) }
                     )
                 case .discoverSourcePicker:
                     sourcePickerPage
@@ -2263,6 +2257,15 @@ struct RootView: View {
            let legacyValue = userDefaults.object(forKey: "tr_longPressSelectText") {
             userDefaults.set(legacyValue, forKey: "tr_useLongPress")
         }
+    }
+
+    /// iOS 16.0–16.x 搜索页开详情：搜索页内嵌套 destination 不可用（16.0-16.3 不 push、
+    /// NavigationLink(isActive:) 在 NavigationStack 内闪退），走栈根路由——与书架/发现页
+    /// 开书同一通路，NavigationStack(path:) 数组驱动在 iOS 16 上可靠。
+    private func pushSearchDetailLegacy(_ item: SearchBookItem) {
+        navigationCoordinator.push(
+            .bookDetail(sourceID: item.sourceID, detailURL: item.detailUrl, bookID: nil)
+        )
     }
 
     private func makeBookDetailView(
