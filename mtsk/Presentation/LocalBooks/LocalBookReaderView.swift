@@ -26,6 +26,7 @@ struct LocalBookReaderView: View {
     @AppStorage("tr_useLongPress") private var longPressSelectText = true
     @State private var showsSwipeGestureEditor = false
     @ObservedObject private var speechSession = ReadAloudSessionStore.shared
+    @State private var readingSessionHandle: ReadingSessionTracker.Handle?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.bookCloseAction) private var bookCloseAction
     @Environment(\.scenePhase) private var scenePhase
@@ -305,6 +306,11 @@ struct LocalBookReaderView: View {
             UIDevice.current.isBatteryMonitoringEnabled = true
             previousIdleTimer = UIApplication.shared.isIdleTimerDisabled
             UIApplication.shared.isIdleTimerDisabled = preferences.keepScreenOn
+            startOrResumeLocalReadingSession()
+        }
+        .onChangeCompat(of: book.id) { _ in
+            endLocalReadingSession()
+            startOrResumeLocalReadingSession()
         }
         .onChangeCompat(of: preferences.keepScreenOn) {
             UIApplication.shared.isIdleTimerDisabled = $0 || autoReadSession.phase.isAdvancing
@@ -520,6 +526,7 @@ struct LocalBookReaderView: View {
             await library.saveProgress(id: book.id, chapter: chapter, progression: progression, resourcePath: resourcePath, textOffset: textOffset)
         }
         .onDisappear {
+            endLocalReadingSession()
             autoReadSession.end()
             wallpaperActionTask?.cancel()
             if !isClosingEPUB { save() }
@@ -527,9 +534,15 @@ struct LocalBookReaderView: View {
             UIApplication.shared.isIdleTimerDisabled = previousIdleTimer
         }
         .onReceive(PremiumGate.observedAccess(for: .dialogueHighlight)) { allowsDialogueHighlight = $0 }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            pauseLocalReadingSession()
+        }
         .onChangeCompat(of: scenePhase) { phase in
-            if phase != .active {
+            if phase == .active {
+                startOrResumeLocalReadingSession()
+            } else {
                 autoReadSession.pause()
+                pauseLocalReadingSession()
                 save()
             }
         }
@@ -1661,7 +1674,36 @@ struct LocalBookReaderView: View {
         }
     }
 
+    private func startOrResumeLocalReadingSession() {
+        let shouldRun = scenePhase == .active
+        if let handle = readingSessionHandle {
+            if shouldRun {
+                ReadingSessionTracker.shared.resume(handle)
+            }
+            return
+        }
+        readingSessionHandle = ReadingSessionTracker.shared.begin(
+            bookID: annotationBookID,
+            bookTitle: book.title,
+            mediaType: .local,
+            initiallyActive: shouldRun
+        )
+    }
+
+    private func pauseLocalReadingSession() {
+        if let handle = readingSessionHandle {
+            ReadingSessionTracker.shared.pauseImmediately(handle)
+        }
+    }
+
+    private func endLocalReadingSession() {
+        guard let handle = readingSessionHandle else { return }
+        readingSessionHandle = nil
+        ReadingSessionTracker.shared.endImmediately(handle)
+    }
+
     private func finish() {
+        endLocalReadingSession()
         autoReadSession.end()
         if book.format == .epub {
             guard !isClosingEPUB else { return }
