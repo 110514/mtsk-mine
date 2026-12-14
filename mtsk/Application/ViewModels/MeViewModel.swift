@@ -848,6 +848,7 @@ final class MeViewModel: ObservableObject {
     private let imageCaches: ImageCacheMaintenance?
     private let speechCache: TTSAudioCache
     private let premiumGate: PremiumGate?
+    private let appearanceLibrary: ReaderAppearanceLibrary?
     private var shouldCancelBookshelfBatchExport = false
     private var bookshelfExportBookTask: Task<ReaderExportDocument, Error>?
 
@@ -866,7 +867,8 @@ final class MeViewModel: ObservableObject {
         bookDataStore: BackupBookDataStore? = nil,
         imageCaches: ImageCacheMaintenance? = nil,
         premiumGate: PremiumGate? = nil,
-        speechCache: TTSAudioCache = .shared
+        speechCache: TTSAudioCache = .shared,
+        appearanceLibrary: ReaderAppearanceLibrary? = nil
     ) {
         self.sourceRepository = sourceRepository
         self.cacheRepository = cacheRepository
@@ -883,6 +885,7 @@ final class MeViewModel: ObservableObject {
         self.imageCaches = imageCaches
         self.premiumGate = premiumGate
         self.speechCache = speechCache
+        self.appearanceLibrary = appearanceLibrary
     }
 
     func loadSummary() async {
@@ -1014,7 +1017,9 @@ final class MeViewModel: ObservableObject {
         let searchHistory = category == nil || category == .readingHistory
             ? fetchSearchHistoryUseCase.execute().map(\.keyword)
             : []
-        let settings = category == nil ? try Self.collectBackupSettings(userDefaults: userDefaults) : []
+        let settings = category == nil
+            ? try Self.collectBackupSettings(userDefaults: userDefaults, appearanceLibrary: appearanceLibrary)
+            : []
         // 只有全量和书架备份带书籍资料；阅读足迹与站点备份不带。
         let bookData: BackupBookData?
         if let bookDataStore, category == nil || category == .bookshelf {
@@ -1855,14 +1860,19 @@ final class MeViewModel: ObservableObject {
             saveSearchHistoryUseCase.save(keyword: keyword)
         }
 
-        try Self.applyBackupSettings(package.settings, userDefaults: userDefaults)
+        let globalAppearanceFallback = try Self.applyBackupSettings(
+            package.settings,
+            userDefaults: userDefaults,
+            appearanceLibrary: appearanceLibrary
+        )
         await loadSummary()
         // 首页书架只在收到这个通知时重载；不发的话恢复的书要下拉或重启才出现。
         NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+        let fallbackSuffix = globalAppearanceFallback.noticeMessage.map { "；\($0)" } ?? ""
         if skippedNewerLocalProgressCount > 0 || skippedSourceCount > 0 {
-            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，按“\(strategy.title)”策略跳过 \(skippedSourceCount) 个书源、\(skippedNewerLocalProgressCount) 条书架记录。")
+            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，按“\(strategy.title)”策略跳过 \(skippedSourceCount) 个书源、\(skippedNewerLocalProgressCount) 条书架记录\(fallbackSuffix)。")
         } else {
-            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，策略：\(strategy.title)。")
+            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，策略：\(strategy.title)\(fallbackSuffix)。")
         }
     }
 
@@ -2017,7 +2027,11 @@ final class MeViewModel: ObservableObject {
         return try? JSONDecoder.webDAVStateDecoder.decode(type, from: data)
     }
 
-    static func collectBackupSettings(userDefaults: UserDefaults) throws -> [BackupSettingRecord] {
+    static func collectBackupSettings(
+        userDefaults: UserDefaults,
+        appearanceLibrary: ReaderAppearanceLibrary? = nil
+    ) throws -> [BackupSettingRecord] {
+        let resolvedAppearanceLibrary = appearanceLibrary ?? (userDefaults === UserDefaults.standard ? .shared : nil)
         var settings: [BackupSettingRecord] = BackupConstants.settingKinds.compactMap { entry in
             let key = entry.key
             let kind = entry.value
@@ -2031,6 +2045,18 @@ final class MeViewModel: ObservableObject {
             switch kind {
             case .string:
                 guard let value = object as? String else { return nil }
+                if key == ReaderPreferencesStore.globalAppearanceStorageKey,
+                   let data = value.data(using: .utf8),
+                   let profile = try? JSONDecoder().decode(ReaderBookAppearanceProfile.self, from: data) {
+                    let stamped = ReaderPreferencesStore.stampingCustomThemeIDs(
+                        on: profile,
+                        using: resolvedAppearanceLibrary
+                    )
+                    if let encoded = try? JSONEncoder().encode(stamped),
+                       let json = String(data: encoded, encoding: .utf8) {
+                        return BackupSettingRecord(key: key, kind: kind, value: json)
+                    }
+                }
                 return BackupSettingRecord(key: key, kind: kind, value: value)
             case .bool:
                 let value = (object as? Bool) ?? ((object as? NSNumber)?.boolValue)
@@ -2071,11 +2097,13 @@ final class MeViewModel: ObservableObject {
         return settings.sorted { $0.key < $1.key }
     }
 
+    @discardableResult
     static func applyBackupSettings(
         _ settings: [BackupSettingRecord],
         userDefaults: UserDefaults,
-        speechProfileStore: TTSProfileStore? = nil
-    ) throws {
+        speechProfileStore: TTSProfileStore? = nil,
+        appearanceLibrary: ReaderAppearanceLibrary? = nil
+    ) throws -> BackupGlobalAppearanceRestoreFallback {
         let rssSubscriptions = try decodeRSSBackupValue(
             [RSSSubscription].self,
             key: BackupConstants.rssSubscriptionsKey,
@@ -2093,6 +2121,8 @@ final class MeViewModel: ObservableObject {
         // Load the live profile store before writing legacy endpoint settings.
         let speechProfiles = speechKeys.isEmpty ? nil
             : (speechProfileStore ?? (userDefaults === UserDefaults.standard ? .shared : nil))
+        let resolvedAppearanceLibrary = appearanceLibrary ?? (userDefaults === UserDefaults.standard ? .shared : nil)
+        var globalAppearanceFallback = BackupGlobalAppearanceRestoreFallback()
         let comicKey = ReaderPopGestureMode.comicPopGestureKey
         if !ordinarySettings.contains(where: { $0.key == comicKey }),
            let legacy = ordinarySettings.first(where: { $0.key == "r_popGestureType" }),
@@ -2102,7 +2132,23 @@ final class MeViewModel: ObservableObject {
         for item in ordinarySettings where item.key != "r_popGestureType" {
             switch item.kind {
             case .string:
-                userDefaults.set(item.value, forKey: item.key)
+                if item.key == ReaderPreferencesStore.globalAppearanceStorageKey,
+                   let data = item.value.data(using: .utf8),
+                   let decoded = try? JSONDecoder().decode(ReaderBookAppearanceProfile.self, from: data) {
+                    let reconciled = ReaderPreferencesStore.reconcileGlobalAppearanceForRestore(
+                        decoded,
+                        using: resolvedAppearanceLibrary
+                    )
+                    globalAppearanceFallback = reconciled.fallback
+                    if let encoded = try? JSONEncoder().encode(reconciled.profile),
+                       let json = String(data: encoded, encoding: .utf8) {
+                        userDefaults.set(json, forKey: item.key)
+                    } else {
+                        userDefaults.set(item.value, forKey: item.key)
+                    }
+                } else {
+                    userDefaults.set(item.value, forKey: item.key)
+                }
             case .bool:
                 userDefaults.set(item.value == "true", forKey: item.key)
             case .int:
@@ -2132,6 +2178,7 @@ final class MeViewModel: ObservableObject {
             }
         }
         speechProfiles?.restoreLegacySpeechSettings(keys: speechKeys)
+        return globalAppearanceFallback
     }
 
     private static func decodeRSSBackupValue<T: Decodable>(
