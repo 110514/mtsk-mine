@@ -265,6 +265,7 @@ private struct ReaderScreen: View {
     @State private var bookmarks: [BookmarkEntry] = []
     @StateObject private var annotationController = ReaderAnnotationController()
     @State private var pendingAnnotationJump: (chapterID: String, offset: Int)?
+    @State private var pendingBookmarkPageJump: (chapterID: String, pageIndex: Int)?
     @State private var annotationJumpRevision = 0
     /// 阅读统计 PR2：这次打开阅读器对应的计时会话；onAppear 开始，onDisappear 结束，
     /// scenePhase 切后台/回前台只暂停/恢复，不结束整个会话（翻回来接着算同一段阅读）。
@@ -1189,8 +1190,8 @@ private struct ReaderScreen: View {
     private var rendererInitialPage: Int {
         ReaderPageRestoreResolver.initialPage(
             chapterID: viewModel.currentChapter.id,
-            pendingAdjacentChapterID: nil,
-            pendingAdjacentPage: nil,
+            pendingAdjacentChapterID: pendingBookmarkPageJump?.chapterID,
+            pendingAdjacentPage: pendingBookmarkPageJump?.pageIndex,
             currentPageLocationChapterID: currentPageLocationChapterID,
             currentPage: currentPage,
             totalPages: totalPages,
@@ -1279,6 +1280,13 @@ private struct ReaderScreen: View {
                                     }
                                 }
                             }
+                            if pendingBookmarkPageJump?.chapterID == viewModel.currentChapter.id {
+                                DispatchQueue.main.async {
+                                    if pendingBookmarkPageJump?.chapterID == viewModel.currentChapter.id {
+                                        pendingBookmarkPageJump = nil
+                                    }
+                                }
+                            }
                         },
                         isChromeVisible: !barsHidden,
                         onCenterTap: {
@@ -1293,7 +1301,7 @@ private struct ReaderScreen: View {
                         speechPosition: readerSpeechPosition,
                         speechFollowMode: speechFollowMode,
                         onUserPageNavigation: handleUserPageNavigation,
-                        restoreTextOffset: pendingAnnotationJump != nil,
+                        restoreTextOffset: pendingAnnotationJump?.chapterID == viewModel.currentChapter.id,
                         navigationRevision: annotationJumpRevision,
                         mediaHTML: content.cleanContent,
                         contentTitle: ChineseConverter.convert(content.title ?? "", mode: effectiveFanjianMode),
@@ -3426,13 +3434,14 @@ private struct ReaderScreen: View {
             return
         }
         pendingJumpToLastPage = false
+        pendingBookmarkPageJump = nil
         pendingAnnotationJump = (chapterID: targetChapter.id, offset: entry.utf16Location)
-        annotationJumpRevision += 1
         jumpFromCatalogOverlay(targetChapter)
     }
 
     private func seekVisibleChapter(to offset: Int) {
         let chapterID = viewModel.currentChapter.id
+        pendingBookmarkPageJump = nil
         pendingAnnotationJump = (chapterID: chapterID, offset: offset)
         annotationJumpRevision += 1
         let revision = annotationJumpRevision
@@ -3444,18 +3453,61 @@ private struct ReaderScreen: View {
         }
     }
 
+    private func seekVisibleChapter(toPageIndex pageIndex: Int) {
+        let chapterID = viewModel.currentChapter.id
+        let safePage = max(0, pageIndex)
+        pendingAnnotationJump = nil
+        pendingBookmarkPageJump = (chapterID: chapterID, pageIndex: safePage)
+        currentPage = safePage
+        annotationJumpRevision += 1
+        let revision = annotationJumpRevision
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            if annotationJumpRevision == revision, pendingBookmarkPageJump?.chapterID == chapterID {
+                pendingBookmarkPageJump = nil
+            }
+        }
+    }
+
     private func jumpToBookmark(_ bookmark: BookmarkEntry) {
         guard let chapter = viewModel.catalogSnapshot.firstURLMatch(bookmark.chapterURL, includingEmpty: true) else {
             Task { await showToast("书签章节不存在") }
             return
         }
         pendingJumpToLastPage = false
-        currentPage = max(bookmark.pageIndex, 0)
+        if let savedOffset = bookmark.textOffset {
+            pendingBookmarkPageJump = nil
+            if chapter.id == viewModel.currentChapter.id {
+                catalogSearchText = ""
+                closeChrome()
+                seekVisibleChapter(to: savedOffset)
+                return
+            }
+            pendingAnnotationJump = (chapterID: chapter.id, offset: savedOffset)
+            jumpFromCatalogOverlay(chapter)
+            return
+        }
+        let targetPage = max(bookmark.pageIndex, 0)
+        pendingAnnotationJump = nil
+        if chapter.id == viewModel.currentChapter.id {
+            catalogSearchText = ""
+            closeChrome()
+            handleUserPageNavigation()
+            seekVisibleChapter(toPageIndex: targetPage)
+            return
+        }
+        pendingBookmarkPageJump = (chapterID: chapter.id, pageIndex: targetPage)
         jumpFromCatalogOverlay(chapter)
     }
 
     private func jumpFromCatalogOverlay(_ chapter: ChapterItem) {
         guard !chapter.isVolume else { return }
+        if pendingAnnotationJump?.chapterID != chapter.id {
+            pendingAnnotationJump = nil
+        }
+        if pendingBookmarkPageJump?.chapterID != chapter.id {
+            pendingBookmarkPageJump = nil
+        }
         cancelCatalogJump()
         handleUserPageNavigation()
         catalogJumpTitle = chapter.title
@@ -3471,6 +3523,12 @@ private struct ReaderScreen: View {
             if success {
                 closeChrome()
             } else {
+                if pendingAnnotationJump?.chapterID == chapter.id {
+                    pendingAnnotationJump = nil
+                }
+                if pendingBookmarkPageJump?.chapterID == chapter.id {
+                    pendingBookmarkPageJump = nil
+                }
                 catalogSegmentSelection = 0
                 await showToast("《\(chapter.title)》暂时无法打开")
             }
@@ -6248,7 +6306,8 @@ private struct ReaderScreen: View {
                             bookTitle: viewModel.bookTitle,
                             chapterURL: viewModel.currentChapter.url,
                             chapterTitle: viewModel.currentChapter.title,
-                            pageIndex: currentPage
+                            pageIndex: currentPage,
+                            textOffset: currentPageLocation.textOffset
                         )
                     )
                     await loadBookmarks()

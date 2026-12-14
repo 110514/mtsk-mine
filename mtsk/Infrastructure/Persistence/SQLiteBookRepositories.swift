@@ -231,12 +231,13 @@ actor SQLiteBookmarkRepository: BookmarkRepositoryProtocol {
             """
             INSERT INTO bookmarks (
                 id, book_id, book_title, chapter_url, chapter_title,
-                page_index, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                page_index, text_offset, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 book_title = excluded.book_title,
                 chapter_title = excluded.chapter_title,
                 page_index = excluded.page_index,
+                text_offset = excluded.text_offset,
                 updated_at = excluded.updated_at;
             """,
             bindings: [
@@ -246,6 +247,7 @@ actor SQLiteBookmarkRepository: BookmarkRepositoryProtocol {
                 .text(entry.chapterURL),
                 .text(entry.chapterTitle),
                 .integer(Int64(max(entry.pageIndex, 0))),
+                entry.textOffset.map { .integer(Int64(max($0, 0))) } ?? .null,
                 .double(entry.createdAt.timeIntervalSince1970),
                 .double(entry.updatedAt.timeIntervalSince1970)
             ]
@@ -261,12 +263,24 @@ actor SQLiteBookmarkRepository: BookmarkRepositoryProtocol {
 
     private func makeBookmarkEntry(from row: [String: SQLiteValue]) -> BookmarkEntry {
         let updatedAt = Date(timeIntervalSince1970: row.double("updated_at"))
+        let textOffset: Int?
+        switch row["text_offset"] {
+        case .integer(let value):
+            textOffset = max(Int(value), 0)
+        case .double(let value):
+            textOffset = value.isFinite ? max(Int(value), 0) : nil
+        case .text(let value):
+            textOffset = Int(value).map { max($0, 0) }
+        case .none, .null, .blob:
+            textOffset = nil
+        }
         return BookmarkEntry(
             bookID: row.string("book_id"),
             bookTitle: row.optionalString("book_title") ?? "",
             chapterURL: row.string("chapter_url"),
             chapterTitle: row.optionalString("chapter_title") ?? "",
             pageIndex: Int(row.optionalInteger("page_index") ?? 0),
+            textOffset: textOffset,
             createdAt: row.optionalDouble("created_at").map(Date.init(timeIntervalSince1970:)) ?? updatedAt,
             updatedAt: updatedAt
         )
