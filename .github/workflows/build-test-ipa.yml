@@ -15,6 +15,42 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # iOS 模拟器 UI 冒烟：复现"发现页点书 → 详情页闪退"。
+  # 一旦崩溃，XCUITest 失败日志会带上崩溃堆栈，直接定位根因。
+  ui-test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: List simulator destinations
+        run: |
+          xcrun simctl list devices available | head -40
+          xcodebuild -project mtsk.xcodeproj -scheme mtsk -showdestinations 2>/dev/null | grep "iOS Simulator" | head -20
+
+      - name: Run discover-to-detail crash reproduction test
+        run: |
+          set -o pipefail
+          xcodebuild test -project mtsk.xcodeproj -scheme mtsk \
+            -configuration Debug \
+            -destination 'platform=iOS Simulator,name=iPhone SE (3rd generation)' \
+            -only-testing:mtskUITests/DiscoverBookDetailSmokeTests \
+            -only-testing:mtskUITests/RealSourceSearchDetailSmokeTests \
+            -resultBundlePath "$RUNNER_TEMP/ui-test.xcresult" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            2>&1 | tee "$RUNNER_TEMP/ui-test.log" | tail -120
+
+      - name: Upload UI test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-test-results
+          path: ${{ runner.temp }}/ui-test.xcresult
+          if-no-files-found: ignore
+          retention-days: 7
+
   build:
     runs-on: macos-latest
     steps:
