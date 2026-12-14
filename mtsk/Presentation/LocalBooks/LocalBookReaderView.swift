@@ -55,6 +55,14 @@ struct LocalBookReaderView: View {
     @State private var currentPageUTF16Length = 1
     @State private var previousIdleTimer = false
     private enum Panel { case contents, settings, layout, fonts, theme, paging, interaction, more }
+
+    /// 与在线阅读器一致：设置、排版、字体、主题、翻页、交互都归到「设置」这一个入口下。
+    private static func isSettingsPanel(_ panel: Panel) -> Bool {
+        switch panel {
+        case .settings, .layout, .fonts, .theme, .paging, .interaction: return true
+        case .contents, .more: return false
+        }
+    }
     @State private var pdf: PDFDocument?
     @State private var pdfOutline: [PDFOutlineRow] = []
     @State private var loadingError: String?
@@ -208,7 +216,7 @@ struct LocalBookReaderView: View {
                 }
                 VStack(spacing: 0) {
                     topBar.padding(.leading, geometry.safeAreaInsets.leading)
-                        .padding(.trailing, geometry.safeAreaInsets.trailing).padding(.top, safeTop).background(ReadingChromeStyle.background)
+                        .padding(.trailing, geometry.safeAreaInsets.trailing).padding(.top, safeTop).background(barBackground)
                         .offset(y: chromeVisible || reduceMotion ? 0 : -topBarHeight)
                         .opacity(chromeVisible ? 1 : 0)
                         .animation(AppMotion.panel(reduceMotion: reduceMotion), value: chromeVisible)
@@ -222,14 +230,16 @@ struct LocalBookReaderView: View {
                             previousTitle: usesPageControls ? "上一页" : "上一章",
                             nextTitle: usesPageControls ? "下一页" : "下一章")
                         ReaderBottomToolbar(items: [
-                            .init(id: "catalog", title: "目录", assetName: "target_mulu", selectedAssetName: "target_mulu_hl", isSelected: false) { open(.contents) },
-                            .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl", isSelected: false) { open(.settings) }
+                            .init(id: "catalog", title: "目录", assetName: "target_mulu", selectedAssetName: "target_mulu_hl",
+                                  isSelected: panel == .contents) { open(.contents) },
+                            .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl",
+                                  isSelected: panel.map(Self.isSettingsPanel) ?? false) { open(.settings) }
                         ], accent: ReadingChromeStyle.accent, animation: AppMotion.panel(reduceMotion: reduceMotion))
                     }
                     .frame(height: ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight)
                     .padding(.leading, geometry.safeAreaInsets.leading)
                     .padding(.trailing, geometry.safeAreaInsets.trailing)
-                    .padding(.bottom, safeBottom).background(ReadingChromeStyle.background)
+                    .padding(.bottom, safeBottom).background(barBackground)
                     .offset(y: chromeVisible || reduceMotion ? 0 : bottomBarHeight)
                     .opacity(chromeVisible ? 1 : 0)
                     .animation(AppMotion.panel(reduceMotion: reduceMotion), value: chromeVisible)
@@ -644,7 +654,86 @@ struct LocalBookReaderView: View {
                      currentPageLength: currentPageUTF16Length, checkPositionConflict: !useStored)
     }
 
+    /// 顶栏/底栏底色：新版纸墨用随明暗自适应的实色栏（纸色 / 墨色），经典保持深灰 chrome。
+    private var barBackground: Color {
+        AppSkinLayout.active.readerBars.isInk ? InkChrome.paperBar : ReadingChromeStyle.background
+    }
+
+    /// 顶栏/底栏控件前景：新版用纸墨自适应前景（浅色主题墨色、夜间白色），经典用香色 chrome 灰。
+    private var barForeground: Color {
+        AppSkinLayout.active.readerBars.isInk ? InkReader.text.opacity(0.88) : ReadingChromeStyle.iconTint
+    }
+
+    /// 新版「纸墨」顶栏：与在线阅读器 `inkTopOverlay` 同一套——线性 SF 图标、居中书名、
+    /// 随阅读主题明暗自适应的前景色。经典皮肤保持原来的位图图标与香色 chrome。
+    @ViewBuilder
     private var topBar: some View {
+        if AppSkinLayout.active.readerBars.isInk {
+            inkTopBar
+        } else {
+            classicTopBar
+        }
+    }
+
+    private static let inkTopIconSize: CGFloat = 44
+
+    private var inkTopBar: some View {
+        ZStack {
+            Text(book.title)
+                .appChromeFont(size: 15.5, weight: .semibold)
+                .foregroundStyle(InkReader.text)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 2 * (Self.inkTopIconSize + 2))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(book.title)
+
+            HStack(spacing: 2) {
+                inkTopIconButton(systemImage: "chevron.left", accessibilityLabel: "返回", action: finish)
+                    .accessibilityIdentifier("local.reader.back")
+                Spacer(minLength: 0)
+                if let image = originalImageInToolbar {
+                    Button {
+                        setBars(false)
+                        originalImagePreview = image
+                    } label: {
+                        Text("查看图片").appChromeFont(size: 14)
+                            .foregroundStyle(InkReader.accent)
+                            .padding(.horizontal, 8).frame(minHeight: 44)
+                    }
+                    .buttonStyle(InkReaderPressStyle())
+                    .accessibilityIdentifier("local.reader.image.open")
+                }
+                inkTopIconButton(systemImage: "ellipsis", accessibilityLabel: "更多") { open(.more) }
+                    .accessibilityIdentifier("local.reader.more")
+            }
+        }
+        .padding(.horizontal, 6)
+        .frame(height: ReadingChromeStyle.topBarHeight)
+        .background(barBackground.ignoresSafeArea(edges: .top))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(InkReader.hairline).frame(height: 0.5)
+        }
+    }
+
+    /// 与在线阅读器 `inkTopIconButton` 同构：SF Symbol + 自适应前景色 + 纸墨按压动效。
+    private func inkTopIconButton(systemImage: String, tint: Color? = nil,
+                                  accessibilityLabel: String, action: @escaping () -> Void) -> some View {
+        Button {
+            AppHaptics.light()
+            action()
+        } label: {
+            Image(systemName: systemImage)
+                .appChromeFont(size: 17, weight: .medium)
+                .foregroundStyle(tint ?? barForeground)
+                .frame(width: Self.inkTopIconSize, height: Self.inkTopIconSize)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(InkReaderPressStyle())
+        .accessibilityLabel(accessibilityLabel)
+    }
+
+    private var classicTopBar: some View {
         HStack(spacing: 0) {
             Button(action: finish) {
                 Image("target_back").resizable().scaledToFit().frame(width: 30, height: 30).frame(width: 44, height: 44)
@@ -665,7 +754,7 @@ struct LocalBookReaderView: View {
             }.accessibilityLabel("更多")
                 .accessibilityIdentifier("local.reader.more")
         }
-        .padding(.horizontal, 6).foregroundStyle(ReadingChromeStyle.iconTint)
+        .padding(.horizontal, 6).foregroundStyle(barForeground)
         .buttonStyle(ReaderToolbarButtonStyle())
         .frame(height: ReadingChromeStyle.topBarHeight)
     }
