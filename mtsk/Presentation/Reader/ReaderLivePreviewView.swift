@@ -1160,6 +1160,7 @@ private struct ReaderPreviewGuideOverlay: View {
     let titleBlock: MTSKChapterTitleBlock?
 
     private let guideColor = Color(red: 0.90, green: 0.34, blue: 0.24)
+    private let baselineGuideColor = Color(red: 0.16, green: 0.54, blue: 0.88)
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -1172,16 +1173,27 @@ private struct ReaderPreviewGuideOverlay: View {
                     isScroll: false,
                     availableFooterWidth: layout.footer.width
                 )
-                let bandTop = protected.top
-                let bandHeight = max(0, layout.body.minY - bandTop)
-                Rectangle()
-                    .fill(guideColor.opacity(0.14))
-                    .frame(width: referenceSize.width, height: bandHeight)
-                    .offset(y: bandTop)
-                dashedHorizontalLine(y: bandTop)
+                let baselineY = protected.top
+                let bandTop = min(baselineY, layout.body.minY)
+                let bandHeight = abs(layout.body.minY - baselineY)
+                if bandHeight > 0.5 {
+                    Rectangle()
+                        .fill((draft.topMargin < 0 ? baselineGuideColor : guideColor).opacity(0.14))
+                        .frame(width: referenceSize.width, height: bandHeight)
+                        .offset(y: bandTop)
+                }
+                baselineHorizontalLine(y: baselineY)
+                baselineTag("默认 0")
+                    .position(
+                        x: max(46, referenceSize.width - 38),
+                        y: baselineY <= 16 ? baselineY + 11 : max(12, baselineY - 11)
+                    )
                 dashedHorizontalLine(y: layout.body.minY)
-                guidePill("上边距 \(Int(draft.topMargin.rounded()))")
-                    .position(x: referenceSize.width / 2, y: max(bandTop + 14, layout.body.minY - max(bandHeight / 2, 14)))
+                guidePill("上边距 \(signedOffsetText(draft.topMargin))")
+                    .position(
+                        x: referenceSize.width / 2,
+                        y: min(referenceSize.height - 20, max(baselineY, layout.body.minY) + 16)
+                    )
 
             case .bottomMargin:
                 let protected = ReaderViewportLayout.protectedInsets(
@@ -1191,16 +1203,27 @@ private struct ReaderPreviewGuideOverlay: View {
                     isScroll: false,
                     availableFooterWidth: layout.footer.width
                 )
-                let bandBottom = referenceSize.height - protected.bottom
-                let bandHeight = max(0, bandBottom - layout.body.maxY)
-                Rectangle()
-                    .fill(guideColor.opacity(0.14))
-                    .frame(width: referenceSize.width, height: bandHeight)
-                    .offset(y: layout.body.maxY)
+                let baselineY = referenceSize.height - protected.bottom
+                let bandTop = min(baselineY, layout.body.maxY)
+                let bandHeight = abs(baselineY - layout.body.maxY)
+                if bandHeight > 0.5 {
+                    Rectangle()
+                        .fill((draft.bottomMargin < 0 ? baselineGuideColor : guideColor).opacity(0.14))
+                        .frame(width: referenceSize.width, height: bandHeight)
+                        .offset(y: bandTop)
+                }
+                baselineHorizontalLine(y: baselineY)
+                baselineTag("默认 0")
+                    .position(
+                        x: max(46, referenceSize.width - 38),
+                        y: baselineY >= referenceSize.height - 16 ? baselineY - 11 : min(referenceSize.height - 12, baselineY + 11)
+                    )
                 dashedHorizontalLine(y: layout.body.maxY)
-                dashedHorizontalLine(y: bandBottom)
-                guidePill("下边距 \(Int(draft.bottomMargin.rounded()))")
-                    .position(x: referenceSize.width / 2, y: min(bandBottom - 14, layout.body.maxY + max(bandHeight / 2, 14)))
+                guidePill("下边距 \(signedOffsetText(draft.bottomMargin))")
+                    .position(
+                        x: referenceSize.width / 2,
+                        y: max(20, min(baselineY, layout.body.maxY) - 16)
+                    )
 
             case .horizontalMargin:
                 let leftW = max(0, layout.body.minX)
@@ -1242,16 +1265,46 @@ private struct ReaderPreviewGuideOverlay: View {
                     .position(x: referenceSize.width / 2, y: gapTop + max(gapHeight / 2, 14))
 
             case .headerMargins:
+                let baselineY = ReaderViewportLayout.titleTopBaseline(safeAreaTop: safeAreaInsets.top)
+                let offsetTop = min(baselineY, layout.title.minY)
+                let offsetHeight = abs(layout.title.minY - baselineY)
+                if offsetHeight > 0.5 {
+                    Rectangle()
+                        .fill(baselineGuideColor.opacity(0.14))
+                        .frame(width: referenceSize.width, height: offsetHeight)
+                        .offset(y: offsetTop)
+                }
+                baselineHorizontalLine(y: baselineY)
+                baselineTag("安全基准 0")
+                    .position(
+                        x: max(54, referenceSize.width - 48),
+                        y: baselineY <= 16 ? baselineY + 11 : max(12, baselineY - 11)
+                    )
                 Rectangle()
                     .stroke(guideColor.opacity(0.85), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
                     .frame(width: max(1, layout.title.width), height: max(1, layout.title.height))
                     .offset(x: layout.title.minX, y: layout.title.minY)
                 dashedHorizontalLine(y: layout.title.minY)
                 dashedVerticalLine(x: layout.title.minX)
-                guidePill("页眉 上 \(Int(draft.widgetTitleTop.rounded())) · 左 \(Int(draft.effectiveWidgetTitleLeft.rounded()))")
-                    .position(x: referenceSize.width / 2, y: layout.title.maxY + 18)
+                guidePill("页眉 上 \(signedOffsetText(draft.widgetTitleTop)) · 左 \(Int(draft.effectiveWidgetTitleLeft.rounded()))")
+                    .position(x: referenceSize.width / 2, y: min(referenceSize.height - 20, max(layout.title.maxY, baselineY) + 18))
 
             case .footerMargins:
+                let baselineY = referenceSize.height - ReaderViewportLayout.footerBottomBaseline(safeAreaBottom: safeAreaInsets.bottom)
+                let offsetTop = min(baselineY, layout.footer.maxY)
+                let offsetHeight = abs(layout.footer.maxY - baselineY)
+                if offsetHeight > 0.5 {
+                    Rectangle()
+                        .fill(baselineGuideColor.opacity(0.14))
+                        .frame(width: referenceSize.width, height: offsetHeight)
+                        .offset(y: offsetTop)
+                }
+                baselineHorizontalLine(y: baselineY)
+                baselineTag("安全基准 0")
+                    .position(
+                        x: max(54, referenceSize.width - 48),
+                        y: baselineY >= referenceSize.height - 16 ? baselineY - 11 : min(referenceSize.height - 12, baselineY + 11)
+                    )
                 Rectangle()
                     .stroke(guideColor.opacity(0.85), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
                     .frame(width: max(1, layout.footer.width), height: max(1, layout.footer.height))
@@ -1259,8 +1312,8 @@ private struct ReaderPreviewGuideOverlay: View {
                 dashedHorizontalLine(y: layout.footer.maxY)
                 dashedVerticalLine(x: layout.footer.minX)
                 dashedVerticalLine(x: layout.footer.maxX)
-                guidePill("页脚 下 \(Int(draft.widgetBottom.rounded())) · 左 \(Int(draft.effectiveWidgetLeft.rounded())) · 右 \(Int(draft.effectiveWidgetRight.rounded()))")
-                    .position(x: referenceSize.width / 2, y: max(20, layout.footer.minY - 18))
+                guidePill("页脚 下 \(signedOffsetText(draft.widgetBottom)) · 左 \(Int(draft.effectiveWidgetLeft.rounded())) · 右 \(Int(draft.effectiveWidgetRight.rounded()))")
+                    .position(x: referenceSize.width / 2, y: max(20, min(layout.footer.minY, baselineY) - 18))
             }
         }
     }
@@ -1279,6 +1332,33 @@ private struct ReaderPreviewGuideOverlay: View {
             path.addLine(to: CGPoint(x: x, y: referenceSize.height))
         }
         .stroke(guideColor.opacity(0.82), style: StrokeStyle(lineWidth: 1, dash: [5, 3]))
+    }
+
+    private func baselineHorizontalLine(y: CGFloat) -> some View {
+        Path { path in
+            path.move(to: CGPoint(x: 0, y: y))
+            path.addLine(to: CGPoint(x: referenceSize.width, y: y))
+        }
+        .stroke(baselineGuideColor.opacity(0.88), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+    }
+
+    private func baselineTag(_ text: String) -> some View {
+        Text(text)
+            .appChromeFont(size: 10, weight: .semibold)
+            .monospacedDigit()
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(baselineGuideColor.opacity(0.90))
+            )
+    }
+
+    private func signedOffsetText(_ value: Double) -> String {
+        let rounded = Int(value.rounded())
+        if rounded > 0 { return "+\(rounded)" }
+        return "\(rounded)"
     }
 
     private func guidePill(_ text: String) -> some View {

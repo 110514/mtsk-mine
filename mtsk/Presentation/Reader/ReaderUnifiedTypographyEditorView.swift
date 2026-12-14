@@ -711,6 +711,10 @@ struct ReaderUnifiedTypographyEditorView: View {
                         allowsDialogueHighlight: allowsDialogueHighlight,
                         showDialogueHighlight: showDialogueHighlight,
                         availableBodyHeight: availableBodyHeight,
+                        referenceViewportSize: effectivePreviewContext.referenceViewportSize,
+                        referenceSafeAreaInsets: effectivePreviewContext.referenceSafeAreaInsets,
+                        allowsDoubleColumn: effectivePreviewContext.allowsDoubleColumn,
+                        isScrollMode: effectivePreviewContext.turnPageType == 3,
                         inputCoordinator: inputCoordinator,
                         onAdjustingGuide: { guide in
                             if activeGuide != guide {
