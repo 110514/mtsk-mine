@@ -29,6 +29,8 @@ struct SearchView<Detail: View>: View {
     let currentSourceID: String?
     let initialQuery: String?
     let initialScope: SearchScope?
+    /// iOS 16.0–16.3 专用：栈根路由 push 详情（见 SearchDetailPush 注释）。
+    var pushDetailLegacy: ((SearchBookItem) -> Void)? = nil
     @State private var appliedInitialRoute = false
     @State private var currentSource: SourceSummary?
     @State private var hasNoEnabledSources = false
@@ -117,7 +119,11 @@ struct SearchView<Detail: View>: View {
                 .padding(.bottom, AppSpacing.extraLarge)
             }
         }
-        .modifier(SearchDetailPush(item: $activeDetailItem, detailFactory: detailFactory))
+        .modifier(SearchDetailPush(
+            item: $activeDetailItem,
+            detailFactory: detailFactory,
+            pushDetailLegacy: pushDetailLegacy
+        ))
         .background((InkPaper.pageCanvas).ignoresSafeArea())
         .hidesNavigationBarCompat()
         .sheet(item: $selectedOriginsBook, onDismiss: {
@@ -982,16 +988,33 @@ private struct SearchOriginsSheet<Detail: View>: View {
 
 /// iOS 16 的搜索结果页是「根页面 push 出来的页面」。在这个页面里再挂一个
 /// `navigationDestination(isPresented:)`，iOS 16 上会出现绑定已置位但详情不 push
-/// 的情况——表现就是搜索结果出来了，点书没反应。改用仓库里 iOS 15 分支一直在用的
-/// `NavigationLink(isActive:)` 路径；iOS 17+ 保持 `navigationDestination` 不变。
+/// 的情况——表现就是搜索结果出来了，点书没反应。
+///
+/// 三条通路：
+/// - iOS 16.4+：`navigationDestination(item:)`（该 API 16.4 才加入），嵌套 push 可靠。
+/// - iOS 16.0–16.3：嵌套 `navigationDestination(isPresented:)` 不 push（原 bug），而在
+///   `NavigationStack` 内挂 `NavigationLink(isActive:)` 会在进入详情约 1 秒后闪退
+///   （NavigationStack 官方不支持与遗留 NavigationLink 混用）。这两个都不能用，
+///   改走栈根路由 `pushDetailLegacy`（与书架/发现页开书同一通路，`NavigationStack(path:)`
+///   数组驱动在 iOS 16 上可靠）。
+/// - iOS 15：UINavigationController 环境，仓库 iOS 15 分支一直用的
+///   `NavigationLink(isActive:)` 隐藏链接是可靠路径，保持不变。
 private struct SearchDetailPush<Detail: View>: ViewModifier {
     @Binding var item: SearchBookItem?
     let detailFactory: (SearchBookItem) -> Detail
+    var pushDetailLegacy: ((SearchBookItem) -> Void)? = nil
 
     func body(content: Content) -> some View {
-        if #available(iOS 17.0, *) {
+        if #available(iOS 16.4, *) {
             content.navigationDestination(item: $item) { value in
                 detailFactory(value)
+            }
+        } else if let pushDetailLegacy, #available(iOS 16.0, *) {
+            content.onChange(of: item) { newValue in
+                guard let value = newValue else { return }
+                // 清掉本地状态，避免返回搜索页时重复触发；push 由栈根路由完成。
+                item = nil
+                pushDetailLegacy(value)
             }
         } else {
             content.background(
