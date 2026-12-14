@@ -1044,8 +1044,8 @@ final class SourceLibraryViewModel: ObservableObject {
         do {
             // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission.withPermit 注释）。
             // 老系统跳过：规则回放不带调试记录器，回放本身照常执行。
-            let runReplay: () async throws -> SourceWorkflowReplayReport = {
-                try await replaySourceWorkflowUseCase.execute(
+            let runReplay: () async throws -> SourceWorkflowReplayReport = { [self] in
+                try await self.replaySourceWorkflowUseCase.execute(
                     sourceAlias: trimmedAlias,
                     keyword: trimmedKeyword
                 )
