@@ -50,6 +50,12 @@ struct LocalBookshelfSection: View {
     /// 与在线书架一样翻开封面，铺满屏幕时无动画弹出阅读器；不能播放时照常弹出。
     private func present(_ book: LocalBook, epubSpineLayout: EPUBPublicationParser.SpineLayout = .unknown) {
         onPresentBook?(book.id)
+        LastActualReadingStore.shared.record(
+            bookID: book.id,
+            sourceID: "",
+            mediaKind: comicBookIDs.contains(book.id) ? "comic" : "text",
+            isLocal: true
+        )
         self.epubSpineLayout = epubSpineLayout
         let preference = UserDefaults.standard.object(forKey: book.originalEPUBPreferenceKey) as? Bool
         let opensOriginal = book.format == .epub && (preference ?? epubSpineLayout.isEntirelyFixed)
@@ -363,6 +369,8 @@ struct LocalBookCover: View {
             if AppSkinLayout.active.localShelf.isInk {
                 if let image {
                     Image(uiImage: image).resizable().scaledToFill()
+                        .frame(width: width, height: height)
+                        .clipped()
                         .overlay(InkBookSpine(coverWidth: width))
                 } else if AppBookCoverAppearanceKind.active.usesBundledInkCoverFallback {
                     // 夜阑：没有封面时用内置的水墨封面，同一本书永远挑到同一张。
@@ -390,7 +398,11 @@ struct LocalBookCover: View {
                 }
             } else {
                 Color(.secondarySystemBackground)
-                if let image { Image(uiImage: image).resizable().scaledToFill() }
+                if let image {
+                    Image(uiImage: image).resizable().scaledToFill()
+                        .frame(width: width, height: height)
+                        .clipped()
+                }
                 else {
                     VStack(spacing: AppSpacing.small) {
                         Image(systemName: book.format == .pdf ? "doc.richtext" : "book.closed").font(.title2)
