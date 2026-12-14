@@ -158,7 +158,10 @@ struct ReaderBookAppearanceEditor: View {
         let themeOptions = appearance.themeOptions.filter { $0.isDark == previewIsDark }
         let themeSelection = Binding(
             get: { previewTheme.storageIndex },
-            set: { activeProfileBinding.wrappedValue[previewIsDark].themeIndex = $0 }
+            set: { newIndex in
+                activeProfileBinding.wrappedValue[previewIsDark].themeIndex = newIndex
+                activeProfileBinding.wrappedValue[previewIsDark].customThemeID = appearance.customThemeID(for: newIndex)
+            }
         )
         let fontSelection = Binding(
             get: { fontOptions.contains(where: { $0.fontName == variant.layout.fontName }) ? variant.layout.fontName : "" },
@@ -215,7 +218,7 @@ struct ReaderBookAppearanceEditor: View {
         saveTask = Task {
             defer { saveTask = nil }
             do {
-                try await preferences.saveBookAppearance(draft)
+                try await preferences.saveBookAppearance(draft, using: appearance)
                 dismiss()
             } catch is CancellationError {
             } catch let required as PremiumRequiredError {
