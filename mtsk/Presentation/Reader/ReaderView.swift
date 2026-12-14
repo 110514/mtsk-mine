@@ -223,6 +223,7 @@ private struct ReaderScreen: View {
     @State private var showsContentFilter = false
     @State private var showsTapZoneEditor = false
     @State private var showsSwipeGestureEditor = false
+    @State private var showsSelectionMenuEditor = false
     @State private var showsBookFanjianDialog = false
     @AppStorage("tr_useLongPress") private var longPressSelectText = true
     /// 听书进度与当前阅读位置不在同一章时，让用户选从哪里听（参照 Kindle/Audible 的 Whispersync 做法）。
@@ -316,6 +317,12 @@ private struct ReaderScreen: View {
     @State private var catalogJumpTask: Task<Void, Never>?
     @State private var catalogJumpTitle: String?
     @State private var showsBookSearch = false
+    @State private var bookSearchInitialQuery = ""
+    private struct SelectionFilterDraft: Identifiable {
+        let id = UUID()
+        let pattern: String
+    }
+    @State private var selectionFilterDraft: SelectionFilterDraft?
     @State private var lastPageTurnAcceleration: (page: Int, at: Date)?
     @State private var visibleChapterContext: ReaderVisibleChapterContext?
     @State private var pageWindowRecenterTask: Task<Void, Never>?
@@ -731,14 +738,34 @@ private struct ReaderScreen: View {
         AnyView(readerCanvas)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .readerSafeAreaObservation(insets: $viewportSafeAreaInsets, hasMeasured: $hasMeasuredViewport, stabilizesChanges: AppSkinBehavior.active.readerStabilizesSafeArea)
-        .sheet(isPresented: $showsBookSearch) {
+        .sheet(isPresented: $showsBookSearch, onDismiss: { bookSearchInitialQuery = "" }) {
             ReaderBookSearchSheet(requests: { try await viewModel.completeBookRequests() }, fetch: { request in
                 try await fetchReaderChapter(request).readerDisplayableText
             }, onSelect: { chapter in
                 showsBookSearch = false
                 jumpFromCatalogOverlay(chapter)
-            })
-            .id(viewModel.bookID)
+            }, initialQuery: bookSearchInitialQuery)
+            .id("\(viewModel.bookID)|\(bookSearchInitialQuery)")
+        }
+        .sheet(item: $selectionFilterDraft) { draft in
+            ReaderFilterRuleEditorSheet(
+                initialRule: nil,
+                currentBook: viewModel.readerFilterBookScope,
+                prefilledPattern: draft.pattern,
+                defaultToCurrentBook: true
+            ) { rule in
+                let saved = ReaderContentFilterStore.shared.update { config in
+                    config.rules.insert(rule, at: 0)
+                }
+                if saved {
+                    Task {
+                        _ = await viewModel.applyContentFilterChange()
+                        await showToast("已添加净化规则")
+                    }
+                } else {
+                    Task { await showToast("规则数量已达上限") }
+                }
+            }
         }
         .sheet(item: $exportPrompt, onDismiss: continueExportAfterPrompt) { prompt in
             switch prompt {
@@ -817,6 +844,11 @@ private struct ReaderScreen: View {
                         openTutorialPanel()
                     }
                 )
+            }
+        }
+        .sheet(isPresented: $showsSelectionMenuEditor) {
+            CompatibleNavigationRoot {
+                ReaderSelectionMenuEditorView(showsDoneButton: true)
             }
         }
         .sheet(item: $annotationController.activeNoteDraft) { draft in
@@ -2842,6 +2874,37 @@ private struct ReaderScreen: View {
             ReaderSettingsDivider()
 
             Button {
+                closeActivePanel()
+                showsSelectionMenuEditor = true
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "slider.horizontal.3")
+                        .appChromeFont(size: 16, weight: .medium)
+                        .foregroundStyle(ReaderSettingsStyle.accent)
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("选字工具栏")
+                            .appChromeFont(size: 15, weight: .medium)
+                            .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
+                        Text("自定义长按选字菜单开关与排序")
+                            .appChromeFont(size: 11)
+                            .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .appChromeFont(size: 12, weight: .semibold)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
+                }
+                .padding(.horizontal, AppSpacing.large)
+                .padding(.vertical, 12)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("reader.interaction.selectionMenu")
+
+            ReaderSettingsDivider()
+
+            Button {
                 openTutorialPanel()
             } label: {
                 HStack(spacing: 12) {
@@ -3378,6 +3441,21 @@ private struct ReaderScreen: View {
     }
 
     private func handleReaderSelectionAction(_ context: ReaderSelectionActionContext, chapterText: String) {
+        switch context.action {
+        case .filterContent:
+            let trimmed = context.selection.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            selectionFilterDraft = SelectionFilterDraft(pattern: trimmed)
+            return
+        case .searchInBook:
+            let trimmed = context.selection.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            bookSearchInitialQuery = trimmed
+            showsBookSearch = true
+            return
+        default:
+            break
+        }
         annotationController.handleSelectionAction(
             context,
             chapterText: chapterText,
