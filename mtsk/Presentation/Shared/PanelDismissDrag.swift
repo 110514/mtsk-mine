@@ -55,7 +55,15 @@ struct PanelDismissDrag: ViewModifier {
                 )
                 .allowsHitTesting(false)
             }
-            .onDisappear { dragOffset = 0 }
+            .onDisappear {
+                dragOffset = 0
+                isDragging = false
+            }
+            .onChangeCompat(of: isActive) { active in
+                guard !active else { return }
+                dragOffset = 0
+                isDragging = false
+            }
     }
 
     private func handleChanged(translation: CGSize, velocity: CGPoint) {
@@ -73,7 +81,7 @@ struct PanelDismissDrag: ViewModifier {
         guard isDragging || dy > Self.startSlop else { return }
         if !isDragging {
             isDragging = true
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+            AppHaptics.light()
         }
         // 越往下拖越沉，避免无限拉长。
         dragOffset = dy > Self.dismissDistance

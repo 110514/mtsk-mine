@@ -1830,7 +1830,8 @@ struct RootView: View {
             || !externalSourceFiles.isEmpty
             || externalSourceImportTask != nil
             || sourceLibraryViewModel.isExternalImportPreviewPending
-        let hasActiveRoute = !navigationCoordinator.path.isEmpty
+        let hasActiveRoute = homeMode != .bookshelf || drawerOffset >= 0.5
+            || !navigationCoordinator.path.isEmpty
             || navigationCoordinator.route != nil
             || historyLocalReader != nil
             || historyLocalOpeningBookID != nil
@@ -1875,7 +1876,8 @@ struct RootView: View {
                 return
             }
 
-            let stillIdle = navigationCoordinator.path.isEmpty
+            let stillIdle = homeMode == .bookshelf && drawerOffset < 0.5
+                && navigationCoordinator.path.isEmpty
                 && navigationCoordinator.route == nil
                 && historyLocalReader == nil
                 && historyLocalOpeningBookID == nil
@@ -1896,6 +1898,7 @@ struct RootView: View {
             case .online(let entry):
                 let item = await container.fetchBookshelfUseCase.itemForResuming(entry)
                 guard !Task.isCancelled,
+                      homeMode == .bookshelf, drawerOffset < 0.5,
                       navigationCoordinator.path.isEmpty,
                       navigationCoordinator.route == nil,
                       historyLocalReader == nil,
