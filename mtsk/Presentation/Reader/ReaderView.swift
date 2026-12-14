@@ -213,7 +213,7 @@ enum ReaderPageRestoreResolver {
 }
 
 /// 当前章的分页坐标：`ReaderScreen` 对外暴露给书签跳转用（页码↔字符偏移的换算依据）。
-struct ReaderPageLayout: Equatable, Sendable {
+struct ReaderBookmarkPageLayout: Equatable, Sendable {
     let chapterURL: String
     let pageRanges: [ReaderPageRange]
 
@@ -303,7 +303,7 @@ private struct ReaderScreen: View {
     /// 本书书签是否已经完整读过一次；读过后图标判定只走本地列表，翻页不再逐页查库。
     @State private var bookmarksLoaded = false
     /// 阅读器回传的当前章分页坐标；旧书签回填与内容坐标换算都靠它。
-    @State private var currentBookmarkPageRangeSnapshot = ReaderPageLayout(chapterURL: "", pageRanges: [])
+    @State private var currentBookmarkPageRangeSnapshot = ReaderBookmarkPageLayout(chapterURL: "", pageRanges: [])
     @StateObject private var annotationController = ReaderAnnotationController()
     @State private var pendingAnnotationJump: (chapterID: String, offset: Int)?
     @State private var annotationJumpRevision = 0
@@ -988,7 +988,7 @@ private struct ReaderScreen: View {
             pendingEdgeRecenter = nil
             lastVisiblePageSelectionKey = ""
             if currentBookmarkPageRangeSnapshot.chapterURL != normalizedChapterURLMatchText(viewModel.currentChapter.url) {
-                currentBookmarkPageRangeSnapshot = ReaderPageLayout(chapterURL: "", pageRanges: [])
+                currentBookmarkPageRangeSnapshot = ReaderBookmarkPageLayout(chapterURL: "", pageRanges: [])
             }
             syncBookmarkState()
             showTutorialNudge = false
@@ -1329,7 +1329,7 @@ private struct ReaderScreen: View {
                         onPageSelectionChange: handleVisiblePageSelection(_:),
                         onPageRangesChange: { chapterURL, ranges in
                             // 分页坐标回传给 `ReaderScreen`：书签跳转与旧书签回填靠它换算页码。
-                            let layout = ReaderPageLayout(
+                            let layout = ReaderBookmarkPageLayout(
                                 chapterURL: normalizedChapterURLMatchText(chapterURL),
                                 pageRanges: ranges
                             )
