@@ -611,6 +611,54 @@ actor Database {
                     dbPointer: dbPointer
                 )
             }
+
+            // 新装和升级共用外层事务。旧书签保留 -1，首次打开时回填内容坐标。
+            if try migrationApplied(bookmarkAnchorMigrationID, dbPointer: dbPointer) == false {
+                try ensureColumnExists(
+                    dbPointer: dbPointer,
+                    table: "bookmarks",
+                    column: "utf16_offset",
+                    definition: "INTEGER NOT NULL DEFAULT -1"
+                )
+                try ensureColumnExists(
+                    dbPointer: dbPointer,
+                    table: "bookmarks",
+                    column: "anchor_quote",
+                    definition: "TEXT NOT NULL DEFAULT ''"
+                )
+                try ensureColumnExists(
+                    dbPointer: dbPointer,
+                    table: "bookmarks",
+                    column: "anchor_prefix",
+                    definition: "TEXT NOT NULL DEFAULT ''"
+                )
+                try ensureColumnExists(
+                    dbPointer: dbPointer,
+                    table: "bookmarks",
+                    column: "anchor_suffix",
+                    definition: "TEXT NOT NULL DEFAULT ''"
+                )
+                // 已锚定的书签按 (book, chapter, offset) 唯一；未锚定的旧记录不参与该约束。
+                try execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_bookmarks_anchor
+                    ON bookmarks(book_id, chapter_url, utf16_offset)
+                    WHERE utf16_offset >= 0;
+                    """,
+                    dbPointer: dbPointer
+                )
+                try execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_bookmarks_chapter_page
+                    ON bookmarks(book_id, chapter_url, page_index);
+                    """,
+                    dbPointer: dbPointer
+                )
+                try execute(
+                    "INSERT INTO schema_migrations (id, applied_at) VALUES ('\(bookmarkAnchorMigrationID)', \(Date().timeIntervalSince1970));",
+                    dbPointer: dbPointer
+                )
+            }
         }
     }
 
@@ -1007,57 +1055,6 @@ actor Database {
         )
 
         try createBookAnnotationsTable(dbPointer: dbPointer)
-
-        // 书签内容坐标（017）：书签从「第几页」改为「页首字的 UTF-16 偏移 + 引用上下文」。
-        // 旧记录 utf16_offset 保持 -1，用户首次打开该条书签时再按当时排版回填。
-        if try migrationApplied(bookmarkAnchorMigrationID, dbPointer: dbPointer) == false {
-            try withTransaction(dbPointer: dbPointer) {
-                try ensureColumnExists(
-                    dbPointer: dbPointer,
-                    table: "bookmarks",
-                    column: "utf16_offset",
-                    definition: "INTEGER NOT NULL DEFAULT -1"
-                )
-                try ensureColumnExists(
-                    dbPointer: dbPointer,
-                    table: "bookmarks",
-                    column: "anchor_quote",
-                    definition: "TEXT NOT NULL DEFAULT ''"
-                )
-                try ensureColumnExists(
-                    dbPointer: dbPointer,
-                    table: "bookmarks",
-                    column: "anchor_prefix",
-                    definition: "TEXT NOT NULL DEFAULT ''"
-                )
-                try ensureColumnExists(
-                    dbPointer: dbPointer,
-                    table: "bookmarks",
-                    column: "anchor_suffix",
-                    definition: "TEXT NOT NULL DEFAULT ''"
-                )
-                // 已锚定的书签按 (book, chapter, offset) 唯一；未锚定的旧记录不参与该约束。
-                try execute(
-                    """
-                    CREATE UNIQUE INDEX IF NOT EXISTS idx_bookmarks_anchor
-                    ON bookmarks(book_id, chapter_url, utf16_offset)
-                    WHERE utf16_offset >= 0;
-                    """,
-                    dbPointer: dbPointer
-                )
-                try execute(
-                    """
-                    CREATE INDEX IF NOT EXISTS idx_bookmarks_chapter_page
-                    ON bookmarks(book_id, chapter_url, page_index);
-                    """,
-                    dbPointer: dbPointer
-                )
-                try execute(
-                    "INSERT INTO schema_migrations (id, applied_at) VALUES ('\(bookmarkAnchorMigrationID)', \(Date().timeIntervalSince1970));",
-                    dbPointer: dbPointer
-                )
-            }
-        }
 
         // Lightweight migration for existing local databases (idempotent).
         try ensureColumnExists(

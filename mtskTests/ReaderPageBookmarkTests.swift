@@ -164,6 +164,34 @@ struct ReaderPageBookmarkTests {
         #expect(remaining.first?.anchor.utf16Offset == second.utf16Offset)
     }
 
+    @Test func upgradePreservesLegacyBookmarksAcrossReopen() async throws {
+        let filename = "bookmark-upgrade-\(UUID().uuidString).sqlite"
+        let original = Database(filename: filename)
+        // 仅在独立测试库中还原 016 的书签表，保留已经执行的初始建库标记。
+        try await original.execute("DELETE FROM schema_migrations WHERE id = '017_bookmark_content_anchor'")
+        try await original.execute("DROP TABLE bookmarks")
+        try await original.execute("""
+            CREATE TABLE bookmarks (
+                id TEXT PRIMARY KEY, book_id TEXT NOT NULL, book_title TEXT NOT NULL DEFAULT '',
+                chapter_url TEXT NOT NULL, chapter_title TEXT NOT NULL DEFAULT '',
+                page_index INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL
+            )
+            """)
+        try await original.execute("INSERT INTO bookmarks VALUES ('b::c','b','书','c','章',3,1,1)")
+        let upgraded = SQLiteBookmarkRepository(database: Database(filename: filename))
+        let old = try await upgraded.fetch(bookID: "b")
+        #expect(old.count == 1)
+        #expect(old.first?.pageIndex == 3)
+        #expect(old.first?.anchor.utf16Offset == -1)
+        try await upgraded.save(ReaderBookmarkController.makeEntry(
+            bookID: "b", bookTitle: "书", chapterURL: "c", chapterTitle: "章", pageIndex: 0,
+            anchor: BookmarkAnchorResolver.capture(in: Self.bookmarkChapterText, utf16Offset: 0)
+        ))
+        let reopened = SQLiteBookmarkRepository(database: Database(filename: filename))
+        let records = try await reopened.fetch(bookID: "b")
+        #expect(records.map { $0.anchor.utf16Offset }.sorted() == [-1, 0])
+    }
+
     private static func evenPages(_ length: Int, count: Int) -> [ReaderPageRange] {
         guard count > 0, length > 0 else { return [.empty] }
         let size = max(length / count, 1)

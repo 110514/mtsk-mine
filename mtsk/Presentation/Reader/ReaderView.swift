@@ -3047,14 +3047,25 @@ private struct ReaderScreen: View {
     private var readerToolsToolbarPanel: some View {
         // Outer overlay owns the only scroller; this content lays out flat.
         VStack(spacing: 0) {
-            Button { saveToBookshelf() } label: {
-                Label(viewModel.isPersistedBookshelfEntry ? "已加入书架" : (viewModel.isAddingToBookshelf ? "正在加入…" : "加入书架"),
-                      systemImage: viewModel.isPersistedBookshelfEntry ? "checkmark" : "plus")
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
+            HStack(spacing: 0) {
+                Button { saveToBookshelf() } label: {
+                    Label(viewModel.isPersistedBookshelfEntry ? "已加入书架" : (viewModel.isAddingToBookshelf ? "正在加入…" : "加入书架"),
+                          systemImage: viewModel.isPersistedBookshelfEntry ? "checkmark" : "plus")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .disabled(viewModel.isPersistedBookshelfEntry || viewModel.isAddingToBookshelf || viewModel.isSwitchingSource)
+                .accessibilityIdentifier("reader.addToBookshelf")
+                Button {
+                    openPanel(.catalog)
+                    catalogSegmentSelection = 1
+                } label: {
+                    Label("书签", systemImage: "bookmark")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .accessibilityIdentifier("reader.bookmarks.open")
             }
-            .disabled(viewModel.isPersistedBookshelfEntry || viewModel.isAddingToBookshelf || viewModel.isSwitchingSource)
-            .accessibilityIdentifier("reader.addToBookshelf")
             ReaderSettingsDivider()
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 4), spacing: 0) {
                 toolbarActionButton(title: String(localized: "自动阅读"), systemImage: "play.circle", action: startAutoRead)
