@@ -244,6 +244,43 @@ struct ReaderPageBookmarkTests {
         #expect(displayed?.pageIndex == layout.page(containing: 30 + prefix.utf16.count))
     }
 
+    @Test func crossChapterBookmarkWaitsThreeSecondsForThirdPage() async throws {
+        let text = String(repeating: "春夏秋冬", count: 60)
+        let anchor = BookmarkAnchorResolver.capture(in: text, utf16Offset: 120)
+        let pages = Self.evenPages(text.utf16.count, count: 4)
+        var navigation = ReaderTextNavigation()
+        navigation.begin(chapterID: "target", offset: anchor.utf16Offset, anchor: anchor)
+        let revision = navigation.revision
+        navigation.confirm(chapterID: "source", renderedRevision: revision, offset: 0, ranges: pages)
+        navigation.confirm(chapterID: "target", renderedRevision: revision, offset: 120, ranges: [])
+
+        // 模拟慢书源，目标章首次有效分页晚于原来的 15 × 120 ms 超时。
+        try await Task.sleep(nanoseconds: 3_000_000_000)
+        let offset = navigation.pending?.resolvedOffset(in: text) ?? -1
+        #expect(offset == 120)
+        let page = navigation.confirm(chapterID: "target", renderedRevision: revision, offset: offset, ranges: pages)
+        #expect(page == 2)
+        #expect(navigation.pending == nil)
+        let repeated = navigation.confirm(chapterID: "target", renderedRevision: revision, offset: offset, ranges: pages)
+        #expect(repeated == nil)
+    }
+
+    @Test func latePaginationCannotConsumeNewerOrCancelledJump() {
+        var navigation = ReaderTextNavigation()
+        let pages = Self.evenPages(240, count: 4)
+        navigation.begin(chapterID: "target", offset: 120)
+        let old = navigation.revision
+        navigation.begin(chapterID: "target", offset: 180)
+        let latest = navigation.revision
+        navigation.confirm(chapterID: "target", renderedRevision: old, offset: 120, ranges: pages)
+        navigation.confirm(chapterID: "target", renderedRevision: latest, offset: 180, ranges: Array(pages.prefix(2)))
+        #expect(navigation.pending?.offset == 180)
+        navigation.cancel()
+        let stale = navigation.confirm(chapterID: "target", renderedRevision: latest, offset: 180, ranges: pages)
+        #expect(stale == nil)
+        #expect(navigation.pending == nil)
+    }
+
     private static func evenPages(_ length: Int, count: Int) -> [ReaderPageRange] {
         guard count > 0, length > 0 else { return [.empty] }
         let size = max(length / count, 1)

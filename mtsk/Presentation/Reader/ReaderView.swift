@@ -305,8 +305,7 @@ private struct ReaderScreen: View {
     /// 阅读器回传的当前章分页坐标；旧书签回填与内容坐标换算都靠它。
     @State private var currentBookmarkPageRangeSnapshot = ReaderBookmarkPageLayout(chapterURL: "", pageRanges: [])
     @StateObject private var annotationController = ReaderAnnotationController()
-    @State private var pendingTextJump: (chapterID: String, offset: Int, anchor: BookmarkContentAnchor?)?
-    @State private var textJumpRevision = 0
+    @State private var textNavigation = ReaderTextNavigation()
     /// 阅读统计 PR2：这次打开阅读器对应的计时会话；onAppear 开始，onDisappear 结束，
     /// scenePhase 切后台/回前台只暂停/恢复，不结束整个会话（翻回来接着算同一段阅读）。
     @State private var readingSessionHandle: ReadingSessionTracker.Handle?
@@ -931,6 +930,8 @@ private struct ReaderScreen: View {
             }
             pageWindowRecenterTask?.cancel()
             pageWindowRecenterTask = nil
+            cancelCatalogJump()
+            textNavigation.cancel()
             pendingBookmarkJump = nil
             pendingEdgeRecenter = nil
             sourceSwitchTask?.cancel()
@@ -980,6 +981,9 @@ private struct ReaderScreen: View {
         .readerOnChange(of: viewModel.currentChapter.id) { _ in
             logReaderEvent("chapterChanged title=\(viewModel.currentChapter.title) index=\(viewModel.chapterIndex)")
             logReaderEvent("chapterChanged resetPageState")
+            if let request = textNavigation.pending, request.chapterID != viewModel.currentChapter.id {
+                textNavigation.cancel()
+            }
             if let bookmark = pendingBookmarkJump,
                normalizedChapterURLMatchText(bookmark.chapterURL) != normalizedChapterURLMatchText(viewModel.currentChapter.url) {
                 pendingBookmarkJump = nil
@@ -1260,15 +1264,14 @@ private struct ReaderScreen: View {
 
     private var rendererInitialTextOffset: Int {
         // 跨章时先用目标正文校正书签，再把坐标交给首次排版，和划线共用恢复路径。
-        if let jump = pendingTextJump, jump.chapterID == viewModel.currentChapter.id,
-           let anchor = jump.anchor, readerDisplayKey == readerTextUpdateKey,
-           let offset = ReaderBookmarkController.textOffset(for: anchor, in: readerDisplayText) {
-            return offset
+        if let jump = textNavigation.pending, jump.chapterID == viewModel.currentChapter.id,
+           readerDisplayKey == readerTextUpdateKey {
+            return jump.resolvedOffset(in: readerDisplayText)
         }
         return ReaderPageRestoreResolver.initialTextOffset(
             chapterID: viewModel.currentChapter.id,
-            pendingAdjacentChapterID: pendingTextJump?.chapterID,
-            pendingAdjacentTextOffset: pendingTextJump?.offset,
+            pendingAdjacentChapterID: textNavigation.pending?.chapterID,
+            pendingAdjacentTextOffset: textNavigation.pending?.offset,
             currentPageLocationChapterID: currentPageLocationChapterID,
             currentTextOffset: currentPageLocation.textOffset,
             savedTextOffset: viewModel.initialTextOffset
@@ -1294,6 +1297,9 @@ private struct ReaderScreen: View {
         Group {
             if let content = viewModel.content {
                 if isDisplayedContentReady(for: content) {
+                    let renderedOffset = rendererInitialTextOffset
+                    let renderedRevision = textNavigation.revision
+                    let renderedChapterID = viewModel.currentChapter.id
                     ReaderRendererHost(
                         bookID: viewModel.bookID,
                         chapterID: viewModel.currentChapter.id,
@@ -1307,7 +1313,7 @@ private struct ReaderScreen: View {
                         attributedText: displayedAttributedContent(from: content),
                         adjacentPageCandidates: displayedPageWindowCandidates(),
                         initialPage: rendererInitialPage,
-                        initialTextOffset: rendererInitialTextOffset,
+                        initialTextOffset: renderedOffset,
                         jumpToLastPage: pendingJumpToLastPage,
                         gesturesEnabled: readerGesturesEnabled,
                         fontName: readerFontName,
@@ -1344,20 +1350,17 @@ private struct ReaderScreen: View {
                             if currentBookmarkPageRangeSnapshot != layout {
                                 currentBookmarkPageRangeSnapshot = layout
                             }
+                            if textNavigation.pending != nil, renderedChapterID == viewModel.currentChapter.id,
+                               layout.chapterURL == normalizedChapterURLMatchText(viewModel.currentChapter.url),
+                               readerDisplayKey == readerTextUpdateKey, !readerDisplayText.isEmpty {
+                                textNavigation.confirm(chapterID: renderedChapterID, renderedRevision: renderedRevision,
+                                                       offset: renderedOffset, ranges: ranges)
+                            }
                             applyPendingBookmarkJump()
                         },
-                        onPaginationComplete: { [renderedRevision = textJumpRevision] pageCount in
+                        onPaginationComplete: { pageCount in
                             logReaderPageEvent("paginationReady totalPages=\(pageCount)")
                             viewModel.openingTrace?.mark("paginationReady", count: pageCount)
-                            if pendingTextJump?.chapterID == viewModel.currentChapter.id {
-                                DispatchQueue.main.async {
-                                    // 分页回调本身可能刚发出了新的书签定位请求。
-                                    if renderedRevision == textJumpRevision,
-                                       pendingTextJump?.chapterID == viewModel.currentChapter.id {
-                                        pendingTextJump = nil
-                                    }
-                                }
-                            }
                         },
                         isChromeVisible: !barsHidden,
                         onCenterTap: {
@@ -1372,8 +1375,8 @@ private struct ReaderScreen: View {
                         speechPosition: readerSpeechPosition,
                         speechFollowMode: speechFollowMode,
                         onUserPageNavigation: handleUserPageNavigation,
-                        restoreTextOffset: pendingTextJump?.chapterID == viewModel.currentChapter.id,
-                        navigationRevision: textJumpRevision,
+                        restoreTextOffset: textNavigation.pending?.chapterID == viewModel.currentChapter.id,
+                        navigationRevision: textNavigation.revision,
                         mediaHTML: content.cleanContent,
                         contentTitle: ChineseConverter.convert(content.title ?? "", mode: effectiveFanjianMode),
                         onInlineAction: handleReaderInlineAction,
@@ -3797,16 +3800,8 @@ private struct ReaderScreen: View {
     }
 
     private func seekVisibleChapter(to offset: Int) {
-        let chapterID = viewModel.currentChapter.id
-        pendingTextJump = (chapterID: chapterID, offset: offset, anchor: nil)
-        textJumpRevision += 1
-        let revision = textJumpRevision
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            if textJumpRevision == revision, pendingTextJump?.chapterID == chapterID {
-                pendingTextJump = nil
-            }
-        }
+        pendingBookmarkJump = nil
+        textNavigation.begin(chapterID: viewModel.currentChapter.id, offset: offset)
     }
 
     /// 当前章分页坐标的快照（为空表示还没分页）；书签跳转与回填都靠它换算。
@@ -3905,8 +3900,7 @@ private struct ReaderScreen: View {
         cancelCatalogJump()
         handleUserPageNavigation()
         if let textOffset {
-            pendingTextJump = (chapterID: chapter.id, offset: textOffset, anchor: anchor)
-            textJumpRevision += 1
+            textNavigation.begin(chapterID: chapter.id, offset: textOffset, anchor: anchor)
         }
         catalogJumpTitle = chapter.title
         catalogJumpTask = Task {
@@ -3923,7 +3917,7 @@ private struct ReaderScreen: View {
                 pendingBookmarkJump = legacyBookmark
                 applyPendingBookmarkJump()
             } else {
-                pendingTextJump = nil
+                textNavigation.cancel()
                 catalogSegmentSelection = 0
                 await showToast("《\(chapter.title)》暂时无法打开")
             }
@@ -3931,7 +3925,7 @@ private struct ReaderScreen: View {
     }
 
     private func cancelCatalogJump() {
-        if catalogJumpTask != nil { pendingTextJump = nil }
+        if catalogJumpTask != nil { textNavigation.cancel() }
         catalogJumpTask?.cancel()
         catalogJumpTask = nil
         catalogJumpTitle = nil
@@ -6286,6 +6280,8 @@ private struct ReaderScreen: View {
     /// 用户手动翻页/滚动：进入“自由浏览”。音频继续，页面不再被拉回，
     /// 直到用户点“回到朗读”（参照 Readest 的做法：自己翻阅后手动回到朗读位置，而不是几秒后自动拉回）。
     private func handleUserPageNavigation() {
+        if catalogJumpTask != nil { cancelCatalogJump() }
+        if textNavigation.pending != nil { textNavigation.cancel() }
         pendingBookmarkJump = nil
         // 听书进行中（含暂停、含下一句还在合成的空档）都算：只认 activeSpeechPosition 的话，
         // 空档里翻页不会进入自由浏览，下一句一到页面又被拉回，表现为“听书时不能随便翻”。

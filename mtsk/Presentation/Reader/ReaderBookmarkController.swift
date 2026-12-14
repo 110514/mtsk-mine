@@ -1,5 +1,38 @@
 import Foundation
 
+/// 正文定位不设超时。首次排版读取坐标，只有对应请求的目标章返回有效文本区间才确认落页。
+struct ReaderTextNavigation {
+    struct Request {
+        let chapterID: String
+        let offset: Int
+        let anchor: BookmarkContentAnchor?
+
+        func resolvedOffset(in text: String) -> Int {
+            anchor.flatMap { ReaderBookmarkController.textOffset(for: $0, in: text) } ?? offset
+        }
+    }
+
+    private(set) var pending: Request?
+    private(set) var revision = 0
+
+    mutating func begin(chapterID: String, offset: Int, anchor: BookmarkContentAnchor? = nil) {
+        revision += 1
+        pending = Request(chapterID: chapterID, offset: offset, anchor: anchor)
+    }
+
+    mutating func cancel() {
+        pending = nil
+    }
+
+    @discardableResult
+    mutating func confirm(chapterID: String, renderedRevision: Int, offset: Int, ranges: [ReaderPageRange]) -> Int? {
+        guard let pending, pending.chapterID == chapterID, revision == renderedRevision,
+              let page = ranges.firstIndex(where: { $0.location <= offset && offset < $0.endLocation }) else { return nil }
+        self.pending = nil
+        return page
+    }
+}
+
 /// 书签以「章 + 内容坐标」定位：记录的是页首字在章节正文里的 UTF-16 偏移（`BookmarkContentAnchor`），
 /// 而不是第几页。页码只对当时的排版成立，偏移对重新分页免疫。
 ///
