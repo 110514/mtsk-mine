@@ -43,7 +43,15 @@ struct LocalBookReaderView: View {
     @State private var appearanceMessage: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var barsVisible = false
+    /// 与在线阅读器同一套三段状态：`panel` 是「当前在用的面板」，`renderedPanel` 是真正挂在视图里
+    /// 的那一个，`isPanelVisible` 驱动它的进出场过渡。
+    ///
+    /// 关面板时先只把 `isPanelVisible` 置 false 播放退出过渡，等动画走完再卸掉 `renderedPanel`。
+    /// 直接从 `if panel == .contents` 里摘除的话，子树当场消失，`.appMove` 的退出没有对象可演。
     @State private var panel: Panel?
+    @State private var renderedPanel: Panel?
+    @State private var isPanelVisible = false
+    @State private var panelTransitionID = 0
     @State private var catalogReversed = false
     @State private var catalogSegment = 0
     @State private var catalogSearch = ""
@@ -266,26 +274,22 @@ struct LocalBookReaderView: View {
                         .padding(.bottom, chromeVisible ? ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight + 18 : AppSpacing.standard)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 }
-                if panel == .contents {
-                    catalog
-                        .environment(\.colorScheme, theme.isDark ? .dark : .light)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .ignoresSafeArea(edges: .bottom)
-                        .transition(.appMove(edge: .leading))
-                } else if let panel {
-                    Color.black.opacity(0.25).ignoresSafeArea().onTapGesture { closePanel() }
-                    VStack(spacing: 0) {
-                        panelHeader(panel)
-                        ScrollView { panelContent(panel) }
+                if let renderedPanel, isPanelVisible {
+                    Group {
+                        if renderedPanel == .contents {
+                            catalog
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .ignoresSafeArea(edges: .bottom)
+                                .transition(AppSkinBehavior.active.readerCatalogSlidesUp
+                                            ? .appMove(edge: .bottom) : .appMove(edge: .leading))
+                        } else {
+                            settingsPanel(renderedPanel, viewportHeight: geometry.size.height, safeBottom: safeBottom)
+                                .transition(.appMove(edge: .bottom))
+                        }
                     }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: panelHeight(for: panel, viewportHeight: geometry.size.height))
-                    .padding(.bottom, safeBottom)
-                    .modifier(InkPanelCardShell())
-                    .accessibilityIdentifier("local.reader.panel")
-                    .frame(maxHeight: .infinity, alignment: .bottom)
-                    .ignoresSafeArea(edges: .bottom)
-                    .transition(.appMove(edge: .bottom))
+                    // 外观在 `renderedPanel` 上取：退场期间 renderedPanel 仍在、panel 可能已是 nil，
+                    // 已经卸掉的分支不会因为变 nil 又动一次。
+                    .environment(\.colorScheme, theme.isDark ? .dark : .light)
                 }
             }
         }
@@ -698,10 +702,36 @@ struct LocalBookReaderView: View {
     private func open(_ target: Panel) {
         autoReadSession.pause()
         brightness = Double(UIScreen.main.brightness)
-        withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) { panel = target; barsVisible = true }
+        panelTransitionID += 1
+        // 面板之间切换用更短的 overlay 动画，从收起状态打开用 chrome 动画——与在线阅读器一致。
+        let animation = renderedPanel != nil && isPanelVisible
+            ? AppMotion.overlay(reduceMotion: reduceMotion)
+            : AppMotion.panel(reduceMotion: reduceMotion)
+        withAnimation(animation) {
+            panel = target
+            renderedPanel = target
+            isPanelVisible = true
+            barsVisible = true
+        }
     }
     private func closePanel() {
-        withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) { panel = nil }
+        panelTransitionID += 1
+        let transition = panelTransitionID
+        // 只先收起，让 .appMove 的退出过渡有对象可演；卡片真的卸掉放在动画之后。
+        withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) {
+            isPanelVisible = false
+            panel = nil
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: panelCleanupDelayNanoseconds)
+            // 这期间又开了别的面板就别卸了。
+            guard transition == panelTransitionID, panel == nil else { return }
+            renderedPanel = nil
+        }
+    }
+    /// 与进驻场动画时长对齐：panel 0.22s、减弱动态效果时更短，留一点余量。
+    private var panelCleanupDelayNanoseconds: UInt64 {
+        reduceMotion ? 140_000_000 : 300_000_000
     }
     private func seek(_ value: Double) {
         if usesPageControls {
@@ -1054,6 +1084,25 @@ struct LocalBookReaderView: View {
                 onLink: followOriginalLink,
                 onError: { webError = $0 })
         }
+    }
+    /// 设置类面板：底部升起的卡片，带一层可点关闭的蒙层。蒙层跟着卡片一起进退场，
+    /// 所以两者要包在同一个视图里。
+    @ViewBuilder
+    private func settingsPanel(_ target: Panel, viewportHeight: CGFloat, safeBottom: CGFloat) -> some View {
+        ZStack(alignment: .bottom) {
+            Color.black.opacity(0.25).ignoresSafeArea().onTapGesture { closePanel() }
+            VStack(spacing: 0) {
+                panelHeader(target)
+                ScrollView { panelContent(target) }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: panelHeight(for: target, viewportHeight: viewportHeight))
+            .padding(.bottom, safeBottom)
+            .modifier(InkPanelCardShell())
+            .accessibilityIdentifier("local.reader.panel")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .ignoresSafeArea(edges: .bottom)
     }
     @ViewBuilder private func panelHeader(_ target: Panel) -> some View {
         if target != .settings && target != .more {
