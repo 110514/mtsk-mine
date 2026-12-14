@@ -39,12 +39,14 @@ struct SearchView<Detail: View>: View {
     @State private var activeDetailItem: SearchBookItem?
 
     init(viewModel: SearchViewModel, currentSourceID: String? = nil, initialQuery: String? = nil, initialScope: SearchScope? = nil,
-         detailFactory: @escaping (SearchBookItem) -> Detail) {
+         detailFactory: @escaping (SearchBookItem) -> Detail,
+         pushDetailLegacy: ((SearchBookItem) -> Void)? = nil) {
         self.viewModel = viewModel
         self.currentSourceID = currentSourceID
         self.initialQuery = initialQuery
         self.initialScope = initialScope
         self.detailFactory = detailFactory
+        self.pushDetailLegacy = pushDetailLegacy
     }
 
     var body: some View {
