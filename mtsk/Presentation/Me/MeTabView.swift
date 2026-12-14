@@ -139,7 +139,7 @@ struct MeTabView: View {
             }
         }
         .alert("提示", isPresented: Binding(
-            get: { viewModel.actionMessage != nil },
+            get: { selectedDestination != .cloudBackup && viewModel.actionMessage != nil },
             set: { newValue in
                 if !newValue {
                     viewModel.dismissMessage()
@@ -220,21 +220,22 @@ struct MeTabView: View {
 }
 
 private struct ReaderSettingsPage: View {
+    private struct TypographyEditorPresentation: Identifiable {
+        let id = UUID()
+        let context: ReaderLivePreviewContext
+    }
+
     @ObservedObject private var appearance = ReaderAppearanceLibrary.shared
+    @ObservedObject private var presetStore = ReaderLayoutPresetStore.shared
     @StateObject private var appearancePreferences = ReaderPreferencesStore()
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.windowMetrics) private var windowMetrics
     @State private var appearanceManagerMode: ReaderAppearanceManagerMode?
     @State private var globalAppearanceDraft: ReaderBookAppearanceDraft?
+    @State private var typographyEditorPresentation: TypographyEditorPresentation?
     @State private var paywallFeature: PremiumFeature?
     @State private var themeSelectionTask: Task<Void, Never>?
     @AppStorage("reader.theme.index") private var themeIndex = 0
-    @AppStorage("tr_fontName") private var fontName = ""
-    @AppStorage("tr_fontSize") private var fontSize = 20.0
-    @AppStorage("reader.line.spacing") private var lineSpacing = 8.0
-    @AppStorage("reader.typography.paragraphSpacing") private var paragraphSpacing = 14.0
-    @AppStorage("reader.typography.headIndentCharacters") private var headIndentCharacters = 2.0
-    @AppStorage("reader.alignment") private var alignmentRaw = ReaderLayoutPreset.defaultAlignmentRaw
-    @AppStorage("reader.typeset.style") private var typesetStyleRaw = ReaderTypesetStyle.classic.rawValue
     @AppStorage("fanjianZi") private var fanjianMode = 0
     @AppStorage("tr_iPadDoubleCol") private var iPadDoubleCol = false
     @AppStorage("changLiang") private var keepScreenOn = false
@@ -242,16 +243,58 @@ private struct ReaderSettingsPage: View {
     @AppStorage("reader.page.turn.animation") private var pageTurnAnimationEnabled = true
     @State private var showsTapZoneEditor = false
     @AppStorage(ReaderPrefetchPolicy.forwardCountKey) private var prefetchForwardCount = ReaderPrefetchPolicy.normalForwardCount
-    @AppStorage("tr_showTime") private var showTime = false
-    @AppStorage("tr_showBatView") private var showBatteryView = false
-    @AppStorage("tr_showBatLabel") private var showBatteryLabel = false
-    @AppStorage("reader.header.fontSize") private var headerFontSize = 12.0
-    @AppStorage("reader.header.fontWeight") private var headerFontWeight = 0.0
-    @AppStorage("tr_showCpTitle") private var showChapterTitle = true
-    @AppStorage("tr_showProgress") private var showChapterProgress = true
-    @AppStorage("tr_showFProgress") private var showBookProgress = false
     @AppStorage("tr_useLongPress") private var longPressSelectText = true
     @AppStorage(ReaderPreferencesStore.readerTutorialNeverShowKey) private var hidesReaderTutorial = false
+
+    private var currentWindowSafeAreaInsets: UIEdgeInsets {
+        #if canImport(UIKit)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        if let window = scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first {
+            return window.safeAreaInsets
+        }
+        #endif
+        return .zero
+    }
+
+    private var activePresetSummary: String {
+        switch presetStore.matchState(for: appearancePreferences.currentLayoutPreferences, deviceClass: windowMetrics.readerDeviceClass) {
+        case .exact(let entry):
+            return entry.name
+        case .modified(let entry):
+            return "\(entry.name) · 已修改"
+        case .unsaved:
+            return "自定义排版"
+        }
+    }
+
+    private var typographyDetailSummary: String {
+        let headerStatus = appearancePreferences.showChapterTitle ? "页眉开" : "页眉关"
+        let footerStatus = appearancePreferences.pageInfoVisibility.showsFooter ? "页脚开" : "页脚关"
+        return "字号 \(Int(appearancePreferences.fontSize)) · 行距 \(Int(appearancePreferences.lineSpacing)) · \(headerStatus) · \(footerStatus)"
+    }
+
+    private func openTypographyEditor() {
+        appearancePreferences.syncStandardPreferencesFromDefaults()
+        let context = ReaderLivePreviewContext.sample(
+            referenceViewportSize: windowMetrics.size,
+            referenceSafeAreaInsets: currentWindowSafeAreaInsets,
+            theme: appearance.theme(for: themeIndex),
+            allowsDoubleColumn: iPadDoubleCol,
+            turnPageType: appearancePreferences.turnPageType
+        )
+        typographyEditorPresentation = TypographyEditorPresentation(context: context)
+    }
+
+    private var fontNameBinding: Binding<String> {
+        Binding(
+            get: { appearancePreferences.fontName },
+            set: { newValue in
+                appearancePreferences.fontName = newValue
+                ReaderPreferencesStore.notifyStandardLayoutReloaded(in: .standard)
+            }
+        )
+    }
 
     var body: some View {
         Form {
@@ -303,59 +346,38 @@ private struct ReaderSettingsPage: View {
                 .accessibilityIdentifier("reader.settings.defaultBackground")
                 Button("自定义背景与 XMS 主题") { appearanceManagerMode = .backgrounds }
                     .accessibilityIdentifier("reader.settings.manageBackgrounds")
-                Picker("字体", selection: $fontName) {
+                Picker("字体", selection: fontNameBinding) {
                     ForEach(appearance.fontOptions.filter { $0.fontName.isEmpty || UIFont(name: $0.fontName, size: 20) != nil }) { option in
                         Text(option.title).tag(option.fontName)
                     }
                 }
                 Button("字体管理") { appearanceManagerMode = .fonts }
                     .accessibilityIdentifier("reader.settings.manageFonts")
-                HStack {
-                    Text("字号")
-                    Slider(value: $fontSize, in: ReaderTypographyLimits.fontSize, step: 1)
-                    Text("\(Int(fontSize))")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                HStack {
-                    Text("行距")
-                    Slider(value: $lineSpacing, in: 0...20, step: 1)
-                    Text("\(Int(lineSpacing))")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                HStack {
-                    Text("段间距")
-                    Slider(value: $paragraphSpacing, in: 0...40, step: 1)
-                    Text("\(Int(paragraphSpacing))")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                HStack {
-                    Text("首行缩进")
-                    Slider(value: $headIndentCharacters, in: ReaderTypographyLimits.headIndentCharacters, step: 1)
-                    Text("\(Int(headIndentCharacters))字")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                Text("0 字为不缩进，默认 2 字。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Picker("对齐", selection: $alignmentRaw) {
-                    Text("左对齐").tag(0)
-                    Text("居中").tag(1)
-                    Text("右对齐").tag(2)
-                    Text("两端对齐").tag(3)
-                }
-                Picker("排版算法", selection: $typesetStyleRaw) {
-                    ForEach(ReaderTypesetStyle.allCases) { style in
-                        Text("\(style.title) · \(style.detail)").tag(style.rawValue)
+                Button {
+                    openTypographyEditor()
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("排版设置")
+                                .foregroundStyle(.primary)
+                            Text(typographyDetailSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Text(activePresetSummary)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
                     }
                 }
+                .accessibilityIdentifier("reader.settings.typographyEditor")
             } header: {
                 Text("字体与排版（默认值）")
             } footer: {
-                Text("此处为默认阅读设置；优先级：单书独立方案 > 全局昼夜方案 > 默认阅读设置。关闭对应方案后自动恢复下一层设置。")
+                Text("在「排版设置」中可实时预览并调整正文、标题、页眉、页脚与自定义排版方案。优先级：单书独立方案 > 全局昼夜方案 > 默认阅读设置。")
             }
 
             Section {
@@ -383,7 +405,7 @@ private struct ReaderSettingsPage: View {
                 }
                 Toggle("阅读时自动隐藏小横条", isOn: $autoHideHomeIndicator)
                 ReaderStatusBarSettings()
-                Text("控制系统状态栏的时间、信号和电量。章节标题、阅读进度、时间与电池请在下方「页眉页脚」中调整。")
+                Text("控制系统状态栏的时间、信号和电量。章节标题、阅读进度、时间与电池请在上方「排版设置」中调整。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Toggle("轻点翻页动画", isOn: $pageTurnAnimationEnabled)
@@ -396,16 +418,6 @@ private struct ReaderSettingsPage: View {
                     }
                 }
                 Toggle("宽屏时双栏阅读", isOn: $iPadDoubleCol)
-            }
-
-            Section("页眉页脚") {
-                Toggle("显示章节标题", isOn: $showChapterTitle)
-                ReaderHeaderTypographyControls(fontSize: $headerFontSize, fontWeight: $headerFontWeight)
-                Toggle("显示章节页进度", isOn: $showChapterProgress)
-                Toggle("显示全书百分比进度", isOn: $showBookProgress)
-                Toggle("显示时间", isOn: $showTime)
-                Toggle("显示电池", isOn: $showBatteryView)
-                Toggle("显示电池电量", isOn: $showBatteryLabel)
             }
 
             Section("交互") {
@@ -427,7 +439,7 @@ private struct ReaderSettingsPage: View {
         }
         .appReadableListWidth()
         .sheet(item: $appearanceManagerMode) { mode in
-            ReaderAppearanceManager(fontName: $fontName, themeIndex: $themeIndex, mode: mode)
+            ReaderAppearanceManager(fontName: fontNameBinding, themeIndex: $themeIndex, mode: mode)
         }
         .sheet(item: $globalAppearanceDraft) { draft in
             ReaderBookAppearanceEditor(draft: draft, preferences: appearancePreferences, appearance: appearance)
@@ -436,12 +448,31 @@ private struct ReaderSettingsPage: View {
             ReaderTapZoneEditor()
         }
         .premiumPaywallSheet(feature: $paywallFeature)
+        .background(
+            Color.clear
+                .fullScreenCover(item: $typographyEditorPresentation) { presentation in
+                    ReaderUnifiedTypographyEditorView(
+                        preferences: appearancePreferences,
+                        presetStore: presetStore,
+                        appearance: appearance,
+                        previewContext: presentation.context,
+                        forceStandardScope: true,
+                        bookID: nil,
+                        allowsDialogueHighlight: false,
+                        showDialogueHighlight: false,
+                        onDidCommit: { _ in
+                            ReaderPreferencesStore.notifyStandardLayoutReloaded(in: .standard)
+                        },
+                        onDidCancel: {}
+                    )
+                }
+        )
         .onAppear { appearancePreferences.syncStandardPreferencesFromDefaults() }
         .onDisappear { themeSelectionTask?.cancel() }
         .inkScrollBackground()
         .navigationTitle("文本阅读")
         .pageLifecycleLog("ReaderSettingsPage") {
-            "fontSize=\(Int(fontSize)) lineSpacing=\(Int(lineSpacing)) headIndent=\(Int(headIndentCharacters))"
+            "fontSize=\(Int(appearancePreferences.fontSize)) lineSpacing=\(Int(appearancePreferences.lineSpacing)) headIndent=\(Int(appearancePreferences.headIndentCharacters))"
         }
     }
 }

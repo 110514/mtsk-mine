@@ -180,6 +180,18 @@ private struct HistoryLocalReaderPresentation: Identifiable {
     var id: String { book.id }
 }
 
+private struct PendingExternalLayoutPreset: Identifiable {
+    let id = UUID()
+    let transferFile: ReaderLayoutPresetTransferFile
+}
+
+private struct PendingExternalLayoutTrial: Identifiable {
+    let id = UUID()
+    let preset: ReaderCustomLayoutPreset
+    let preferences: ReaderPreferencesStore
+    let previewContext: ReaderLivePreviewContext
+}
+
 struct RootView: View {
     let container: DependencyContainer
     @ObservedObject private var skinStore: AppSkinStore
@@ -220,6 +232,9 @@ struct RootView: View {
     @State private var historyLocalOpeningBookID: String?
     @State private var historyTrialReaderItem: ReadingHistoryItem?
     @State private var historyDetailItem: ReadingHistoryItem?
+    @State private var pendingExternalLayoutPreset: PendingExternalLayoutPreset?
+    @State private var queuedExternalLayoutTrial: ReaderCustomLayoutPreset?
+    @State private var pendingExternalLayoutTrial: PendingExternalLayoutTrial?
     @State private var historyStatsPresentationID: UUID?
     @State private var historyRefreshRevision = 0
     @StateObject private var appState = RootAppStateController()
@@ -646,6 +661,7 @@ struct RootView: View {
     )) { pending in
         VoicePackImportPreviewSheet(coordinator: voicePackCoordinator, pending: pending)
     }
+    .background(externalLayoutPresetHooks)
     .premiumPaywallSheet(feature: Binding(
         get: { voicePackCoordinator.isPresentedInManager ? nil : voicePackCoordinator.paywallFeature },
         set: { voicePackCoordinator.paywallFeature = $0 }
@@ -1638,8 +1654,8 @@ struct RootView: View {
             return
         }
         if url.isFileURL {
-            guard ExternalFileImportKind(fileURL: url) != nil else {
-                appState.showToast(String(localized: "支持 PDF、EPUB、TXT 书籍、JSON/JS/XBS 书源、TTF/OTF/TTC 字体、XMS 阅读主题、MTSKTHEME 界面主题及语音包。"))
+            guard ExternalFileImportKind.canAcceptFileURL(url) else {
+                appState.showToast(Self.unsupportedExternalFileMessage)
                 return
             }
             guard !externalSourceFiles.contains(where: { $0.url == url }) else { return }
@@ -1821,25 +1837,153 @@ struct RootView: View {
         )
     }
 
+    private static var unsupportedExternalFileMessage: String {
+        String(localized: "支持 PDF、EPUB、TXT 书籍、JSON/JS/XBS 书源、排版方案、TTF/OTF/TTC 字体、XMS 阅读主题、MTSKTHEME 界面主题及语音包。")
+    }
+
+    private var externalLayoutPresetHooks: some View {
+        ZStack {
+            Color.clear
+                .sheet(
+                    item: $pendingExternalLayoutPreset,
+                    onDismiss: handleExternalLayoutPresetSheetDismissed
+                ) { pending in
+                    ReaderLayoutPresetImportSheet(
+                        presetStore: ReaderLayoutPresetStore.shared,
+                        appearanceLibrary: ReaderAppearanceLibrary.shared,
+                        transferFile: pending.transferFile,
+                        onImported: { preset, applyNow in
+                            handleExternalLayoutPresetImported(preset, applyNow: applyNow)
+                        }
+                    )
+                }
+
+            Color.clear
+                .fullScreenCover(
+                    item: $pendingExternalLayoutTrial,
+                    onDismiss: {
+                        processExternalSourceFilesIfNeeded()
+                    }
+                ) { trial in
+                    ReaderUnifiedTypographyEditorView(
+                        preferences: trial.preferences,
+                        presetStore: ReaderLayoutPresetStore.shared,
+                        appearance: ReaderAppearanceLibrary.shared,
+                        previewContext: trial.previewContext,
+                        forceStandardScope: true,
+                        bookID: nil,
+                        allowsDialogueHighlight: false,
+                        showDialogueHighlight: false,
+                        initialTrialPreset: trial.preset,
+                        onDidCommit: { _ in
+                            ReaderPreferencesStore.notifyStandardLayoutReloaded(in: .standard)
+                            appState.showToast(String(localized: "已保存默认排版设置。"))
+                        },
+                        onDidCancel: {
+                            appState.showToast(String(localized: "已取消试用，方案「\(trial.preset.name)」已保留在方案库。"))
+                        }
+                    )
+                }
+        }
+    }
+
+    private var currentKeyWindowSafeAreaInsets: UIEdgeInsets {
+        #if canImport(UIKit)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        if let window = scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first {
+            return window.safeAreaInsets
+        }
+        #endif
+        return .zero
+    }
+
+    private func handleExternalLayoutPresetImported(
+        _ preset: ReaderCustomLayoutPreset,
+        applyNow: Bool
+    ) {
+        guard applyNow else {
+            appState.showToast(String(localized: "已导入排版方案「\(preset.name)」到方案库。"))
+            return
+        }
+        if pendingExternalLayoutPreset != nil {
+            queuedExternalLayoutTrial = preset
+        } else {
+            presentExternalLayoutTrial(preset)
+        }
+    }
+
+    private func handleExternalLayoutPresetSheetDismissed() {
+        if let preset = queuedExternalLayoutTrial {
+            queuedExternalLayoutTrial = nil
+            presentExternalLayoutTrial(preset)
+            return
+        }
+        processExternalSourceFilesIfNeeded()
+    }
+
+    private func presentExternalLayoutTrial(_ preset: ReaderCustomLayoutPreset) {
+        let preferences = ReaderPreferencesStore()
+        preferences.syncStandardPreferencesFromDefaults()
+        let theme = ReaderAppearanceLibrary.shared.theme(for: preferences.themeIndex)
+        let previewContext = ReaderLivePreviewContext.sample(
+            referenceViewportSize: WindowMetrics.current.size,
+            referenceSafeAreaInsets: currentKeyWindowSafeAreaInsets,
+            theme: theme,
+            allowsDoubleColumn: preferences.iPadDoubleCol,
+            turnPageType: preferences.turnPageType
+        )
+        pendingExternalLayoutTrial = PendingExternalLayoutTrial(
+            preset: preset,
+            preferences: preferences,
+            previewContext: previewContext
+        )
+    }
+
     private func processExternalSourceFilesIfNeeded() {
-        guard didCompleteBootstrap, externalSourceImportTask == nil, !externalSourceFiles.isEmpty else { return }
+        guard didCompleteBootstrap,
+              externalSourceImportTask == nil,
+              pendingExternalLayoutPreset == nil,
+              queuedExternalLayoutTrial == nil,
+              pendingExternalLayoutTrial == nil,
+              !externalSourceFiles.isEmpty else { return }
         externalSourceImportTask = Task { @MainActor in
             defer { externalSourceImportTask = nil }
             while let file = externalSourceFiles.first {
                 closeDrawer(animated: false)
-                // 只判断一次：.json 要读内容区分主题和书源。
-                let kind = ExternalFileImportKind(fileURL: file.url)
-                if kind == .appTheme {
+                // 在后台单次读取顶层结构完成分流，避免主线程重复读取大文件。
+                let fileURL = file.url
+                let kind = await Task.detached(priority: .userInitiated) {
+                    ExternalFileImportKind(fileURL: fileURL)
+                }.value
+                guard let kind else {
+                    appState.showToast(Self.unsupportedExternalFileMessage)
+                    if file.didAccess { file.url.stopAccessingSecurityScopedResource() }
+                    externalSourceFiles.removeFirst()
+                    continue
+                }
+                switch kind {
+                case .layoutPreset:
+                    appState.showToast(String(localized: "正在解析排版方案…"))
+                    do {
+                        let transferFile = try await Task.detached(priority: .userInitiated) {
+                            try ReaderLayoutPresetTransferFile.readTransferFile(from: fileURL)
+                        }.value
+                        pendingExternalLayoutPreset = PendingExternalLayoutPreset(transferFile: transferFile)
+                    } catch {
+                        appState.showToast(String(localized: "读取排版方案失败：\(error.localizedDescription)"))
+                    }
+                case .appTheme:
                     // 先确认再安装：确认页会列出主题信息，或把校验问题列出来供复制给 AI。
                     // 读取在后台进行；外部文件的安全访问在本循环末尾才结束，读完前一直有效。
-                    await skinStore.readImport(from: file.url)
-                } else if kind == .voicePack {
+                    await skinStore.readImport(from: fileURL)
+                case .voicePack:
                     appState.showToast("正在解析语音包…")
-                    await voicePackCoordinator.importFromFileURL(file.url)
-                } else if kind == .appearance {
+                    await voicePackCoordinator.importFromFileURL(fileURL)
+                case .appearance:
                     do {
-                        let isTheme = file.url.pathExtension.lowercased() == "xms"
-                        let result = try await ReaderAppearanceLibrary.shared.importAndSelectSharedFile(file.url)
+                        let isTheme = fileURL.pathExtension.lowercased() == "xms"
+                        let result = try await ReaderAppearanceLibrary.shared.importAndSelectSharedFile(fileURL)
                         if isTheme {
                             appState.showToast(String(localized: "主题已导入并设为当前阅读主题。"))
                         } else if let font = result.font {
@@ -1848,35 +1992,38 @@ struct RootView: View {
                             appState.showToast(String(localized: "字体已导入并设为正文字体。"))
                         }
                     } catch { appState.showToast(error.localizedDescription) }
-                } else if kind == .source {
+                case .source:
                     // 先预览再导入：分享来的书源包常有几百上千个，与站点管理里的「导入」一致，由用户确认。
                     navigationCoordinator.resetPath()
                     navigationCoordinator.present(.siteManager)
                     appState.showToast(String(localized: "正在解析共享的书源文件…"))
-                    let parsed = await sourceLibraryViewModel.previewFileImport(at: file.url)
+                    let parsed = await sourceLibraryViewModel.previewFileImport(at: fileURL)
                     if parsed == true {
                         sourceLibraryViewModel.isExternalImportPreviewPending = true
                     } else if parsed == false {
                         appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "书源文件解析失败"))
                     }
-                } else {
-                    appState.showToast(String(localized: "正在导入 \(file.url.lastPathComponent)…"))
+                case .publication:
+                    appState.showToast(String(localized: "正在导入 \(fileURL.lastPathComponent)…"))
                     do {
                         let count = localBookLibrary.books.count
-                        try await localBookLibrary.importFile(file.url)
-                        container.logger.log("local publication import completed format=\(file.url.pathExtension.lowercased()) duplicate=\(localBookLibrary.books.count == count)", category: "storage")
+                        try await localBookLibrary.importFile(fileURL)
+                        container.logger.log("local publication import completed format=\(fileURL.pathExtension.lowercased()) duplicate=\(localBookLibrary.books.count == count)", category: "storage")
                         homeMode = .bookshelf
                         selectedShelfRaw = BookshelfShelfSelection.primary.rawValue
                         navigationCoordinator.resetPath()
                         appState.showToast(localBookLibrary.books.count == count ? String(localized: "本地书架已存在这本书。") : String(localized: "已导入本地书架，可离线阅读。"))
                     } catch {
                         container.logger.log("local publication import failed: \(error.localizedDescription)", category: "storage", level: .error)
-                        let message = "\(file.url.lastPathComponent)：\(error.localizedDescription)"
+                        let message = "\(fileURL.lastPathComponent)：\(error.localizedDescription)"
                         localBookLibrary.errorMessage = [localBookLibrary.errorMessage, message].compactMap { $0 }.joined(separator: "\n")
                     }
                 }
                 if file.didAccess { file.url.stopAccessingSecurityScopedResource() }
                 externalSourceFiles.removeFirst()
+                if pendingExternalLayoutPreset != nil {
+                    break
+                }
             }
         }
     }

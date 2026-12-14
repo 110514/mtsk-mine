@@ -358,6 +358,9 @@ struct BackupPackage: Codable, Sendable {
                     return false
                 }
             }
+            if setting.key == ReaderLayoutPresetStore.storageKey {
+                return ReaderLayoutPresetStore.validateSerializedLibrary(setting.value)
+            }
             return true
         case .bool:
             return setting.value == "true" || setting.value == "false"
@@ -399,12 +402,39 @@ enum BackupConstants {
     static let settingKinds: [String: BackupSettingKind] = [
         "reader.theme.index": .int,
         "reader.globalAppearance": .string,
+        ReaderLayoutPresetStore.storageKey: .string,
         "tr_fontName": .string,
         "tr_fontSize": .double,
         "reader.line.spacing": .double,
+        "reader.layout.presetID": .string,
+        "reader.layout.topMargin": .double,
+        "reader.layout.bottomMargin": .double,
+        "reader.layout.marginsAreExtraSpace.v1": .bool,
+        "reader.layout.widgetLeft": .double,
+        "reader.layout.widgetRight": .double,
+        "reader.layout.widgetBottom": .double,
+        "reader.layout.widgetTitleLeft": .double,
+        "reader.layout.widgetTitleTop": .double,
+        "reader.layout.headerHorizontalFollowsBody": .bool,
+        "reader.layout.footerHorizontalFollowsBody": .bool,
+        "reader.padding.horizontal": .double,
+        "reader.padding.vertical": .double,
         "reader.typography.headIndentCharacters": .double,
+        "reader.typography.fontWeight": .double,
+        "reader.typography.wordSpacing": .double,
+        "reader.typography.paragraphSpacing": .double,
+        "reader.typography.titleWordSpacing": .double,
+        "reader.typography.titleLineSpacing": .double,
         "reader.typography.titleParagraphSpacing": .double,
+        "reader.typography.titleFontWeight": .double,
+        "reader.typography.titleFontSizeOffset": .double,
+        "reader.typography.titleAlignment": .int,
         "reader.alignment": .int,
+        "reader.typeset.style": .int,
+        "reader.header.fontSize": .double,
+        "reader.header.fontWeight": .double,
+        "reader.footer.fontSize": .double,
+        "reader.footer.fontWeight": .double,
         "tr_speakType": .int,
         "tr_speechRate": .double,
         "tr_speechPitch": .double,
@@ -2122,6 +2152,12 @@ final class MeViewModel: ObservableObject {
             if item.key == ReaderPreferencesStore.globalAppearanceStorageKey {
                 ReaderPreferencesStore.notifyGlobalAppearanceReloaded(in: userDefaults)
             }
+            if item.key == ReaderLayoutPresetStore.storageKey {
+                ReaderLayoutPresetStore.notifyReloaded(in: userDefaults)
+            }
+        }
+        if !ordinarySettings.isEmpty {
+            ReaderPreferencesStore.notifyStandardLayoutReloaded(in: userDefaults)
         }
         if rssSubscriptions != nil || rssArticles != nil {
             let rssStore = RSSSubscriptionStore(userDefaults: userDefaults)
