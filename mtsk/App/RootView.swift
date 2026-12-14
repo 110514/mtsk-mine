@@ -574,7 +574,14 @@ struct RootView: View {
                         currentSourceID: scopeID ?? discoverViewModel.currentSearchSourceID,
                         initialQuery: query,
                         initialScope: scopeID.map { .single(sourceID: $0, sourceName: sourceDisplayName(for: $0)) },
-                        detailFactory: { makeBookDetailView($0) }
+                        detailFactory: { makeBookDetailView($0) },
+                        pushDetailLegacy: { item in
+                            // iOS 16.0–16.3：搜索页内嵌套 destination 不可用（不 push 或闪退），
+                            // 走栈根路由（NavigationStack(path:) 驱动，与书架/发现页同一通路）。
+                            navigationCoordinator.push(
+                                .bookDetail(sourceID: item.sourceID, detailURL: item.detailUrl, bookID: nil)
+                            )
+                        }
                     )
                 case .discoverSourcePicker:
                     sourcePickerPage
