@@ -10,6 +10,30 @@ enum ReaderBookmarkController {
         case remove
     }
 
+    struct Destination: Equatable {
+        let pageIndex: Int
+        let offset: Int
+    }
+
+    /// 与划线一样，拿到正文即可定位，无需等待分页。繁简转换后引文可能不同，坐标仍然有效。
+    static func textOffset(for anchor: BookmarkContentAnchor, in text: String) -> Int? {
+        guard anchor.isResolved, !text.isEmpty else { return nil }
+        let offset = BookmarkAnchorResolver.resolve(anchor, in: text) ?? anchor.utf16Offset
+        return min(max(0, offset), text.utf16.count - 1)
+    }
+
+    /// 页码只用于显示，导航始终传给阅读器正文坐标。旧书签先按原页码粗估。
+    static func destination(for entry: BookmarkEntry, layout: ReaderBookmarkPageLayout, text: String) -> Destination? {
+        guard !layout.chapterURL.isEmpty, layout.chapterURL == normalizedChapterURLMatchText(entry.chapterURL),
+              !layout.pageRanges.isEmpty, !text.isEmpty else { return nil }
+        if let offset = textOffset(for: entry.anchor, in: text) {
+            return Destination(pageIndex: layout.page(containing: offset), offset: offset)
+        }
+        let page = min(max(entry.pageIndex, 0), layout.pageRanges.count - 1)
+        guard let range = layout.range(at: page), range.length > 0, range.location < text.utf16.count else { return nil }
+        return Destination(pageIndex: page, offset: range.location)
+    }
+
     static func makeEntry(
         bookID: String,
         bookTitle: String,
