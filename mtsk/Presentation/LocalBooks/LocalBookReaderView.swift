@@ -158,8 +158,11 @@ struct LocalBookReaderView: View {
         usesPageControls ? "第 \(chapter + 1) 页" : (book.chapters[safeLocal: chapter]?.title ?? book.title)
     }
     private var bookProgress: Double {
-        usesPageControls ? Double(chapter) / Double(max(chapterCount - 1, 1)) :
-            (Double(chapter) + progression) / Double(max(chapterCount, 1))
+        // 页数类（PDF / 固定版式 EPUB）沿用原来的「页码 / (总页数-1)」。
+        if usesPageControls { return Double(chapter) / Double(max(chapterCount - 1, 1)) }
+        // 其余用与书架同一份「章序 + 章内进度」算法，保证页脚与书架显示同一个百分比。
+        // 章序取阅读器的实时状态，而不是书上已存的值。
+        return book.wholeBookProgress(chapterCount: max(chapterCount, 0), chapterProgression: progression, chapter: chapter)
     }
     @State private var viewportSafeAreaInsets = EdgeInsets()
     @State private var hasMeasuredViewport = false
