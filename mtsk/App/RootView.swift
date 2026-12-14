@@ -180,6 +180,13 @@ private struct HistoryLocalReaderPresentation: Identifiable {
     var id: String { book.id }
 }
 
+private struct PendingExternalBackup: Identifiable {
+    let id = UUID()
+    let fileName: String
+    let package: BackupPackage
+    let summary: BackupImportSummary
+}
+
 struct RootView: View {
     let container: DependencyContainer
     @ObservedObject private var skinStore: AppSkinStore
@@ -220,6 +227,8 @@ struct RootView: View {
     @State private var historyLocalOpeningBookID: String?
     @State private var historyTrialReaderItem: ReadingHistoryItem?
     @State private var historyDetailItem: ReadingHistoryItem?
+    @State private var pendingExternalBackup: PendingExternalBackup?
+    @State private var isRestoringExternalBackup = false
     @State private var historyStatsPresentationID: UUID?
     @State private var historyRefreshRevision = 0
     @StateObject private var appState = RootAppStateController()
@@ -236,6 +245,8 @@ struct RootView: View {
     @State private var quickGroupMoveTarget: QuickGroupMoveTarget?
     @State private var didBootstrap = false
     @State private var didCompleteBootstrap = false
+    @State private var didAttemptAutoResumeOnLaunch = false
+    @State private var autoResumeLaunchTask: Task<Void, Never>?
     @State private var pendingSpotlightIdentifier: String?
     @State private var pendingWidgetLink: ReadingWidgetLink?
     @State private var widgetOpeningTask: Task<Void, Never>?
@@ -646,6 +657,7 @@ struct RootView: View {
     )) { pending in
         VoicePackImportPreviewSheet(coordinator: voicePackCoordinator, pending: pending)
     }
+    .background(externalBackupConfirmationHook)
     .premiumPaywallSheet(feature: Binding(
         get: { voicePackCoordinator.isPresentedInManager ? nil : voicePackCoordinator.paywallFeature },
         set: { voicePackCoordinator.paywallFeature = $0 }
@@ -1625,6 +1637,9 @@ struct RootView: View {
     }
 
     private func handleOpenURL(_ url: URL) {
+        autoResumeLaunchTask?.cancel()
+        autoResumeLaunchTask = nil
+        didAttemptAutoResumeOnLaunch = true
         if let link = ReadingWidgetLink(url: url) {
             widgetOpeningTask?.cancel()
             pendingWidgetLink = link
@@ -1638,8 +1653,8 @@ struct RootView: View {
             return
         }
         if url.isFileURL {
-            guard ExternalFileImportKind(fileURL: url) != nil else {
-                appState.showToast(String(localized: "支持 PDF、EPUB、TXT 书籍、JSON/JS/XBS 书源、TTF/OTF/TTC 字体、XMS 阅读主题、MTSKTHEME 界面主题及语音包。"))
+            guard ExternalFileImportKind.canAcceptFileURL(url) else {
+                appState.showToast(Self.unsupportedExternalFileMessage)
                 return
             }
             guard !externalSourceFiles.contains(where: { $0.url == url }) else { return }
@@ -1794,18 +1809,126 @@ struct RootView: View {
 
     private func openPendingSpotlightItem() {
         openPendingWidgetItem()
-        guard didCompleteBootstrap, localBookLibrary.hasLoadedOnce, let identifier = pendingSpotlightIdentifier else { return }
-        pendingSpotlightIdentifier = nil
-        if let bookID = SpotlightBookIdentifier.onlineBookID(from: identifier) {
-            guard let item = bookshelfViewModel.books.first(where: { $0.bookID == bookID }) else {
-                appState.showToast(String(localized: "这本书可能已被移出书架"))
+        if didCompleteBootstrap, localBookLibrary.hasLoadedOnce, let identifier = pendingSpotlightIdentifier {
+            pendingSpotlightIdentifier = nil
+            autoResumeLaunchTask?.cancel()
+            autoResumeLaunchTask = nil
+            didAttemptAutoResumeOnLaunch = true
+            if let bookID = SpotlightBookIdentifier.onlineBookID(from: identifier) {
+                guard let item = bookshelfViewModel.books.first(where: { $0.bookID == bookID }) else {
+                    appState.showToast(String(localized: "这本书可能已被移出书架"))
+                    return
+                }
+                presentReaderRoute(bookID: item.bookID, sourceID: item.sourceID)
                 return
             }
-            presentReaderRoute(bookID: item.bookID, sourceID: item.sourceID)
+            if let bookID = SpotlightBookIdentifier.localBookID(from: identifier) {
+                openLocalBook(bookID: bookID)
+                return
+            }
+        }
+        resumeLastReadingOnLaunchIfNeeded()
+    }
+
+    private func resumeLastReadingOnLaunchIfNeeded() {
+        guard didCompleteBootstrap, localBookLibrary.hasLoadedOnce, !didAttemptAutoResumeOnLaunch else { return }
+        didAttemptAutoResumeOnLaunch = true
+
+        let hasPendingExternalNavigation = pendingWidgetLink != nil
+            || widgetOpeningTask != nil
+            || pendingSpotlightIdentifier != nil
+            || !externalSourceFiles.isEmpty
+            || externalSourceImportTask != nil
+            || sourceLibraryViewModel.isExternalImportPreviewPending
+        let hasActiveRoute = homeMode != .bookshelf || drawerOffset >= 0.5
+            || !navigationCoordinator.path.isEmpty
+            || navigationCoordinator.route != nil
+            || historyLocalReader != nil
+            || historyLocalOpeningBookID != nil
+            || readAloudSession.isFullPlayerPresented
+            || audioBookSession.isFullPlayerPresented
+
+        guard AutoResumeLastReadingPolicy.shouldResume(
+            isEnabled: UserDefaults.standard.bool(forKey: AutoResumeLastReadingPolicy.userDefaultsKey),
+            isUITesting: isUITesting,
+            hasPendingExternalNavigation: hasPendingExternalNavigation,
+            hasActiveRoute: hasActiveRoute
+        ) else {
             return
         }
-        if let bookID = SpotlightBookIdentifier.localBookID(from: identifier) {
-            openLocalBook(bookID: bookID)
+
+        // 仅依据用户真正进入阅读的记录续读；从未实际阅读过（仅加书架/装示例书/恢复备份）则静默留在书架。
+        guard let lastActualReading = LastActualReadingStore.shared.latest else {
+            return
+        }
+
+        autoResumeLaunchTask = Task { @MainActor in
+            defer { autoResumeLaunchTask = nil }
+            let online: ReadingProgressEntry?
+            if lastActualReading.isLocal {
+                online = nil
+            } else {
+                do {
+                    online = try await container.progressRepository.fetch(bookID: lastActualReading.bookID)
+                } catch {
+                    container.logger.log("auto resume online lookup failed: \(error.localizedDescription)", category: "bookshelf")
+                    online = nil
+                }
+            }
+            guard !Task.isCancelled else { return }
+            let availableLocalBookIDs = Set(localBookLibrary.books.map(\.id))
+            guard let target = AutoResumeLastReadingPolicy.selectTarget(
+                lastActualReading: lastActualReading,
+                onlineEntry: online,
+                availableLocalBookIDs: availableLocalBookIDs
+            ) else {
+                // 记录对应的书已被移除或不再可用：静默留在书架，不误打开其他未读过的书。
+                return
+            }
+
+            let stillIdle = homeMode == .bookshelf && drawerOffset < 0.5
+                && navigationCoordinator.path.isEmpty
+                && navigationCoordinator.route == nil
+                && historyLocalReader == nil
+                && historyLocalOpeningBookID == nil
+                && pendingWidgetLink == nil
+                && widgetOpeningTask == nil
+                && pendingSpotlightIdentifier == nil
+                && externalSourceFiles.isEmpty
+                && externalSourceImportTask == nil
+                && !sourceLibraryViewModel.isExternalImportPreviewPending
+                && !readAloudSession.isFullPlayerPresented
+                && !audioBookSession.isFullPlayerPresented
+            guard stillIdle else { return }
+
+            switch target {
+            case .local(let bookID):
+                guard localBookLibrary.books.contains(where: { $0.id == bookID }) else { return }
+                openLocalBook(bookID: bookID, replacingCurrent: false)
+            case .online(let entry):
+                let item = await container.fetchBookshelfUseCase.itemForResuming(entry)
+                guard !Task.isCancelled,
+                      homeMode == .bookshelf, drawerOffset < 0.5,
+                      navigationCoordinator.path.isEmpty,
+                      navigationCoordinator.route == nil,
+                      historyLocalReader == nil,
+                      historyLocalOpeningBookID == nil else {
+                    return
+                }
+                if readerDestinationKind(for: item) == .audio {
+                    audioBookSession.presentFullPlayer(
+                        with: bookshelfViewModel.makeAudioPlayerViewModel(
+                            for: item,
+                            isInBookshelf: entry.isInBookshelf
+                        )
+                    )
+                } else {
+                    widgetTrialItem = entry.isInBookshelf ? nil : item
+                    navigationCoordinator.present(
+                        .reader(bookID: entry.bookID, sourceID: item.sourceID, locator: entry.locator)
+                    )
+                }
+            }
         }
     }
 
@@ -1821,25 +1944,114 @@ struct RootView: View {
         )
     }
 
+    private static var unsupportedExternalFileMessage: String {
+        String(localized: "支持 PDF、EPUB、TXT 书籍、JSON/JS/XBS 书源、MTSKBACKUP 备份、TTF/OTF/TTC 字体、XMS 阅读主题、MTSKTHEME 界面主题及语音包。")
+    }
+
+    private var externalBackupConfirmationHook: some View {
+        Color.clear
+            .alert(
+                pendingExternalBackup?.summary.title ?? String(localized: "恢复备份"),
+                isPresented: Binding(
+                    get: { pendingExternalBackup != nil },
+                    set: {
+                        if !$0, pendingExternalBackup != nil {
+                            pendingExternalBackup = nil
+                            processExternalSourceFilesIfNeeded()
+                        }
+                    }
+                ),
+                presenting: pendingExternalBackup
+            ) { pending in
+                Button("取消", role: .cancel) {
+                    pendingExternalBackup = nil
+                    processExternalSourceFilesIfNeeded()
+                }
+                Button("确认恢复") {
+                    confirmExternalBackupRestore(pending)
+                }
+            } message: { pending in
+                Text(externalBackupConfirmationMessage(for: pending))
+            }
+    }
+
+    private func externalBackupConfirmationMessage(for pending: PendingExternalBackup) -> String {
+        let exportedAtText = pending.summary.exportedAt.formatted(date: .abbreviated, time: .shortened)
+        let header = String(localized: "文件：\(pending.fileName)\n导出时间：\(exportedAtText)")
+        let scope = pending.summary.scopeDescription
+        guard !scope.isEmpty else { return header }
+        return "\(header)\n\n\(scope)"
+    }
+
+    private func confirmExternalBackupRestore(_ pending: PendingExternalBackup) {
+        guard !isRestoringExternalBackup else { return }
+        pendingExternalBackup = nil
+        isRestoringExternalBackup = true
+        Task { @MainActor in
+            defer {
+                isRestoringExternalBackup = false
+                processExternalSourceFilesIfNeeded()
+            }
+            appState.showToast(String(localized: "正在恢复备份…"))
+            let backupViewModel = makeMeViewModel()
+            let localBooks = (try? await localBookLibrary.snapshotForBackup()) ?? []
+            await backupViewModel.restoreValidatedBackup(pending.package, localBooks: localBooks)
+            if let message = backupViewModel.actionMessage, !message.isEmpty {
+                appState.showToast(message)
+            } else {
+                appState.showToast(String(localized: "备份恢复完成。"))
+            }
+        }
+    }
+
     private func processExternalSourceFilesIfNeeded() {
-        guard didCompleteBootstrap, externalSourceImportTask == nil, !externalSourceFiles.isEmpty else { return }
+        guard didCompleteBootstrap,
+              externalSourceImportTask == nil,
+              pendingExternalBackup == nil,
+              !isRestoringExternalBackup,
+              !externalSourceFiles.isEmpty else { return }
         externalSourceImportTask = Task { @MainActor in
             defer { externalSourceImportTask = nil }
             while let file = externalSourceFiles.first {
                 closeDrawer(animated: false)
-                // 只判断一次：.json 要读内容区分主题和书源。
-                let kind = ExternalFileImportKind(fileURL: file.url)
-                if kind == .appTheme {
+                // 在后台单次读取顶层结构完成分流，避免主线程重复读取大文件。
+                let fileURL = file.url
+                let kind = await Task.detached(priority: .userInitiated) {
+                    ExternalFileImportKind(fileURL: fileURL)
+                }.value
+                guard let kind else {
+                    appState.showToast(Self.unsupportedExternalFileMessage)
+                    if file.didAccess { file.url.stopAccessingSecurityScopedResource() }
+                    externalSourceFiles.removeFirst()
+                    continue
+                }
+                switch kind {
+                case .backup:
+                    appState.showToast(String(localized: "正在校验备份文件…"))
+                    do {
+                        let data = try await BackupFileLoader.readBackupData(from: fileURL)
+                        let inspected = try await Task.detached(priority: .userInitiated) {
+                            try MeViewModel.inspectBackup(from: data)
+                        }.value
+                        pendingExternalBackup = PendingExternalBackup(
+                            fileName: fileURL.lastPathComponent,
+                            package: inspected.package,
+                            summary: inspected.summary
+                        )
+                    } catch {
+                        appState.showToast(String(localized: "读取备份失败：\(error.localizedDescription)"))
+                    }
+                case .appTheme:
                     // 先确认再安装：确认页会列出主题信息，或把校验问题列出来供复制给 AI。
                     // 读取在后台进行；外部文件的安全访问在本循环末尾才结束，读完前一直有效。
-                    await skinStore.readImport(from: file.url)
-                } else if kind == .voicePack {
+                    await skinStore.readImport(from: fileURL)
+                case .voicePack:
                     appState.showToast("正在解析语音包…")
-                    await voicePackCoordinator.importFromFileURL(file.url)
-                } else if kind == .appearance {
+                    await voicePackCoordinator.importFromFileURL(fileURL)
+                case .appearance:
                     do {
-                        let isTheme = file.url.pathExtension.lowercased() == "xms"
-                        let result = try await ReaderAppearanceLibrary.shared.importAndSelectSharedFile(file.url)
+                        let isTheme = fileURL.pathExtension.lowercased() == "xms"
+                        let result = try await ReaderAppearanceLibrary.shared.importAndSelectSharedFile(fileURL)
                         if isTheme {
                             appState.showToast(String(localized: "主题已导入并设为当前阅读主题。"))
                         } else if let font = result.font {
@@ -1848,35 +2060,38 @@ struct RootView: View {
                             appState.showToast(String(localized: "字体已导入并设为正文字体。"))
                         }
                     } catch { appState.showToast(error.localizedDescription) }
-                } else if kind == .source {
+                case .source:
                     // 先预览再导入：分享来的书源包常有几百上千个，与站点管理里的「导入」一致，由用户确认。
                     navigationCoordinator.resetPath()
                     navigationCoordinator.present(.siteManager)
                     appState.showToast(String(localized: "正在解析共享的书源文件…"))
-                    let parsed = await sourceLibraryViewModel.previewFileImport(at: file.url)
+                    let parsed = await sourceLibraryViewModel.previewFileImport(at: fileURL)
                     if parsed == true {
                         sourceLibraryViewModel.isExternalImportPreviewPending = true
                     } else if parsed == false {
                         appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "书源文件解析失败"))
                     }
-                } else {
-                    appState.showToast(String(localized: "正在导入 \(file.url.lastPathComponent)…"))
+                case .publication:
+                    appState.showToast(String(localized: "正在导入 \(fileURL.lastPathComponent)…"))
                     do {
                         let count = localBookLibrary.books.count
-                        try await localBookLibrary.importFile(file.url)
-                        container.logger.log("local publication import completed format=\(file.url.pathExtension.lowercased()) duplicate=\(localBookLibrary.books.count == count)", category: "storage")
+                        try await localBookLibrary.importFile(fileURL)
+                        container.logger.log("local publication import completed format=\(fileURL.pathExtension.lowercased()) duplicate=\(localBookLibrary.books.count == count)", category: "storage")
                         homeMode = .bookshelf
                         selectedShelfRaw = BookshelfShelfSelection.primary.rawValue
                         navigationCoordinator.resetPath()
                         appState.showToast(localBookLibrary.books.count == count ? String(localized: "本地书架已存在这本书。") : String(localized: "已导入本地书架，可离线阅读。"))
                     } catch {
                         container.logger.log("local publication import failed: \(error.localizedDescription)", category: "storage", level: .error)
-                        let message = "\(file.url.lastPathComponent)：\(error.localizedDescription)"
+                        let message = "\(fileURL.lastPathComponent)：\(error.localizedDescription)"
                         localBookLibrary.errorMessage = [localBookLibrary.errorMessage, message].compactMap { $0 }.joined(separator: "\n")
                     }
                 }
                 if file.didAccess { file.url.stopAccessingSecurityScopedResource() }
                 externalSourceFiles.removeFirst()
+                if pendingExternalBackup != nil {
+                    break
+                }
             }
         }
     }
@@ -2503,6 +2718,12 @@ struct RootView: View {
         if replacingCurrent { historyLocalOpeningBookID = nil }
         else if historyLocalOpeningBookID != nil || historyLocalReader != nil { return }
         guard book.format == .epub else {
+            LastActualReadingStore.shared.record(
+                bookID: book.id,
+                sourceID: "",
+                mediaKind: "text",
+                isLocal: true
+            )
             historyLocalReader = HistoryLocalReaderPresentation(
                 book: book,
                 epubSpineLayout: .unknown,
@@ -2521,6 +2742,12 @@ struct RootView: View {
             }.value
             guard historyLocalOpeningBookID == bookID else { return }
             historyLocalOpeningBookID = nil
+            LastActualReadingStore.shared.record(
+                bookID: book.id,
+                sourceID: "",
+                mediaKind: isComic ? "comic" : "text",
+                isLocal: true
+            )
             historyLocalReader = HistoryLocalReaderPresentation(
                 book: book,
                 epubSpineLayout: layout,
