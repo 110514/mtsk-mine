@@ -569,14 +569,7 @@ struct RootView: View {
                         }
                     )
                 case .search(let query, let scopeID):
-                    SearchView(
-                        viewModel: searchViewModel,
-                        currentSourceID: scopeID ?? discoverViewModel.currentSearchSourceID,
-                        initialQuery: query,
-                        initialScope: scopeID.map { .single(sourceID: $0, sourceName: sourceDisplayName(for: $0)) },
-                        detailFactory: { makeBookDetailView($0) },
-                        pushDetailLegacy: { pushSearchDetailLegacy($0) }
-                    )
+                    searchRouteView(query: query, scopeID: scopeID)
                 case .discoverSourcePicker:
                     sourcePickerPage
                 case .bookDetail(let sourceID, let detailURL, let bookID):
@@ -2265,6 +2258,19 @@ struct RootView: View {
     private func pushSearchDetailLegacy(_ item: SearchBookItem) {
         navigationCoordinator.push(
             .bookDetail(sourceID: item.sourceID, detailURL: item.detailUrl, bookID: nil)
+        )
+    }
+
+    /// 搜索页路由视图。SearchView 是泛型构造且带闭包参数，直接写在巨型 body 里会让
+    /// 类型推断超时（"unable to type-check in reasonable time"），必须隔离成独立方法。
+    private func searchRouteView(query: String?, scopeID: String?) -> some View {
+        SearchView(
+            viewModel: searchViewModel,
+            currentSourceID: scopeID ?? discoverViewModel.currentSearchSourceID,
+            initialQuery: query,
+            initialScope: scopeID.map { .single(sourceID: $0, sourceName: sourceDisplayName(for: $0)) },
+            detailFactory: { makeBookDetailView($0) },
+            pushDetailLegacy: { pushSearchDetailLegacy($0) }
         )
     }
 
