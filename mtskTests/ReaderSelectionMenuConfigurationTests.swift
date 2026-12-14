@@ -363,6 +363,68 @@ final class ReaderSelectionMenuConfigurationTests: XCTestCase {
     }
 
     @MainActor
+    func testLongPressSelectionKeyUnifiesWithEngineAndBackupWhitelist() {
+        XCTAssertEqual(ReaderLongPressSelectionPreference.storageKey, "tr_useLongPress")
+        XCTAssertEqual(
+            ReaderLongPressSelectionPreference.storageKey,
+            MTSKReadPageViewController.longPressSelectionDefaultsKey
+        )
+        XCTAssertEqual(
+            ReaderLongPressSelectionPreference.toggleAccessibilityIdentifier,
+            "reader.interaction.longPressSelectText"
+        )
+        XCTAssertEqual(
+            BackupConstants.settingKinds[ReaderLongPressSelectionPreference.storageKey],
+            .bool
+        )
+    }
+
+    func testLongPressSelectionTrialKeyMigrationIsOneTimeAndIdempotent() throws {
+        let suiteName = "ReaderLongPressSelectionPreferenceTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. 全新状态：默认开启，迁移无操作
+        XCTAssertTrue(ReaderLongPressSelectionPreference.isEnabled(defaults: defaults))
+        XCTAssertFalse(ReaderLongPressSelectionPreference.migrateLegacyTrialKeyIfNeeded(defaults: defaults))
+        XCTAssertNil(defaults.object(forKey: ReaderLongPressSelectionPreference.storageKey))
+
+        // 2. 已有旧正式键 false、未写试用键：保持 false 不被改写
+        defaults.set(false, forKey: ReaderLongPressSelectionPreference.storageKey)
+        XCTAssertFalse(ReaderLongPressSelectionPreference.migrateLegacyTrialKeyIfNeeded(defaults: defaults))
+        XCTAssertFalse(ReaderLongPressSelectionPreference.isEnabled(defaults: defaults))
+
+        // 3. 试用版写入 false 且正式键未设置：迁移至 tr_useLongPress 并删除试用键
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults.set(false, forKey: ReaderLongPressSelectionPreference.legacyTrialStorageKey)
+        XCTAssertTrue(ReaderLongPressSelectionPreference.migrateLegacyTrialKeyIfNeeded(defaults: defaults))
+        XCTAssertFalse(ReaderLongPressSelectionPreference.isEnabled(defaults: defaults))
+        XCTAssertEqual(defaults.object(forKey: ReaderLongPressSelectionPreference.storageKey) as? Bool, false)
+        XCTAssertNil(defaults.object(forKey: ReaderLongPressSelectionPreference.legacyTrialStorageKey))
+        // 再次调用为幂等无操作
+        XCTAssertFalse(ReaderLongPressSelectionPreference.migrateLegacyTrialKeyIfNeeded(defaults: defaults))
+
+        // 4. 正式键与试用键分叉（正式键 true，试用键 false）：以试用版最新开关为准并删除试用键
+        defaults.set(true, forKey: ReaderLongPressSelectionPreference.storageKey)
+        defaults.set(false, forKey: ReaderLongPressSelectionPreference.legacyTrialStorageKey)
+        XCTAssertTrue(ReaderLongPressSelectionPreference.migrateLegacyTrialKeyIfNeeded(defaults: defaults))
+        XCTAssertFalse(ReaderLongPressSelectionPreference.isEnabled(defaults: defaults))
+        XCTAssertNil(defaults.object(forKey: ReaderLongPressSelectionPreference.legacyTrialStorageKey))
+
+        // 5. 正式键 false，用户在试用版重新打开（试用键 true）：迁移回 true 并清理试用键
+        defaults.set(false, forKey: ReaderLongPressSelectionPreference.storageKey)
+        defaults.set(true, forKey: ReaderLongPressSelectionPreference.legacyTrialStorageKey)
+        XCTAssertTrue(ReaderLongPressSelectionPreference.migrateLegacyTrialKeyIfNeeded(defaults: defaults))
+        XCTAssertTrue(ReaderLongPressSelectionPreference.isEnabled(defaults: defaults))
+        XCTAssertNil(defaults.object(forKey: ReaderLongPressSelectionPreference.legacyTrialStorageKey))
+
+        // 6. 迁移完成后后续仅通过 tr_useLongPress 修改（或备份恢复），不会再被旧键干扰
+        defaults.set(false, forKey: ReaderLongPressSelectionPreference.storageKey)
+        XCTAssertFalse(ReaderLongPressSelectionPreference.migrateLegacyTrialKeyIfNeeded(defaults: defaults))
+        XCTAssertFalse(ReaderLongPressSelectionPreference.isEnabled(defaults: defaults))
+    }
+
+    @MainActor
     func testSelectionMenuBarAlignsIconsAndLabelsUniformlyAcrossSymbols() throws {
         let container = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         let anchor = CGRect(x: 80, y: 260, width: 160, height: 24)

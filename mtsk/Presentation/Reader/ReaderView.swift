@@ -222,10 +222,11 @@ private struct ReaderScreen: View {
     @State private var wallpaperActionTask: Task<Void, Never>?
     @State private var showsContentFilter = false
     @State private var showsTapZoneEditor = false
-    @State private var showsSwipeGestureEditor = false
     @State private var showsSelectionMenuEditor = false
+    @State private var swipeGestureHint: ReaderSwipeGestureHintState?
+    @State private var didFireSwipeThresholdHaptic = false
     @State private var showsBookFanjianDialog = false
-    @AppStorage("tr_useLongPress") private var longPressSelectText = true
+    @AppStorage(ReaderLongPressSelectionPreference.storageKey) private var longPressSelectText = true
     /// 听书进度与当前阅读位置不在同一章时，让用户选从哪里听（参照 Kindle/Audible 的 Whispersync 做法）。
     @State private var readAloudPositionChoice: ReadAloudPositionChoice?
     /// 最近一次请求开始听书的时间，只用来记录“点击到第一句朗读”的耗时。
@@ -633,8 +634,13 @@ private struct ReaderScreen: View {
                 }
 
             if !barsHidden && activePanel == nil && blockingIssue == nil {
-                TextReaderChromeSurface(onHideChrome: closeChrome) { direction, action in
-                    guard !barsHidden, canHandleReaderSwipe else { return }
+                TextReaderChromeSurface(
+                    supportedActions: chromeSwipeSupportedActions,
+                    onHideChrome: closeChrome,
+                    onSwipeHintChange: updateSwipeGestureHint
+                ) { direction, action in
+                    let allowed = action == .exitReader ? canHandleChromeExitSwipe : canHandleReaderSwipe
+                    guard !barsHidden, allowed else { return }
                     handleCustomSwipeGesture(direction, action: action)
                 }
                 .transition(.opacity)
@@ -718,6 +724,17 @@ private struct ReaderScreen: View {
                 toastOverlay(message: cacheToast)
                     .zIndex(40)
             }
+
+            ReaderSwipeGestureHintOverlay(
+                hint: swipeGestureHint,
+                context: currentSwipeActionContext,
+                topInset: readerSafeAreaTopInset,
+                isDarkTheme: readerTheme.isDark,
+                onThresholdHaptic: {
+                    didFireSwipeThresholdHaptic = true
+                }
+            )
+            .zIndex(45)
 
             if viewModel.isSwitchingSource {
                 sourceSwitchProgressOverlay
@@ -833,22 +850,22 @@ private struct ReaderScreen: View {
             ReaderContentFilterView(bookScope: viewModel.readerFilterBookScope)
         }
         .sheet(isPresented: $showsTapZoneEditor) {
-            ReaderTapZoneEditor()
-        }
-        .sheet(isPresented: $showsSwipeGestureEditor) {
-            CompatibleNavigationRoot {
-                ReaderSwipeGestureEditor(
-                    showsDoneButton: true,
-                    onShowTutorial: {
-                        showsSwipeGestureEditor = false
-                        openTutorialPanel()
-                    }
-                )
-            }
+            ReaderTapZoneEditor(
+                onBackToInteraction: {
+                    showsTapZoneEditor = false
+                    openPanel(.interaction)
+                }
+            )
         }
         .sheet(isPresented: $showsSelectionMenuEditor) {
             CompatibleNavigationRoot {
-                ReaderSelectionMenuEditorView(showsDoneButton: true)
+                ReaderSelectionMenuEditorView(
+                    showsDoneButton: true,
+                    onBackToInteraction: {
+                        showsSelectionMenuEditor = false
+                        openPanel(.interaction)
+                    }
+                )
             }
         }
         .sheet(item: $annotationController.activeNoteDraft) { draft in
@@ -1035,6 +1052,7 @@ private struct ReaderScreen: View {
             )
         }
         .onAppear {
+            ReaderLongPressSelectionPreference.migrateLegacyTrialKeyIfNeeded()
             didRequestReaderExit = false
             #if canImport(UIKit)
             UIApplication.shared.isIdleTimerDisabled = keepScreenOn
@@ -1341,6 +1359,7 @@ private struct ReaderScreen: View {
                             guard allowsCustomReaderSwipeGestures else { return }
                             handleCustomSwipeGesture(direction, action: action)
                         },
+                        onSwipeHintChange: updateSwipeGestureHint,
                         onReadFromSelection: startReadAloudFromSelection,
                         annotations: annotationController.annotations,
                         onSelectionAction: handleReaderSelectionAction,
@@ -1672,9 +1691,52 @@ private struct ReaderScreen: View {
             && !didRequestReaderExit
     }
 
+    private var canHandleChromeExitSwipe: Bool {
+        activePanel == nil
+            && !viewModel.isAddingToBookshelf
+            && renderedPanel == nil
+            && blockingIssue == nil
+            && !viewModel.isSwitchingSource
+            && !isPreparingReaderExport
+            && !didRequestReaderExit
+    }
+
+    private var chromeSwipeSupportedActions: Set<ReaderSwipeGestureAction> {
+        if canHandleReaderSwipe {
+            return Set(ReaderSwipeGestureAction.allCases)
+        }
+        if canHandleChromeExitSwipe {
+            return [.exitReader]
+        }
+        return []
+    }
+
+    private var currentSwipeActionContext: ReaderSwipeActionContext {
+        ReaderSwipeActionContext(
+            isBookmarked: isBookmarked,
+            isDarkMode: readerTheme.isDark,
+            isMenuVisible: !barsHidden || activePanel != nil,
+            willPauseReadAloud: false,
+            isReadAloudActive: readAloudSession.readAloudBookID == viewModel.bookID && readAloudSession.isPlaying
+        )
+    }
+
+    private func updateSwipeGestureHint(_ state: ReaderSwipeGestureHintState?) {
+        if swipeGestureHint == nil && state != nil {
+            didFireSwipeThresholdHaptic = false
+        }
+        if swipeGestureHint != state {
+            swipeGestureHint = state
+        }
+    }
+
     private func handleCustomSwipeGesture(_ direction: ReaderSwipeDirection, action: ReaderSwipeGestureAction) {
         guard action != .none else { return }
-        AppHaptics.light()
+        let alreadyBuzzed = didFireSwipeThresholdHaptic
+        didFireSwipeThresholdHaptic = false
+        if !alreadyBuzzed {
+            AppHaptics.light()
+        }
         switch action {
         case .none:
             break
@@ -2266,6 +2328,9 @@ private struct ReaderScreen: View {
                         title: panel.title,
                         backTitle: panelNavigation.parent?.title,
                         onBack: panelNavigation.parent.map { parent in { openPanel(parent, returningToParent: true) } },
+                        trailingAccessory: panel == .interaction
+                            ? AnyView(ReaderInteractionHelpMenu(chromeStyle: .readerChrome) { openTutorialPanel() })
+                            : nil,
                         onClose: closeActivePanel
                     )
                     ScrollView(.vertical, showsIndicators: true) {
@@ -2396,7 +2461,7 @@ private struct ReaderScreen: View {
         case .theme:
             return ReaderChromeAppearanceKind.active.themePanelHeight
         case .interaction:
-            return 320
+            return 372
         case .tools:
             return 264
         case .speech:
@@ -2817,116 +2882,21 @@ private struct ReaderScreen: View {
     }
 
     private var readerInteractionToolbarPanel: some View {
-        VStack(spacing: 0) {
-            Button("手势操作") {
-                showsSwipeGestureEditor = true
-            }
-            .buttonStyle(.plain)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .padding(.horizontal, AppSpacing.large)
-            .accessibilityIdentifier("reader.swipeGestures.settings")
-            Button {
+        ReaderInteractionPanelView(
+            style: .readerChrome,
+            allowsSourceSwitch: true,
+            allowsBookmark: true,
+            onOpenTapZoneEditor: {
                 showsTapZoneEditor = true
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "square.grid.3x3")
-                        .appChromeFont(size: 16, weight: .medium)
-                        .foregroundStyle(ReaderSettingsStyle.accent)
-                        .frame(width: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("点击区域设置")
-                            .appChromeFont(size: 15, weight: .medium)
-                            .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
-                        Text("自定义点按翻页与呼出菜单区域")
-                            .appChromeFont(size: 12)
-                            .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .appChromeFont(size: 12, weight: .semibold)
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
-                }
-                .padding(.horizontal, AppSpacing.large)
-                .padding(.vertical, 12)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("reader.tapZones.settings")
-
-            ReaderSettingsDivider()
-
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle(isOn: $longPressSelectText) {
-                    Label("长按选择文字", systemImage: "selection.pin.in.out")
-                        .appChromeFont(size: 15, weight: .medium)
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
-                }
-                .toggleStyle(.switch)
-                .tint(ReaderSettingsStyle.accent)
-                .accessibilityIdentifier("reader.interaction.longPressSelectText")
-                Text("关闭后长按正文不会弹出选字菜单，点按翻页与滑动保持正常。")
-                    .appChromeFont(size: 11)
-                    .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
-            }
-            .padding(.horizontal, AppSpacing.large)
-            .padding(.vertical, 10)
-
-            ReaderSettingsDivider()
-
-            Button {
+            },
+            onOpenSelectionMenuEditor: {
                 closeActivePanel()
                 showsSelectionMenuEditor = true
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "slider.horizontal.3")
-                        .appChromeFont(size: 16, weight: .medium)
-                        .foregroundStyle(ReaderSettingsStyle.accent)
-                        .frame(width: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("选字工具栏")
-                            .appChromeFont(size: 15, weight: .medium)
-                            .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
-                        Text("自定义长按选字菜单开关与排序")
-                            .appChromeFont(size: 11)
-                            .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .appChromeFont(size: 12, weight: .semibold)
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
-                }
-                .padding(.horizontal, AppSpacing.large)
-                .padding(.vertical, 12)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("reader.interaction.selectionMenu")
-
-            ReaderSettingsDivider()
-
-            Button {
+            },
+            onShowTutorial: {
                 openTutorialPanel()
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "questionmark.circle")
-                        .appChromeFont(size: 16, weight: .medium)
-                        .foregroundStyle(ReaderSettingsStyle.accent)
-                        .frame(width: 24)
-                    Text("阅读手势说明")
-                        .appChromeFont(size: 15, weight: .medium)
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .appChromeFont(size: 12, weight: .semibold)
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
-                }
-                .padding(.horizontal, AppSpacing.large)
-                .padding(.vertical, 12)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("reader.interaction.tutorial")
-        }
+        )
         .frame(maxWidth: .infinity)
         .background(ReaderSettingsStyle.panelBackground)
         .environment(\.colorScheme, AppSkinBehavior.active.readerFollowsThemeColorScheme ? (readerTheme.isDark ? .dark : .light) : .dark)
@@ -3867,7 +3837,7 @@ private struct ReaderScreen: View {
         [
             ReaderTutorialStep(
                 title: "中间轻触显示工具栏",
-                message: "轻触正文中间显示或收起工具栏，轻点左上角返回。滑动正文按「手势操作」执行，只有指定为「退出阅读」的方向才会退出。"
+                message: "轻触正文中间显示或收起工具栏，展开时可点左上角返回，或直接右滑退出。正文四向滑动可在「设置 → 交互」中自定义。"
             ),
             ReaderTutorialStep(
                 title: "底部入口只做真实动作",
