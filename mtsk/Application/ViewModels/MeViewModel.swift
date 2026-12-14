@@ -345,6 +345,7 @@ struct BackupPackage: Codable, Sendable {
             throw ReaderError.storageFailure(String(localized: "备份包含过多设置项。"))
         }
 
+        let hadRawSearchHistoryEntries = !searchHistory.isEmpty
         let validatedHistory = try searchHistory.compactMap { keyword -> String? in
             let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
@@ -353,6 +354,10 @@ struct BackupPackage: Codable, Sendable {
             }
             return trimmed
         }
+        // 仅当原文件显式提供空数组 `[]` 或清洗后仍有有效搜索词时才覆盖本机搜索历史；
+        // 若旧备份的 `searchHistory` 非空但清洗空白后无有效条目，则视为未包含有效历史，保留本机历史不误清。
+        let effectiveIncludesSearchHistory = includesSearchHistory
+            && (!hadRawSearchHistoryEntries || !validatedHistory.isEmpty)
         let validatedSettings = try Self.validatedSettings(settings, limits: settingLimits)
 
         let validatedSources = try Self.validatedSources(sources, environment: environment)
@@ -387,7 +392,7 @@ struct BackupPackage: Codable, Sendable {
             settings: validatedSettings,
             bookData: validatedBookData,
             localBookAnnotations: validatedLocalNotes.isEmpty ? nil : validatedLocalNotes,
-            includesSearchHistory: includesSearchHistory
+            includesSearchHistory: effectiveIncludesSearchHistory
         )
         guard validatedPackage.hasRestorableContent else {
             throw ReaderError.storageFailure(String(localized: "备份文件中没有可恢复的数据。"))
