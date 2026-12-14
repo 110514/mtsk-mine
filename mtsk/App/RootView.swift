@@ -236,6 +236,8 @@ struct RootView: View {
     @State private var quickGroupMoveTarget: QuickGroupMoveTarget?
     @State private var didBootstrap = false
     @State private var didCompleteBootstrap = false
+    @State private var didAttemptAutoResumeOnLaunch = false
+    @State private var autoResumeLaunchTask: Task<Void, Never>?
     @State private var pendingSpotlightIdentifier: String?
     @State private var pendingWidgetLink: ReadingWidgetLink?
     @State private var widgetOpeningTask: Task<Void, Never>?
@@ -1625,6 +1627,9 @@ struct RootView: View {
     }
 
     private func handleOpenURL(_ url: URL) {
+        autoResumeLaunchTask?.cancel()
+        autoResumeLaunchTask = nil
+        didAttemptAutoResumeOnLaunch = true
         if let link = ReadingWidgetLink(url: url) {
             widgetOpeningTask?.cancel()
             pendingWidgetLink = link
@@ -1794,18 +1799,123 @@ struct RootView: View {
 
     private func openPendingSpotlightItem() {
         openPendingWidgetItem()
-        guard didCompleteBootstrap, localBookLibrary.hasLoadedOnce, let identifier = pendingSpotlightIdentifier else { return }
-        pendingSpotlightIdentifier = nil
-        if let bookID = SpotlightBookIdentifier.onlineBookID(from: identifier) {
-            guard let item = bookshelfViewModel.books.first(where: { $0.bookID == bookID }) else {
-                appState.showToast(String(localized: "这本书可能已被移出书架"))
+        if didCompleteBootstrap, localBookLibrary.hasLoadedOnce, let identifier = pendingSpotlightIdentifier {
+            pendingSpotlightIdentifier = nil
+            autoResumeLaunchTask?.cancel()
+            autoResumeLaunchTask = nil
+            didAttemptAutoResumeOnLaunch = true
+            if let bookID = SpotlightBookIdentifier.onlineBookID(from: identifier) {
+                guard let item = bookshelfViewModel.books.first(where: { $0.bookID == bookID }) else {
+                    appState.showToast(String(localized: "这本书可能已被移出书架"))
+                    return
+                }
+                presentReaderRoute(bookID: item.bookID, sourceID: item.sourceID)
                 return
             }
-            presentReaderRoute(bookID: item.bookID, sourceID: item.sourceID)
+            if let bookID = SpotlightBookIdentifier.localBookID(from: identifier) {
+                openLocalBook(bookID: bookID)
+                return
+            }
+        }
+        resumeLastReadingOnLaunchIfNeeded()
+    }
+
+    private func resumeLastReadingOnLaunchIfNeeded() {
+        guard didCompleteBootstrap, localBookLibrary.hasLoadedOnce, !didAttemptAutoResumeOnLaunch else { return }
+        didAttemptAutoResumeOnLaunch = true
+
+        let hasPendingExternalNavigation = pendingWidgetLink != nil
+            || widgetOpeningTask != nil
+            || pendingSpotlightIdentifier != nil
+            || !externalSourceFiles.isEmpty
+            || externalSourceImportTask != nil
+            || sourceLibraryViewModel.isExternalImportPreviewPending
+        let hasActiveRoute = !navigationCoordinator.path.isEmpty
+            || navigationCoordinator.route != nil
+            || historyLocalReader != nil
+            || historyLocalOpeningBookID != nil
+            || readAloudSession.isFullPlayerPresented
+            || audioBookSession.isFullPlayerPresented
+
+        guard AutoResumeLastReadingPolicy.shouldResume(
+            isEnabled: UserDefaults.standard.bool(forKey: AutoResumeLastReadingPolicy.userDefaultsKey),
+            isUITesting: isUITesting,
+            hasPendingExternalNavigation: hasPendingExternalNavigation,
+            hasActiveRoute: hasActiveRoute
+        ) else {
             return
         }
-        if let bookID = SpotlightBookIdentifier.localBookID(from: identifier) {
-            openLocalBook(bookID: bookID)
+
+        // 仅依据用户真正进入阅读的记录续读；从未实际阅读过（仅加书架/装示例书/恢复备份）则静默留在书架。
+        guard let lastActualReading = LastActualReadingStore.shared.latest else {
+            return
+        }
+
+        autoResumeLaunchTask = Task { @MainActor in
+            defer { autoResumeLaunchTask = nil }
+            let online: ReadingProgressEntry?
+            if lastActualReading.isLocal {
+                online = nil
+            } else {
+                do {
+                    online = try await container.progressRepository.fetch(bookID: lastActualReading.bookID)
+                } catch {
+                    container.logger.log("auto resume online lookup failed: \(error.localizedDescription)", category: "bookshelf")
+                    online = nil
+                }
+            }
+            guard !Task.isCancelled else { return }
+            let availableLocalBookIDs = Set(localBookLibrary.books.map(\.id))
+            guard let target = AutoResumeLastReadingPolicy.selectTarget(
+                lastActualReading: lastActualReading,
+                onlineEntry: online,
+                availableLocalBookIDs: availableLocalBookIDs
+            ) else {
+                // 记录对应的书已被移除或不再可用：静默留在书架，不误打开其他未读过的书。
+                return
+            }
+
+            let stillIdle = navigationCoordinator.path.isEmpty
+                && navigationCoordinator.route == nil
+                && historyLocalReader == nil
+                && historyLocalOpeningBookID == nil
+                && pendingWidgetLink == nil
+                && widgetOpeningTask == nil
+                && pendingSpotlightIdentifier == nil
+                && externalSourceFiles.isEmpty
+                && externalSourceImportTask == nil
+                && !sourceLibraryViewModel.isExternalImportPreviewPending
+                && !readAloudSession.isFullPlayerPresented
+                && !audioBookSession.isFullPlayerPresented
+            guard stillIdle else { return }
+
+            switch target {
+            case .local(let bookID):
+                guard localBookLibrary.books.contains(where: { $0.id == bookID }) else { return }
+                openLocalBook(bookID: bookID, replacingCurrent: false)
+            case .online(let entry):
+                let item = await container.fetchBookshelfUseCase.itemForResuming(entry)
+                guard !Task.isCancelled,
+                      navigationCoordinator.path.isEmpty,
+                      navigationCoordinator.route == nil,
+                      historyLocalReader == nil,
+                      historyLocalOpeningBookID == nil else {
+                    return
+                }
+                if readerDestinationKind(for: item) == .audio {
+                    audioBookSession.presentFullPlayer(
+                        with: bookshelfViewModel.makeAudioPlayerViewModel(
+                            for: item,
+                            isInBookshelf: entry.isInBookshelf
+                        )
+                    )
+                } else {
+                    widgetTrialItem = entry.isInBookshelf ? nil : item
+                    navigationCoordinator.present(
+                        .reader(bookID: entry.bookID, sourceID: item.sourceID, locator: entry.locator)
+                    )
+                }
+            }
         }
     }
 
@@ -2476,6 +2586,7 @@ struct RootView: View {
             }
             let resolvedSourceType = BookRuntimeKindStore.shared.sourceType(
                 sourceID: sourceID,
+                bookID: bookID,
                 urls: [detailURL, chapterURL].compactMap { $0 }
             ) ?? item.sourceType
             let kind = ReaderDestinationKind(sourceType: resolvedSourceType)
@@ -2503,6 +2614,12 @@ struct RootView: View {
         if replacingCurrent { historyLocalOpeningBookID = nil }
         else if historyLocalOpeningBookID != nil || historyLocalReader != nil { return }
         guard book.format == .epub else {
+            LastActualReadingStore.shared.record(
+                bookID: book.id,
+                sourceID: "",
+                mediaKind: "text",
+                isLocal: true
+            )
             historyLocalReader = HistoryLocalReaderPresentation(
                 book: book,
                 epubSpineLayout: .unknown,
@@ -2521,6 +2638,12 @@ struct RootView: View {
             }.value
             guard historyLocalOpeningBookID == bookID else { return }
             historyLocalOpeningBookID = nil
+            LastActualReadingStore.shared.record(
+                bookID: book.id,
+                sourceID: "",
+                mediaKind: isComic ? "comic" : "text",
+                isLocal: true
+            )
             historyLocalReader = HistoryLocalReaderPresentation(
                 book: book,
                 epubSpineLayout: layout,
@@ -2561,13 +2684,18 @@ struct RootView: View {
                 index: locator?.chapterIndex ?? 0
             )
             let isBookshelf = bookshelfViewModel.books.contains(where: { $0.bookID == bookID })
+            let resolvedSourceType = BookRuntimeKindStore.shared.sourceType(
+                sourceID: sourceID,
+                bookID: bookID,
+                urls: [resolvedDetailURL, chapterURL]
+            ) ?? item.sourceType ?? "text"
             let vm = ReaderViewModel(
                 bookID: bookID,
                 bookTitle: item.title,
                 bookAuthor: item.author == String(localized: "未知作者") ? nil : item.author,
                 bookCoverURL: item.coverURL,
                 bookDetailURL: resolvedDetailURL,
-                sourceType: item.sourceType ?? "text",
+                sourceType: resolvedSourceType,
                 chapter: chapter,
                 chapterListLoader: { forceRefresh, refreshContext in
                     guard let resolvedDetailURL else { return [] }
@@ -2628,9 +2756,12 @@ struct RootView: View {
     }
 
     private func readerDestinationKind(for item: BookshelfItemViewData) -> ReaderDestinationKind {
-        ReaderDestinationKind(sourceType: BookRuntimeKindStore.shared.sourceType(
-            sourceID: item.sourceID, urls: [item.detailURL]
-        ) ?? item.sourceType)
+        BookRuntimeKindStore.shared.resolvedDestinationKind(
+            sourceID: item.sourceID,
+            bookID: item.bookID,
+            urls: [item.detailURL],
+            fallbackSourceType: item.sourceType
+        )
     }
 
     /// 有声书统一由根视图全屏呈现（与悬浮球、详情页、目录同一入口）。返回 false 时照常推阅读页。
