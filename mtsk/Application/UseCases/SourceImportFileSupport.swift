@@ -10,7 +10,7 @@ enum SourceImportFileTypes {
     }
 }
 
-/// Classifies external file opens before they enter the source, publication, layout preset or appearance importer.
+/// Classifies external file opens before they enter the source, publication, backup, layout preset or appearance importer.
 /// Content validation remains the responsibility of the selected importer.
 enum ExternalFileImportKind: Equatable, Sendable {
     case source
@@ -20,6 +20,8 @@ enum ExternalFileImportKind: Equatable, Sendable {
     case appTheme
     /// 朗读语音包 JSON（Legado HttpTTS 或 `mtsk-voicepack`）。
     case voicePack
+    /// `.mtskbackup` 或包含备份结构的 `.json` 备份文件。
+    case backup
     /// `.hjmy-layout.json` 或包含 `format: "hjmy.reader-layout"` 的排版方案 JSON。
     case layoutPreset
 
@@ -30,7 +32,7 @@ enum ExternalFileImportKind: Equatable, Sendable {
             return true
         }
         switch fileURL.pathExtension.lowercased() {
-        case "json", "js", "xbs",
+        case "mtskbackup", "json", "js", "xbs",
              "pdf", "epub", "txt",
              "ttf", "otf", "ttc", "xms",
              ThemePackage.fileExtension,
@@ -49,12 +51,16 @@ enum ExternalFileImportKind: Equatable, Sendable {
             return
         }
         switch fileURL.pathExtension.lowercased() {
+        case "mtskbackup":
+            self = .backup
         // xbs：香色书源包（官方 App 声明的 `xsreader.config.xbs`，我们导入同一个类型，微信、隔空投送、文件里可直接用本 App 打开）。
-        // 单独的排版方案 JSON、theme.json（AI 生成的界面主题）、语音包 JSON 均按顶层结构和书源区分开。
+        // 单独的排版方案 JSON、备份 JSON、theme.json（AI 生成的界面主题）、语音包 JSON 均按顶层结构和书源区分开。
         case "json":
             if let inspection = ExternalJSONStructureInspector.inspect(at: fileURL) {
                 if inspection.looksLikeLayoutPreset {
                     self = .layoutPreset
+                } else if inspection.looksLikeBackup {
+                    self = .backup
                 } else if inspection.mayBeThemeManifest,
                           ThemePackage.looksLikeThemeManifest(at: fileURL) {
                     self = .appTheme

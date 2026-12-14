@@ -1375,113 +1375,154 @@ struct CloudBackupPage: View {
     @State private var isBookshelfIndexExporterPresented = false
     @State private var isBookshelfArchiveExporterPresented = false
     @State private var isImporterPresented = false
+    @State private var isCategoryPageActive = false
     @State private var isICloudWorking = false
     @State private var exportPaywallFeature: PremiumFeature?
 
     var body: some View {
-        backupList
-        .appReadableListWidth()
-        .inkScrollBackground()
-        .navigationTitle("备份与同步")
-        .navigationBarTitleDisplayMode(.inline)
-        .hidesNavigationBarCompat(false)
-        .disabled(isICloudWorking)
-        .onReceive(container.iCloudBackupController.$isWorking) { isICloudWorking = $0 }
-        .premiumPaywallSheet(feature: $exportPaywallFeature)
-        .tint(XiangseStyle.accent)
-        .onAppear {
-            webDAVPassword = WebDAVCredentialStore.password(for: webDAVEndpoint)
-            Task {
-                await viewModel.loadSummary()
-                await viewModel.loadBookshelfExportItems()
-                await viewModel.performWebDAVAutoSyncIfNeeded(
-                    configuration: webDAVConfiguration,
-                    enabled: webDAVAutoSync,
-                    intervalHours: webDAVAutoSyncIntervalHours
-                )
-            }
-        }
-        .onChangeCompat(of: webDAVEndpoint) { endpoint in
-            webDAVPassword = WebDAVCredentialStore.password(for: endpoint)
-            WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
-        }
-        .onChangeCompat(of: webDAVAutoSync) { _ in
-            WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
-        }
-        .onChangeCompat(of: webDAVAutoSyncIntervalHours) { _ in
-            WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
-        }
-        .fileExporter(
-            isPresented: $isExporterPresented,
-            document: exportDocument,
-            contentType: .json,
-            defaultFilename: exportDocument?.suggestedFilename ?? "mtsk-backup.json"
-        ) { result in
-            switch result {
-            case .success:
-                viewModel.markBackupExported()
-            case .failure(let error):
-                viewModel.actionMessage = String(localized: "导出失败：\(error.localizedDescription)")
-            }
-            exportDocument = nil
-        }
-        .fileExporter(
-            isPresented: $isBookshelfIndexExporterPresented,
-            document: bookshelfIndexDocument,
-            contentType: .plainText,
-            defaultFilename: bookshelfIndexDocument?.suggestedFilename ?? "mtsk-bookshelf.txt"
-        ) { result in
-            switch result {
-            case .success:
-                viewModel.actionMessage = String(localized: "书架清单已导出。")
-            case .failure(let error):
-                viewModel.actionMessage = String(localized: "书架清单导出失败：\(error.localizedDescription)")
-            }
-            bookshelfIndexDocument = nil
-        }
-        .fileExporter(
-            isPresented: $isBookshelfArchiveExporterPresented,
-            document: bookshelfArchiveDocument,
-            contentType: UTType(filenameExtension: "zip") ?? .data,
-            defaultFilename: bookshelfArchiveDocument?.suggestedFilename ?? "mtsk-bookshelf.zip"
-        ) { result in
-            switch result {
-            case .success:
-                viewModel.actionMessage = String(localized: "书架整本 ZIP 已导出。")
-            case .failure(let error):
-                viewModel.actionMessage = String(localized: "书架整本导出失败：\(error.localizedDescription)")
-            }
-            bookshelfArchiveDocument = nil
-        }
-        .fileImporter(
-            isPresented: $isImporterPresented,
-            allowedContentTypes: [.json, BackupFileDocument.backupType],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard let url = urls.first else { return }
-                Task {
-                    do {
-                        let data = try loadBackupData(from: url)
-                        await viewModel.restoreBackup(from: data)
-                    } catch {
-                        viewModel.actionMessage = String(localized: "读取备份失败：\(error.localizedDescription)")
+        backupListContent
+            .background(backupFileTransferHooks)
+            .alert("提示", isPresented: Binding(
+                get: { !isCategoryPageActive && viewModel.actionMessage != nil },
+                set: { newValue in
+                    if !newValue {
+                        viewModel.dismissMessage()
                     }
                 }
-            case .failure(let error):
-                viewModel.actionMessage = String(localized: "打开备份失败：\(error.localizedDescription)")
+            )) {
+                Button("知道了", role: .cancel) {
+                    viewModel.dismissMessage()
+                }
+            } message: {
+                Text(viewModel.actionMessage ?? "")
             }
-        }
-        .overlay {
-            if viewModel.isSyncingBackup {
-                ProgressView("处理中…")
-                    .padding(AppSpacing.standard)
-                    .appBlurBackground(in: RoundedRectangle(cornerRadius: 14))
+            .overlay {
+                if viewModel.isSyncingBackup {
+                    ProgressView("处理中…")
+                        .padding(AppSpacing.standard)
+                        .appBlurBackground(in: RoundedRectangle(cornerRadius: 14))
+                }
             }
+            .pageLifecycleLog("CloudBackupPage") {
+                "syncing=\(viewModel.isSyncingBackup) webdavAutoSync=\(webDAVAutoSync) webdavFiles=\(viewModel.webDAVRemoteFiles.count)"
+            }
+    }
+
+    private var backupListContent: some View {
+        backupList
+            .appReadableListWidth()
+            .inkScrollBackground()
+            .navigationTitle("备份与同步")
+            .navigationBarTitleDisplayMode(.inline)
+            .hidesNavigationBarCompat(false)
+            .disabled(isICloudWorking)
+            .onReceive(container.iCloudBackupController.$isWorking) { isICloudWorking = $0 }
+            .premiumPaywallSheet(feature: $exportPaywallFeature)
+            .tint(XiangseStyle.accent)
+            .onAppear {
+                webDAVPassword = WebDAVCredentialStore.password(for: webDAVEndpoint)
+                Task {
+                    await viewModel.loadSummary()
+                    await viewModel.loadBookshelfExportItems()
+                    await viewModel.performWebDAVAutoSyncIfNeeded(
+                        configuration: webDAVConfiguration,
+                        enabled: webDAVAutoSync,
+                        intervalHours: webDAVAutoSyncIntervalHours
+                    )
+                }
+            }
+            .onChangeCompat(of: webDAVEndpoint) { endpoint in
+                webDAVPassword = WebDAVCredentialStore.password(for: endpoint)
+                WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
+            }
+            .onChangeCompat(of: webDAVAutoSync) { _ in
+                WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
+            }
+            .onChangeCompat(of: webDAVAutoSyncIntervalHours) { _ in
+                WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
+            }
+    }
+
+    private var backupFileTransferHooks: some View {
+        ZStack {
+            Color.clear
+                .fileExporter(
+                    isPresented: $isExporterPresented,
+                    document: exportDocument,
+                    contentType: BackupFileDocument.backupType,
+                    defaultFilename: exportDocument?.suggestedFilename ?? "mtsk-backup.mtskbackup"
+                ) { result in
+                    switch result {
+                    case .success:
+                        viewModel.markBackupExported()
+                    case .failure(let error):
+                        viewModel.actionMessage = String(localized: "导出失败：\(error.localizedDescription)")
+                    }
+                    exportDocument = nil
+                }
+
+            Color.clear
+                .fileExporter(
+                    isPresented: $isBookshelfIndexExporterPresented,
+                    document: bookshelfIndexDocument,
+                    contentType: .plainText,
+                    defaultFilename: bookshelfIndexDocument?.suggestedFilename ?? "mtsk-bookshelf.txt"
+                ) { result in
+                    switch result {
+                    case .success:
+                        viewModel.actionMessage = String(localized: "书架清单已导出。")
+                    case .failure(let error):
+                        viewModel.actionMessage = String(localized: "书架清单导出失败：\(error.localizedDescription)")
+                    }
+                    bookshelfIndexDocument = nil
+                }
+
+            Color.clear
+                .fileExporter(
+                    isPresented: $isBookshelfArchiveExporterPresented,
+                    document: bookshelfArchiveDocument,
+                    contentType: UTType(filenameExtension: "zip") ?? .data,
+                    defaultFilename: bookshelfArchiveDocument?.suggestedFilename ?? "mtsk-bookshelf.zip"
+                ) { result in
+                    switch result {
+                    case .success:
+                        viewModel.actionMessage = String(localized: "书架整本 ZIP 已导出。")
+                    case .failure(let error):
+                        viewModel.actionMessage = String(localized: "书架整本导出失败：\(error.localizedDescription)")
+                    }
+                    bookshelfArchiveDocument = nil
+                }
+
+            Color.clear
+                .fileImporter(
+                    isPresented: $isImporterPresented,
+                    allowedContentTypes: BackupFileDocument.importContentTypes,
+                    allowsMultipleSelection: false,
+                    onCompletion: handleBackupImportResult
+                )
         }
-        .pageLifecycleLog("CloudBackupPage") {
-            "syncing=\(viewModel.isSyncingBackup) webdavAutoSync=\(webDAVAutoSync) webdavFiles=\(viewModel.webDAVRemoteFiles.count)"
+    }
+
+    private func handleBackupImportResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            Task {
+                do {
+                    let data = try await BackupFileLoader.readBackupData(from: url)
+                    let localBooks: [LocalBook]
+                    if let localLibrary {
+                        localBooks = (try? await localLibrary.snapshotForBackup()) ?? []
+                    } else {
+                        localBooks = []
+                    }
+                    await viewModel.restoreBackup(from: data, localBooks: localBooks)
+                } catch {
+                    viewModel.actionMessage = String(localized: "读取备份失败：\(error.localizedDescription)")
+                }
+            }
+        case .failure(let error):
+            viewModel.actionMessage = String(localized: "打开备份失败：\(error.localizedDescription)")
         }
     }
 
@@ -1509,7 +1550,8 @@ struct CloudBackupPage: View {
                 CloudBackupCategoryPage(
                     viewModel: viewModel,
                     category: .sources,
-                    count: viewModel.librarySummary.sourceCount
+                    count: viewModel.librarySummary.sourceCount,
+                    isActive: $isCategoryPageActive
                 )
             } label: {
                 cloudCategoryRow(.sources, count: viewModel.librarySummary.sourceCount)
@@ -1518,7 +1560,8 @@ struct CloudBackupPage: View {
                 CloudBackupCategoryPage(
                     viewModel: viewModel,
                     category: .bookshelf,
-                    count: viewModel.librarySummary.bookshelfCount
+                    count: viewModel.librarySummary.bookshelfCount,
+                    isActive: $isCategoryPageActive
                 )
             } label: {
                 cloudCategoryRow(.bookshelf, count: viewModel.librarySummary.bookshelfCount)
@@ -1527,7 +1570,8 @@ struct CloudBackupPage: View {
                 CloudBackupCategoryPage(
                     viewModel: viewModel,
                     category: .readingHistory,
-                    count: viewModel.librarySummary.readingHistoryCount
+                    count: viewModel.librarySummary.readingHistoryCount,
+                    isActive: $isCategoryPageActive
                 )
             } label: {
                 cloudCategoryRow(.readingHistory, count: viewModel.librarySummary.readingHistoryCount)
@@ -2043,22 +2087,13 @@ struct CloudBackupPage: View {
         }
         .padding(.vertical, AppSpacing.xSmall)
     }
-
-    private func loadBackupData(from url: URL) throws -> Data {
-        let didAccess = url.startAccessingSecurityScopedResource()
-        defer {
-            if didAccess {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
-        return try Data(contentsOf: url, options: .mappedIfSafe)
-    }
 }
 
 private struct CloudBackupCategoryPage: View {
     @ObservedObject var viewModel: MeViewModel
     let category: BackupContentCategory
     let count: Int
+    @Binding var isActive: Bool
     @State private var document: BackupFileDocument?
     @State private var isExporterPresented = false
     @State private var isImporterPresented = false
@@ -2111,39 +2146,61 @@ private struct CloudBackupCategoryPage: View {
         .inkScrollBackground()
         .navigationTitle(category.title)
         .premiumPaywallSheet(feature: $exportPaywallFeature)
-        .fileExporter(
-            isPresented: $isExporterPresented,
-            document: document,
-            contentType: BackupFileDocument.backupType,
-            defaultFilename: document?.suggestedFilename ?? "mtsk-\(category.fileNameComponent).mtskbackup"
-        ) { result in
-            switch result {
-            case .success:
-                viewModel.markBackupExported()
-            case .failure(let error):
-                viewModel.actionMessage = String(localized: "\(category.title)导出失败：\(error.localizedDescription)")
-            }
-            document = nil
-        }
-        .fileImporter(
-            isPresented: $isImporterPresented,
-            allowedContentTypes: [.json, BackupFileDocument.backupType],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard let url = urls.first else { return }
-                Task {
-                    do {
-                        let data = try loadBackupData(from: url)
-                        await viewModel.restoreBackup(from: data, expectedCategory: category)
-                    } catch {
-                        viewModel.actionMessage = String(localized: "读取\(category.title)备份失败：\(error.localizedDescription)")
+        .onAppear { isActive = true }
+        .onDisappear { isActive = false }
+        .background(
+            Color.clear
+                .fileExporter(
+                    isPresented: $isExporterPresented,
+                    document: document,
+                    contentType: BackupFileDocument.backupType,
+                    defaultFilename: document?.suggestedFilename ?? "mtsk-\(category.fileNameComponent).mtskbackup"
+                ) { result in
+                    switch result {
+                    case .success:
+                        viewModel.markBackupExported()
+                    case .failure(let error):
+                        viewModel.actionMessage = String(localized: "\(category.title)导出失败：\(error.localizedDescription)")
+                    }
+                    document = nil
+                }
+        )
+        .background(
+            Color.clear
+                .fileImporter(
+                    isPresented: $isImporterPresented,
+                    allowedContentTypes: BackupFileDocument.importContentTypes,
+                    allowsMultipleSelection: false
+                ) { result in
+                    switch result {
+                    case .success(let urls):
+                        guard let url = urls.first else { return }
+                        Task {
+                            do {
+                                let data = try await BackupFileLoader.readBackupData(from: url)
+                                await viewModel.restoreBackup(from: data, expectedCategory: category)
+                            } catch {
+                                viewModel.actionMessage = String(localized: "读取\(category.title)备份失败：\(error.localizedDescription)")
+                            }
+                        }
+                    case .failure(let error):
+                        viewModel.actionMessage = String(localized: "打开\(category.title)备份失败：\(error.localizedDescription)")
                     }
                 }
-            case .failure(let error):
-                viewModel.actionMessage = String(localized: "打开\(category.title)备份失败：\(error.localizedDescription)")
+        )
+        .alert("提示", isPresented: Binding(
+            get: { isActive && viewModel.actionMessage != nil },
+            set: { newValue in
+                if !newValue {
+                    viewModel.dismissMessage()
+                }
             }
+        )) {
+            Button("知道了", role: .cancel) {
+                viewModel.dismissMessage()
+            }
+        } message: {
+            Text(viewModel.actionMessage ?? "")
         }
         .overlay {
             if viewModel.isSyncingBackup {
@@ -2164,21 +2221,13 @@ private struct CloudBackupCategoryPage: View {
             return String(localized: "单独管理不在书架中的阅读足迹，并一并备份搜索历史。")
         }
     }
-
-    private func loadBackupData(from url: URL) throws -> Data {
-        let didAccess = url.startAccessingSecurityScopedResource()
-        defer {
-            if didAccess {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
-        return try Data(contentsOf: url, options: .mappedIfSafe)
-    }
 }
 
 private struct BackupFileDocument: FileDocument {
-    static let backupType = UTType(filenameExtension: "mtskbackup") ?? .json
-    static var readableContentTypes: [UTType] { [.json, backupType] }
+    static let backupType = UTType("com.mantou.mtsk.backup") ?? UTType(filenameExtension: "mtskbackup") ?? .json
+    static var readableContentTypes: [UTType] { [backupType, .json] }
+    /// 包含 `.data`，避免 iCloud Drive、微信/QQ 或第三方网盘把 `.mtskbackup` 识别为通用二进制时在系统文件选择器中被置灰。
+    static var importContentTypes: [UTType] { [backupType, .json, .data] }
 
     let data: Data
     let suggestedFilename: String
