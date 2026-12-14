@@ -356,12 +356,14 @@ struct LocalBookReaderView: View {
         .sheet(isPresented: $showsAppearanceManager) {
             ReaderAppearanceManager(fontName: $preferences.fontName, themeIndex: $preferences.themeIndex,
                                     bookPreferences: preferences)
+                .preferredColorScheme(theme.isDark ? .dark : .light)
         }
         .sheet(isPresented: $showsChapterEditor) {
             LocalTXTChapterEditor(book: book, library: library) {
                 catalogWasRebuilt = true
                 dismiss()
             }
+            .preferredColorScheme(theme.isDark ? .dark : .light)
         }
         .sheet(isPresented: $originalPresented, onDismiss: { originalResourcePath = nil; originalPDFPageIndex = nil; webError = nil }) {
             CompatibleNavigationRoot {
@@ -507,9 +509,11 @@ struct LocalBookReaderView: View {
                     }
                 )
             }
+            .preferredColorScheme(theme.isDark ? .dark : .light)
         }
         .sheet(isPresented: $showsTapZoneEditor) {
             ReaderTapZoneEditor()
+                .preferredColorScheme(theme.isDark ? .dark : .light)
         }
         .task(id: locationKey) {
             guard !catalogWasRebuilt else { return }
@@ -550,9 +554,11 @@ struct LocalBookReaderView: View {
         .listeningSetup($listeningRequest)
         .sheet(isPresented: $speech.needsConfiguration) {
             CompatibleNavigationRoot { TTSConfigSettingsView() }
+                .preferredColorScheme(theme.isDark ? .dark : .light)
         }
         .sheet(item: $speech.pendingCloudConsent, onDismiss: speech.cloudConsentPresentationDidDismiss) { profile in
             CloudTTSConsentView(profile: profile) { speech.approveCloudConsent() }
+                .preferredColorScheme(theme.isDark ? .dark : .light)
         }
         .fileExporter(
             isPresented: $isAnnotationExporterPresented,
@@ -607,11 +613,13 @@ struct LocalBookReaderView: View {
                     }
                 }
             )
+            .preferredColorScheme(theme.isDark ? .dark : .light)
         }
         .sheet(item: $annotationController.activeSharePayload) { payload in
             ReaderQuoteShareSheet(payload: payload) {
                 appearanceMessage = "已复制到剪贴板"
             }
+            .preferredColorScheme(theme.isDark ? .dark : .light)
         }
         .alert("听书", isPresented: Binding(get: { speech.errorMessage != nil }, set: { if !$0 { speech.errorMessage = nil } })) {
             Button("确定", role: .cancel) { speech.errorMessage = nil }
