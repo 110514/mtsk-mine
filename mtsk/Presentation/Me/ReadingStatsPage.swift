@@ -75,6 +75,7 @@ struct ReadingStatsPage: View {
                 }
             }
         }
+        .ignoresSafeArea(.container, edges: embedsInHome ? .bottom : [])
         .appReadableListWidth()
         .inkScrollBackground()
         .safeAreaInset(edge: .bottom) {
