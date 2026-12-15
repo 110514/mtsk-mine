@@ -2175,42 +2175,24 @@ private struct ReaderScreen: View {
     /// One shell for every secondary route. Only the content region scrolls;
     /// the complete foreground chrome and home indicator are reserved once.
     private func toolbarExtensionOverlay(for panel: ReaderPanel) -> some View {
-        GeometryReader { proxy in
-            let allocation = ReaderPanelLayoutPolicy.allocate(
-                idealContentHeight: toolbarExtensionIdealHeight(for: panel),
-                containerHeight: proxy.size.height,
-                safeBottom: readerSafeAreaBottomInset,
-                toolbarHeight: readerBottomChromeHeight,
-                chromeReserve: 44
-            )
-            bottomMovingPanel(height: allocation.outerHeight) {
-                VStack(spacing: 0) {
-                    ReaderToolbarPanelHeader(
-                        title: panel.title,
-                        backTitle: panelNavigation.parent?.title,
-                        onBack: panelNavigation.parent.map { parent in { openPanel(parent, returningToParent: true) } },
-                        onClose: closeActivePanel
-                    )
-                    ScrollView(.vertical, showsIndicators: true) {
-                        toolbarExtensionPanelContent(for: panel)
-                            .frame(maxWidth: .infinity, alignment: .top)
-                            .id(panel.id)
-                            .transition(panelContentTransition)
-                    }
-                    .frame(height: allocation.contentHeight, alignment: .top)
-                    .clipped()
-                    .accessibilityIdentifier("reader.panel.content")
-                }
-                .modifier(InkPanelCardShell())
-                .padding(.leading, viewportSafeAreaInsets.leading)
-                .padding(.trailing, viewportSafeAreaInsets.trailing)
-                .padding(.bottom, readerToolbarPanelBottomOffset)
-            }
-            .animation(readerChromeAnimation, value: allocation.outerHeight)
-            .clipped()
+        ReaderPanelShell(
+            title: panel.title,
+            backTitle: panelNavigation.parent?.title,
+            onBack: panelNavigation.parent.map { parent in { openPanel(parent, returningToParent: true) } },
+            onClose: closeActivePanel,
+            idealContentHeight: toolbarExtensionIdealHeight(for: panel),
+            isVisible: isRenderedPanelVisible,
+            reduceMotion: reduceMotion,
+            horizontalInsets: viewportSafeAreaInsets,
+            safeBottomInset: readerSafeAreaBottomInset,
+            toolbarHeight: readerBottomChromeHeight,
+            bottomOffset: readerToolbarPanelBottomOffset,
+            animation: readerChromeAnimation
+        ) {
+            toolbarExtensionPanelContent(for: panel)
+                .id(panel.id)
+                .transition(panelContentTransition)
         }
-        .ignoresSafeArea(edges: .bottom)
-        .transition(reduceMotion ? .opacity : .offset(y: toolbarExtensionIdealHeight(for: panel) + 44))
     }
 
     private var panelContentTransition: AnyTransition {

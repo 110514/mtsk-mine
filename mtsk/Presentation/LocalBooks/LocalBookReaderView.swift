@@ -384,9 +384,9 @@ struct LocalBookReaderView: View {
                         .padding(.bottom, chromeVisible ? ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight + 18 : AppSpacing.standard)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 }
-                if let renderedPanel, isPanelVisible {
-                    Group {
-                        if renderedPanel == .contents {
+                if let renderedPanel {
+                    if renderedPanel == .contents {
+                        if isPanelVisible {
                             ReaderCatalogSwipeDismissContainer(
                                 isEnabled: panel == .contents,
                                 onDismissCompleted: finishInteractiveCatalogDismissToReading
@@ -402,11 +402,17 @@ struct LocalBookReaderView: View {
                                 guard panel == .contents else { return }
                                 closePanel()
                             }
-                        } else {
-                            settingsPanel(renderedPanel, viewportHeight: geometry.size.height, safeBottom: safeBottom)
-                                .environment(\.colorScheme, theme.isDark ? .dark : .light)
-                                .transition(.appMove(edge: .bottom))
                         }
+                    } else {
+                        // 蒙层与卡片分两层（与在线一致）：蒙层只负责变暗和点按关闭，卡片走共用外壳滑出。
+                        Color.black.opacity(isPanelVisible ? 0.25 : 0)
+                            .ignoresSafeArea()
+                            .onTapGesture { closePanel() }
+                            .allowsHitTesting(isPanelVisible)
+                            .accessibilityHidden(!isPanelVisible)
+                            .animation(AppMotion.panel(reduceMotion: reduceMotion), value: isPanelVisible)
+                        settingsPanelShell(renderedPanel, geometry: geometry)
+                            .environment(\.colorScheme, theme.isDark ? .dark : .light)
                     }
                 }
             }
@@ -1309,43 +1315,30 @@ struct LocalBookReaderView: View {
                 onError: { webError = $0 })
         }
     }
-    /// 设置类面板：底部升起的卡片，带一层可点关闭的蒙层。蒙层跟着卡片一起进退场，
-    /// 所以两者要包在同一个视图里。
-    @ViewBuilder
-    private func settingsPanel(_ target: Panel, viewportHeight: CGFloat, safeBottom: CGFloat) -> some View {
-        ZStack(alignment: .bottom) {
-            Color.black.opacity(0.25).ignoresSafeArea().onTapGesture { closePanel() }
-            VStack(spacing: 0) {
-                panelHeader(target)
-                ScrollView { panelContent(target) }
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: panelHeight(for: target, viewportHeight: viewportHeight))
-            .padding(.bottom, safeBottom)
-            .modifier(InkPanelCardShell())
-            .accessibilityIdentifier("local.reader.panel")
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .ignoresSafeArea(edges: .bottom)
-    }
-    @ViewBuilder private func panelHeader(_ target: Panel) -> some View {
-        if target != .settings && target != .more {
-            ReaderDrawerHeader(title: panelTitle(target)) { open(.settings) }
-        } else {
-        HStack {
-            Button { closePanel() } label: {
-                Image(systemName: "xmark")
-                    .frame(width: 44, height: 44)
-            }.accessibilityLabel("关闭")
-            Spacer()
-            Text(panelTitle(target)).appChromeFont(size: 16, weight: .medium)
-            Spacer()
-            Color.clear.frame(width: 44, height: 44)
-        }.foregroundStyle(ReadingChromeStyle.iconTint)
-        .overlay(alignment: .bottom) { ReaderSettingsDivider() }
+    /// 设置类面板走与在线阅读器相同的共用外壳（`ReaderPanelShell`）：高度预算、标题栏和进出场滑移一致。
+    /// 子面板的返回回到「设置」，与之前抽屉头部的行为相同。
+    private func settingsPanelShell(_ target: Panel, geometry: GeometryProxy) -> some View {
+        let isDetail = target != .settings && target != .more
+        return ReaderPanelShell(
+            title: panelTitle(target),
+            backTitle: isDetail ? "设置" : nil,
+            onBack: isDetail ? { open(.settings) } : nil,
+            onClose: { closePanel() },
+            idealContentHeight: panelIdealContentHeight(for: target),
+            isVisible: isPanelVisible,
+            reduceMotion: reduceMotion,
+            horizontalInsets: EdgeInsets(top: 0, leading: geometry.safeAreaInsets.leading,
+                                          bottom: geometry.safeAreaInsets.bottom, trailing: geometry.safeAreaInsets.trailing),
+            safeBottomInset: geometry.safeAreaInsets.bottom,
+            animation: AppMotion.panel(reduceMotion: reduceMotion),
+            cardAccessibilityIdentifier: "local.reader.panel",
+            contentAccessibilityIdentifier: nil
+        ) {
+            panelContent(target)
         }
     }
-    private func panelHeight(for target: Panel, viewportHeight: CGFloat) -> CGFloat {
+
+    private func panelIdealContentHeight(for target: Panel) -> CGFloat {
         let preferred: CGFloat
         switch target {
         case .settings: preferred = ReaderSettingsPanelMetrics.settingsIdealHeight
@@ -1353,7 +1346,8 @@ struct LocalBookReaderView: View {
         case .more: preferred = usesPDFImageLayout ? 314 : 248
         case .contents, .layout, .fonts, .theme, .paging: preferred = 480
         }
-        return min(viewportHeight * 0.72, preferred)
+        // 原本地面板高度含 44pt 标题栏；共用外壳的理想值只算内容区。
+        return preferred - 44
     }
 
     private func panelTitle(_ target: Panel) -> String {
