@@ -97,6 +97,12 @@ final class ReaderDialogueHighlighterTests: XCTestCase {
         XCTAssertEqual(texts("她说'走'"), [["走"]])
     }
 
+    func testContractionsAreNotDialogueBoundaries() {
+        XCTAssertEqual(texts("John's friend won't go."), [])
+        XCTAssertEqual(texts("John’s friend won’t go."), [])
+        XCTAssertEqual(texts("他说 'go now'，John's ready."), [["go now"]])
+    }
+
     // MARK: - includesQuotationMarks
 
     func testQuotationMarksIncludedForCurlySingle() {
