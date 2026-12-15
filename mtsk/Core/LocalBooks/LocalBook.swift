@@ -41,6 +41,39 @@ struct LocalBook: Codable, Identifiable, Equatable, Sendable {
     /// Custom bookshelf group ID; nil or missing in legacy libraries means the default shelf.
     var groupID: String? = nil
 
+    /// 全书进度（0…1）：所在章 + 章内进度，按总章数折算。
+    ///
+    /// 书架与阅读器页脚必须共用这一份算法，否则同一本书两处会显示不同的百分比。
+    /// 此前书架只拿 `progression`（章内比例）当全书百分比，于是读到后面章节的书
+    /// 仍显示小块百分比、停在第一章首页时恒为 0%。TXT 书尤其明显：整本被切成大量
+    /// 短章，章内 `progression` 始终很小。
+    ///
+    /// - Parameters:
+    ///   - chapterCount: 总章数；未知或不大于 0 时退化为章内进度。
+    ///   - chapterProgression: 章内进度 0…1；0…1 之外的值会被夹紧。
+    ///   - chapter: 所在章序号；nil 表示用书上已存的 `chapterIndex`。
+    func wholeBookProgress(chapterCount: Int, chapterProgression: Double, chapter: Int? = nil) -> Double {
+        let progress = Self.clampUnit(chapterProgression)
+        guard chapterCount > 0 else { return progress }
+        let index = min(max(chapter ?? chapterIndex, 0), chapterCount - 1)
+        return min(max((Double(index) + progress) / Double(chapterCount), 0), 1)
+    }
+
+    /// 已存进度折算成的全书进度；页数类（PDF）没有章内比例，按页码算。
+    var storedWholeBookProgress: Double {
+        if format == .pdf {
+            let pages = max(chapters.count, 0)
+            guard pages > 1 else { return 0 }
+            return min(max(Double(chapterIndex) / Double(pages - 1), 0), 1)
+        }
+        return wholeBookProgress(chapterCount: chapters.count, chapterProgression: progression)
+    }
+
+    static func clampUnit(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return min(max(value, 0), 1)
+    }
+
     var catalogEntries: [Chapter] {
         guard !navigation.isEmpty else { return chapters }
         guard format == .epub else { return navigation }

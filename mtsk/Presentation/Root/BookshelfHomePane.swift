@@ -988,7 +988,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                 .foregroundStyle(InkPaper.ink)
                 .lineLimit(1)
             Text(ShelfCoverAppearanceKind.active.showsPlainProgressText ? item.progressText
-                 : Self.dengxiaProgress(item).map { $0 >= 1 ? String(localized: "已读完") : String(localized: "读到 \(Int(($0 * 100).rounded()))%") } ?? item.progressText)
+                 : Self.dengxiaProgress(item).map { $0 >= 1 ? String(localized: "已读完") : String(localized: "读到 \(String(format: "%.1f", $0 * 100))%") } ?? item.progressText)
                 .appFont(size: 11)
                 .foregroundStyle(InkPaper.inkSecondary)
                 .lineLimit(1)
