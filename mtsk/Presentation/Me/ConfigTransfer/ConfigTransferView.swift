@@ -413,11 +413,10 @@ struct ConfigTransferView: View {
 
     private var resetSection: some View {
         Section {
-            Button(role: .destructive) {
+            Button {
                 activeAlert = .resetConfirmation
             } label: {
                 Label("恢复默认配置", systemImage: "arrow.counterclockwise")
-                    .foregroundStyle(destructiveText)
             }
             .accessibilityIdentifier("configTransfer.reset")
 
