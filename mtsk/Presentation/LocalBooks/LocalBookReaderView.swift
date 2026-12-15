@@ -832,13 +832,11 @@ struct LocalBookReaderView: View {
                 .accessibilityIdentifier("local.reader.image.open")
             }
             if supportsLocalBookmarks {
-                Button(action: toggleBookmark) {
-                    Image(isCurrentPageBookmarked ? "target_shoucang_hl" : "target_shoucang")
-                        .resizable().scaledToFit()
-                        .frame(width: 30, height: 30)
-                        .frame(width: 44, height: 44)
-                }
-                .accessibilityLabel(bookmarkToggleAccessibilityLabel)
+                ReaderTopBarBookmarkButton(
+                    isBookmarked: isCurrentPageBookmarked,
+                    accessibilityLabel: bookmarkToggleAccessibilityLabel,
+                    action: toggleBookmark
+                )
                 .accessibilityIdentifier("local.reader.bookmark")
                 .disabled(bookmarkWriteInProgress)
             }

@@ -260,6 +260,42 @@ struct ReaderAssetButtonStyle: ButtonStyle {
     }
 }
 
+/// 在线阅读器与本地阅读器共用的顶栏书签按钮。
+/// 纸墨皮肤使用 SF Symbol，经典皮肤使用位图资源，尺寸、配色与按压反馈都保持一致。
+struct ReaderTopBarBookmarkButton: View {
+    let isBookmarked: Bool
+    let accessibilityLabel: String
+    let action: () -> Void
+
+    var body: some View {
+        if AppSkinLayout.active.readerBars.isInk {
+            Button {
+                AppHaptics.light()
+                action()
+            } label: {
+                Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                    .appChromeFont(size: 17, weight: .medium)
+                    .foregroundStyle(isBookmarked ? InkReader.accent : InkReader.text.opacity(0.88))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(InkReaderPressStyle())
+            .accessibilityLabel(accessibilityLabel)
+        } else {
+            Button(action: action) {
+                Image(isBookmarked ? "target_shoucang_hl" : "target_shoucang")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 34, height: 34)
+                    .frame(width: 44, height: ReadingChromeStyle.topBarHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(ReaderAssetButtonStyle(highlightedAssetName: "target_shoucang_hl", imageSize: 34))
+            .accessibilityLabel(accessibilityLabel)
+        }
+    }
+}
+
 struct ReaderToolbarProgressSlider: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -590,4 +626,3 @@ struct WKJBatteryView: View {
         .accessibilityValue("\(Int((max(0, min(1, level)) * 100).rounded()))%")
     }
 }
-

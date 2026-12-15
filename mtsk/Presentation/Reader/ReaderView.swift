@@ -1604,12 +1604,12 @@ private struct ReaderScreen: View {
                 }
                 .accessibilityIdentifier("reader.back.button")
                 Spacer(minLength: 0)
-                inkTopIconButton(
-                    systemImage: isCurrentPageBookmarked ? "bookmark.fill" : "bookmark",
-                    tint: isCurrentPageBookmarked ? InkReader.accent : InkReader.text.opacity(0.88),
+                ReaderTopBarBookmarkButton(
+                    isBookmarked: isCurrentPageBookmarked,
                     accessibilityLabel: bookmarkToggleAccessibilityLabel,
                     action: toggleBookmark
                 )
+                .accessibilityIdentifier("reader.toolbar.bookmark")
                 inkTopIconButton(systemImage: "ellipsis", accessibilityLabel: "更多") {
                     openPanel(.tools)
                 }
@@ -1660,12 +1660,12 @@ private struct ReaderScreen: View {
                 .accessibilityIdentifier("reader.chapter.title")
                 .accessibilityValue(visibleChapterTitle)
 
-            readerChromeIconButton(
-                assetName: isCurrentPageBookmarked ? "target_shoucang_hl" : "target_shoucang",
-                highlightedAssetName: "target_shoucang_hl",
+            ReaderTopBarBookmarkButton(
+                isBookmarked: isCurrentPageBookmarked,
                 accessibilityLabel: bookmarkToggleAccessibilityLabel,
                 action: toggleBookmark
             )
+            .accessibilityIdentifier("reader.toolbar.bookmark")
 
             readerChromeIconButton(assetName: "target_more", highlightedAssetName: "target_more_hl", accessibilityLabel: "更多") {
                 openPanel(.tools)
