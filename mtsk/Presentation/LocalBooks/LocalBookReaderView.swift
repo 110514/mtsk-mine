@@ -159,7 +159,7 @@ struct LocalBookReaderView: View {
     @State private var bookmarks: [BookmarkEntry] = []
     @State private var bookmarksLoaded = false
     @State private var bookmarkWriteInProgress = false
-    @State private var bookmarkToast: String?
+    @State private var readerToast: String?
     /// 当前页在章节正文中的 UTF-16 区间。分页完成前为空，避免用上一页/上一章的状态判断书签。
     @State private var visibleBookmarkPageRange: ReaderPageRange?
     @State private var pendingBookmarkJump: PendingBookmarkJump?
@@ -420,7 +420,7 @@ struct LocalBookReaderView: View {
             backgroundColor: theme.fallbackBackgroundColor
         )
         .readerPersistentOverlaysHidden(preferences.autoHideHomeIndicator && !barsVisible && panel == nil)
-        .appToast(message: bookmarkToast, bottomPadding: 36)
+        .appToast(message: readerToast, bottomPadding: 36)
         .task(id: bookAppearanceScope) { preferences.bindBookAppearance(to: bookAppearanceScope) }
         .onChangeCompat(of: readerSystemColorScheme) { _ in
             preferences.clearSessionAppearanceOverride()
@@ -733,27 +733,11 @@ struct LocalBookReaderView: View {
         ) { result in
             switch result {
             case .success:
-                annotationController.notify("导出完成")
+                showReaderToast("导出完成")
             case .failure(let error):
-                annotationController.notify("导出失败：\(error.localizedDescription)")
+                showReaderToast("导出失败：\(error.localizedDescription)")
             }
             annotationExportDocument = nil
-        }
-        .overlay {
-            if let notice = annotationController.statusNotice {
-                VStack {
-                    Spacer()
-                    Text(notice)
-                        .appFont(size: 14, weight: .medium)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .background(Capsule(style: .continuous).fill(Color.black.opacity(0.78)))
-                        .padding(.bottom, 90)
-                }
-                .allowsHitTesting(false)
-                .transition(.opacity)
-            }
         }
         .sheet(item: $annotationController.activeNoteDraft) { draft in
             ReaderNoteEditorSheet(
@@ -763,7 +747,7 @@ struct LocalBookReaderView: View {
                         await annotationController.saveDraft(
                             updated,
                             repository: container.bookAnnotationRepository,
-                            onToast: { _ in }
+                            onToast: { showReaderToast($0) }
                         )
                     }
                 },
@@ -773,7 +757,7 @@ struct LocalBookReaderView: View {
                             id: id,
                             bookID: annotationBookID,
                             repository: container.bookAnnotationRepository,
-                            onToast: { _ in }
+                            onToast: { showReaderToast($0) }
                         )
                     }
                 }
@@ -795,11 +779,11 @@ struct LocalBookReaderView: View {
         autoReadSession.pause()
         let source = LocalBookReadAloudSource.make(book: book, pdfPageCount: pdf?.pageCount ?? 0,
             transform: ReadAloudTextTransform(rawValue: preferences.fanjianMode) ?? .original)
-        if let profile = SpeechListeningQuickStart.readyProfile(forBook: source.context.bookID) {
-            TTSProfileStore.shared.selectProfile(profile)
-            startListening(fromCurrentChapter: fromCurrentChapter)
-            return
-        }
+        if SpeechListeningQuickStart.startIfReady(
+            bookID: source.context.bookID,
+            selectProfile: { TTSProfileStore.shared.selectProfile($0) },
+            onStart: { startListening(fromCurrentChapter: fromCurrentChapter) }
+        ) { return }
         listeningRequest = SpeechListeningRequest(bookID: source.context.bookID, source: source, chapter: chapter) {
             startListening(fromCurrentChapter: fromCurrentChapter)
         }
@@ -1178,7 +1162,7 @@ struct LocalBookReaderView: View {
                             currentTextOffset: selection.range.location, currentPageLength: selection.range.length,
                             checkPositionConflict: false)
                     },
-                    onToast: { _ in }
+                    onToast: { showReaderToast($0) }
                 )
             },
             autoReadNavigation: book.format == .pdf ? nil : ReaderAutoReadNavigation(
@@ -1681,7 +1665,7 @@ struct LocalBookReaderView: View {
                         id: entry.id,
                         bookID: annotationBookID,
                         repository: container.bookAnnotationRepository,
-                        onToast: { _ in }
+                        onToast: { showReaderToast($0) }
                     )
                 }
             },
@@ -1694,7 +1678,7 @@ struct LocalBookReaderView: View {
     private func exportAnnotations() {
         let entries = annotationController.annotations
         guard !entries.isEmpty else {
-            annotationController.notify("暂无划线或笔记")
+            showReaderToast("暂无划线或笔记")
             return
         }
         let markdown = BookAnnotationExportFormatter.markdown(
@@ -1709,12 +1693,12 @@ struct LocalBookReaderView: View {
         isAnnotationExporterPresented = true
     }
 
-    private func showBookmarkToast(_ message: String) {
-        bookmarkToast = message
+    private func showReaderToast(_ message: String) {
+        readerToast = message
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            if bookmarkToast == message {
-                bookmarkToast = nil
+            if readerToast == message {
+                readerToast = nil
             }
         }
     }
@@ -1737,7 +1721,7 @@ struct LocalBookReaderView: View {
             if !bookmarksLoaded {
                 Task { await loadBookmarks() }
             }
-            showBookmarkToast(bookmarksLoaded ? "分页加载中，请稍后重试" : "正在加载书签，请稍后重试")
+            showReaderToast(bookmarksLoaded ? "分页加载中，请稍后重试" : "正在加载书签，请稍后重试")
             return
         }
 
@@ -1770,9 +1754,9 @@ struct LocalBookReaderView: View {
                 if existing == nil {
                     bookmarks.insert(entry, at: 0)
                 }
-                showBookmarkToast(existing == nil ? "已添加书签" : "已移除书签")
+                showReaderToast(existing == nil ? "已添加书签" : "已移除书签")
             } catch {
-                showBookmarkToast("书签保存失败：\(error.localizedDescription)")
+                showReaderToast("书签保存失败：\(error.localizedDescription)")
             }
         }
     }
@@ -1789,9 +1773,9 @@ struct LocalBookReaderView: View {
                 )
                 guard bookmark.bookID == annotationBookID else { return }
                 bookmarks.removeAll { $0.id == bookmark.id }
-                showBookmarkToast("已移除书签")
+                showReaderToast("已移除书签")
             } catch {
-                showBookmarkToast("书签删除失败：\(error.localizedDescription)")
+                showReaderToast("书签删除失败：\(error.localizedDescription)")
             }
         }
     }
@@ -1800,7 +1784,7 @@ struct LocalBookReaderView: View {
         guard supportsLocalBookmarks,
               bookmark.bookID == annotationBookID,
               let targetIndex = LocalBookBookmarkController.chapterIndex(for: bookmark, in: book) else {
-            showBookmarkToast("书签章节不存在")
+            showReaderToast("书签章节不存在")
             return
         }
 

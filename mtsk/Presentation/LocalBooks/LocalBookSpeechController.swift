@@ -54,22 +54,23 @@ final class LocalBookSpeechController: ObservableObject {
                 try Task.checkCancellation()
                 guard ticket == self.generation else { return }
                 let candidateResume = plan.resume ?? (plan.decision == .resumePaused ? session.currentResumeProgress : nil)
-                if checkPositionConflict, plan.decision == .resumeStored || plan.decision == .resumePaused,
-                   let resume = candidateResume,
-                   ReadAloudReadingPosition.needsChoice(listeningChapter: resume.chapterIndex,
-                       listeningOffset: resume.textOffset, readingChapter: currentChapter,
-                       readingOffset: currentTextOffset, pageLength: currentPageLength) {
-                    switch ReadAloudPositionPreference.current {
+                if checkPositionConflict, let resume = candidateResume {
+                    let needsChoice = ReadAloudReadingPosition.needsChoice(listeningChapter: resume.chapterIndex,
+                        listeningOffset: resume.textOffset, readingChapter: currentChapter,
+                        readingOffset: currentTextOffset, pageLength: currentPageLength)
+                    switch ReadAloudPositionChoiceResolver.outcome(
+                        plan: plan, candidateResume: resume, needsChoice: needsChoice,
+                        preference: ReadAloudPositionPreference.current) {
                     case .ask:
                         self.positionChoice = ReadAloudPositionChoice(resume: resume,
                             listenTitle: resume.chapterTitle,
                             readingTitle: book.chapters.indices.contains(currentChapter)
                                 ? book.chapters[currentChapter].title : "第 \(currentChapter + 1) 页")
                         return
-                    case .lastListened:
-                        break
-                    case .currentReading:
+                    case .startFromCurrent:
                         plan = ReadAloudStartPlan(decision: .fromCurrentLocation, resume: nil)
+                    case .proceedStored:
+                        break
                     }
                 }
                 if plan.decision == .none || plan.decision == .resumePaused {

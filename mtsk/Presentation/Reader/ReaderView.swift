@@ -4153,8 +4153,10 @@ private struct ReaderScreen: View {
                 readingOffset: readingOffset,
                 pageLength: currentVisiblePageText.utf16.count
                ) {
-                switch positionPreference {
-                case .currentReading:
+                switch ReadAloudPositionChoiceResolver.outcome(
+                    plan: plan, candidateResume: resume, needsChoice: true,
+                    preference: positionPreference) {
+                case .startFromCurrent:
                     startReadAloudFromCurrentLocation()
                     return
                 case .ask:
@@ -4168,7 +4170,7 @@ private struct ReaderScreen: View {
                         resumesPausedSession: decision == .resumePaused
                     )
                     return
-                case .lastListened:
+                case .proceedStored:
                     break
                 }
             }
@@ -4490,7 +4492,7 @@ private struct ReaderScreen: View {
     private func exportAnnotations() {
         let entries = annotationController.annotations
         guard !entries.isEmpty else {
-            annotationController.notify("暂无划线或笔记")
+            Task { await showToast("暂无划线或笔记") }
             return
         }
         let markdown = BookAnnotationExportFormatter.markdown(
@@ -6066,12 +6068,14 @@ private struct ReaderScreen: View {
     private func chooseListeningMode(alwaysShowSetup: Bool = false, onStart: @escaping () -> Void) {
         autoReadSession.pause()
         let source = viewModel.makeReadAloudChapterSource(textTransform: ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original)
-        if !alwaysShowSetup, let profile = SpeechListeningQuickStart.readyProfile(forBook: source.context.bookID) {
-            logReaderEvent("readAloud quickStart profile=\(profile.kind.rawValue)")
-            ttsProfileStore.selectProfile(profile)
-            onStart()
-            return
-        }
+        if !alwaysShowSetup, SpeechListeningQuickStart.startIfReady(
+            bookID: source.context.bookID,
+            selectProfile: { profile in
+                logReaderEvent("readAloud quickStart profile=\(profile.kind.rawValue)")
+                ttsProfileStore.selectProfile(profile)
+            },
+            onStart: onStart
+        ) { return }
         listeningRequest = SpeechListeningRequest(bookID: source.context.bookID, source: source, chapter: visibleChapterIndex, startPlayback: onStart)
     }
 
