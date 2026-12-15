@@ -4,13 +4,17 @@ import XCTest
 /// 目的：复现 iOS 16 真机"搜书点书进详情闪退"。fixture 书太简单无法触发，
 /// 真实书源带 JS 规则和真实解析，是用户闪退的完整场景。
 /// 崩溃时 XCUITest 直接失败并在日志里留下崩溃堆栈。
+///
+/// URL scheme 的投递方式：UI 测试目标用 iOS Simulator SDK 编译，不能实例化
+/// Foundation.Process（只支持 macOS / Mac Catalyst）。改为把 scheme 写进启动环境变量
+/// MTSK_UI_TEST_BOOT_DEEPLINK，由 App 启动后喂给同一套 handleOpenURL 逻辑。
 final class RealSourceSearchDetailSmokeTests: XCTestCase {
     private var app: XCUIApplication!
 
     /// 分支里托管的书源文件（公开 raw 链接，模拟器可直接下载）。
     private static let sourceURL = "https://raw.githubusercontent.com/huaxiaoyanga/mtsk-open-source/codex/ios16-search-slow-source-upstream/test-sources/qimao-hongjian.json"
-    /// 搜索关键字：七猫站点的热门书。
-    private static let searchQuery = "斗破苍穹"
+    /// 搜索关键字：七猫站点的热门书（URL 编码后的"斗破苍穹"）。
+    private static let searchURL = "mtsk://search?q=%E6%96%97%E7%A0%B4%E8%8B%8D%E7%A9%B9"
 
     override func setUpWithError() throws {
         continueAfterFailure = false
@@ -32,8 +36,8 @@ final class RealSourceSearchDetailSmokeTests: XCTestCase {
 
     @MainActor
     func testImportRealSourceSearchAndOpenDetailWithoutCrash() throws {
-        // 1. 通过 URL scheme 导入真实书源（mtsk://import 弹出预览，默认全选）。
-        Self.simctlOpenURL("mtsk://import?src=\(Self.sourceURL)")
+        // 1. 启动并投递书源导入 scheme（App 启动后从环境变量读取并处理）。
+        Self.launch(app, withDeeplink: "mtsk://import?src=\(Self.sourceURL)")
 
         let importConfirm = app.buttons["source.import.confirmSelected.button"]
         XCTAssertTrue(
@@ -49,8 +53,8 @@ final class RealSourceSearchDetailSmokeTests: XCTestCase {
         let goneExpectation = XCTNSPredicateExpectation(predicate: sheetGone, object: nil)
         XCTWaiter.wait(for: [goneExpectation], timeout: 30)
 
-        // 3. 打开搜索页（栈根路由直接带关键字）。
-        Self.simctlOpenURL("mtsk://search?q=%E6%96%97%E7%A0%B4%E8%8B%8D%E7%A9%B9")
+        // 3. 重启并投递搜索 scheme（栈根路由直接带关键字）。
+        Self.launch(app, withDeeplink: Self.searchURL)
         let searchScope = app.buttons["search.scope.menu"]
         XCTAssertTrue(searchScope.waitForExistence(timeout: 15), "搜索页未打开")
 
@@ -74,27 +78,11 @@ final class RealSourceSearchDetailSmokeTests: XCTestCase {
         XCTAssertTrue(appeared, "详情页元素未出现：push 失败或崩溃")
     }
 
-    /// UI 测试 runner 是 macOS 进程，可以调 simctl 向被测模拟器投递 URL scheme。
-    private static func simctlOpenURL(_ url: String) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["xcrun", "simctl", "openurl", "booted", url]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        do {
-            try process.run()
-            process.waitUntilExit()
-            if process.terminationStatus != 0 {
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                XCTContext.runActivity(named: "simctl openurl failed: \(url)") { activity in
-                    let output = String(data: data, encoding: .utf8) ?? ""
-                    activity.add(XCTAttachment(string: output))
-                }
-            }
-        } catch {
-            XCTFail("simctl openurl 执行失败: \(error.localizedDescription)")
-        }
+    /// 用启动环境变量把 URL scheme 交给 App，替代 Process/simctl（iOS 测试目标不可编译 Process）。
+    private static func launch(_ app: XCUIApplication, withDeeplink url: String) {
+        if app.state != .notRunning { app.terminate() }
+        app.launchEnvironment["MTSK_UI_TEST_BOOT_DEEPLINK"] = url
+        app.launch()
     }
 
     /// 详情页标识随外观主题不同而不同，任一出现即视为进入成功。
