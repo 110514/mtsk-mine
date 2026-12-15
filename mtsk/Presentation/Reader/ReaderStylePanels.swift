@@ -200,6 +200,128 @@ struct ReaderInteractionPanel: View {
     }
 }
 
+/// 主题面板：灯下/夜阑用纸张面板，其余皮肤用主题条。原在线主题分支抽出，
+/// 纸张集合由皮肤种类决定，选中与导入等动作留给调用方。
+struct ReaderThemePanel: View {
+    let kind: ReaderChromeAppearanceKind
+    let selectedTheme: ReaderThemeOption
+    /// 工具栏条里展示的全部主题（外观库的主题列表）。
+    let themeOptions: [ReaderThemeOption]
+    /// 用户导入的壁纸主题（纸张面板「我的图片」栏）。
+    let importedThemes: [ReaderThemeOption]
+    let onSelectTheme: (ReaderThemeOption) -> Void
+    let onOpenAppearanceManager: () -> Void
+    let onImportWallpaper: () -> Void
+    let onToggleDayNight: () -> Void
+    let onOpenTypography: () -> Void
+    let onOpenMore: () -> Void
+
+    var body: some View {
+        if kind.offersPaperBackgrounds {
+            // 灯下和夜阑各自展示配套纸张，纯色栏不混入另一套主题的纸。
+            let paperIDs = kind == .yelan
+                ? ReaderThemeOption.yelanPaperIDs
+                : ReaderThemeOption.dengxiaPaperIDs
+            DengxiaPaperPanel(
+                selected: selectedTheme,
+                papers: paperIDs.map { paperTheme(id: $0) },
+                plain: ReaderThemeOption.presets.filter {
+                    !$0.isYelanPaper && !ReaderThemeOption.dengxiaPaperIDs.contains($0.id)
+                },
+                imported: importedThemes,
+                onSelect: onSelectTheme,
+                onImport: onImportWallpaper
+            )
+        } else {
+            toolbarBody
+        }
+    }
+
+    private func paperTheme(id: String) -> ReaderThemeOption {
+        ReaderThemeOption.presets.first(where: { $0.id == id }) ?? ReaderThemeOption.presets[0]
+    }
+
+    private var toolbarBody: some View {
+        VStack(spacing: 0) {
+            ReaderAppearanceManagementButton(action: onOpenAppearanceManager)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 17) {
+                    ForEach(themeOptions) { theme in
+                        themeButton(for: theme)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, AppSpacing.standard)
+            }
+
+            ReaderSettingsDivider()
+
+            HStack(spacing: 0) {
+                ReaderToolbarTextButton(title: "白天", isSelected: !selectedTheme.isDark) {
+                    if selectedTheme.isDark { onToggleDayNight() }
+                }
+                ReaderSettingsVerticalDivider()
+                ReaderToolbarTextButton(title: "夜间", isSelected: selectedTheme.isDark) {
+                    if !selectedTheme.isDark { onToggleDayNight() }
+                }
+                ReaderSettingsVerticalDivider()
+                ReaderToolbarTextButton(title: "排版", isSelected: false, action: onOpenTypography)
+                ReaderSettingsVerticalDivider()
+                ReaderToolbarTextButton(title: "更多", isSelected: false, action: onOpenMore)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+        }
+        .frame(maxWidth: .infinity)
+        .background(ReaderSettingsStyle.panelBackground)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(ReadingChromeStyle.wellFill)
+                .frame(height: 1)
+        }
+    }
+
+    private func themeButton(for theme: ReaderThemeOption) -> some View {
+        let selected = selectedTheme.id == theme.id
+        return Button {
+            onSelectTheme(theme)
+        } label: {
+            VStack(spacing: 7) {
+                ZStack(alignment: .bottomTrailing) {
+                    ReaderThemeTextureView(theme: theme, isThumbnail: true)
+                        .frame(width: 52, height: 52)
+                        .background(theme.fallbackBackgroundColor)
+                        .clipShape(Circle())
+                        .overlay(
+                            Image("theme_circle")
+                                .resizable()
+                                .scaledToFit()
+                                .opacity(selected ? 1 : 0.30)
+                        )
+
+                    if selected, let selectedAssetName = theme.selectedAssetName {
+                        Image(selectedAssetName)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 19, height: 19)
+                            .offset(x: 1, y: 1)
+                    }
+                }
+                .overlay(alignment: .topTrailing) { ReaderWallpaperBadge(isRequired: theme.requiresProWallpaper) }
+
+                Text(theme.title)
+                    .appChromeFont(size: 12, weight: selected ? .medium : .regular)
+                    .foregroundStyle(selected ? ReadingChromeStyle.onChrome(0.86) : ReadingChromeStyle.onChrome(0.52))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
+            }
+            .frame(width: 58)
+        }
+        .buttonStyle(ReaderToolbarButtonStyle())
+        .accessibilityIdentifier("reader.wallpaper.option.\(theme.storageIndex)")
+    }
+}
+
 /// 字体面板：新版为带样张的字体卡片，经典为列表行。原在线 `readerFontDrawer` 抽出，
 /// 选中判断与可用性校验留给调用方（`onSelectFont`），这里只负责呈现。
 struct ReaderFontPanel: View {

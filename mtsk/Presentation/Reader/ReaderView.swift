@@ -2244,29 +2244,23 @@ private struct ReaderScreen: View {
         case .fonts:
             readerFontDrawer
         case .theme:
-            if ReaderChromeAppearanceKind.active.offersPaperBackgrounds {
-                // 灯下和夜阑各自展示配套纸张，纯色栏不混入另一套主题的纸。
-                let paperIDs = ReaderChromeAppearanceKind.active == .yelan
-                    ? ReaderThemeOption.yelanPaperIDs
-                    : ReaderThemeOption.dengxiaPaperIDs
-                DengxiaPaperPanel(
-                    selected: readerTheme,
-                    papers: paperIDs.map { readerThemeOption(id: $0) },
-                    plain: ReaderThemeOption.presets.filter {
-                        !$0.isYelanPaper && !ReaderThemeOption.dengxiaPaperIDs.contains($0.id)
-                    },
-                    imported: appearance.themeOptions.filter { $0.isCustom },
-                    onSelect: selectReaderTheme,
-                    onImport: {
-                        performWallpaperAction {
-                            try await appearance.requireWallpaperAccess()
-                            showsAppearanceManager = true
-                        }
+            ReaderThemePanel(
+                kind: ReaderChromeAppearanceKind.active,
+                selectedTheme: readerTheme,
+                themeOptions: appearance.themeOptions,
+                importedThemes: appearance.themeOptions.filter { $0.isCustom },
+                onSelectTheme: selectReaderTheme,
+                onOpenAppearanceManager: { showsAppearanceManager = true },
+                onImportWallpaper: {
+                    performWallpaperAction {
+                        try await appearance.requireWallpaperAccess()
+                        showsAppearanceManager = true
                     }
-                )
-            } else {
-                readerThemeToolbarPanel
-            }
+                },
+                onToggleDayNight: toggleReaderNightTheme,
+                onOpenTypography: { openPanel(.typography) },
+                onOpenMore: { openPanel(.tools) }
+            )
         case .interaction:
             readerInteractionToolbarPanel
         case .tools:
@@ -2413,53 +2407,6 @@ private struct ReaderScreen: View {
         .frame(maxHeight: 180)
     }
 
-    private var readerThemeToolbarPanel: some View {
-        VStack(spacing: 0) {
-            ReaderAppearanceManagementButton { showsAppearanceManager = true }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 17) {
-                    ForEach(appearance.themeOptions) { theme in
-                        themeToolbarButton(for: theme)
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, AppSpacing.standard)
-            }
-
-            ReaderSettingsDivider()
-
-            HStack(spacing: 0) {
-                toolbarTextButton("白天", isSelected: !readerTheme.isDark) {
-                    if readerTheme.isDark {
-                        toggleReaderNightTheme()
-                    }
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("夜间", isSelected: readerTheme.isDark) {
-                    if !readerTheme.isDark {
-                        toggleReaderNightTheme()
-                    }
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("排版", isSelected: false) {
-                    openPanel(.typography)
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("更多", isSelected: false) {
-                    openPanel(.tools)
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-        }
-        .frame(maxWidth: .infinity)
-        .background(ReaderSettingsStyle.panelBackground)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(ReadingChromeStyle.wellFill)
-                .frame(height: 1)
-        }
-    }
 
     private var readerToolsToolbarPanel: some View {
         // Outer overlay owns the only scroller; this content lays out flat.
@@ -2903,53 +2850,6 @@ private struct ReaderScreen: View {
         .accessibilityIdentifier(identifier)
     }
 
-    private func themeToolbarButton(for theme: ReaderThemeOption) -> some View {
-        let selected = readerTheme.id == theme.id
-        return Button {
-            selectReaderTheme(theme)
-        } label: {
-            VStack(spacing: 7) {
-                ZStack(alignment: .bottomTrailing) {
-                    ReaderThemeTextureView(theme: theme, isThumbnail: true)
-                        .frame(width: 52, height: 52)
-                        .background(theme.fallbackBackgroundColor)
-                        .clipShape(Circle())
-                        .overlay(
-                            Image("theme_circle")
-                                .resizable()
-                                .scaledToFit()
-                                .opacity(selected ? 1 : 0.30)
-                        )
-
-                    if selected, let selectedAssetName = theme.selectedAssetName {
-                        Image(selectedAssetName)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 19, height: 19)
-                            .offset(x: 1, y: 1)
-                    }
-                }
-                .overlay(alignment: .topTrailing) { ReaderWallpaperBadge(isRequired: theme.requiresProWallpaper) }
-
-                Text(theme.title)
-                    .appChromeFont(size: 12, weight: selected ? .medium : .regular)
-                    .foregroundStyle(selected ? ReadingChromeStyle.onChrome(0.86) : ReadingChromeStyle.onChrome(0.52))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.78)
-            }
-            .frame(width: 58)
-        }
-        .buttonStyle(ReaderToolbarButtonStyle())
-        .accessibilityIdentifier("reader.wallpaper.option.\(theme.storageIndex)")
-    }
-
-    private func toolbarActionButton(title: String, assetName: String, action: @escaping () -> Void) -> some View {
-        ReaderToolbarActionButton(title: title, assetName: assetName, action: action)
-    }
-
-    private func toolbarActionButton(title: String, systemImage: String, action: @escaping () -> Void) -> some View {
-        ReaderToolbarActionButton(title: title, systemImage: systemImage, action: action)
-    }
 
     private func toolbarTextButton(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
         ReaderToolbarTextButton(title: title, isSelected: isSelected, action: action)

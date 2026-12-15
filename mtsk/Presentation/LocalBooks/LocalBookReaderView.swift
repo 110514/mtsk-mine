@@ -1346,7 +1346,8 @@ struct LocalBookReaderView: View {
         case .fonts: return 348
         case .interaction: return 320
         case .more: return (usesPDFImageLayout ? 314 : 248) - 44
-        case .contents, .theme, .paging: return 480 - 44
+        case .contents, .paging: return 480 - 44
+        case .theme: return ReaderChromeAppearanceKind.active.themePanelHeight
         }
     }
 
@@ -1406,7 +1407,7 @@ struct LocalBookReaderView: View {
                             .appChromeFont(size: 13)
                             .foregroundStyle(ReadingChromeStyle.iconTint)
                             .padding()
-                        themeStrip
+                        themePanel
                         settingsAction("翻页方式") { open(.paging) }
                         settingsAction("交互") { open(.interaction) }
                     }
@@ -1428,7 +1429,7 @@ struct LocalBookReaderView: View {
                             fontWeight: $preferences.fontWeight,
                             onSelectFont: { preferences.fontName = $0.fontName },
                             onOpenAppearanceManager: { showsAppearanceManager = true })
-        case .theme: themeStrip
+        case .theme: themePanel
         case .paging:
             ReaderPagingPanel(progress: usesPageControls ? bookProgress : progression,
                 totalPages: usesPageControls ? chapterCount : visiblePageCount,
@@ -1511,16 +1512,35 @@ struct LocalBookReaderView: View {
             return ReaderQuickThemeChoice(title: option.title, theme: option)
         } + [ReaderQuickThemeChoice(title: "更多", theme: theme, opensThemePanel: true)]
     }
-    private var themeStrip: some View {
-        VStack {
-            ReaderAppearanceManagementButton { showsAppearanceManager = true }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 80))], spacing: 20) {
-            ForEach(appearance.themeOptions) { option in
-                ReaderSettingsThemeSwatch(choice: .init(title: option.title, theme: option), isSelected: theme.id == option.id) {
-                    selectTheme($0.theme)
-                }
+    /// 与在线阅读器共用的主题面板：灯下/夜阑显示纸张面板，其余显示主题条加白天夜间切换。
+    private var themePanel: some View {
+        ReaderThemePanel(
+            kind: ReaderChromeAppearanceKind.active,
+            selectedTheme: theme,
+            themeOptions: appearance.themeOptions,
+            importedThemes: appearance.themeOptions.filter { $0.isCustom },
+            onSelectTheme: selectTheme,
+            onOpenAppearanceManager: { showsAppearanceManager = true },
+            onImportWallpaper: importThemeWallpaper,
+            onToggleDayNight: toggleNight,
+            onOpenTypography: { open(.layout) },
+            onOpenMore: { open(.more) }
+        )
+    }
+
+    /// 纸张面板「我的图片」导入：与选主题共用同一条任务和错误处理。
+    private func importThemeWallpaper() {
+        wallpaperActionTask?.cancel()
+        wallpaperActionTask = Task {
+            do {
+                try await appearance.requireWallpaperAccess()
+                showsAppearanceManager = true
+            } catch is CancellationError {
+            } catch let required as PremiumRequiredError {
+                wallpaperPaywallFeature = required.feature
+            } catch {
+                appearanceMessage = error.localizedDescription
             }
-            }.padding(AppSpacing.large)
         }
     }
     private func settingsAction(_ title: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
