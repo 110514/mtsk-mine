@@ -599,7 +599,7 @@ final class DiscoverViewModel: ObservableObject {
             }
             await loadEntry(entry, allowAutoFallback: false, autoAdvanceFromEmpty: false)
         }
-        if #available(iOS 16.4, *) {
+        if #available(iOS 17.0, *) {
             await XBSRequestCacheContext.$bypassRead.withValue(true) {
                 await runReload()
             }
