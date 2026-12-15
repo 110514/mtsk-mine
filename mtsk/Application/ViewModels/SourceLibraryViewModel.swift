@@ -1051,7 +1051,7 @@ final class SourceLibraryViewModel: ObservableObject {
                 )
             }
             let report: SourceWorkflowReplayReport
-            if #available(iOS 16.4, *) {
+            if #available(iOS 17.0, *) {
                 report = try await SourceRuleDebugTrace.$recorder.withValue(recorder) {
                     try await runReplay()
                 }
