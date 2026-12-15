@@ -153,6 +153,86 @@ final class ReaderPageTurnPolicyTests: XCTestCase {
         )
     }
 
+    // MARK: - Rapid tap accumulation regression
+    // 快速连续点按翻页：动画未完成时点按按净步数累计，落地一次合并；
+    // 单槽覆盖会把连点吞掉（进度不动），累计封顶防止队列无限膨胀。
+
+    func testRelativeDeltaAccumulatesAndCancels() {
+        var delta = 0
+        delta = ReaderPageTurnPolicy.accumulatedDelta(current: delta, step: 1)
+        delta = ReaderPageTurnPolicy.accumulatedDelta(current: delta, step: 1)
+        delta = ReaderPageTurnPolicy.accumulatedDelta(current: delta, step: 1)
+        XCTAssertEqual(delta, 3)
+        // 反向点按抵消，不额外动画化。
+        delta = ReaderPageTurnPolicy.accumulatedDelta(current: delta, step: -1)
+        XCTAssertEqual(delta, 2)
+        delta = ReaderPageTurnPolicy.accumulatedDelta(current: delta, step: -2)
+        XCTAssertEqual(delta, 0)
+    }
+
+    func testRelativeDeltaIsCapped() {
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.accumulatedDelta(
+                current: ReaderPageTurnPolicy.maxPendingRelativeDelta, step: 1
+            ),
+            ReaderPageTurnPolicy.maxPendingRelativeDelta
+        )
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.accumulatedDelta(
+                current: -ReaderPageTurnPolicy.maxPendingRelativeDelta, step: -1
+            ),
+            -ReaderPageTurnPolicy.maxPendingRelativeDelta
+        )
+    }
+
+    func testRelativeDeltaLegJumpsWithinChapter() {
+        // 一次动画内 4 连点：落地直接跳 4 页，不再逐页排队。
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: 4, currentPage: 2, pageCount: 20),
+            .goToPage(6)
+        )
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: -3, currentPage: 9, pageCount: 20),
+            .goToPage(6)
+        )
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: 0, currentPage: 2, pageCount: 20),
+            .none
+        )
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: 1, currentPage: 0, pageCount: 0),
+            .none
+        )
+    }
+
+    func testRelativeDeltaLegKeepsRemainderAtChapterEdge() {
+        // Forward burst runs past the last page: land on it, keep remainder.
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: 7, currentPage: 16, pageCount: 20),
+            .goToPageKeepingRemainder(page: 19, remainder: 4)
+        )
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: -7, currentPage: 3, pageCount: 20),
+            .goToPageKeepingRemainder(page: 0, remainder: -4)
+        )
+    }
+
+    func testRelativeDeltaLegCrossesChapterFromEdge() {
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: 3, currentPage: 19, pageCount: 20),
+            .crossChapter(remainder: 2)
+        )
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: -2, currentPage: 0, pageCount: 20),
+            .crossChapter(remainder: -1)
+        )
+        // 恰好落到章界页也算整段跳完，不跨章。
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: 3, currentPage: 16, pageCount: 20),
+            .goToPage(19)
+        )
+    }
+
     func testAppearSuppressedForSupersededTurn() {
         // Two fast turns: the first target's late appear must not win over
         // the second committed selection.

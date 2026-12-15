@@ -525,6 +525,12 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
                 self.reportedLayoutRevision = layoutRevision
                 self.awaitingInitialPageReport = false
                 self.pendingReportedPage = nil
+                // 先认领本次上报为 requestedPage 再回写 binding：updateUIView
+                // 靠 requestedPage != currentPage 区分“用户拖进度条”与“上报回声”。
+                // 快速连点时容器已乐观推进到下一页动画，若回声到达时还没同步
+                // requestedPage，updateUIView 会误判为进度条跳转，把旧页码
+                // 以 gotoPage 发回容器排队，动画落地后跳回旧页——进度卡住。
+                self.requestedPage = pageIndex
                 if self.parent.currentPage != pageIndex {
                     self.parent.currentPage = pageIndex
                 }

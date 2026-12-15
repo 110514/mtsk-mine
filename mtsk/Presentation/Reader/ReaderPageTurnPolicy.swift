@@ -82,6 +82,44 @@ enum ReaderPageTurnPolicy {
             && appearingPageID.pageIndex == currentPageIndex
     }
 
+    // MARK: - Rapid tap accumulation (动画未完成时的连点计数)
+
+    /// 动画进行中相对翻页（点按下一页/上一页）的累计步数上限。足够大、
+    /// 不会吞掉正常连点；足够小，避免手势卡住时排队无限跳页。
+    static let maxPendingRelativeDelta = 4096
+
+    enum RelativeDeltaLeg: Equatable {
+        /// 章内整段步数一次跳完，队列清空。
+        case goToPage(Int)
+        /// 先落到章界页，剩余步数留待落地后继续（跨章续翻）。
+        case goToPageKeepingRemainder(page: Int, remainder: Int)
+        /// 已在章界页：跨入相邻章（或请求加载相邻章），剩余步数留待落地后继续。
+        case crossChapter(remainder: Int)
+        case none
+    }
+
+    /// 相对翻页步数累计：同向叠加、反向抵消，并封顶。
+    static func accumulatedDelta(current: Int, step: Int) -> Int {
+        let next = current + step
+        return max(-maxPendingRelativeDelta, min(maxPendingRelativeDelta, next))
+    }
+
+    /// 把累计步数折算为本轮落地要走的一条腿。`currentPage` 是容器当前页
+    /// （同章翻页时乐观值，见 MTSKReadPageContainer.gotoPageInternal）。
+    static func relativeDeltaLeg(delta: Int, currentPage: Int, pageCount: Int) -> RelativeDeltaLeg {
+        guard delta != 0, pageCount > 0 else { return .none }
+        let current = max(0, min(currentPage, pageCount - 1))
+        if delta > 0 {
+            let remaining = pageCount - 1 - current
+            if remaining <= 0 { return .crossChapter(remainder: delta - 1) }
+            if delta <= remaining { return .goToPage(current + delta) }
+            return .goToPageKeepingRemainder(page: pageCount - 1, remainder: delta - remaining)
+        }
+        if current <= 0 { return .crossChapter(remainder: delta + 1) }
+        if -delta <= current { return .goToPage(current + delta) }
+        return .goToPageKeepingRemainder(page: 0, remainder: delta + current)
+    }
+
     /// Visual offset while dragging. Real candidates track the finger 1:1;
     /// missing neighbors get rubber-banded feedback instead of a dead stop.
     static func dragPreviewOffset(

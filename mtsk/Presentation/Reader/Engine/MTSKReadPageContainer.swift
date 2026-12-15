@@ -626,9 +626,12 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
             pendingChapter = ChapterPresentation(models: models, chapterIndex: chapterIndex,
                                                  pageIndex: initialPageIndex, animated: animated, reason: reason)
             pendingNavigation = nil
+            clearPendingRelativeDelta()
             pendingHighlight = nil
             return
         }
+        // 非忙时落版不改 pendingRelativeDelta：它可能是跨章连翻的剩余步数，
+        // 要在新章落定后由 schedulePendingPresentation 继续兑现。
         pendingSpeakingPageIndex = nil
         pendingSpeakingLeftRange = nil
         pendingSpeakingRightRange = nil
@@ -676,14 +679,75 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     }
     private enum NavigationRequest {
         case page(Int, Bool)
-        case previous(Bool)
-        case next(Bool)
         case speech(SpeechPresentation)
     }
     private var pendingChapter: ChapterPresentation?
     private var pendingAdjacentPages: [Int: [MTSKPageViewModel]]?
     private var pendingNavigation: NavigationRequest?
+    /// 动画未完成时点按翻页的计数队列。原单槽 pendingNavigation 会让一次
+    /// 动画内的多次点按互相覆盖（快速连点被吞、进度不动）；相对翻页改为
+    /// 按净步数累计，落地时一次合并跳多页，反向点按自动抵消。绝对跳页
+    /// （.page）与听书跟随（.speech）仍是单槽并优先于累计步数。
+    private var pendingRelativeDelta: Int = 0
+    private var pendingRelativeAnimated: Bool = true
     private var pendingHighlight: SpeechPresentation?
+
+    private func queueRelativeDelta(_ step: Int, animated: Bool) {
+        if pendingRelativeDelta == 0 {
+            pendingRelativeAnimated = animated
+        } else {
+            // 任一步以无动画入队（如关动画设置），合并跳转也不动画化，保证跟手。
+            pendingRelativeAnimated = pendingRelativeAnimated && animated
+        }
+        pendingRelativeDelta = ReaderPageTurnPolicy.accumulatedDelta(current: pendingRelativeDelta, step: step)
+        schedulePendingPresentation()
+    }
+
+    private func clearPendingRelativeDelta() {
+        pendingRelativeDelta = 0
+        pendingRelativeAnimated = true
+    }
+
+    /// 把累计的相对翻页步数合并为一次跳转：章内整段跳完；到章界时先落到
+    /// 章界页或直接跨章，剩余步数存回队列，下一轮落地后继续。
+    private func applyPendingRelativeDelta() {
+        let delta = pendingRelativeDelta
+        guard delta != 0, !currentChapterPageModels.isEmpty else {
+            clearPendingRelativeDelta()
+            return
+        }
+        let animated = pendingRelativeAnimated
+        clearPendingRelativeDelta()
+        switch ReaderPageTurnPolicy.relativeDeltaLeg(
+            delta: delta, currentPage: currentPageIndex, pageCount: currentChapterPageModels.count
+        ) {
+        case .none:
+            break
+        case let .goToPage(page):
+            gotoPageInternal(at: page, animated: animated, reason: .userNavigation)
+        case let .goToPageKeepingRemainder(page, remainder):
+            pendingRelativeDelta = remainder
+            pendingRelativeAnimated = animated
+            gotoPageInternal(at: page, animated: animated, reason: .userNavigation)
+        case let .crossChapter(remainder):
+            // 相邻章已排版时跨章落地会触发下一轮 drain 兑现剩余步数；未排版
+            // 时只发起跨章请求（章节加载落地与否容器不可知），不留剩余步数，
+            // 避免最后一章停留板上时队列永远悬挂。
+            if delta > 0 {
+                if adjacentChapterPageModels[currentChapterIndex + 1]?.isEmpty == false {
+                    pendingRelativeDelta = remainder
+                    pendingRelativeAnimated = animated
+                }
+                gotoNextPage(animated: animated)
+            } else {
+                if adjacentChapterPageModels[currentChapterIndex - 1]?.isEmpty == false {
+                    pendingRelativeDelta = remainder
+                    pendingRelativeAnimated = animated
+                }
+                gotoPreviousPage(animated: animated)
+            }
+        }
+    }
     private var needsPositionReport = false
     private var pendingPositionReportReason: ReaderPositionChangeReason = .userNavigation
     private var activeTransitionReason: ReaderPositionChangeReason = .userNavigation
@@ -757,6 +821,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     private func schedulePendingPresentation() {
         guard !isTransitionBusy else { return }
         guard pendingChapter != nil || pendingAdjacentPages != nil || pendingNavigation != nil ||
+                pendingRelativeDelta != 0 ||
                 pendingHighlight != nil || needsAdjacentBoundaryRefresh else { return }
         drainScheduled = true
         // UIKit must finish unwinding its delegate/completion before another bind.
@@ -779,10 +844,12 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
                 self.pendingNavigation = nil
                 switch navigation {
                 case let .page(index, animated): self.gotoPage(at: index, animated: animated)
-                case let .previous(animated): self.gotoPreviousPage(animated: animated)
-                case let .next(animated): self.gotoNextPage(animated: animated)
                 case let .speech(value): self.applySpeechPresentation(value)
                 }
+                if self.isTransitionBusy { return }
+            }
+            if self.pendingRelativeDelta != 0 {
+                self.applyPendingRelativeDelta()
                 if self.isTransitionBusy { return }
             }
             if let highlight = self.pendingHighlight {
@@ -804,7 +871,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     }
 
     private func reportPositionUnlessSuperseded(reason: ReaderPositionChangeReason) {
-        if pendingChapter != nil || pendingNavigation != nil {
+        if pendingChapter != nil || pendingNavigation != nil || pendingRelativeDelta != 0 {
             needsPositionReport = true
             pendingPositionReportReason = reason
             return
@@ -827,6 +894,9 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     private func gotoPageInternal(at index: Int, animated: Bool, reason: ReaderPositionChangeReason = .programmaticSeek) {
         if isTransitionBusy {
             pendingNavigation = .page(index, animated)
+            // 绝对跳页（进度条/听书）优先于此前累计的点按步数；其后新点按
+            // 重新累计，待本次跳转落地后继续兑现。
+            clearPendingRelativeDelta()
             return
         }
         guard index >= 0, index < currentChapterPageModels.count else { return }
@@ -854,6 +924,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
             if autoFollow {
                 pendingNavigation = .speech(value)
                 pendingHighlight = nil
+                clearPendingRelativeDelta()
             } else {
                 pendingHighlight = value
             }
@@ -887,7 +958,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         if isTransitionBusy { pendingHighlight = nil }
         let resolvedAnimation = animated ?? pageTurnAnimationEnabled
         if isTransitionBusy {
-            pendingNavigation = .previous(resolvedAnimation)
+            queueRelativeDelta(-1, animated: resolvedAnimation)
             return
         }
         if currentPageIndex > 0 {
@@ -915,7 +986,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         if isTransitionBusy { pendingHighlight = nil }
         let resolvedAnimation = animated ?? pageTurnAnimationEnabled
         if isTransitionBusy {
-            pendingNavigation = .next(resolvedAnimation)
+            queueRelativeDelta(1, animated: resolvedAnimation)
             return
         }
         if currentPageIndex < currentChapterPageModels.count - 1 {
