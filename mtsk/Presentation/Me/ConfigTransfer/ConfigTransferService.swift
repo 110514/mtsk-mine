@@ -182,27 +182,25 @@ extension ConfigTransferValue {
 
     /// 从 UserDefaults 读出的原始对象转换成取值。
     ///
-    /// UserDefaults 里 `Bool` 存成 `__NSCFBoolean`、整数存成 `__NSCFNumber`，
-    /// 桥接后的类型判断顺序必须是 Bool → Int → Double → String。
+    /// 不能直接用 `as? Bool` / `as? Int` 逐个试：UserDefaults 把 Bool 和
+    /// 整数都存成 NSNumber，`NSNumber(1) as? Bool` 会成功，导致值为 0/1 的
+    /// 枚举开关（如 `fanjianZi`、`tr_turnPageType`）被误判成 Bool 而导不出去。
+    /// 所以先按 CFTypeID 区分布尔，再看 NSNumber 的 objCType 区分整数与浮点。
     init?(rawObject object: Any) {
-        switch object {
-        case let value as Bool:
-            self = .bool(value)
-        case let value as Int:
-            self = .int(value)
-        case let value as Double:
-            self = .double(value)
-        case let value as String:
+        if let value = object as? String {
             self = .string(value)
-        case let value as NSNumber:
-            // NSNumber 兜底：区分 true/false 与整数。
-            if CFGetTypeID(value) == CFBooleanGetTypeID() {
-                self = .bool(value.boolValue)
-            } else {
-                self = .double(value.doubleValue)
-            }
-        default:
-            return nil
+            return
+        }
+        guard let number = object as? NSNumber else { return nil }
+        if CFGetTypeID(number) == CFBooleanGetTypeID() {
+            self = .bool(number.boolValue)
+            return
+        }
+        let type = String(cString: number.objCType)
+        if type == "d" || type == "f" {
+            self = .double(number.doubleValue)
+        } else {
+            self = .int(number.intValue)
         }
     }
 

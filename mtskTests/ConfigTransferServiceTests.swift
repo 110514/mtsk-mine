@@ -45,6 +45,21 @@ final class ConfigTransferServiceTests: XCTestCase {
         XCTAssertTrue(entries.isEmpty)
     }
 
+    func testCollectCurrentKeepsIntZeroAndOneAsInt() {
+        // UserDefaults 里 Bool 和整数都是 NSNumber，不能把 0/1 误判成 Bool，
+        // 否则 fanjianZi、tr_turnPageType 这类枚举开关会永远导不出去。
+        defaults.set(0, forKey: "fanjianZi")
+        defaults.set(1, forKey: "tr_turnPageType")
+
+        let entries = ConfigTransferService.collectCurrent(from: defaults)
+        let byKey = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0) })
+
+        XCTAssertEqual(byKey["fanjianZi"]?.kind, .int)
+        XCTAssertEqual(byKey["fanjianZi"]?.value, "0")
+        XCTAssertEqual(byKey["tr_turnPageType"]?.kind, .int)
+        XCTAssertEqual(byKey["tr_turnPageType"]?.value, "1")
+    }
+
     func testCollectCurrentSkipsUnregisteredKeys() {
         defaults.set(true, forKey: "some.random.key")
         let entries = ConfigTransferService.collectCurrent(from: defaults)
