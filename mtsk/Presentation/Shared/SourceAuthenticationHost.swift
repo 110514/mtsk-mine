@@ -72,7 +72,7 @@ struct SourceAuthenticationHost: View {
             await resumed.action.run(resumed.token)
         }
         let outcome: AuthResumeOutcome
-        if #available(iOS 16.4, *) {
+        if #available(iOS 17.0, *) {
             outcome = await XBSRequestCacheContext.$bypassRead.withValue(true) {
                 await runResumeAction()
             }
