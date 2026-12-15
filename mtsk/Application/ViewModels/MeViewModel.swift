@@ -2231,10 +2231,12 @@ final class MeViewModel: ObservableObject {
                 let totalRestored = localNoteReport.restoredCount + localBookmarkReport.restoredCount
                 let totalSkippedNewer = localNoteReport.skippedNewerOrSameCount + localBookmarkReport.skippedNewerOrSameCount
                 let parts = Self.localMixedRestoreParts(
-                    label: "本地笔记",
+                    restoredLabel: "本地书籍笔记",
+                    itemLabel: "本地笔记",
                     report: localNoteReport
                 ) + Self.localMixedRestoreParts(
-                    label: "本地书签",
+                    restoredLabel: "本地书籍书签",
+                    itemLabel: "本地书签",
                     report: localBookmarkReport
                 )
                 if totalRestored == 0 && totalSkippedNewer == 0 {
@@ -2250,10 +2252,22 @@ final class MeViewModel: ObservableObject {
 
         var localSummaryParts: [String] = []
         if !localNotes.isEmpty {
-            localSummaryParts.append(contentsOf: Self.localMixedRestoreParts(label: "本地笔记", report: localNoteReport))
+            localSummaryParts.append(
+                contentsOf: Self.localMixedRestoreParts(
+                    restoredLabel: "本地书籍笔记",
+                    itemLabel: "本地笔记",
+                    report: localNoteReport
+                )
+            )
         }
         if !localBookmarks.isEmpty {
-            localSummaryParts.append(contentsOf: Self.localMixedRestoreParts(label: "本地书签", report: localBookmarkReport))
+            localSummaryParts.append(
+                contentsOf: Self.localMixedRestoreParts(
+                    restoredLabel: "本地书籍书签",
+                    itemLabel: "本地书签",
+                    report: localBookmarkReport
+                )
+            )
         }
         let localDataSuffix = localSummaryParts.isEmpty
             ? ""
@@ -2300,21 +2314,22 @@ final class MeViewModel: ObservableObject {
     }
 
     private static func localMixedRestoreParts(
-        label: String,
+        restoredLabel: String,
+        itemLabel: String,
         report: BackupAnnotationRestoreReport
     ) -> [String] {
         var parts: [String] = []
         if report.restoredCount > 0 {
-            parts.append(String(localized: "已恢复\(label) \(report.restoredCount) 条"))
+            parts.append(String(localized: "已恢复\(restoredLabel) \(report.restoredCount) 条"))
         }
         if report.skippedNewerOrSameCount > 0 {
-            parts.append(String(localized: "保留较新或相同\(label) \(report.skippedNewerOrSameCount) 条"))
+            parts.append(String(localized: "保留较新或相同\(itemLabel) \(report.skippedNewerOrSameCount) 条"))
         }
         if report.skippedMissingBookCount > 0 {
-            parts.append(String(localized: "因未找到对应本地书籍跳过 \(report.skippedMissingBookCount) 条\(label)"))
+            parts.append(String(localized: "因未找到对应本地书籍跳过 \(report.skippedMissingBookCount) 条\(itemLabel)"))
         }
         if report.storeUnavailableCount > 0 {
-            parts.append(String(localized: "因当前环境无法写入跳过 \(report.storeUnavailableCount) 条\(label)"))
+            parts.append(String(localized: "因当前环境无法写入跳过 \(report.storeUnavailableCount) 条\(itemLabel)"))
         }
         return parts
     }
