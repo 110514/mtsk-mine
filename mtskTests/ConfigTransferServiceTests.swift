@@ -2,7 +2,7 @@
 //  ConfigTransferServiceTests.swift
 //  mtskTests
 //
-//  配置导入导出的行为测试。
+//  配置管理的行为测试。
 //
 
 import XCTest

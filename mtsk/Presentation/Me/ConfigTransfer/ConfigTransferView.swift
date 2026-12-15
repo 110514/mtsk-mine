@@ -2,7 +2,7 @@
 //  ConfigTransferView.swift
 //  mtsk
 //
-//  「配置导入导出」页面：把各项功能开关打包成一个文件带走。
+//  「配置管理」页面：把各项功能开关打包成一个文件带走。
 //
 //  交互刻意做成两步：先选文件 → 看差异清单 → 再确认写入。
 //  开关被批量覆盖是"小事但烦人"，预览能避免误操作。
@@ -79,7 +79,7 @@ struct ConfigTransferView: View {
             resetSection
         }
         .appReadableListWidth()
-        .navigationTitle("配置导入导出")
+        .navigationTitle("配置管理")
         .navigationBarTitleDisplayMode(.inline)
         .fileExporter(
             isPresented: $isExporterPresented,
@@ -431,7 +431,7 @@ private enum ConfigTransferAlert: Identifiable {
     var title: String {
         switch self {
         case .error:
-            return String(localized: "配置导入导出")
+            return String(localized: "配置管理")
         case .resetConfirmation:
             return String(localized: "恢复默认配置")
         }

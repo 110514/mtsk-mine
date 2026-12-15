@@ -49,7 +49,7 @@ final class ConfigTransferCatalogTests: XCTestCase {
         XCTAssertTrue(
             unknown.isEmpty,
             """
-            发现 \(unknown.count) 个未登记的开关键。它们不会随「配置导入导出」迁移。
+            发现 \(unknown.count) 个未登记的开关键。它们不会随「配置管理」迁移。
             请把它们加入 ConfigTransferCatalog.switches（应当迁移），
             或加入 ConfigTransferCatalog.excludedKeys（凭据/一次性状态/内容数据）：
             \(unknown.joined(separator: "\n"))

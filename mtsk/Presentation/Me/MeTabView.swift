@@ -1419,7 +1419,7 @@ struct CloudBackupPage: View {
             NavigationLink {
                 ConfigTransferView()
             } label: {
-                Label("配置导入导出", systemImage: "arrow.up.arrow.down.circle")
+                Label("配置管理", systemImage: "arrow.up.arrow.down.circle")
             }
             .accessibilityIdentifier("settings.configTransfer")
         } header: {
