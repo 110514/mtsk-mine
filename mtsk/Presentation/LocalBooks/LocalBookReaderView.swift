@@ -229,12 +229,7 @@ struct LocalBookReaderView: View {
                             onPrevious: { changeChapter(-1) }, onNext: { changeChapter(1) }, onScrub: seek,
                             previousTitle: usesPageControls ? "上一页" : "上一章",
                             nextTitle: usesPageControls ? "下一页" : "下一章")
-                        ReaderBottomToolbar(items: [
-                            .init(id: "catalog", title: "目录", assetName: "target_mulu", selectedAssetName: "target_mulu_hl",
-                                  isSelected: panel == .contents) { open(.contents) },
-                            .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl",
-                                  isSelected: panel.map(Self.isSettingsPanel) ?? false) { open(.settings) }
-                        ], accent: ReadingChromeStyle.accent, animation: AppMotion.panel(reduceMotion: reduceMotion))
+                        bottomToolbar
                     }
                     .frame(height: ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight)
                     .padding(.leading, geometry.safeAreaInsets.leading)
@@ -662,6 +657,33 @@ struct LocalBookReaderView: View {
     /// 顶栏/底栏控件前景：新版用纸墨自适应前景（浅色主题墨色、夜间白色），经典用香色 chrome 灰。
     private var barForeground: Color {
         AppSkinLayout.active.readerBars.isInk ? InkReader.text.opacity(0.88) : ReadingChromeStyle.iconTint
+    }
+
+    /// 底栏按钮。新版与在线阅读器 `inkBottomOverlay` 一致，用 `InkReaderBarIcon`
+    /// （前景色 0.78，设置用文字 A）；经典皮肤保留原来的位图工具栏。
+    @ViewBuilder
+    private var bottomToolbar: some View {
+        if AppSkinLayout.active.readerBars.isInk {
+            HStack(spacing: 0) {
+                InkReaderBarIcon(systemImage: "list.bullet", accessibilityLabel: "目录",
+                                 isSelected: panel == .contents) {
+                    open(.contents)
+                }
+                InkReaderBarIcon(systemImage: nil, text: "A", accessibilityLabel: "设置",
+                                 isSelected: panel.map(Self.isSettingsPanel) ?? false) {
+                    open(.settings)
+                }
+            }
+            .frame(height: ReadingChromeStyle.toolbarHeight)
+            .padding(.horizontal, 6)
+        } else {
+            ReaderBottomToolbar(items: [
+                .init(id: "catalog", title: "目录", assetName: "target_mulu", selectedAssetName: "target_mulu_hl",
+                      isSelected: panel == .contents) { open(.contents) },
+                .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl",
+                      isSelected: panel.map(Self.isSettingsPanel) ?? false) { open(.settings) }
+            ], accent: ReadingChromeStyle.accent, animation: AppMotion.panel(reduceMotion: reduceMotion))
+        }
     }
 
     /// 新版「纸墨」顶栏：与在线阅读器 `inkTopOverlay` 同一套——线性 SF 图标、居中书名、
