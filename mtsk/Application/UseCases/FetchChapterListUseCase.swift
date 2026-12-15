@@ -176,7 +176,7 @@ struct FetchChapterListUseCase {
     private func loadChapterListWithHeadLimit(
         context: [String: String], source: StoredSource, chapterListURL: String, limit: Int
     ) async throws -> ([ChapterItem], SourceRunReport) {
-        if #available(iOS 16.4, *) {
+        if #available(iOS 17.0, *) {
             return try await LegadoSourceActionRunner.$catalogHeadLimit.withValue(max(1, limit)) {
                 try await self.runner.runChapterList(
                     source: source.normalized,
@@ -236,7 +236,7 @@ struct FetchChapterListUseCase {
             // 老系统跳过 catalogProgress 清空标记：目录刷新照常执行，仅失去跨任务进度共享。
             let run = { try await self.executeUnshared(sourceID: sourceID, chapterListURL: chapterListURL,
                 forceRefresh: true, refreshContext: refreshContext, bookContext: bookContext) }
-            if #available(iOS 16.4, *) {
+            if #available(iOS 17.0, *) {
                 return try await LegadoSourceActionRunner.$catalogProgress.withValue(nil) {
                     try await run()
                 }
@@ -255,7 +255,7 @@ struct FetchChapterListUseCase {
         let result = try await ChapterListInFlightStore.shared.value(for: key, target: openingTarget) { publish in
             // iOS 16.0–16.3 TaskLocal.withValue 崩溃（同上）。老系统直接执行，
             // 不向解析任务传递进度发布器：目录照常加载，只是实时进度条降级。
-            if #available(iOS 16.4, *) {
+            if #available(iOS 17.0, *) {
                 return try await LegadoSourceActionRunner.$catalogProgress.withValue(publish) {
                     try await executeUnshared(sourceID: sourceID, chapterListURL: chapterListURL,
                         refreshContext: refreshContext, bookContext: bookContext)
