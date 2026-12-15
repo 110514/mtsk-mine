@@ -116,11 +116,10 @@ struct MeTabView: View {
             Section {
                 settingsRow(title: String(localized: "搜索设置"), destination: .searchSettings)
                 settingsRow(title: String(localized: "存储与缓存管理"), destination: .cacheManagement)
-                settingsRow(title: String(localized: "配置导入导出"), destination: .configTransfer)
             } header: {
                 Text("搜索与存储")
             } footer: {
-                Text("管理搜索历史、结果过滤方式，以及临时缓存、离线下载与搜索历史占用的存储空间。配置导入导出可把各项功能开关打包带走，换机时一键恢复。")
+                Text("管理搜索历史、结果过滤方式，以及临时缓存、离线下载与搜索历史占用的存储空间。")
             }
         }
         .appReadableListWidth()
@@ -215,8 +214,6 @@ struct MeTabView: View {
                 CacheManagementPage(viewModel: viewModel)
             case .cloudBackup:
                 CloudBackupPage(viewModel: viewModel, localLibrary: localLibrary)
-            case .configTransfer:
-                ConfigTransferView()
             case .about:
                 AboutPage(viewModel: viewModel)
             case .readingStats:
@@ -1410,6 +1407,18 @@ struct CloudBackupPage: View {
     private var cloudSyncGroup: some View {
         CloudReadingSyncSection()
             .disabled(viewModel.isSyncingBackup)
+        Section {
+            NavigationLink {
+                ConfigTransferView()
+            } label: {
+                Label("配置导入导出", systemImage: "arrow.up.arrow.down.circle")
+            }
+            .accessibilityIdentifier("settings.configTransfer")
+        } header: {
+            Text("配置")
+        } footer: {
+            Text("把各项功能开关与界面偏好导出为配置文件，或从配置文件恢复。不包含书籍、书源、阅读进度、书签、RSS 订阅与登录凭据。")
+        }
         ICloudBackupSection(controller: container.iCloudBackupController)
             .disabled(viewModel.isSyncingBackup)
     }

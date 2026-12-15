@@ -468,7 +468,6 @@ enum MeDestination: String, CaseIterable, Identifiable, Hashable, Codable, Senda
     case sourceDebugger
     case cacheManagement
     case cloudBackup
-    case configTransfer
     case about
     /// 阅读统计 PR2。
     case readingStats
@@ -493,8 +492,6 @@ enum MeDestination: String, CaseIterable, Identifiable, Hashable, Codable, Senda
             return String(localized: "缓存管理")
         case .cloudBackup:
             return String(localized: "云备份")
-        case .configTransfer:
-            return String(localized: "配置导入导出")
         case .about:
             return String(localized: "关于我们")
         case .readingStats:
@@ -520,8 +517,6 @@ enum MeDestination: String, CaseIterable, Identifiable, Hashable, Codable, Senda
             return String(localized: "正文缓存、封面缓存与搜索历史")
         case .cloudBackup:
             return String(localized: "自动备份、增量备份与同步状态")
-        case .configTransfer:
-            return String(localized: "备份并恢复功能开关与界面偏好")
         case .about:
             return String(localized: "应用说明、数据目录与版本信息")
         case .readingStats:
@@ -547,8 +542,6 @@ enum MeDestination: String, CaseIterable, Identifiable, Hashable, Codable, Senda
             return "externaldrive.badge.timemachine"
         case .cloudBackup:
             return "icloud"
-        case .configTransfer:
-            return "switch.2"
         case .about:
             return "info.circle"
         case .readingStats:
