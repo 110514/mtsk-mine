@@ -3,6 +3,47 @@ import PDFKit
 import UniformTypeIdentifiers
 import WebKit
 
+enum LocalBookFilteredContentResolver {
+    static func resolve(
+        text: String,
+        anchors: [String: Int],
+        filter: ReaderContentFilter,
+        allowsFilter: Bool
+    ) -> ReaderContentFilter.FilteredTextResult {
+        guard allowsFilter, !text.isEmpty, filter.isActive else {
+            return ReaderContentFilter.FilteredTextResult(text: text, anchors: anchors)
+        }
+        return filter.apply(to: text, mappingAnchors: anchors)
+    }
+
+    static func anchorOffset(
+        forFragment fragment: String,
+        in resolved: ReaderContentFilter.FilteredTextResult
+    ) -> Int? {
+        if let direct = resolved.anchors[fragment] {
+            return direct
+        }
+        if let decoded = fragment.removingPercentEncoding,
+           let mapped = resolved.anchors[decoded] {
+            return mapped
+        }
+        return nil
+    }
+
+    static func shouldClearTargetPath(
+        fragment: String,
+        in resolved: ReaderContentFilter.FilteredTextResult,
+        visiblePageOffset: Int,
+        visiblePageUTF16Length: Int
+    ) -> Bool {
+        guard let anchor = anchorOffset(forFragment: fragment, in: resolved) else {
+            return false
+        }
+        let span = max(1, visiblePageUTF16Length)
+        return visiblePageOffset <= anchor && anchor < visiblePageOffset + span
+    }
+}
+
 struct LocalBookReaderView: View {
     @Environment(\.colorScheme) private var inheritedColorScheme
     @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
@@ -358,7 +399,11 @@ struct LocalBookReaderView: View {
             )
             guard book.format != .epub, !Task.isCancelled, chapter == index, navigationRevision == revision, targetPath == target,
                   let target, let url = try? LocalBookFiles.resource(target, in: root), let fragment = url.fragment,
-                  let offset = paging.chapters[index]?.anchors[fragment.removingPercentEncoding ?? fragment],
+                  let chapterContent = paging.chapters[index],
+                  let offset = LocalBookFilteredContentResolver.anchorOffset(
+                      forFragment: fragment,
+                      in: filteredLocalContent(for: chapterContent)
+                  ),
                   initialTextOffset != offset else { return }
             initialTextOffset = offset; textOffset = offset; navigationRevision += 1
         }
@@ -809,14 +854,15 @@ struct LocalBookReaderView: View {
     }
 
     private func nativeReader(_ content: LocalBookPublicationChapter, date: Date) -> some View {
-        ReaderRendererHost(
+        let filtered = filteredLocalContent(for: content)
+        return ReaderRendererHost(
             bookID: LocalBookReadAloudSource.bookID(for: book), chapterID: localChapterID(chapter),
             chapterIndex: chapter, chapterURL: content.path, chapterSourceID: "local",
             bookTitle: book.title, chapterTitle: title,
-            text: filteredLocalText(content.text),
+            text: filtered.text,
             contentRevision: localChapterContentRevision(content),
             attributedText: nil, adjacentPageCandidates: adjacentCandidates,
-            initialPage: visiblePage, initialTextOffset: restoredNativeOffset(in: content), jumpToLastPage: jumpToLastPage,
+            initialPage: visiblePage, initialTextOffset: restoredNativeOffset(in: content, filtered: filtered), jumpToLastPage: jumpToLastPage,
             gesturesEnabled: panel == nil, fontName: preferences.fontName,
             fontSize: preferences.fontSize, lineSpacing: preferences.lineSpacing, alignment: readerAlignment,
             typography: .init(headIndentCharacters: preferences.headIndentCharacters, fontWeight: preferences.fontWeight,
@@ -987,20 +1033,30 @@ struct LocalBookReaderView: View {
         currentPageUTF16Length = max(1, selection.location.pageText.utf16.count)
         initialTextOffset = offset
         if let targetPath, let fragment = try? LocalBookFiles.resource(targetPath, in: root).fragment,
-           let anchor = paging.chapters[chapter]?.anchors[fragment], offset <= anchor, anchor < offset + currentPageUTF16Length {
+           let chapterContent = paging.chapters[chapter],
+           LocalBookFilteredContentResolver.shouldClearTargetPath(
+               fragment: fragment,
+               in: filteredLocalContent(for: chapterContent),
+               visiblePageOffset: offset,
+               visiblePageUTF16Length: currentPageUTF16Length
+           ) {
             self.targetPath = nil
         }
         progression = Double(selection.pageIndex) / Double(max(selection.totalPages - 1, 1))
     }
 
-    private func restoredNativeOffset(in content: LocalBookPublicationChapter) -> Int {
+    private func restoredNativeOffset(
+        in content: LocalBookPublicationChapter,
+        filtered: ReaderContentFilter.FilteredTextResult? = nil
+    ) -> Int {
+        let resolved = filtered ?? filteredLocalContent(for: content)
         guard book.format == .epub else { return initialTextOffset }
         if let targetPath, let fragment = try? LocalBookFiles.resource(targetPath, in: root).fragment,
-           let anchor = content.anchors[fragment] {
+           let anchor = LocalBookFilteredContentResolver.anchorOffset(forFragment: fragment, in: resolved) {
             return anchor
         }
         if let legacyProgress {
-            return Int((legacyProgress * Double(max(0, content.text.utf16.count - 1))).rounded())
+            return Int((legacyProgress * Double(max(0, resolved.text.utf16.count - 1))).rounded())
         }
         return initialTextOffset
     }
@@ -1642,10 +1698,23 @@ struct LocalBookReaderView: View {
     }
 
     private func filteredLocalText(_ raw: String) -> String {
-        guard book.format != .pdf, !raw.isEmpty else { return raw }
-        let filter = ReaderContentFilterSnapshot.shared.snapshot.filter.forBook(localFilterBookScope)
-        guard filter.isActive else { return raw }
-        return filter.apply(to: raw)
+        filteredLocalContent(text: raw, anchors: [:]).text
+    }
+
+    private func filteredLocalContent(for content: LocalBookPublicationChapter) -> ReaderContentFilter.FilteredTextResult {
+        filteredLocalContent(text: content.text, anchors: content.anchors)
+    }
+
+    private func filteredLocalContent(
+        text: String,
+        anchors: [String: Int]
+    ) -> ReaderContentFilter.FilteredTextResult {
+        LocalBookFilteredContentResolver.resolve(
+            text: text,
+            anchors: anchors,
+            filter: ReaderContentFilterSnapshot.shared.snapshot.filter.forBook(localFilterBookScope),
+            allowsFilter: book.format != .pdf
+        )
     }
 
     private func localChapterContentRevision(_ content: LocalBookPublicationChapter) -> String {
