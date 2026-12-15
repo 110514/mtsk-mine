@@ -609,15 +609,8 @@ struct RootView: View {
             audioBookSequence: audioBookSession.miniPillActivationSequence
         )
         if activeMiniPill == .readAloud {
-            GeometryReader { pillGeo in
-                ReadAloudMiniPillBar(
-                    sessionStore: readAloudSession,
-                    containerSize: pillGeo.size,
-                    safeAreaInsets: pillGeo.safeAreaInsets
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .transition(.scale(scale: 0.85).combined(with: .opacity))
-                .zIndex(9999)
+            ReadAloudMiniPillBar(sessionStore: readAloudSession) {
+                readAloudSession.isFullPlayerPresented = true
             }
         } else if activeMiniPill == .audioBook, let activeAudioVM = audioBookSession.activeViewModel {
             GeometryReader { pillGeo in
@@ -634,16 +627,7 @@ struct RootView: View {
         }
         // 关闭悬浮胶囊后的撤销条（听书 L3）：几秒内可撤销，过时才真正停止听书。
         if let pending = miniPillDismissal.pending {
-            GeometryReader { undoGeo in
-                ListeningMiniPillUndoBar(pending: pending) {
-                    withAnimation(AppMotion.standard) { miniPillDismissal.undo() }
-                }
-                .padding(.horizontal, AppSpacing.extraLarge)
-                .padding(.bottom, max(16, undoGeo.safeAreaInsets.bottom + 12))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            }
-            .transition(.move(edge: .bottom).combined(with: .opacity))
-            .zIndex(9999)
+            ListeningMiniPillUndoOverlay(pending: pending)
         }
     }
     .id(skinStore.renderIdentity)

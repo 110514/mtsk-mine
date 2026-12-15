@@ -41,12 +41,13 @@ enum ReaderPanel: String, Identifiable {
 }
 
 /// Navigation inside one secondary panel, independent of its show/hide lifecycle.
-struct ReaderPanelNavigation: Equatable {
+/// 在线（`ReaderPanel`）与本地（本地 `Panel`）共用同一套路径栈，标题解析留给各自页面。
+struct ReaderPanelNavigation<Panel: Equatable> {
     enum Direction: Equatable { case replace, forward, backward }
-    private(set) var path: [ReaderPanel] = []
-    var parent: ReaderPanel? { path.dropLast().last }
+    private(set) var path: [Panel] = []
+    var parent: Panel? { path.dropLast().last }
 
-    mutating func open(_ panel: ReaderPanel, asDetail: Bool) -> Direction {
+    mutating func open(_ panel: Panel, asDetail: Bool) -> Direction {
         guard asDetail else {
             path = [panel]
             return .replace
