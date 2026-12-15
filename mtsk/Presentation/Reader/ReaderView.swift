@@ -45,6 +45,16 @@ private struct ReaderPageState: Equatable {
     let total: Int
 }
 
+/// 书签状态关心的「正在显示哪一页」：章节 ID / URL、页码，以及这一页的内容区间。
+/// 内容区间也参与比较：重新分页后即使页码没变，页首偏移变了，图标也要重新判定。
+private struct ReaderBookmarkAnchor: Equatable {
+    let chapterID: String
+    let chapterURL: String
+    let page: Int
+    let pageStart: Int
+    let pageEnd: Int
+}
+
 private struct ReaderPaginationLayoutInputs: Equatable {
     let width: Int
     let height: Int
@@ -202,6 +212,33 @@ enum ReaderPageRestoreResolver {
     }
 }
 
+/// 当前章的分页坐标：`ReaderScreen` 对外暴露给书签跳转用（页码↔字符偏移的换算依据）。
+struct ReaderBookmarkPageLayout: Equatable, Sendable {
+    let chapterURL: String
+    let pageRanges: [ReaderPageRange]
+
+    /// 第 `page` 页的文本区间；越界返回 nil。
+    func range(at page: Int) -> ReaderPageRange? {
+        pageRanges.indices.contains(page) ? pageRanges[page] : nil
+    }
+
+    /// 偏移落在第几页。
+    func page(containing offset: Int) -> Int {
+        BookmarkPageResolver.page(containing: offset, in: pageRanges)
+    }
+}
+
+/// 内容坐标与页码之间的换算（书签共用）。
+enum BookmarkPageResolver {
+    static func page(containing offset: Int, in pageRanges: [ReaderPageRange]) -> Int {
+        guard !pageRanges.isEmpty else { return 0 }
+        for (index, range) in pageRanges.enumerated() {
+            if offset < range.endLocation { return index }
+        }
+        return max(pageRanges.count - 1, 0)
+    }
+}
+
 private struct ReaderScreen: View {
     @Environment(\.windowMetrics) private var windowMetrics
     @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
@@ -252,7 +289,7 @@ private struct ReaderScreen: View {
     @State private var currentPageLocation: ReaderPageLocation = .initial
     @State private var currentPageLocationChapterID: String?
     @State private var pendingJumpToLastPage = false
-    @State private var isBookmarked = false
+    @State private var bookmarkWriteInProgress = false
     @State private var currentVisiblePageText = ""
     @State private var speechFollowMode: ReaderSpeechFollowMode = .following
     /// 上一次处理朗读位置时朗读所在的章；用来区分“朗读自己换章了”和“用户把阅读器翻到别的章”。
@@ -264,9 +301,12 @@ private struct ReaderScreen: View {
     @State private var catalogSegmentSelection = 0
     @State private var catalogSearchText = ""
     @State private var bookmarks: [BookmarkEntry] = []
+    /// 本书书签是否已经完整读过一次；读过后图标判定只走本地列表，翻页不再逐页查库。
+    @State private var bookmarksLoaded = false
+    /// 阅读器回传的当前章分页坐标；旧书签回填与内容坐标换算都靠它。
+    @State private var currentBookmarkPageRangeSnapshot = ReaderBookmarkPageLayout(chapterURL: "", pageRanges: [])
     @StateObject private var annotationController = ReaderAnnotationController()
-    @State private var pendingAnnotationJump: (chapterID: String, offset: Int)?
-    @State private var annotationJumpRevision = 0
+    @State private var textNavigation = ReaderTextNavigation()
     /// 阅读统计 PR2：这次打开阅读器对应的计时会话；onAppear 开始，onDisappear 结束，
     /// scenePhase 切后台/回前台只暂停/恢复，不结束整个会话（翻回来接着算同一段阅读）。
     @State private var readingSessionHandle: ReadingSessionTracker.Handle?
@@ -295,7 +335,15 @@ private struct ReaderScreen: View {
     @State private var isAppChangingBrightness = false
     @State private var appBrightnessWriteDeadline = Date.distantPast
     @State private var pendingPaymentPayload: ReaderPaymentActionPayload?
+    @State private var deferredPaymentAction: DeferredPaymentAction?
     @State private var isExecutingPaymentAction = false
+
+    private enum DeferredPaymentAction {
+        case openBrowser(ReaderPaymentActionPayload)
+        case refreshAfterPaySuccess(ReaderPaymentActionPayload)
+        case executePayAction(ReaderPaymentActionPayload)
+        case openExternalURL(URL)
+    }
     @State private var progressCommitTask: Task<Void, Never>?
     @State private var readerExportDocument: ReaderExportDocument?
     @State private var isReaderExporterPresented = false
@@ -320,6 +368,7 @@ private struct ReaderScreen: View {
     @State private var lastPageTurnAcceleration: (page: Int, at: Date)?
     @State private var visibleChapterContext: ReaderVisibleChapterContext?
     @State private var pageWindowRecenterTask: Task<Void, Never>?
+    @State private var pendingBookmarkJump: BookmarkEntry?
     @State private var pendingEdgeRecenter: ReaderEdgeRecenterRequest?
     @State private var lastVisiblePageSelectionKey = ""
     @State private var panelNavigation = ReaderPanelNavigation()
@@ -740,40 +789,82 @@ private struct ReaderScreen: View {
                 jumpFromCatalogOverlay(chapter)
             })
             .id(viewModel.bookID)
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(item: $exportPrompt, onDismiss: continueExportAfterPrompt) { prompt in
-            switch prompt {
-            case .scope(let format):
-                ReaderExportScopeSheet(
-                    onSelect: { chooseExportAction(.start(format, currentOnly: $0)) },
-                    onCancel: { exportPrompt = nil }
-                )
-            case .recovery(let recovery):
-                ReaderExportRecoverySheet(
-                    batch: recovery.batch,
-                    onRetry: { chooseExportAction(.retry(recovery)) },
-                    onExportPartial: { chooseExportAction(.partial(recovery)) },
-                    onCancel: { exportPrompt = nil }
-                )
+            Group {
+                switch prompt {
+                case .scope(let format):
+                    ReaderExportScopeSheet(
+                        onSelect: { chooseExportAction(.start(format, currentOnly: $0)) },
+                        onCancel: { exportPrompt = nil }
+                    )
+                case .recovery(let recovery):
+                    ReaderExportRecoverySheet(
+                        batch: recovery.batch,
+                        onRetry: { chooseExportAction(.retry(recovery)) },
+                        onExportPartial: { chooseExportAction(.partial(recovery)) },
+                        onCancel: { exportPrompt = nil }
+                    )
+                }
             }
+            .preferredColorScheme(readerPreferredColorScheme)
         }
-        .confirmationDialog("缓存剩余章节", isPresented: $confirmsRemainingCache, titleVisibility: .visible) {
-            Button("开始缓存") { cacheUpcomingChapters(limit: nil) }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("先读取完整目录，再缓存当前阅读位置之后的章节。已缓存的章节会跳过。")
+        .sheet(isPresented: $confirmsRemainingCache) {
+            ReaderActionChoiceSheet(
+                title: "缓存剩余章节",
+                message: "先读取完整目录，再缓存当前阅读位置之后的章节。已缓存的章节会跳过。",
+                options: [
+                    ReaderActionChoiceOption(
+                        id: "startCache",
+                        title: "开始缓存",
+                        systemImage: "arrow.down.circle",
+                        action: {
+                            confirmsRemainingCache = false
+                            cacheUpcomingChapters(limit: nil)
+                        }
+                    )
+                ],
+                onCancel: { confirmsRemainingCache = false }
+            )
+            .preferredColorScheme(readerPreferredColorScheme)
+        }
+        .sheet(isPresented: $showsBookFanjianDialog) {
+            let selectedMode = ChineseConversionMode(rawValue: viewModel.bookExtra?.fanjianMode ?? -1) ?? .followGlobal
+            let globalTitle = ReaderChineseConversionMode(rawValue: fanjianMode)?.title ?? String(localized: "保持原文")
+            ReaderActionChoiceSheet(
+                title: "繁简转换（仅当前书）",
+                options: ChineseConversionMode.allCases.map { mode in
+                    ReaderActionChoiceOption(
+                        id: "fanjian.\(mode.rawValue)",
+                        title: mode.title,
+                        subtitle: mode == .followGlobal ? "当前全局：\(globalTitle)" : nil,
+                        isSelected: selectedMode == mode,
+                        accessibilityIdentifier: "reader.fanjian.mode.\(mode.rawValue)",
+                        action: {
+                            showsBookFanjianDialog = false
+                            Task { await viewModel.setBookFanjianMode(mode == .followGlobal ? nil : mode.rawValue) }
+                        }
+                    )
+                },
+                onCancel: { showsBookFanjianDialog = false }
+            )
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(isPresented: $showsCacheFailures) {
             if let failures = chapterCacheReport?.failures {
                 ReaderChapterCacheFailuresSheet(failures: failures)
+                    .preferredColorScheme(readerPreferredColorScheme)
             }
         }
         .sheet(item: $appearanceManagerMode) { mode in
             ReaderAppearanceManager(fontName: preferenceBinding(\.fontName), themeIndex: preferenceBinding(\.themeIndex),
                                     mode: mode)
+                .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(item: $bookAppearanceDraft) { draft in
             ReaderBookAppearanceEditor(draft: draft, preferences: readerPreferences, appearance: appearance)
+                .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(isPresented: $showsReviewSources) {
             ReaderReviewSourcesSheet(viewModel: viewModel) {
@@ -781,11 +872,13 @@ private struct ReaderScreen: View {
                 openReviewsPanel()
             }
                 .id(viewModel.currentChapter.id)
+                .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(isPresented: $showsBookReviews) {
             if let bookReviewContext {
                 XBSBookReviewSheet(context: bookReviewContext, detailURL: viewModel.readerActionBookURL,
                                    book: viewModel.readerBookReviewMetadata, title: viewModel.bookTitle)
+                    .preferredColorScheme(readerPreferredColorScheme)
             }
         }
         .listeningSetup($listeningRequest)
@@ -793,6 +886,7 @@ private struct ReaderScreen: View {
             CompatibleNavigationRoot {
                 TTSConfigSettingsView()
             }
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(item: $pendingCloudConsent, onDismiss: {
             let action = afterCloudConsent
@@ -805,12 +899,15 @@ private struct ReaderScreen: View {
                 ttsProfileStore.selectProfile(profile)
                 cloudConsentApproved = true
             }
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(isPresented: $showsContentFilter, onDismiss: reloadContentAfterFilterEdit) {
             ReaderContentFilterView(bookScope: viewModel.readerFilterBookScope)
+                .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(isPresented: $showsTapZoneEditor) {
             ReaderTapZoneEditor()
+                .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(isPresented: $showsSwipeGestureEditor) {
             CompatibleNavigationRoot {
@@ -822,6 +919,7 @@ private struct ReaderScreen: View {
                     }
                 )
             }
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(item: $annotationController.activeNoteDraft) { draft in
             ReaderNoteEditorSheet(
@@ -846,11 +944,13 @@ private struct ReaderScreen: View {
                     }
                 }
             )
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(item: $annotationController.activeSharePayload) { payload in
             ReaderQuoteShareSheet(payload: payload) {
                 Task { await showToast("已复制") }
             }
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .hidesNavigationBarCompat(allowsBackGesture: false)
         .alert("加入书架失败", isPresented: Binding(
@@ -893,6 +993,9 @@ private struct ReaderScreen: View {
             }
             pageWindowRecenterTask?.cancel()
             pageWindowRecenterTask = nil
+            cancelCatalogJump()
+            textNavigation.cancel()
+            pendingBookmarkJump = nil
             pendingEdgeRecenter = nil
             sourceSwitchTask?.cancel()
             sourceSwitchTask = nil
@@ -941,13 +1044,33 @@ private struct ReaderScreen: View {
         .readerOnChange(of: viewModel.currentChapter.id) { _ in
             logReaderEvent("chapterChanged title=\(viewModel.currentChapter.title) index=\(viewModel.chapterIndex)")
             logReaderEvent("chapterChanged resetPageState")
+            if let request = textNavigation.pending, request.chapterID != viewModel.currentChapter.id {
+                textNavigation.cancel()
+            }
+            if let bookmark = pendingBookmarkJump,
+               normalizedChapterURLMatchText(bookmark.chapterURL) != normalizedChapterURLMatchText(viewModel.currentChapter.url) {
+                pendingBookmarkJump = nil
+            }
             resetReaderPageStateForChapter()
             currentPageLocation = .initial
             visibleChapterContext = nil
             pendingEdgeRecenter = nil
             lastVisiblePageSelectionKey = ""
+            if currentBookmarkPageRangeSnapshot.chapterURL != normalizedChapterURLMatchText(viewModel.currentChapter.url) {
+                currentBookmarkPageRangeSnapshot = ReaderBookmarkPageLayout(chapterURL: "", pageRanges: [])
+            }
             syncBookmarkState()
             showTutorialNudge = false
+        }
+        // 书签按「页首内容偏移」定位：章节、页码或页内容区间一变，右上角图标就重新判断「添加 / 取消」。
+        .readerOnChange(of: ReaderBookmarkAnchor(
+            chapterID: visibleChapterID,
+            chapterURL: currentVisibleChapterContext.chapterURL,
+            page: currentPage,
+            pageStart: currentBookmarkPageRange?.location ?? -1,
+            pageEnd: currentBookmarkPageRange?.endLocation ?? -1
+        )) { _ in
+            syncBookmarkState()
         }
         .readerOnChange(of: readAloudSession.activeSpeechPosition) { position in
             handleReadAloudSpeechPositionChange(position)
@@ -1084,64 +1207,14 @@ private struct ReaderScreen: View {
             let progressInfo = conflict.existingChapterTitle != nil ? "（已读至：\(conflict.existingChapterTitle!)）" : ""
             Text("书架中已存在该书源的《\(conflict.bookTitle)》\(progressInfo)。请选择直接打开已有书籍，或使用当前进度覆盖它。")
         }
-        .confirmationDialog(
-            "确认购买或解锁",
-            isPresented: Binding(
-                get: { pendingPaymentPayload != nil },
-                set: { isPresented in
-                    if !isPresented {
-                        pendingPaymentPayload = nil
-                    }
-                }
-            ),
-            titleVisibility: .visible
-        ) {
-            // 对标 Android payAction() 的结果分支处理：
-            //   isAbsUrl() → WebViewActivity（内置浏览器完成支付）
-            //   isTrue()   → delContent + loadChapterList（自动刷新章节）
-            if let payload = pendingPaymentPayload, payload.jsResultIsAbsUrl {
-                // JS 返回了 URL → 需要打开支付网页（对标 Android startActivity<WebViewActivity>）
-                Button("在浏览器中完成支付") {
-                    guard let payload = pendingPaymentPayload else { return }
-                    Task {
-                        await presentPayActionBrowser(payload)
-                    }
-                    pendingPaymentPayload = nil
-                }
-            } else if let payload = pendingPaymentPayload, payload.jsResultIsTrue {
-                // JS 返回 truthy → 购买已完成，自动刷新（对标 Android delContent + loadChapterList）
-                Button("已购买，刷新章节", role: .none) {
-                    guard let payload = pendingPaymentPayload else { return }
-                    Task {
-                        await refreshChapterAfterPaySuccess(payload)
-                    }
-                    pendingPaymentPayload = nil
-                }
-            } else {
-                // 降级模式：直接执行 HTTP 请求（原始行为）
-                Button(isExecutingPaymentAction ? "执行中" : "执行 payAction", role: .destructive) {
-                    guard let payload = pendingPaymentPayload else { return }
-                    Task {
-                        await executePaymentAction(payload)
-                    }
-                }
-                .disabled(isExecutingPaymentAction)
-                if let url = pendingPaymentPayload?.requestURL.flatMap(URL.init(string:)) {
-                    Button("打开付款网页") {
-                        #if canImport(UIKit)
-                        UIApplication.shared.open(url)
-                        #endif
-                        pendingPaymentPayload = nil
-                    }
-                }
-            }
-            Button("取消", role: .cancel) {
-                pendingPaymentPayload = nil
-            }
-        } message: {
-            if let payload = pendingPaymentPayload {
-                Text(paymentConfirmationMessage(for: payload))
-            }
+        .sheet(item: $pendingPaymentPayload, onDismiss: runDeferredPaymentAction) { payload in
+            ReaderActionChoiceSheet(
+                title: "确认购买或解锁",
+                message: paymentConfirmationMessage(for: payload),
+                options: paymentConfirmationOptions(for: payload),
+                onCancel: { pendingPaymentPayload = nil }
+            )
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .fileExporter(
             isPresented: $isReaderExporterPresented,
@@ -1160,6 +1233,7 @@ private struct ReaderScreen: View {
         .sheet(isPresented: Binding(get: { recapState != nil }, set: { if !$0 { dismissRecap() } })) {
             if let state = recapState {
                 ReaderRecapSheet(bookTitle: viewModel.bookTitle, presentation: state, onDismiss: dismissRecap)
+                    .preferredColorScheme(readerPreferredColorScheme)
             }
         }
         .background {
@@ -1203,10 +1277,15 @@ private struct ReaderScreen: View {
     }
 
     private var rendererInitialTextOffset: Int {
-        ReaderPageRestoreResolver.initialTextOffset(
+        // 跨章时先用目标正文校正书签，再把坐标交给首次排版，和划线共用恢复路径。
+        if let jump = textNavigation.pending, jump.chapterID == viewModel.currentChapter.id,
+           readerDisplayKey == readerTextUpdateKey {
+            return jump.resolvedOffset(in: readerDisplayText)
+        }
+        return ReaderPageRestoreResolver.initialTextOffset(
             chapterID: viewModel.currentChapter.id,
-            pendingAdjacentChapterID: pendingAnnotationJump?.chapterID,
-            pendingAdjacentTextOffset: pendingAnnotationJump?.offset,
+            pendingAdjacentChapterID: textNavigation.pending?.chapterID,
+            pendingAdjacentTextOffset: textNavigation.pending?.offset,
             currentPageLocationChapterID: currentPageLocationChapterID,
             currentTextOffset: currentPageLocation.textOffset,
             savedTextOffset: viewModel.initialTextOffset
@@ -1232,6 +1311,9 @@ private struct ReaderScreen: View {
         Group {
             if let content = viewModel.content {
                 if isDisplayedContentReady(for: content) {
+                    let renderedOffset = rendererInitialTextOffset
+                    let renderedRevision = textNavigation.revision
+                    let renderedChapterID = viewModel.currentChapter.id
                     ReaderRendererHost(
                         bookID: viewModel.bookID,
                         chapterID: viewModel.currentChapter.id,
@@ -1245,7 +1327,7 @@ private struct ReaderScreen: View {
                         attributedText: displayedAttributedContent(from: content),
                         adjacentPageCandidates: displayedPageWindowCandidates(),
                         initialPage: rendererInitialPage,
-                        initialTextOffset: rendererInitialTextOffset,
+                        initialTextOffset: renderedOffset,
                         jumpToLastPage: pendingJumpToLastPage,
                         gesturesEnabled: readerGesturesEnabled,
                         fontName: readerFontName,
@@ -1273,16 +1355,26 @@ private struct ReaderScreen: View {
                         totalPages: $totalPages,
                         onConsumeJumpToLast: { pendingJumpToLastPage = false },
                         onPageSelectionChange: handleVisiblePageSelection(_:),
+                        onPageRangesChange: { chapterURL, ranges in
+                            // 分页坐标回传给 `ReaderScreen`：书签跳转与旧书签回填靠它换算页码。
+                            let layout = ReaderBookmarkPageLayout(
+                                chapterURL: normalizedChapterURLMatchText(chapterURL),
+                                pageRanges: ranges
+                            )
+                            if currentBookmarkPageRangeSnapshot != layout {
+                                currentBookmarkPageRangeSnapshot = layout
+                            }
+                            if textNavigation.pending != nil, renderedChapterID == viewModel.currentChapter.id,
+                               layout.chapterURL == normalizedChapterURLMatchText(viewModel.currentChapter.url),
+                               readerDisplayKey == readerTextUpdateKey, !readerDisplayText.isEmpty {
+                                textNavigation.confirm(chapterID: renderedChapterID, renderedRevision: renderedRevision,
+                                                       offset: renderedOffset, ranges: ranges)
+                            }
+                            applyPendingBookmarkJump()
+                        },
                         onPaginationComplete: { pageCount in
                             logReaderPageEvent("paginationReady totalPages=\(pageCount)")
                             viewModel.openingTrace?.mark("paginationReady", count: pageCount)
-                            if pendingAnnotationJump?.chapterID == viewModel.currentChapter.id {
-                                DispatchQueue.main.async {
-                                    if pendingAnnotationJump?.chapterID == viewModel.currentChapter.id {
-                                        pendingAnnotationJump = nil
-                                    }
-                                }
-                            }
                         },
                         isChromeVisible: !barsHidden,
                         onCenterTap: {
@@ -1297,8 +1389,8 @@ private struct ReaderScreen: View {
                         speechPosition: readerSpeechPosition,
                         speechFollowMode: speechFollowMode,
                         onUserPageNavigation: handleUserPageNavigation,
-                        restoreTextOffset: pendingAnnotationJump != nil,
-                        navigationRevision: annotationJumpRevision,
+                        restoreTextOffset: textNavigation.pending?.chapterID == viewModel.currentChapter.id,
+                        navigationRevision: textNavigation.revision,
                         mediaHTML: content.cleanContent,
                         contentTitle: ChineseConverter.convert(content.title ?? "", mode: effectiveFanjianMode),
                         onInlineAction: handleReaderInlineAction,
@@ -1518,9 +1610,9 @@ private struct ReaderScreen: View {
                 .accessibilityIdentifier("reader.back.button")
                 Spacer(minLength: 0)
                 inkTopIconButton(
-                    systemImage: isBookmarked ? "bookmark.fill" : "bookmark",
-                    tint: isBookmarked ? InkReader.accent : InkReader.text.opacity(0.88),
-                    accessibilityLabel: isBookmarked ? "取消书签" : "添加书签",
+                    systemImage: isCurrentPageBookmarked ? "bookmark.fill" : "bookmark",
+                    tint: isCurrentPageBookmarked ? InkReader.accent : InkReader.text.opacity(0.88),
+                    accessibilityLabel: bookmarkToggleAccessibilityLabel,
                     action: toggleBookmark
                 )
                 inkTopIconButton(systemImage: "ellipsis", accessibilityLabel: "更多") {
@@ -1574,9 +1666,9 @@ private struct ReaderScreen: View {
                 .accessibilityValue(visibleChapterTitle)
 
             readerChromeIconButton(
-                assetName: isBookmarked ? "target_shoucang_hl" : "target_shoucang",
+                assetName: isCurrentPageBookmarked ? "target_shoucang_hl" : "target_shoucang",
                 highlightedAssetName: "target_shoucang_hl",
-                accessibilityLabel: isBookmarked ? "取消书签" : "添加书签",
+                accessibilityLabel: bookmarkToggleAccessibilityLabel,
                 action: toggleBookmark
             )
 
@@ -2116,13 +2208,18 @@ private struct ReaderScreen: View {
             switch renderedPanel {
             case .catalog:
                 if isRenderedPanelVisible {
-                    catalogFullScreenOverlay
-                        .transition(AppSkinBehavior.active.readerCatalogSlidesUp ? .appMove(edge: .bottom) : .appMove(edge: .leading))
-                        // 下拉关闭：内容在顶部时向下拖动即可收起目录，与系统 sheet 手感一致。
-                        .panelDismissDrag(isActive: isRenderedPanelVisible) {
-                            cancelCatalogJump()
-                            closeActivePanel()
-                        }
+                    ReaderCatalogSwipeDismissContainer(
+                        isEnabled: activePanel == .catalog,
+                        onDismissCompleted: finishInteractiveCatalogDismissToReading
+                    ) {
+                        catalogFullScreenOverlay
+                    }
+                    .transition(AppSkinBehavior.active.readerCatalogSlidesUp ? .appMove(edge: .bottom) : .appMove(edge: .leading))
+                    // 下拉关闭：内容在顶部时向下拖动即可收起目录，与系统 sheet 手感一致。
+                    .panelDismissDrag(isActive: isRenderedPanelVisible) {
+                        cancelCatalogJump()
+                        closeActivePanel()
+                    }
                 }
             case .tutorial:
                 tutorialPanelOverlay
@@ -2716,14 +2813,25 @@ private struct ReaderScreen: View {
     private var readerToolsToolbarPanel: some View {
         // Outer overlay owns the only scroller; this content lays out flat.
         VStack(spacing: 0) {
-            Button { saveToBookshelf() } label: {
-                Label(viewModel.isPersistedBookshelfEntry ? "已加入书架" : (viewModel.isAddingToBookshelf ? "正在加入…" : "加入书架"),
-                      systemImage: viewModel.isPersistedBookshelfEntry ? "checkmark" : "plus")
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
+            HStack(spacing: 0) {
+                Button { saveToBookshelf() } label: {
+                    Label(viewModel.isPersistedBookshelfEntry ? "已加入书架" : (viewModel.isAddingToBookshelf ? "正在加入…" : "加入书架"),
+                          systemImage: viewModel.isPersistedBookshelfEntry ? "checkmark" : "plus")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .disabled(viewModel.isPersistedBookshelfEntry || viewModel.isAddingToBookshelf || viewModel.isSwitchingSource)
+                .accessibilityIdentifier("reader.addToBookshelf")
+                Button {
+                    openPanel(.catalog)
+                    catalogSegmentSelection = 1
+                } label: {
+                    Label("书签", systemImage: "bookmark")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .accessibilityIdentifier("reader.bookmarks.open")
             }
-            .disabled(viewModel.isPersistedBookshelfEntry || viewModel.isAddingToBookshelf || viewModel.isSwitchingSource)
-            .accessibilityIdentifier("reader.addToBookshelf")
             ReaderSettingsDivider()
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 4), spacing: 0) {
                 toolbarActionButton(title: String(localized: "自动阅读"), systemImage: "play.circle", action: startAutoRead)
@@ -2756,14 +2864,6 @@ private struct ReaderScreen: View {
                 }
             }
             .padding(.top, AppSpacing.small)
-            .confirmationDialog("繁简转换（仅当前书）", isPresented: $showsBookFanjianDialog, titleVisibility: .visible) {
-                ForEach(ChineseConversionMode.allCases) { mode in
-                    Button(mode.title) {
-                        Task { await viewModel.setBookFanjianMode(mode == .followGlobal ? nil : mode.rawValue) }
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            }
 
             ReaderSettingsDivider()
 
@@ -3313,14 +3413,14 @@ private struct ReaderScreen: View {
             selectedSegment: $catalogSegmentSelection,
             searchText: $catalogSearchText,
             onClose: {
-                cancelCatalogJump()
-                closeActivePanel()
+                closeCatalogToReading()
             },
             onSelectChapter: { chapter in
                 jumpFromCatalogOverlay(chapter)
             },
-            onSelectBookmark: { bookmark in
-                jumpToBookmark(bookmark)
+            onSelectBookmark: jumpToBookmark,
+            bookmarkPageIndex: { bookmark in
+                bookmarkDestination(bookmark)?.pageIndex ?? (bookmark.anchor.isResolved ? nil : bookmark.pageIndex)
             },
             onRefresh: {
                 Task {
@@ -3347,6 +3447,9 @@ private struct ReaderScreen: View {
                         onToast: { msg in Task { await showToast(msg) } }
                     )
                 }
+            },
+            onDeleteBookmark: { bookmark in
+                deleteBookmark(bookmark)
             },
             onExportAnnotations: exportAnnotations
         )
@@ -3385,6 +3488,8 @@ private struct ReaderScreen: View {
         .task(id: catalogSegmentSelection) {
             if catalogSegmentSelection == 1 {
                 await loadBookmarks()
+                // 书签列表可能是打开阅读器后第一次从库里读到，读完按当前页重算右上角图标。
+                syncBookmarkState()
             } else if catalogSegmentSelection == 2 {
                 await annotationController.load(bookID: viewModel.bookID, repository: container.bookAnnotationRepository)
             }
@@ -3437,38 +3542,112 @@ private struct ReaderScreen: View {
             return
         }
         pendingJumpToLastPage = false
-        pendingAnnotationJump = (chapterID: targetChapter.id, offset: entry.utf16Location)
-        annotationJumpRevision += 1
-        jumpFromCatalogOverlay(targetChapter)
+        jumpFromCatalogOverlay(targetChapter, textOffset: entry.utf16Location)
     }
 
     private func seekVisibleChapter(to offset: Int) {
-        let chapterID = viewModel.currentChapter.id
-        pendingAnnotationJump = (chapterID: chapterID, offset: offset)
-        annotationJumpRevision += 1
-        let revision = annotationJumpRevision
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            if annotationJumpRevision == revision, pendingAnnotationJump?.chapterID == chapterID {
-                pendingAnnotationJump = nil
-            }
+        pendingBookmarkJump = nil
+        textNavigation.begin(chapterID: viewModel.currentChapter.id, offset: offset)
+    }
+
+    /// 当前章分页坐标的快照（为空表示还没分页）；书签跳转与回填都靠它换算。
+    private var currentBookmarkPageRanges: [ReaderPageRange] {
+        guard currentBookmarkPageRangeSnapshot.chapterURL == normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL) else {
+            return []
         }
+        return currentBookmarkPageRangeSnapshot.pageRanges
+    }
+
+    private func bookmarkDestination(_ bookmark: BookmarkEntry) -> ReaderBookmarkController.Destination? {
+        guard bookmark.bookID == viewModel.bookID, readerDisplayKey == readerTextUpdateKey,
+              currentBookmarkPageRangeSnapshot.chapterURL == normalizedChapterURLMatchText(viewModel.currentChapter.url)
+        else { return nil }
+        return ReaderBookmarkController.destination(
+            for: bookmark, layout: currentBookmarkPageRangeSnapshot, text: readerDisplayText
+        )
     }
 
     private func jumpToBookmark(_ bookmark: BookmarkEntry) {
-        guard let chapter = viewModel.catalogSnapshot.firstURLMatch(bookmark.chapterURL, includingEmpty: true) else {
+        pendingJumpToLastPage = false
+        let key = normalizedChapterURLMatchText(bookmark.chapterURL)
+        if key == normalizedChapterURLMatchText(viewModel.currentChapter.url),
+           key == normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL) {
+            cancelCatalogJump()
+            handleUserPageNavigation()
+            catalogSearchText = ""
+            closeChrome()
+            if readerDisplayKey == readerTextUpdateKey,
+               let offset = ReaderBookmarkController.textOffset(for: bookmark.anchor, in: readerDisplayText) {
+                seekVisibleChapter(to: offset)
+            } else {
+                pendingBookmarkJump = bookmark
+                applyPendingBookmarkJump()
+            }
+            return
+        }
+        guard let chapter = viewModel.catalogSnapshot.firstURLMatch(bookmark.chapterURL), !chapter.isVolume else {
             Task { await showToast("书签章节不存在") }
             return
         }
-        pendingJumpToLastPage = false
-        currentPage = max(bookmark.pageIndex, 0)
-        jumpFromCatalogOverlay(chapter)
+        if bookmark.anchor.isResolved {
+            jumpFromCatalogOverlay(chapter, textOffset: bookmark.anchor.utf16Offset, anchor: bookmark.anchor)
+        } else {
+            jumpFromCatalogOverlay(chapter, legacyBookmark: bookmark)
+        }
     }
 
-    private func jumpFromCatalogOverlay(_ chapter: ChapterItem) {
+    // 加载完成和分页回调可能先后到达。目标章节就绪后只消费一次，避免再次排版时把用户拉回。
+    private func applyPendingBookmarkJump() {
+        guard let bookmark = pendingBookmarkJump, let destination = bookmarkDestination(bookmark) else { return }
+        pendingBookmarkJump = nil
+        materializeBookmarkAnchorIfNeeded(bookmark, destination: destination, text: readerDisplayText)
+        seekVisibleChapter(to: destination.offset)
+    }
+
+    /// 旧书签（迁移后 `utf16Offset == -1`）打开时回填：用目标章当前分页把页码换算成页首偏移。
+    /// 回填前仍按页码跳，与升级前一致；回填后即对排版免疫。
+    private func materializeBookmarkAnchorIfNeeded(
+        _ bookmark: BookmarkEntry,
+        destination: ReaderBookmarkController.Destination,
+        text: String
+    ) {
+        guard !bookmark.anchor.isResolved else { return }
+        let anchor = BookmarkAnchorResolver.capture(in: text, utf16Offset: destination.offset)
+        guard anchor.isResolved else { return }
+        let bookID = viewModel.bookID
+        let pageIndex = destination.pageIndex
+        Task {
+            let entry = ReaderBookmarkController.makeEntry(
+                bookID: bookID,
+                bookTitle: bookmark.bookTitle,
+                chapterURL: bookmark.chapterURL,
+                chapterTitle: bookmark.chapterTitle,
+                pageIndex: pageIndex,
+                anchor: anchor
+            )
+            // 先写新记录再删旧的：中途失败也只会多一条，不会凭空丢掉书签。
+            do { try await container.bookmarkRepository.save(entry) } catch { return }
+            try? await container.bookmarkRepository.remove(
+                bookID: bookID,
+                chapterURL: bookmark.chapterURL,
+                pageIndex: bookmark.pageIndex,
+                utf16Offset: BookmarkContentAnchor.unresolved
+            )
+            await loadBookmarks()
+            await MainActor.run { syncBookmarkState() }
+        }
+    }
+
+    private func jumpFromCatalogOverlay(
+        _ chapter: ChapterItem, textOffset: Int? = nil, anchor: BookmarkContentAnchor? = nil,
+        legacyBookmark: BookmarkEntry? = nil
+    ) {
         guard !chapter.isVolume else { return }
         cancelCatalogJump()
         handleUserPageNavigation()
+        if let textOffset {
+            textNavigation.begin(chapterID: chapter.id, offset: textOffset, anchor: anchor)
+        }
         catalogJumpTitle = chapter.title
         catalogJumpTask = Task {
             await persistCurrentReaderProgress()
@@ -3481,7 +3660,10 @@ private struct ReaderScreen: View {
             catalogSearchText = ""
             if success {
                 closeChrome()
+                pendingBookmarkJump = legacyBookmark
+                applyPendingBookmarkJump()
             } else {
+                textNavigation.cancel()
                 catalogSegmentSelection = 0
                 await showToast("《\(chapter.title)》暂时无法打开")
             }
@@ -3489,6 +3671,7 @@ private struct ReaderScreen: View {
     }
 
     private func cancelCatalogJump() {
+        if catalogJumpTask != nil { textNavigation.cancel() }
         catalogJumpTask?.cancel()
         catalogJumpTask = nil
         catalogJumpTitle = nil
@@ -5138,6 +5321,81 @@ private struct ReaderScreen: View {
         return lines.joined(separator: "\n")
     }
 
+    private func paymentConfirmationOptions(for payload: ReaderPaymentActionPayload) -> [ReaderActionChoiceOption] {
+        // 对标 Android payAction() 的结果分支处理：
+        //   isAbsUrl() → WebViewActivity（内置浏览器完成支付）
+        //   isTrue()   → delContent + loadChapterList（自动刷新章节）
+        if payload.jsResultIsAbsUrl {
+            return [
+                ReaderActionChoiceOption(
+                    id: "openPayBrowser",
+                    title: "在浏览器中完成支付",
+                    systemImage: "safari",
+                    action: {
+                        deferredPaymentAction = .openBrowser(payload)
+                        pendingPaymentPayload = nil
+                    }
+                )
+            ]
+        }
+        if payload.jsResultIsTrue {
+            return [
+                ReaderActionChoiceOption(
+                    id: "refreshPaidChapter",
+                    title: "已购买，刷新章节",
+                    systemImage: "arrow.clockwise",
+                    action: {
+                        deferredPaymentAction = .refreshAfterPaySuccess(payload)
+                        pendingPaymentPayload = nil
+                    }
+                )
+            ]
+        }
+        var options: [ReaderActionChoiceOption] = [
+            ReaderActionChoiceOption(
+                id: "executePayAction",
+                title: isExecutingPaymentAction ? "执行中" : "执行 payAction",
+                role: .destructive,
+                isDisabled: isExecutingPaymentAction,
+                action: {
+                    deferredPaymentAction = .executePayAction(payload)
+                    pendingPaymentPayload = nil
+                }
+            )
+        ]
+        if let url = payload.requestURL.flatMap(URL.init(string:)) {
+            options.append(
+                ReaderActionChoiceOption(
+                    id: "openExternalPayURL",
+                    title: "打开付款网页",
+                    systemImage: "arrow.up.right.square",
+                    action: {
+                        deferredPaymentAction = .openExternalURL(url)
+                        pendingPaymentPayload = nil
+                    }
+                )
+            )
+        }
+        return options
+    }
+
+    private func runDeferredPaymentAction() {
+        guard let action = deferredPaymentAction else { return }
+        deferredPaymentAction = nil
+        switch action {
+        case .openBrowser(let payload):
+            Task { await presentPayActionBrowser(payload) }
+        case .refreshAfterPaySuccess(let payload):
+            Task { await refreshChapterAfterPaySuccess(payload) }
+        case .executePayAction(let payload):
+            Task { await executePaymentAction(payload) }
+        case .openExternalURL(let url):
+            #if canImport(UIKit)
+            UIApplication.shared.open(url)
+            #endif
+        }
+    }
+
     private func executePaymentAction(_ payload: ReaderPaymentActionPayload) async {
         guard !isExecutingPaymentAction else { return }
         isExecutingPaymentAction = true
@@ -5439,6 +5697,29 @@ private struct ReaderScreen: View {
         guard activePanel == nil else { return }
         AppHaptics.light()
         withAnimation(readerChromeAnimation) {
+            barsHidden = true
+        }
+    }
+
+    private func closeCatalogToReading() {
+        cancelCatalogJump()
+        ReaderPerformance.event("PanelClose")
+        readerPreferences.setTypographyEditing(false)
+        closeChrome()
+    }
+
+    private func finishInteractiveCatalogDismissToReading() {
+        cancelCatalogJump()
+        ReaderPerformance.event("PanelClose")
+        readerPreferences.setTypographyEditing(false)
+        panelTransitionID += 1
+        panelNavigation.clear()
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            isRenderedPanelVisible = false
+            activePanel = nil
+            renderedPanel = nil
             barsHidden = true
         }
     }
@@ -5866,6 +6147,9 @@ private struct ReaderScreen: View {
     /// 用户手动翻页/滚动：进入“自由浏览”。音频继续，页面不再被拉回，
     /// 直到用户点“回到朗读”（参照 Readest 的做法：自己翻阅后手动回到朗读位置，而不是几秒后自动拉回）。
     private func handleUserPageNavigation() {
+        if catalogJumpTask != nil { cancelCatalogJump() }
+        if textNavigation.pending != nil { textNavigation.cancel() }
+        pendingBookmarkJump = nil
         // 听书进行中（含暂停、含下一句还在合成的空档）都算：只认 activeSpeechPosition 的话，
         // 空档里翻页不会进入自由浏览，下一句一到页面又被拉回，表现为“听书时不能随便翻”。
         guard readAloudSession.readAloudBookID == viewModel.bookID,
@@ -6263,57 +6547,97 @@ private struct ReaderScreen: View {
         }
     }
 
+    private var currentBookmarkPageRange: ReaderPageRange? {
+        let ranges = currentBookmarkPageRanges
+        guard ranges.indices.contains(currentPage), ranges[currentPage].length > 0 else { return nil }
+        return ranges[currentPage]
+    }
+
+    private var currentPageBookmark: BookmarkEntry? {
+        ReaderBookmarkController.entry(
+            in: bookmarks, chapterURL: currentVisibleChapterContext.chapterURL,
+            pageIndex: currentPage, pageRange: currentBookmarkPageRange,
+            currentChapterURL: viewModel.currentChapter.url
+        )
+    }
+
+    private var isCurrentPageBookmarked: Bool { currentPageBookmark != nil }
+
+    private var bookmarkToggleAccessibilityLabel: String {
+        isCurrentPageBookmarked ? "取消书签" : "添加书签"
+    }
+
     private func toggleBookmark() {
-        let wasBookmarked = isBookmarked
-        isBookmarked.toggle()
-        Task {
+        guard !bookmarkWriteInProgress else { return }
+        let context = currentVisibleChapterContext
+        guard bookmarksLoaded, let range = currentBookmarkPageRange,
+              normalizedChapterURLMatchText(context.chapterURL) == normalizedChapterURLMatchText(viewModel.currentChapter.url),
+              readerDisplayKey == readerTextUpdateKey, range.location < readerDisplayText.utf16.count else {
+            syncBookmarkState()
+            Task { await showToast("书签或分页加载中，请稍后重试") }
+            return
+        }
+        // 在点击时固定目标，避免写库前翻页导致页码、正文和偏移来自不同页面。
+        let existing = currentPageBookmark
+        let entry = existing ?? ReaderBookmarkController.makeEntry(
+            bookID: viewModel.bookID, bookTitle: viewModel.bookTitle,
+            chapterURL: context.chapterURL, chapterTitle: context.chapterTitle,
+            pageIndex: currentPage,
+            anchor: BookmarkAnchorResolver.capture(in: readerDisplayText, utf16Offset: range.location)
+        )
+        bookmarkWriteInProgress = true
+        Task { @MainActor in
+            defer { bookmarkWriteInProgress = false }
             do {
-                if wasBookmarked {
+                if existing != nil {
                     try await container.bookmarkRepository.remove(
-                        bookID: viewModel.bookID,
-                        chapterURL: viewModel.currentChapter.url
+                        bookID: entry.bookID, chapterURL: entry.chapterURL,
+                        pageIndex: entry.pageIndex, utf16Offset: entry.anchor.utf16Offset
                     )
-                    await loadBookmarks()
-                    await showToast("已移除书签")
                 } else {
-                    try await container.bookmarkRepository.save(
-                        ReaderBookmarkController.makeEntry(
-                            bookID: viewModel.bookID,
-                            bookTitle: viewModel.bookTitle,
-                            chapterURL: viewModel.currentChapter.url,
-                            chapterTitle: viewModel.currentChapter.title,
-                            pageIndex: currentPage
-                        )
-                    )
-                    await loadBookmarks()
-                    await showToast("已添加书签")
+                    try await container.bookmarkRepository.save(entry)
                 }
+                guard viewModel.bookID == entry.bookID else { return }
+                bookmarks.removeAll { $0.id == entry.id }
+                if existing == nil { bookmarks.insert(entry, at: 0) }
+                await showToast(existing == nil ? "已添加书签" : "已移除书签")
             } catch {
-                await MainActor.run {
-                    isBookmarked = wasBookmarked
-                }
                 await showToast("书签保存失败：\(error.localizedDescription)")
             }
         }
     }
 
     private func syncBookmarkState() {
+        guard !bookmarksLoaded else { return }
+        Task { await loadBookmarks() }
+    }
+
+    private func deleteBookmark(_ bookmark: BookmarkEntry) {
+        guard bookmark.bookID == viewModel.bookID else { return }
         Task {
-            let exists = (try? await container.bookmarkRepository.exists(
-                bookID: viewModel.bookID,
-                chapterURL: viewModel.currentChapter.url
-            )) ?? false
-            await MainActor.run {
-                isBookmarked = exists
+            do {
+                try await container.bookmarkRepository.remove(
+                    bookID: bookmark.bookID,
+                    chapterURL: bookmark.chapterURL,
+                    pageIndex: bookmark.pageIndex,
+                    utf16Offset: bookmark.anchor.utf16Offset
+                )
+                guard viewModel.bookID == bookmark.bookID else { return }
+                bookmarks.removeAll { $0.id == bookmark.id }
+                await showToast("已移除书签")
+            } catch {
+                await showToast("书签删除失败：\(error.localizedDescription)")
             }
         }
     }
 
     private func loadBookmarks() async {
-        let entries = (try? await container.bookmarkRepository.fetch(bookID: viewModel.bookID)) ?? []
-        await MainActor.run {
-            bookmarks = entries
-        }
+        let bookID = viewModel.bookID
+        let previous = bookmarks
+        guard let entries = try? await container.bookmarkRepository.fetch(bookID: bookID),
+              bookID == viewModel.bookID, previous == bookmarks else { return }
+        bookmarks = entries
+        bookmarksLoaded = true
     }
 
     private func presentSourceSwitchPanel() {
