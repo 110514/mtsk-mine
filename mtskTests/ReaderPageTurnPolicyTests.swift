@@ -4,6 +4,40 @@ import XCTest
 /// ReaderPageTurnPolicy: release semantics for finger-following turns.
 /// Thresholds mirror the legacy swipe behavior; only the decision table is new.
 final class ReaderPageTurnPolicyTests: XCTestCase {
+    func testSlideLandsEveryPageOfBurst() {
+        var target = ReaderPageTurnPolicy.SlideTarget()
+        for tap in 0..<5 { target.tap(1, at: Double(tap) * 0.08) }
+        for expected in [4, 3, 2, 1, 0] {
+            target.landed(1)
+            XCTAssertEqual(target.distance, expected)
+        }
+    }
+
+    func testSlideReversesToVisibleOriginThenContinuesBackward() {
+        var target = ReaderPageTurnPolicy.SlideTarget()
+        target.tap(1, at: 0)
+        target.tap(1, at: 0.08)
+        target.tap(-1, at: 0.14)
+        XCTAssertEqual(target.distance, 0)
+        target.tap(-1, at: 0.20)
+        XCTAssertEqual(target.distance, -1)
+        target.landed(-1)
+        XCTAssertEqual(target.distance, 0)
+    }
+
+    func testSlideDurationScalesWithRemainingDistanceAndTapInterval() {
+        var target = ReaderPageTurnPolicy.SlideTarget()
+        target.tap(1, at: 0)
+        XCTAssertEqual(target.duration(fractionRemaining: 1), 0.25)
+        target.tap(1, at: 0.2)
+        XCTAssertEqual(target.duration(fractionRemaining: 0.6), 0.12, accuracy: 0.001)
+        target.tap(1, at: 0.33)
+        XCTAssertEqual(target.duration(fractionRemaining: 1), 0.15)
+        target.tap(1, at: 0.4)
+        XCTAssertEqual(target.duration(fractionRemaining: 0.4), 0.04, accuracy: 0.001)
+        XCTAssertGreaterThan(target.duration(fractionRemaining: 0), 0)
+    }
+
     func testThresholdScalesWithWidth() {
         XCTAssertEqual(ReaderPageTurnPolicy.commitThreshold(containerWidth: 375), 187.5, accuracy: 0.001)
         XCTAssertEqual(ReaderPageTurnPolicy.commitThreshold(containerWidth: 200), 100, accuracy: 0.001)

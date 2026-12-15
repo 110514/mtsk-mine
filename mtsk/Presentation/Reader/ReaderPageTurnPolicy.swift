@@ -82,6 +82,36 @@ enum ReaderPageTurnPolicy {
             && appearingPageID.pageIndex == currentPageIndex
     }
 
+    /// 相对最后一张已落定的页面计算目标，每次只渲染正在交接的两页。
+    struct SlideTarget {
+        private(set) var distance = 0
+        private(set) var secondsPerPage: TimeInterval = 0.25
+        private var lastTap: TimeInterval?
+
+        mutating func tap(_ step: Int, at time: TimeInterval) {
+            let interval = lastTap.map { time - $0 } ?? .infinity
+            lastTap = time
+            switch interval {
+            case ..<0.11: secondsPerPage = 0.10
+            case ..<0.16: secondsPerPage = 0.15
+            case ..<0.24: secondsPerPage = 0.20
+            default: secondsPerPage = 0.25
+            }
+            // 反向时先回到屏幕上的起始页，放弃尚未进入画面的目标。
+            if distance * step < 0 {
+                distance = 0
+            } else {
+                distance = ReaderPageTurnPolicy.accumulatedDelta(current: distance, step: step)
+            }
+        }
+
+        mutating func landed(_ step: Int) { distance -= step }
+
+        func duration(fractionRemaining: CGFloat) -> TimeInterval {
+            max(1.0 / 120, secondsPerPage * Double(fractionRemaining))
+        }
+    }
+
     // MARK: - Rapid tap accumulation (动画未完成时的连点计数)
 
     /// 动画进行中相对翻页（点按下一页/上一页）的累计步数上限。足够大、
