@@ -90,10 +90,10 @@ struct ReaderTypographyPanel: View {
 }
 
 /// 交互面板：手势操作、点击区域、长按选择文字、阅读手势说明。原在线 `readerInteractionToolbarPanel` 抽出。
-/// 本地原书排版读不了正文手势，用 `showsGestureEditors` 隐藏前三项，只留说明入口。
+/// 原书排版也可打开全局手势设置，仅隐藏当前排版不支持的点击区域和长按选字。
 struct ReaderInteractionPanel: View {
     @Binding var longPressSelectText: Bool
-    var showsGestureEditors = true
+    var supportsTextGestures = true
     var footerText: String? = nil
     var themeIsDark = false
     var swipeGesturesAccessibilityIdentifier = "reader.swipeGestures.settings"
@@ -106,37 +106,17 @@ struct ReaderInteractionPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if showsGestureEditors {
-                Button("手势操作", action: onOpenSwipeGestureEditor)
-                    .buttonStyle(.plain)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .padding(.horizontal, AppSpacing.large)
-                    .accessibilityIdentifier(swipeGesturesAccessibilityIdentifier)
-                Button(action: onOpenTapZoneEditor) {
-                    HStack(spacing: 12) {
-                        Image(systemName: "square.grid.3x3")
-                            .appChromeFont(size: 16, weight: .medium)
-                            .foregroundStyle(ReaderSettingsStyle.accent)
-                            .frame(width: 24)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("点击区域设置")
-                                .appChromeFont(size: 15, weight: .medium)
-                                .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
-                            Text("自定义点按翻页与呼出菜单区域")
-                                .appChromeFont(size: 12)
-                                .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .appChromeFont(size: 12, weight: .semibold)
-                            .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
-                    }
-                    .padding(.horizontal, AppSpacing.large)
-                    .padding(.vertical, 12)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier(tapZonesAccessibilityIdentifier)
+            editorButton("手势操作", icon: "hand.draw",
+                         subtitle: supportsTextGestures ? "自定义上下左右滑动时的操作" : "滑动设置不适用于 EPUB 原书排版",
+                         action: onOpenSwipeGestureEditor)
+                .accessibilityIdentifier(swipeGesturesAccessibilityIdentifier)
+
+            ReaderSettingsDivider()
+
+            if supportsTextGestures {
+                editorButton("点击区域设置", icon: "square.grid.3x3",
+                             subtitle: "自定义点按翻页与呼出菜单区域", action: onOpenTapZoneEditor)
+                    .accessibilityIdentifier(tapZonesAccessibilityIdentifier)
 
                 ReaderSettingsDivider()
 
@@ -159,26 +139,8 @@ struct ReaderInteractionPanel: View {
                 ReaderSettingsDivider()
             }
 
-            Button(action: onShowTutorial) {
-                HStack(spacing: 12) {
-                    Image(systemName: "questionmark.circle")
-                        .appChromeFont(size: 16, weight: .medium)
-                        .foregroundStyle(ReaderSettingsStyle.accent)
-                        .frame(width: 24)
-                    Text("阅读手势说明")
-                        .appChromeFont(size: 15, weight: .medium)
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .appChromeFont(size: 12, weight: .semibold)
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
-                }
-                .padding(.horizontal, AppSpacing.large)
-                .padding(.vertical, 12)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier(tutorialAccessibilityIdentifier)
+            editorButton("阅读手势说明", icon: "questionmark.circle", action: onShowTutorial)
+                .accessibilityIdentifier(tutorialAccessibilityIdentifier)
 
             if let footerText {
                 Text(footerText)
@@ -197,6 +159,36 @@ struct ReaderInteractionPanel: View {
                 .fill(ReadingChromeStyle.wellFill)
                 .frame(height: 1)
         }
+    }
+
+    private func editorButton(_ title: String, icon: String, subtitle: String? = nil,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .appChromeFont(size: 16, weight: .medium)
+                    .foregroundStyle(ReaderSettingsStyle.accent)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .appChromeFont(size: 15, weight: .medium)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
+                    if let subtitle {
+                        Text(subtitle)
+                            .appChromeFont(size: 12)
+                            .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
+                    }
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .appChromeFont(size: 12, weight: .semibold)
+                    .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
+            }
+            .padding(.horizontal, AppSpacing.large)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

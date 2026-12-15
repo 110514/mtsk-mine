@@ -1681,7 +1681,7 @@ struct LocalBookReaderView: View {
     }
     private var interactionPanel: some View {
         ReaderInteractionPanel(longPressSelectText: $longPressSelectText,
-                               showsGestureEditors: !usesOriginalEPUB,
+                               supportsTextGestures: !usesOriginalEPUB,
                                footerText: "轻点工具栏左上角可返回。",
                                themeIsDark: theme.isDark,
                                swipeGesturesAccessibilityIdentifier: "local.reader.interaction.swipeGestures",
