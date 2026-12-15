@@ -1704,22 +1704,30 @@ private struct ReaderScreen: View {
         }
     }
 
-    private var readerToolbarItems: [ReaderBottomToolbar.Item] {
-        [
-            .init(id: "catalog", title: "目录", assetName: "target_mulu", selectedAssetName: "target_mulu_hl", isSelected: activePanel == .catalog) {
-                togglePanel(.catalog)
+    private var bottomBarItems: [ReaderBottomBar.Item] {
+        ReaderBottomBar.onlineItems(
+            capabilities: ReaderCapabilities.online,
+            isSelected: { id in
+                switch id {
+                case "catalog": return activePanel == .catalog
+                case "cache": return activePanel == .cache
+                case "settings":
+                    return activePanel == .settings || activePanel == .typography || activePanel == .theme
+                        || activePanel == .paging || activePanel == .fonts || activePanel == .interaction
+                case "sourceSwitch": return activePanel == .sourceSwitch
+                default: return false
+                }
             },
-            // target_yudu 是「预读」图标，即香色底栏的「缓存」。
-            .init(id: "cache", title: "缓存", assetName: "target_yudu", selectedAssetName: "target_yudu_hl", isSelected: activePanel == .cache) {
-                togglePanel(.cache)
-            },
-            .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl", isSelected: activePanel == .settings || activePanel == .typography || activePanel == .theme || activePanel == .paging || activePanel == .fonts || activePanel == .interaction) {
-                togglePanel(.settings)
-            },
-            .init(id: "sourceSwitch", title: "换源", assetName: "target_shuaxin", selectedAssetName: "target_shuaxin_hl", isSelected: activePanel == .sourceSwitch) {
-                togglePanel(.sourceSwitch)
-            },
-        ]
+            action: { id in
+                switch id {
+                case "catalog": togglePanel(.catalog)
+                case "cache": togglePanel(.cache)
+                case "settings": togglePanel(.settings)
+                case "sourceSwitch": togglePanel(.sourceSwitch)
+                default: break
+                }
+            }
+        )
     }
 
     private var readerChapterStepper: ReaderBottomChapterStepper {
@@ -1756,24 +1764,7 @@ private struct ReaderScreen: View {
                     .padding(.horizontal, 8)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            HStack(spacing: 0) {
-                InkReaderBarIcon(systemImage: "list.bullet", accessibilityLabel: "目录",
-                                 isSelected: activePanel == .catalog) {
-                    togglePanel(.catalog)
-                }
-                InkReaderBarIcon(systemImage: "arrow.down.circle", accessibilityLabel: "缓存",
-                                 isSelected: activePanel == .cache) {
-                    togglePanel(.cache)
-                }
-                InkReaderBarIcon(systemImage: nil, text: "A", accessibilityLabel: "设置",
-                                 isSelected: activePanel == .settings || activePanel == .typography || activePanel == .theme || activePanel == .paging || activePanel == .fonts || activePanel == .interaction) {
-                    togglePanel(.settings)
-                }
-                InkReaderBarIcon(systemImage: "arrow.triangle.2.circlepath", accessibilityLabel: "换源",
-                                 isSelected: activePanel == .sourceSwitch) {
-                    togglePanel(.sourceSwitch)
-                }
-            }
+            ReaderBottomBar(items: bottomBarItems, accent: readerChromeAccent, animation: readerChromeAnimation)
             .frame(height: Self.inkBarHeight)
         }
         .padding(.horizontal, 6)
@@ -1827,25 +1818,7 @@ private struct ReaderScreen: View {
                     .frame(height: 1)
             }
 
-            ReaderBottomToolbar(
-                items: [
-                    .init(id: "catalog", title: "目录", assetName: "target_mulu", selectedAssetName: "target_mulu_hl", isSelected: activePanel == .catalog) {
-                        togglePanel(.catalog)
-                    },
-                    // target_yudu 是「预读」图标，即香色底栏的「缓存」。
-                    .init(id: "cache", title: "缓存", assetName: "target_yudu", selectedAssetName: "target_yudu_hl", isSelected: activePanel == .cache) {
-                        togglePanel(.cache)
-                    },
-                    .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl", isSelected: activePanel == .settings || activePanel == .typography || activePanel == .theme || activePanel == .paging || activePanel == .fonts || activePanel == .interaction) {
-                        togglePanel(.settings)
-                    },
-                    .init(id: "sourceSwitch", title: "换源", assetName: "target_shuaxin", selectedAssetName: "target_shuaxin_hl", isSelected: activePanel == .sourceSwitch) {
-                        togglePanel(.sourceSwitch)
-                    },
-                ],
-                accent: readerChromeAccent,
-                animation: readerChromeAnimation
-            )
+            ReaderBottomBar(items: bottomBarItems, accent: readerChromeAccent, animation: readerChromeAnimation)
             .padding(.horizontal, AppSpacing.xSmall)
             .frame(height: readerMainToolbarHeight)
             .background(readerChromeBackground)

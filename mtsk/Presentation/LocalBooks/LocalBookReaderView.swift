@@ -339,10 +339,8 @@ struct LocalBookReaderView: View {
                             onPrevious: { changeChapter(-1) }, onNext: { changeChapter(1) }, onScrub: seek,
                             previousTitle: usesPageControls ? "上一页" : "上一章",
                             nextTitle: usesPageControls ? "下一页" : "下一章")
-                        ReaderBottomToolbar(items: [
-                            .init(id: "catalog", title: "目录", assetName: "target_mulu", selectedAssetName: "target_mulu_hl", isSelected: false) { open(.contents) },
-                            .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl", isSelected: false) { open(.settings) }
-                        ], accent: ReadingChromeStyle.accent, animation: AppMotion.panel(reduceMotion: reduceMotion))
+                        ReaderBottomBar(items: bottomBarItems, accent: ReadingChromeStyle.accent,
+                                        animation: AppMotion.panel(reduceMotion: reduceMotion))
                     }
                     .frame(height: ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight)
                     .padding(.leading, geometry.safeAreaInsets.leading)
@@ -814,6 +812,36 @@ struct LocalBookReaderView: View {
                      transform: ReadAloudTextTransform(rawValue: preferences.fanjianMode) ?? .original,
                      repository: container.readAloudProgressRepository, fromCurrentChapter: fromCurrentChapter, currentTextOffset: usesPDFImageLayout ? 0 : (textOffset ?? 0),
                      currentPageLength: currentPageUTF16Length, checkPositionConflict: !useStored)
+    }
+
+    private var isSettingsPanelSelected: Bool {
+        switch panel {
+        case .settings, .layout, .fonts, .theme, .paging, .interaction: return true
+        case .contents, .more, nil: return false
+        }
+    }
+
+    /// 与在线阅读器共用的底栏条目：本地书只显示目录和设置，缓存、换源按能力配置不生成。
+    private var bottomBarItems: [ReaderBottomBar.Item] {
+        var items: [ReaderBottomBar.Item] = [
+            .init(id: "catalog", title: "目录", systemImage: "list.bullet",
+                  assetName: "target_mulu", selectedAssetName: "target_mulu_hl",
+                  isSelected: panel == .contents) { open(.contents) },
+            .init(id: "settings", title: "设置", text: "A",
+                  assetName: "target_zihao", selectedAssetName: "target_zihao_hl",
+                  isSelected: isSettingsPanelSelected) { open(.settings) }
+        ]
+        if capabilities.showsChapterCache {
+            items.append(.init(id: "cache", title: "缓存", systemImage: "arrow.down.circle",
+                               assetName: "target_yudu", selectedAssetName: "target_yudu_hl",
+                               isSelected: false) {})
+        }
+        if capabilities.showsSourceSwitch {
+            items.append(.init(id: "sourceSwitch", title: "换源", systemImage: "arrow.triangle.2.circlepath",
+                               assetName: "target_shuaxin", selectedAssetName: "target_shuaxin_hl",
+                               isSelected: false) {})
+        }
+        return items
     }
 
     private var topBar: some View {
