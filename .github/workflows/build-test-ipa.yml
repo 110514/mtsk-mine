@@ -41,6 +41,19 @@ jobs:
           done
           xcrun simctl list runtimes available
 
+      # 作者审查意见：archive 不编译 UI 测试目标，必须显式 build-for-testing 才能验证
+      # 新增的 RealSourceSearchDetailSmokeTests 在 iOS Simulator SDK 下可编译。
+      - name: Build UI tests for testing (verify compilation)
+        run: |
+          set -o pipefail
+          DEST='platform=iOS Simulator,name=iPhone SE (3rd generation)'
+          xcodebuild build-for-testing \
+            -project mtsk.xcodeproj -scheme mtsk \
+            -configuration Debug -destination "$DEST" \
+            -derivedDataPath "$RUNNER_TEMP/build-for-testing" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            2>&1 | tee "$RUNNER_TEMP/build-for-testing.log" | tail -80
+
       - name: Run discover-to-detail crash reproduction test
         run: |
           set -o pipefail
