@@ -61,7 +61,7 @@ struct ReaderBottomBar: View {
 extension ReaderBottomBar {
     /// 在线阅读器底栏条目：目录、缓存、设置、换源，是否显示由能力配置决定。
     static func onlineItems(capabilities: ReaderCapabilities, isSelected: (String) -> Bool,
-                            action: (String) -> Void) -> [Item] {
+                            action: @escaping (String) -> Void) -> [Item] {
         var items: [Item] = []
         items.append(Item(
             id: "catalog", title: "目录", systemImage: "list.bullet",
