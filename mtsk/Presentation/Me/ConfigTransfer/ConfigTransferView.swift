@@ -95,7 +95,13 @@ struct ConfigTransferView: View {
         }
         .fileImporter(
             isPresented: $isImporterPresented,
-            allowedContentTypes: [.appConfigTransfer, .json],
+            // 同时接受按扩展名解析出的 UTType：即使系统还没刷新自定义类型声明，
+            // .mtskconfig 文件也不会在文件选择器里变灰选不中。
+            allowedContentTypes: [
+                .appConfigTransfer,
+                .json,
+                UTType(filenameExtension: ConfigTransferPackage.fileExtension) ?? .data
+            ],
             allowsMultipleSelection: false
         ) { result in
             switch result {
