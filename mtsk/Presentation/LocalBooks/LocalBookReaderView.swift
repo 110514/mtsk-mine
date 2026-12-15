@@ -394,6 +394,21 @@ struct LocalBookReaderView: View {
                 .animation(AppMotion.panel(reduceMotion: reduceMotion), value: chromeVisible)
                 .allowsHitTesting(chromeVisible)
                 .accessibilityHidden(!chromeVisible)
+                if speechSession.isMiniPillVisible, panel == nil, !usesOriginalEPUB,
+                   speechSession.readAloudBookID == annotationBookID {
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        ReaderReturnToSpeechCapsule(
+                            onReturn: { returnToSpeechPosition() },
+                            onListenFromHere: { chooseListeningMode(fromCurrentChapter: true) },
+                            returnAccessibilityIdentifier: "local.reader.speech.returnToSpeech",
+                            listenAccessibilityIdentifier: "local.reader.speech.listenFromPage"
+                        )
+                        .padding(.bottom, safeBottom + 12)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.opacity)
+                }
                 if usesOriginalEPUB && originalLinkOrigin != nil && panel == nil {
                     ReaderFloatingCircleButton(systemImage: "arrow.uturn.backward", accessibilityLabel: "返回原处",
                         action: returnFromOriginalLink)
@@ -1208,6 +1223,22 @@ struct LocalBookReaderView: View {
               position.bookID == LocalBookReadAloudSource.bookID(for: book) else { return nil }
         return position
     }
+    /// “原进度”：恢复跟随，并立刻跳到正在朗读的章节/页。
+    private func returnToSpeechPosition() {
+        followsSpeech = true
+        guard !usesOriginalEPUB, let position = localSpeechPosition,
+              (0..<chapterCount).contains(position.chapterIndex) else { return }
+        pendingBookmarkJump = nil
+        visibleBookmarkPageRange = nil
+        if position.chapterIndex == chapter {
+            initialTextOffset = position.range.location
+            textOffset = position.range.location
+            navigationRevision += 1
+        } else {
+            goToChapter(position.chapterIndex, offset: position.range.location)
+        }
+    }
+
     private func localChapterID(_ index: Int) -> String {
         LocalBookReadAloudSource.bookID(for: book) + "::" + (book.format == .pdf ? "pdf-page-\(index)" : book.chapters[index].path)
     }

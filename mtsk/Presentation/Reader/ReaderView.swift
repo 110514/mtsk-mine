@@ -5615,42 +5615,10 @@ private struct ReaderScreen: View {
             let capsuleHeight: CGFloat = 32
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                HStack(spacing: 0) {
-                    Button(action: returnToReadAloudPosition) {
-                        Label("原进度", systemImage: "arrow.uturn.backward")
-                            .padding(.horizontal, 12)
-                            .frame(height: capsuleHeight)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("reader.speech.returnToSpeech")
-                    .accessibilityHint("跳到正在朗读的位置并继续跟随")
-
-                    Rectangle()
-                        .fill(Color.white.opacity(0.35))
-                        .frame(width: 1, height: 14)
-
-                    Button(action: listenFromCurrentPage) {
-                        Label("从本页听", systemImage: "headphones")
-                            .padding(.horizontal, 12)
-                            .frame(height: capsuleHeight)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("reader.speech.listenFromPage")
-                    .accessibilityHint("从当前看到的这一页开始听")
-                }
-                .appChromeFont(size: 13, weight: .medium)
-                .labelStyle(CompactSpeechLabelStyle())
-                .foregroundStyle(.white)
-                // iOS 26：深色调的玻璃（白字在浅色/带图案的页面上也看得清）；低版本是不透明深灰。
-                .appGlass(
-                    in: Capsule(),
-                    tint: Color.black.opacity(0.5),
-                    fallback: Color(white: 0.16).opacity(0.94),
-                    interactive: true
+                ReaderReturnToSpeechCapsule(
+                    onReturn: returnToReadAloudPosition,
+                    onListenFromHere: listenFromCurrentPage
                 )
-                .shadow(color: .black.opacity(0.15), radius: 6, y: 1)
                 .padding(.bottom, max(footerCenterFromBottom - capsuleHeight / 2, 2))
             }
             .frame(maxWidth: .infinity)
@@ -6556,15 +6524,5 @@ struct ReadAloudPositionChoiceCard: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(identifier)
-    }
-}
-
-/// 胶囊里图标和文字之间只留 4pt，比默认的 Label 紧凑。
-private struct CompactSpeechLabelStyle: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 4) {
-            configuration.icon.font(.system(size: 12, weight: .medium))
-            configuration.title
-        }
     }
 }
