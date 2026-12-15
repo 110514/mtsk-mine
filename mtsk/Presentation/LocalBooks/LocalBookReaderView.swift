@@ -1344,7 +1344,7 @@ struct LocalBookReaderView: View {
         case .settings: return ReaderSettingsPanelMetrics.settingsIdealHeight - 44
         case .layout: return 410
         case .fonts: return 348
-        case .interaction: return 340 - 44
+        case .interaction: return 320
         case .more: return (usesPDFImageLayout ? 314 : 248) - 44
         case .contents, .theme, .paging: return 480 - 44
         }
@@ -1443,88 +1443,17 @@ struct LocalBookReaderView: View {
         }
     }
     private var interactionPanel: some View {
-        VStack(spacing: 0) {
-            if !usesOriginalEPUB {
-                interactionActionRow(
-                    "手势操作",
-                    subtitle: "自定义正文的上下左右滑动动作",
-                    accessibilityID: "local.reader.interaction.swipeGestures"
-                ) {
-                    closePanel()
-                    showsSwipeGestureEditor = true
-                }
-                interactionActionRow(
-                    "点击区域设置",
-                    subtitle: "自定义 3×3 轻点翻页与菜单区域",
-                    accessibilityID: "local.reader.interaction.tapZones"
-                ) {
-                    closePanel()
-                    showsTapZoneEditor = true
-                }
-                HStack {
-                    Text("长按选择文字")
-                        .appChromeFont(size: 15)
-                        .foregroundStyle(ReadingChromeStyle.iconTint)
-                    Spacer()
-                    Toggle("长按选择文字", isOn: $longPressSelectText)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .tint(ReaderSettingsStyle.accent)
-                        .accessibilityIdentifier("local.reader.interaction.longPress")
-                }
-                .padding(.horizontal, AppSpacing.large)
-                .frame(minHeight: 52)
-                .overlay(alignment: .bottom) { ReaderSettingsDivider() }
-            }
-            interactionActionRow(
-                "阅读手势说明",
-                subtitle: "翻页区域与滑动手势",
-                accessibilityID: "local.reader.interaction.tutorial"
-            ) {
-                closePanel()
-                tutorialPresented = true
-            }
-            Text("轻点工具栏左上角可返回。")
-                .appChromeFont(size: 12)
-                .foregroundStyle(ReadingChromeStyle.onChrome(0.55))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, AppSpacing.large)
-                .padding(.vertical, 12)
-        }
-        .background(ReaderSettingsStyle.panelBackground)
-        .environment(\.colorScheme, AppSkinBehavior.active.readerFollowsThemeColorScheme ? (theme.isDark ? .dark : .light) : .dark)
-    }
-    private func interactionActionRow(
-        _ title: String,
-        subtitle: String? = nil,
-        accessibilityID: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .appChromeFont(size: 15)
-                        .foregroundStyle(ReadingChromeStyle.iconTint)
-                    if let subtitle {
-                        Text(subtitle)
-                            .appChromeFont(size: 12)
-                            .foregroundStyle(ReadingChromeStyle.onChrome(0.55))
-                    }
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .appChromeFont(size: 12, weight: .semibold)
-                    .foregroundStyle(ReadingChromeStyle.onChrome(0.45))
-            }
-            .padding(.horizontal, AppSpacing.large)
-            .padding(.vertical, 10)
-            .frame(minHeight: 52)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(accessibilityID)
-        .overlay(alignment: .bottom) { ReaderSettingsDivider() }
+        ReaderInteractionPanel(longPressSelectText: $longPressSelectText,
+                               showsGestureEditors: !usesOriginalEPUB,
+                               footerText: "轻点工具栏左上角可返回。",
+                               themeIsDark: theme.isDark,
+                               swipeGesturesAccessibilityIdentifier: "local.reader.interaction.swipeGestures",
+                               tapZonesAccessibilityIdentifier: "local.reader.interaction.tapZones",
+                               longPressAccessibilityIdentifier: "local.reader.interaction.longPress",
+                               tutorialAccessibilityIdentifier: "local.reader.interaction.tutorial",
+                               onOpenSwipeGestureEditor: { closePanel(); showsSwipeGestureEditor = true },
+                               onOpenTapZoneEditor: { closePanel(); showsTapZoneEditor = true },
+                               onShowTutorial: { closePanel(); tutorialPresented = true })
     }
     private var moreTools: some View {
         let actionColumns = Array(repeating: GridItem(.flexible(), spacing: 0), count: (book.format != .pdf && !usesOriginalEPUB) ? 3 : 2)

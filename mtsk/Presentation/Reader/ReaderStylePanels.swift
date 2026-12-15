@@ -89,6 +89,117 @@ struct ReaderTypographyPanel: View {
     }
 }
 
+/// 交互面板：手势操作、点击区域、长按选择文字、阅读手势说明。原在线 `readerInteractionToolbarPanel` 抽出。
+/// 本地原书排版读不了正文手势，用 `showsGestureEditors` 隐藏前三项，只留说明入口。
+struct ReaderInteractionPanel: View {
+    @Binding var longPressSelectText: Bool
+    var showsGestureEditors = true
+    var footerText: String? = nil
+    var themeIsDark = false
+    var swipeGesturesAccessibilityIdentifier = "reader.swipeGestures.settings"
+    var tapZonesAccessibilityIdentifier = "reader.tapZones.settings"
+    var longPressAccessibilityIdentifier = "reader.interaction.longPressSelectText"
+    var tutorialAccessibilityIdentifier = "reader.interaction.tutorial"
+    let onOpenSwipeGestureEditor: () -> Void
+    let onOpenTapZoneEditor: () -> Void
+    let onShowTutorial: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if showsGestureEditors {
+                Button("手势操作", action: onOpenSwipeGestureEditor)
+                    .buttonStyle(.plain)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .padding(.horizontal, AppSpacing.large)
+                    .accessibilityIdentifier(swipeGesturesAccessibilityIdentifier)
+                Button(action: onOpenTapZoneEditor) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "square.grid.3x3")
+                            .appChromeFont(size: 16, weight: .medium)
+                            .foregroundStyle(ReaderSettingsStyle.accent)
+                            .frame(width: 24)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("点击区域设置")
+                                .appChromeFont(size: 15, weight: .medium)
+                                .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
+                            Text("自定义点按翻页与呼出菜单区域")
+                                .appChromeFont(size: 12)
+                                .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .appChromeFont(size: 12, weight: .semibold)
+                            .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
+                    }
+                    .padding(.horizontal, AppSpacing.large)
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(tapZonesAccessibilityIdentifier)
+
+                ReaderSettingsDivider()
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(isOn: $longPressSelectText) {
+                        Label("长按选择文字", systemImage: "selection.pin.in.out")
+                            .appChromeFont(size: 15, weight: .medium)
+                            .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
+                    }
+                    .toggleStyle(.switch)
+                    .tint(ReaderSettingsStyle.accent)
+                    .accessibilityIdentifier(longPressAccessibilityIdentifier)
+                    Text("关闭后长按正文不会弹出选字菜单，点按翻页与滑动保持正常。")
+                        .appChromeFont(size: 11)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
+                }
+                .padding(.horizontal, AppSpacing.large)
+                .padding(.vertical, 10)
+
+                ReaderSettingsDivider()
+            }
+
+            Button(action: onShowTutorial) {
+                HStack(spacing: 12) {
+                    Image(systemName: "questionmark.circle")
+                        .appChromeFont(size: 16, weight: .medium)
+                        .foregroundStyle(ReaderSettingsStyle.accent)
+                        .frame(width: 24)
+                    Text("阅读手势说明")
+                        .appChromeFont(size: 15, weight: .medium)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .appChromeFont(size: 12, weight: .semibold)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
+                }
+                .padding(.horizontal, AppSpacing.large)
+                .padding(.vertical, 12)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(tutorialAccessibilityIdentifier)
+
+            if let footerText {
+                Text(footerText)
+                    .appChromeFont(size: 12)
+                    .foregroundStyle(ReadingChromeStyle.onChrome(0.55))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, AppSpacing.large)
+                    .padding(.vertical, 12)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .background(ReaderSettingsStyle.panelBackground)
+        .environment(\.colorScheme, AppSkinBehavior.active.readerFollowsThemeColorScheme ? (themeIsDark ? .dark : .light) : .dark)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(ReadingChromeStyle.wellFill)
+                .frame(height: 1)
+        }
+    }
+}
+
 /// 字体面板：新版为带样张的字体卡片，经典为列表行。原在线 `readerFontDrawer` 抽出，
 /// 选中判断与可用性校验留给调用方（`onSelectFont`），这里只负责呈现。
 struct ReaderFontPanel: View {

@@ -2550,94 +2550,12 @@ private struct ReaderScreen: View {
     }
 
     private var readerInteractionToolbarPanel: some View {
-        VStack(spacing: 0) {
-            Button("手势操作") {
-                showsSwipeGestureEditor = true
-            }
-            .buttonStyle(.plain)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .padding(.horizontal, AppSpacing.large)
-            .accessibilityIdentifier("reader.swipeGestures.settings")
-            Button {
-                showsTapZoneEditor = true
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "square.grid.3x3")
-                        .appChromeFont(size: 16, weight: .medium)
-                        .foregroundStyle(ReaderSettingsStyle.accent)
-                        .frame(width: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("点击区域设置")
-                            .appChromeFont(size: 15, weight: .medium)
-                            .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
-                        Text("自定义点按翻页与呼出菜单区域")
-                            .appChromeFont(size: 12)
-                            .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .appChromeFont(size: 12, weight: .semibold)
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
-                }
-                .padding(.horizontal, AppSpacing.large)
-                .padding(.vertical, 12)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("reader.tapZones.settings")
-
-            ReaderSettingsDivider()
-
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle(isOn: $longPressSelectText) {
-                    Label("长按选择文字", systemImage: "selection.pin.in.out")
-                        .appChromeFont(size: 15, weight: .medium)
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
-                }
-                .toggleStyle(.switch)
-                .tint(ReaderSettingsStyle.accent)
-                .accessibilityIdentifier("reader.interaction.longPressSelectText")
-                Text("关闭后长按正文不会弹出选字菜单，点按翻页与滑动保持正常。")
-                    .appChromeFont(size: 11)
-                    .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
-            }
-            .padding(.horizontal, AppSpacing.large)
-            .padding(.vertical, 10)
-
-            ReaderSettingsDivider()
-
-            Button {
-                openTutorialPanel()
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "questionmark.circle")
-                        .appChromeFont(size: 16, weight: .medium)
-                        .foregroundStyle(ReaderSettingsStyle.accent)
-                        .frame(width: 24)
-                    Text("阅读手势说明")
-                        .appChromeFont(size: 15, weight: .medium)
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .appChromeFont(size: 12, weight: .semibold)
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
-                }
-                .padding(.horizontal, AppSpacing.large)
-                .padding(.vertical, 12)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("reader.interaction.tutorial")
-        }
-        .frame(maxWidth: .infinity)
-        .background(ReaderSettingsStyle.panelBackground)
-        .environment(\.colorScheme, AppSkinBehavior.active.readerFollowsThemeColorScheme ? (readerTheme.isDark ? .dark : .light) : .dark)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(ReadingChromeStyle.wellFill)
-                .frame(height: 1)
-        }
+        ReaderInteractionPanel(longPressSelectText: $longPressSelectText, themeIsDark: readerTheme.isDark,
+                               onOpenSwipeGestureEditor: { showsSwipeGestureEditor = true },
+                               onOpenTapZoneEditor: { showsTapZoneEditor = true },
+                               onShowTutorial: openTutorialPanel)
     }
+
 
     private var readerSpeechToolbarPanel: some View {
         VStack(spacing: 0) {
