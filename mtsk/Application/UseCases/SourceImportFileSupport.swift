@@ -124,6 +124,7 @@ enum ExternalJSONStructureInspector {
         "bookData",
         "category",
         "localBookAnnotations",
+        "localBookBookmarks",
         "searchHistory"
     ]
 

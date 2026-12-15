@@ -94,8 +94,9 @@ struct BackupPackage: Codable, Sendable {
     let settings: [BackupSettingRecord]
     /// 漫画进度、书签、扩展资料；旧备份没有这一节。
     let bookData: BackupBookData?
-    /// Local books have no online bookshelf progress row; iCloud carries their annotations separately.
+    /// Local books have no online bookshelf progress row; backups carry their annotations and bookmarks separately.
     let localBookAnnotations: [BookAnnotationEntry]?
+    let localBookBookmarks: [BookmarkEntry]?
     /// Whether `searchHistory` was explicitly present in the decoded JSON (vs omitted in sparse backups).
     let includesSearchHistory: Bool
 
@@ -106,6 +107,7 @@ struct BackupPackage: Codable, Sendable {
             || !settings.isEmpty
             || !(bookData?.isEmpty ?? true)
             || !(localBookAnnotations?.isEmpty ?? true)
+            || !(localBookBookmarks?.isEmpty ?? true)
     }
 
     init(
@@ -118,6 +120,7 @@ struct BackupPackage: Codable, Sendable {
         settings: [BackupSettingRecord],
         bookData: BackupBookData? = nil,
         localBookAnnotations: [BookAnnotationEntry]? = nil,
+        localBookBookmarks: [BookmarkEntry]? = nil,
         includesSearchHistory: Bool = true
     ) {
         self.version = version
@@ -129,6 +132,7 @@ struct BackupPackage: Codable, Sendable {
         self.settings = settings
         self.bookData = bookData
         self.localBookAnnotations = localBookAnnotations
+        self.localBookBookmarks = localBookBookmarks
         self.includesSearchHistory = includesSearchHistory
     }
 
@@ -142,6 +146,7 @@ struct BackupPackage: Codable, Sendable {
         case settings
         case bookData
         case localBookAnnotations
+        case localBookBookmarks
     }
 
     init(from decoder: Decoder) throws {
@@ -162,6 +167,7 @@ struct BackupPackage: Codable, Sendable {
         settings = try container.decodeIfPresent([BackupSettingRecord].self, forKey: .settings) ?? []
         bookData = try container.decodeIfPresent(BackupBookData.self, forKey: .bookData)
         localBookAnnotations = try container.decodeIfPresent([BookAnnotationEntry].self, forKey: .localBookAnnotations)
+        localBookBookmarks = try container.decodeIfPresent([BookmarkEntry].self, forKey: .localBookBookmarks)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -177,6 +183,7 @@ struct BackupPackage: Codable, Sendable {
         try container.encode(settings, forKey: .settings)
         try container.encodeIfPresent(bookData, forKey: .bookData)
         try container.encodeIfPresent(localBookAnnotations, forKey: .localBookAnnotations)
+        try container.encodeIfPresent(localBookBookmarks, forKey: .localBookBookmarks)
     }
 
     /// Bounded, UTF-8-safe top-level key inspection to distinguish backup JSON files from book sources or theme JSONs.
@@ -371,6 +378,14 @@ struct BackupPackage: Codable, Sendable {
         }
         let validatedLocalNotes = try BackupBookData(annotations: localNotes)
             .validated(bookIDs: Set(localNotes.map(\.bookID))).annotations
+        let localBookmarks = localBookBookmarks ?? []
+        guard localBookmarks.count <= BackupBookData.maxRecordCount,
+              localBookmarks.allSatisfy({ LocalBookReadAloudSource.isLocalBookID($0.bookID) }),
+              category == nil || localBookmarks.isEmpty else {
+            throw ReaderError.storageFailure("备份包含无效的本地书籍书签。")
+        }
+        let validatedLocalBookmarks = try BackupBookData(bookmarks: localBookmarks)
+            .validated(bookIDs: Set(localBookmarks.map(\.bookID))).bookmarks
         switch category {
         case .sources where !validatedProgress.isEmpty || !searchHistory.isEmpty || !settings.isEmpty || !(bookData?.isEmpty ?? true):
             throw ReaderError.storageFailure(String(localized: "站点备份包含其他分类的数据。"))
@@ -392,6 +407,7 @@ struct BackupPackage: Codable, Sendable {
             settings: validatedSettings,
             bookData: validatedBookData,
             localBookAnnotations: validatedLocalNotes.isEmpty ? nil : validatedLocalNotes,
+            localBookBookmarks: validatedLocalBookmarks.isEmpty ? nil : validatedLocalBookmarks,
             includesSearchHistory: effectiveIncludesSearchHistory
         )
         guard validatedPackage.hasRestorableContent else {
@@ -485,6 +501,7 @@ struct BackupImportSummary: Identifiable, Equatable, Sendable {
     let settingsCount: Int
     let bookDataRecordCount: Int
     let localBookAnnotationCount: Int
+    let localBookBookmarkCount: Int
     let includesSearchHistory: Bool
     let searchHistoryCount: Int
 
@@ -505,6 +522,7 @@ struct BackupImportSummary: Identifiable, Equatable, Sendable {
             self.bookDataRecordCount = 0
         }
         self.localBookAnnotationCount = package.localBookAnnotations?.count ?? 0
+        self.localBookBookmarkCount = package.localBookBookmarks?.count ?? 0
         self.includesSearchHistory = package.includesSearchHistory
         self.searchHistoryCount = package.searchHistory.count
     }
@@ -532,6 +550,9 @@ struct BackupImportSummary: Identifiable, Equatable, Sendable {
         }
         if localBookAnnotationCount > 0 {
             lines.append(String(localized: "本地书籍笔记：\(localBookAnnotationCount) 条"))
+        }
+        if localBookBookmarkCount > 0 {
+            lines.append(String(localized: "本地书籍书签：\(localBookBookmarkCount) 条"))
         }
         if settingsCount > 0 {
             lines.append(String(localized: "应用与阅读设置：\(settingsCount) 项（将覆盖对应项）"))
@@ -1207,11 +1228,15 @@ final class MeViewModel: ObservableObject {
         }
 
         let localNotes: [BookAnnotationEntry]
+        let localBookmarks: [BookmarkEntry]
         if category == nil, let bookDataStore {
             let ids = localBooks.filter { $0.pendingArchiveRestore != true }.map { LocalBookReadAloudSource.bookID(for: $0) }
-            localNotes = try await bookDataStore.export(bookIDs: ids).annotations
+            let localExported = try await bookDataStore.export(bookIDs: ids)
+            localNotes = localExported.annotations
+            localBookmarks = localExported.bookmarks
         } else {
             localNotes = []
+            localBookmarks = []
         }
 
         let package = BackupPackage(
@@ -1223,7 +1248,8 @@ final class MeViewModel: ObservableObject {
             searchHistory: searchHistory,
             settings: settings,
             bookData: bookData,
-            localBookAnnotations: localNotes.isEmpty ? nil : localNotes
+            localBookAnnotations: localNotes.isEmpty ? nil : localNotes,
+            localBookBookmarks: localBookmarks.isEmpty ? nil : localBookmarks
         )
 
         let encoder = JSONEncoder()
@@ -1246,7 +1272,7 @@ final class MeViewModel: ObservableObject {
         return BackupExportArtifact(
             data: encodedData,
             suggestedFilename: "mtsk\(categoryPrefix)-backup-\(formatter.string(from: package.exportedAt)).mtskbackup",
-            isEmptyForAutomaticICloudBackup: sources.isEmpty && progressEntries.isEmpty && localNotes.isEmpty
+            isEmptyForAutomaticICloudBackup: sources.isEmpty && progressEntries.isEmpty && localNotes.isEmpty && localBookmarks.isEmpty
         )
     }
 
@@ -2147,21 +2173,34 @@ final class MeViewModel: ObservableObject {
         }
 
         let localNotes = package.localBookAnnotations ?? []
+        let localBookmarks = package.localBookBookmarks ?? []
         var localNoteReport = BackupAnnotationRestoreReport()
+        var localBookmarkReport = BackupBookmarkRestoreReport()
+        let acceptedLocalIDs = Set(
+            localBooks
+                .filter { $0.pendingArchiveRestore != true }
+                .map { LocalBookReadAloudSource.bookID(for: $0) }
+        )
         if !localNotes.isEmpty {
             if let bookDataStore {
-                let localIDs = Set(
-                    localBooks
-                        .filter { $0.pendingArchiveRestore != true }
-                        .map { LocalBookReadAloudSource.bookID(for: $0) }
-                )
                 localNoteReport = try await bookDataStore.restoreAnnotations(
                     localNotes,
-                    accepted: localIDs,
+                    accepted: acceptedLocalIDs,
                     overwrite: { _ in strategy == .remoteWins }
                 )
             } else {
                 localNoteReport = BackupAnnotationRestoreReport(storeUnavailableCount: localNotes.count)
+            }
+        }
+        if !localBookmarks.isEmpty {
+            if let bookDataStore {
+                localBookmarkReport = try await bookDataStore.restoreBookmarks(
+                    localBookmarks,
+                    accepted: acceptedLocalIDs,
+                    overwrite: { _ in strategy == .remoteWins }
+                )
+            } else {
+                localBookmarkReport = BackupBookmarkRestoreReport(storeUnavailableCount: localBookmarks.count)
             }
         }
 
@@ -2175,59 +2214,109 @@ final class MeViewModel: ObservableObject {
             || !package.settings.isEmpty
             || !(package.bookData?.isEmpty ?? true)
 
-        if !localNotes.isEmpty && !hasOtherRestorableContent {
-            if localNoteReport.storeUnavailableCount > 0 {
-                actionMessage = String(localized: "未恢复本地书籍笔记：当前环境暂不支持写入笔记数据，已跳过 \(localNoteReport.storeUnavailableCount) 条。")
-            } else if localNoteReport.restoredCount == 0 && localNoteReport.skippedNewerOrSameCount == 0 {
-                actionMessage = String(localized: "未恢复本地书籍笔记：本机未找到对应的本地书籍，已跳过 \(localNoteReport.skippedMissingBookCount) 条。")
-            } else if localNoteReport.restoredCount == 0 {
-                var parts: [String] = [
-                    String(localized: "保留本机较新或相同笔记 \(localNoteReport.skippedNewerOrSameCount) 条")
-                ]
-                if localNoteReport.skippedMissingBookCount > 0 {
-                    parts.append(String(localized: "因未找到对应本地书籍跳过 \(localNoteReport.skippedMissingBookCount) 条"))
-                }
-                actionMessage = String(localized: "本地书籍笔记无需更新：") + parts.joined(separator: "，") + String(localized: "。", comment: "Sentence terminator")
+        if (!localNotes.isEmpty || !localBookmarks.isEmpty) && !hasOtherRestorableContent {
+            if localBookmarks.isEmpty {
+                actionMessage = Self.localOnlyRestoreActionMessage(
+                    subject: "本地书籍笔记",
+                    itemLabel: "笔记",
+                    report: localNoteReport
+                )
+            } else if localNotes.isEmpty {
+                actionMessage = Self.localOnlyRestoreActionMessage(
+                    subject: "本地书籍书签",
+                    itemLabel: "书签",
+                    report: localBookmarkReport
+                )
             } else {
-                var parts: [String] = [
-                    String(localized: "已恢复本地书籍笔记 \(localNoteReport.restoredCount) 条")
-                ]
-                if localNoteReport.skippedNewerOrSameCount > 0 {
-                    parts.append(String(localized: "保留较新或相同笔记 \(localNoteReport.skippedNewerOrSameCount) 条"))
+                let totalRestored = localNoteReport.restoredCount + localBookmarkReport.restoredCount
+                let totalSkippedNewer = localNoteReport.skippedNewerOrSameCount + localBookmarkReport.skippedNewerOrSameCount
+                let parts = Self.localMixedRestoreParts(
+                    label: "本地笔记",
+                    report: localNoteReport
+                ) + Self.localMixedRestoreParts(
+                    label: "本地书签",
+                    report: localBookmarkReport
+                )
+                if totalRestored == 0 && totalSkippedNewer == 0 {
+                    actionMessage = String(localized: "未恢复本地书籍数据：") + parts.joined(separator: "，") + String(localized: "。", comment: "Sentence terminator")
+                } else if totalRestored == 0 {
+                    actionMessage = String(localized: "本地书籍数据无需更新：") + parts.joined(separator: "，") + String(localized: "。", comment: "Sentence terminator")
+                } else {
+                    actionMessage = String(localized: "恢复完成：") + parts.joined(separator: "，") + String(localized: "。", comment: "Sentence terminator")
                 }
-                if localNoteReport.skippedMissingBookCount > 0 {
-                    parts.append(String(localized: "因未找到对应本地书籍跳过 \(localNoteReport.skippedMissingBookCount) 条"))
-                }
-                actionMessage = String(localized: "恢复完成：") + parts.joined(separator: "，") + String(localized: "。", comment: "Sentence terminator")
             }
             return restoredBookIDs
         }
 
-        var localNoteSummaryParts: [String] = []
+        var localSummaryParts: [String] = []
         if !localNotes.isEmpty {
-            if localNoteReport.restoredCount > 0 {
-                localNoteSummaryParts.append(String(localized: "已恢复本地书籍笔记 \(localNoteReport.restoredCount) 条"))
-            }
-            if localNoteReport.skippedNewerOrSameCount > 0 {
-                localNoteSummaryParts.append(String(localized: "保留较新或相同本地笔记 \(localNoteReport.skippedNewerOrSameCount) 条"))
-            }
-            if localNoteReport.skippedMissingBookCount > 0 {
-                localNoteSummaryParts.append(String(localized: "因未找到对应本地书籍跳过 \(localNoteReport.skippedMissingBookCount) 条本地笔记"))
-            }
-            if localNoteReport.storeUnavailableCount > 0 {
-                localNoteSummaryParts.append(String(localized: "因当前环境无法写入跳过 \(localNoteReport.storeUnavailableCount) 条本地笔记"))
-            }
+            localSummaryParts.append(contentsOf: Self.localMixedRestoreParts(label: "本地笔记", report: localNoteReport))
         }
-        let localNoteSuffix = localNoteSummaryParts.isEmpty
+        if !localBookmarks.isEmpty {
+            localSummaryParts.append(contentsOf: Self.localMixedRestoreParts(label: "本地书签", report: localBookmarkReport))
+        }
+        let localDataSuffix = localSummaryParts.isEmpty
             ? ""
-            : "；" + localNoteSummaryParts.joined(separator: "，")
+            : "；" + localSummaryParts.joined(separator: "，")
 
         if skippedNewerLocalProgressCount > 0 || skippedSourceCount > 0 {
-            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，按“\(strategy.title)”策略跳过 \(skippedSourceCount) 个书源、\(skippedNewerLocalProgressCount) 条书架记录") + localNoteSuffix + String(localized: "。", comment: "Sentence terminator")
+            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，按“\(strategy.title)”策略跳过 \(skippedSourceCount) 个书源、\(skippedNewerLocalProgressCount) 条书架记录") + localDataSuffix + String(localized: "。", comment: "Sentence terminator")
         } else {
-            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，策略：\(strategy.title)") + localNoteSuffix + String(localized: "。", comment: "Sentence terminator")
+            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，策略：\(strategy.title)") + localDataSuffix + String(localized: "。", comment: "Sentence terminator")
         }
         return restoredBookIDs
+    }
+
+    private static func localOnlyRestoreActionMessage(
+        subject: String,
+        itemLabel: String,
+        report: BackupAnnotationRestoreReport
+    ) -> String {
+        if report.storeUnavailableCount > 0 {
+            return String(localized: "未恢复\(subject)：当前环境暂不支持写入\(itemLabel)数据，已跳过 \(report.storeUnavailableCount) 条。")
+        }
+        if report.restoredCount == 0 && report.skippedNewerOrSameCount == 0 {
+            return String(localized: "未恢复\(subject)：本机未找到对应的本地书籍，已跳过 \(report.skippedMissingBookCount) 条。")
+        }
+        if report.restoredCount == 0 {
+            var parts: [String] = [
+                String(localized: "保留本机较新或相同\(itemLabel) \(report.skippedNewerOrSameCount) 条")
+            ]
+            if report.skippedMissingBookCount > 0 {
+                parts.append(String(localized: "因未找到对应本地书籍跳过 \(report.skippedMissingBookCount) 条"))
+            }
+            return String(localized: "\(subject)无需更新：") + parts.joined(separator: "，") + String(localized: "。", comment: "Sentence terminator")
+        }
+        var parts: [String] = [
+            String(localized: "已恢复\(subject) \(report.restoredCount) 条")
+        ]
+        if report.skippedNewerOrSameCount > 0 {
+            parts.append(String(localized: "保留较新或相同\(itemLabel) \(report.skippedNewerOrSameCount) 条"))
+        }
+        if report.skippedMissingBookCount > 0 {
+            parts.append(String(localized: "因未找到对应本地书籍跳过 \(report.skippedMissingBookCount) 条"))
+        }
+        return String(localized: "恢复完成：") + parts.joined(separator: "，") + String(localized: "。", comment: "Sentence terminator")
+    }
+
+    private static func localMixedRestoreParts(
+        label: String,
+        report: BackupAnnotationRestoreReport
+    ) -> [String] {
+        var parts: [String] = []
+        if report.restoredCount > 0 {
+            parts.append(String(localized: "已恢复\(label) \(report.restoredCount) 条"))
+        }
+        if report.skippedNewerOrSameCount > 0 {
+            parts.append(String(localized: "保留较新或相同\(label) \(report.skippedNewerOrSameCount) 条"))
+        }
+        if report.skippedMissingBookCount > 0 {
+            parts.append(String(localized: "因未找到对应本地书籍跳过 \(report.skippedMissingBookCount) 条\(label)"))
+        }
+        if report.storeUnavailableCount > 0 {
+            parts.append(String(localized: "因当前环境无法写入跳过 \(report.storeUnavailableCount) 条\(label)"))
+        }
+        return parts
     }
 
     func decodeValidatedICloudBackup(from data: Data) throws -> BackupPackage {
