@@ -114,15 +114,13 @@ struct LocalBookReaderView: View {
     @State private var appearanceMessage: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var barsVisible = false
-    /// 与在线阅读器同一套三段状态：`panel` 是「当前在用的面板」，`renderedPanel` 是真正挂在视图里
-    /// 的那一个，`isPanelVisible` 驱动它的进出场过渡。
-    ///
-    /// 关面板时先只把 `isPanelVisible` 置 false 播放退出过渡，等动画走完再卸掉 `renderedPanel`。
-    /// 直接从 `if panel == .contents` 里摘除的话，子树当场消失，`.appMove` 的退出没有对象可演。
-    @State private var panel: Panel?
-    @State private var renderedPanel: Panel?
-    @State private var isPanelVisible = false
-    @State private var panelTransitionID = 0
+    /// 面板三段状态统一走共享状态机（`ReaderPanelTransitionState`）：`panel` 是「当前在用的面板」，
+    /// `renderedPanel` 是真正挂在视图里的那一个，`isPanelVisible` 驱动进出场过渡。
+    /// 下面三个只读别名保持既有调用点不变；状态只在 open/close 里经状态机转换。
+    @State private var panelState = ReaderPanelTransitionState<Panel>()
+    private var panel: Panel? { panelState.active }
+    private var renderedPanel: Panel? { panelState.rendered }
+    private var isPanelVisible: Bool { panelState.isVisible }
     @State private var catalogReversed = false
     @State private var catalogSegment = 0
     @State private var catalogSearch = ""
@@ -908,15 +906,9 @@ struct LocalBookReaderView: View {
     private func open(_ target: Panel) {
         autoReadSession.pause()
         brightness = Double(UIScreen.main.brightness)
-        panelTransitionID += 1
-        // 面板之间切换用更短的 overlay 动画，从收起状态打开用 chrome 动画——与在线阅读器一致。
-        let animation = renderedPanel != nil && isPanelVisible
-            ? AppMotion.overlay(reduceMotion: reduceMotion)
-            : AppMotion.panel(reduceMotion: reduceMotion)
+        let animation = panelState.openingAnimation(reduceMotion: reduceMotion)
         withAnimation(animation) {
-            panel = target
-            renderedPanel = target
-            isPanelVisible = true
+            panelState.applyOpen(target)
             barsVisible = true
         }
     }
@@ -926,36 +918,27 @@ struct LocalBookReaderView: View {
     }
     private func finishInteractiveCatalogDismissToReading() {
         guard panel == .contents else { return }
-        panelTransitionID += 1
         originalImageInToolbar = nil
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            isPanelVisible = false
-            renderedPanel = nil
-            panel = nil
+            panelState.finishImmediately()
             barsVisible = false
         }
     }
     private func closePanel(hideBars: Bool = false) {
-        panelTransitionID += 1
-        let transition = panelTransitionID
         // 只先收起，让 .appMove 的退出过渡有对象可演；卡片真的卸掉放在动画之后。
         withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) {
-            isPanelVisible = false
-            panel = nil
+            panelState.applyClose()
             if hideBars { barsVisible = false }
         }
+        let transition = panelState.transitionID
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: panelCleanupDelayNanoseconds)
+            try? await Task.sleep(nanoseconds: ReaderPanelTransitionState<Panel>.cleanupDelayNanoseconds(reduceMotion: reduceMotion))
             // 这期间又开了别的面板就别卸了。
-            guard transition == panelTransitionID, panel == nil else { return }
-            renderedPanel = nil
+            guard panelState.shouldRetireRendered(token: transition) else { return }
+            panelState.retireRendered()
         }
-    }
-    /// 与在线阅读器的退场清理时机一致。
-    private var panelCleanupDelayNanoseconds: UInt64 {
-        reduceMotion ? 120_000_000 : 320_000_000
     }
     private func seek(_ value: Double) {
         if usesPageControls {
