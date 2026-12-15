@@ -5,6 +5,7 @@
 //  配置管理的行为测试。
 //
 
+import Foundation
 import XCTest
 @testable import mtsk
 
@@ -317,6 +318,43 @@ final class ConfigTransferServiceTests: XCTestCase {
     }
 
     // MARK: 完整性
+
+    // MARK: 文件往返兼容
+
+    func testDecodeAcceptsFractionalSecondTimestamp() throws {
+        // 不同 iOS 版本导出的日期串可能带毫秒；解码必须两种都认，
+        // 否则本 App 自己导出的文件会报"无法解析"。
+        let json = """
+        {"format":"mtsk.config-transfer","version":1,"exportedAt":"2026-12-15T09:01:51.123Z","appVersion":"1.0 (1)","entries":[{"key":"bs_autoAddOnRead","kind":"bool","value":"true"}]}
+        """
+        let package = try ConfigTransferPackage.decode(from: Data(json.utf8))
+        XCTAssertEqual(package.entries.count, 1)
+    }
+
+    func testDecodeAcceptsPlainISOTimestamp() throws {
+        let json = """
+        {"format":"mtsk.config-transfer","version":1,"exportedAt":"2026-12-15T09:01:51Z","appVersion":"1.0 (1)","entries":[{"key":"bs_autoAddOnRead","kind":"bool","value":"true"}]}
+        """
+        let package = try ConfigTransferPackage.decode(from: Data(json.utf8))
+        XCTAssertEqual(package.entries.count, 1)
+    }
+
+    func testExportedDataCanBeDecodedBack() throws {
+        defaults.set(true, forKey: "bs_autoAddOnRead")
+        defaults.set(22.0, forKey: "tr_fontSize")
+        let package = try ConfigTransferService.makePackage(from: defaults)
+        let data = try package.encodedData()
+
+        let decoded = try ConfigTransferPackage.decode(from: data)
+        XCTAssertEqual(decoded.entries.count, package.entries.count)
+        XCTAssertEqual(decoded.entries, package.entries)
+    }
+
+    func testConfigFileExtensionIsRecognizedForOpenIn() {
+        // 从「文件」App 用本 App 打开配置文件时必须被识别，否则会走"不支持的文件"提示。
+        let url = URL(fileURLWithPath: "/tmp/mtsk-config-1.\(ConfigTransferPackage.fileExtension)")
+        XCTAssertEqual(ExternalFileImportKind(fileURL: url), .configuration)
+    }
 
     func testCatalogHasNoDuplicateKeys() {
         XCTAssertTrue(ConfigTransferCatalog.duplicateKeys.isEmpty,

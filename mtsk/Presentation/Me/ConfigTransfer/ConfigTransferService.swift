@@ -138,8 +138,35 @@ struct ConfigTransferPackage: Codable, Hashable, Sendable {
 
     static func makeDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        // 导出方可能是 App 的其它版本，日期串可能带也可能不带毫秒，
+        // 少数情况还是 Unix 时间戳。这里一并接受，避免"文件明明是本 App
+        // 导出的却解不开"。
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            if let timestamp = try? container.decode(Double.self) {
+                return Date(timeIntervalSince1970: timestamp)
+            }
+            let text = try container.decode(String.self)
+            if let date = parseISO8601Date(text) {
+                return date
+            }
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "无法识别的日期格式：\(text)"
+            )
+        }
         return decoder
+    }
+
+    /// 依次尝试「带毫秒」与「不带毫秒」两种 ISO 8601 写法。
+    static func parseISO8601Date(_ text: String) -> Date? {
+        let withFractional = ISO8601DateFormatter()
+        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = withFractional.date(from: text) { return date }
+
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: text)
     }
 
     func encodedData() throws -> Data {

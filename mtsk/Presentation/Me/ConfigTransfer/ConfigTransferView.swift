@@ -15,8 +15,16 @@ import UniformTypeIdentifiers
 // MARK: - 文件类型
 
 extension UTType {
-    /// 导出文件使用 `.mtskconfig` 扩展名，自定义 UTI 便于系统按应用打开。
-    static let appConfigTransfer = UTType(exportedAs: "com.mtsk.config-transfer", conformingTo: .json)
+    /// 导出文件使用 `.mtskconfig` 扩展名。
+    ///
+    /// 这里**不能**用 `UTType(exportedAs:)`：该标识符已经在 Info.plist 的
+    /// `UTExportedTypeDeclarations` 里声明过，运行时再声明一次会让这个类型丢掉
+    /// 扩展名标签，导出的文件在文件选择器里可能被识别成未知类型而灰掉。
+    /// 先用标识符查已声明的类型，查不到再按扩展名解析，最后才退回 JSON。
+    static let appConfigTransfer =
+        UTType("com.mtsk.config-transfer")
+        ?? UTType(filenameExtension: ConfigTransferPackage.fileExtension)
+        ?? .json
 }
 
 // MARK: - 文件文档
@@ -51,6 +59,9 @@ struct ConfigTransferDocument: FileDocument {
 struct ConfigTransferView: View {
     /// 目标存储。默认 App 标准域，单元测试与实际重定向都可注入。
     private let defaults: UserDefaults
+    /// 从「文件」App 用本 App 打开配置文件时，进入页面直接预载这份文件。
+    private let initialFileURL: URL?
+    @State private var didLoadInitialFile = false
 
     @State private var exportDocument: ConfigTransferDocument?
     @State private var isExporterPresented = false
@@ -64,8 +75,9 @@ struct ConfigTransferView: View {
     @State private var activeAlert: ConfigTransferAlert?
     @State private var showOnlyChanges = true
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, initialFileURL: URL? = nil) {
         self.defaults = defaults
+        self.initialFileURL = initialFileURL
     }
 
     var body: some View {
@@ -81,6 +93,11 @@ struct ConfigTransferView: View {
         .appReadableListWidth()
         .navigationTitle("配置管理")
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            guard !didLoadInitialFile, let initialFileURL else { return }
+            didLoadInitialFile = true
+            loadPreview(from: initialFileURL)
+        }
         .fileExporter(
             isPresented: $isExporterPresented,
             document: exportDocument,
@@ -97,12 +114,14 @@ struct ConfigTransferView: View {
         }
         .fileImporter(
             isPresented: $isImporterPresented,
-            // 同时接受按扩展名解析出的 UTType：即使系统还没刷新自定义类型声明，
-            // .mtskconfig 文件也不会在文件选择器里变灰选不中。
+            // `.item` 是文件类型树的根，等于"任何文件都能选"。配置文件最终要靠内容
+            // 校验把关，所以这里放宽到最宽，避免自定义 UTI 在系统里没刷新时导出的
+            // 文件被灰掉、根本点不中（这是"导出后无法再导入"的直接原因之一）。
             allowedContentTypes: [
                 .appConfigTransfer,
                 .json,
-                UTType(filenameExtension: ConfigTransferPackage.fileExtension) ?? .data
+                .data,
+                .item
             ],
             allowsMultipleSelection: false
         ) { result in
@@ -111,7 +130,7 @@ struct ConfigTransferView: View {
                 guard let url = urls.first else { return }
                 loadPreview(from: url)
             case .failure(let error):
-                activeAlert = .error(String(localized: "打开配置失败：\(error.localizedDescription)"))
+                activeAlert = .error(String(localized: "打开文件选择器失败：\(error.localizedDescription)"))
             }
         }
         .alert(
@@ -212,6 +231,11 @@ struct ConfigTransferView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
+            if preview.changes.isEmpty {
+                Text(String(localized: "没有需要导入的项：文件里的配置与当前设置完全一致。"))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
         } header: {
             Text("导入预览")
         }
@@ -233,21 +257,32 @@ struct ConfigTransferView: View {
             Text("差异清单")
         }
 
-        Section {
-            Button {
-                applySelected()
-            } label: {
-                Text(String(localized: "导入选中的 \(selectedKeys.count) 项"))
-                    .frame(maxWidth: .infinity)
+        if preview.changes.isEmpty {
+            Section {
+                Button(role: .cancel) {
+                    discardPreview()
+                } label: {
+                    Text(String(localized: "关闭"))
+                        .frame(maxWidth: .infinity)
+                }
             }
-            .disabled(selectedKeys.isEmpty)
-            .accessibilityIdentifier("configTransfer.apply")
+        } else {
+            Section {
+                Button {
+                    applySelected()
+                } label: {
+                    Text(String(localized: "导入选中的 \(selectedKeys.count) 项"))
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(selectedKeys.isEmpty)
+                .accessibilityIdentifier("configTransfer.apply")
 
-            Button(role: .cancel) {
-                discardPreview()
-            } label: {
-                Text(String(localized: "取消"))
-                    .frame(maxWidth: .infinity)
+                Button(role: .cancel) {
+                    discardPreview()
+                } label: {
+                    Text(String(localized: "取消"))
+                        .frame(maxWidth: .infinity)
+                }
             }
         }
     }
@@ -360,11 +395,14 @@ struct ConfigTransferView: View {
 
     private func loadPreview(from url: URL) {
         resetResultMessage = nil
-        // 外部文件可能来自"文件"App 的其它位置，需要安全作用域访问。
-        let needsScoped = url.startAccessingSecurityScopedResource()
-        defer { if needsScoped { url.stopAccessingSecurityScopedResource() } }
+        let data: Data
         do {
-            let data = try Data(contentsOf: url)
+            data = try readConfigurationData(from: url)
+        } catch {
+            activeAlert = .error(String(localized: "无法读取「\(url.lastPathComponent)」：\(error.localizedDescription)"))
+            return
+        }
+        do {
             let package = try ConfigTransferPackage.decode(from: data)
             let preview = try ConfigTransferService.preview(
                 package,
@@ -374,10 +412,46 @@ struct ConfigTransferView: View {
             self.pendingPackage = package
             self.preview = preview
             self.selectedKeys = Set(preview.changes.map(\.key))
-            self.lastResultMessage = nil
+            self.lastResultMessage = preview.changes.isEmpty
+                ? String(localized: "这份配置与当前设置完全一致，没有需要导入的项。")
+                : nil
         } catch {
-            activeAlert = .error(error.localizedDescription)
+            activeAlert = .error(
+                String(localized: "「\(url.lastPathComponent)」不是可用的配置文件：\(error.localizedDescription)")
+            )
         }
+    }
+
+    /// 读取用户选中的配置文件。
+    ///
+    /// 走 `NSFileCoordinator`：iCloud Drive 里尚未下载到本机的文件，直接
+    /// `Data(contentsOf:)` 会报"文件不存在"或权限错误；协调器会先触发下载。
+    /// 同时兼顾安全作用域——部分位置（如"我的 iPhone"）不需要也能读。
+    private func readConfigurationData(from url: URL) throws -> Data {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+        var coordinationError: NSError?
+        var readResult: Result<Data, Error>?
+        NSFileCoordinator(filePresenter: nil).coordinate(
+            readingItemAt: url,
+            options: [],
+            error: &coordinationError
+        ) { readableURL in
+            readResult = Result { try Data(contentsOf: readableURL, options: .mappedIfSafe) }
+        }
+
+        if let readResult, case .success(let data) = readResult {
+            return data
+        }
+        if let readResult, case .failure(let error) = readResult {
+            throw error
+        }
+        if let coordinationError {
+            throw coordinationError
+        }
+        // 协调器没给回调时的兜底。
+        return try Data(contentsOf: url, options: .mappedIfSafe)
     }
 
     private func applySelected() {

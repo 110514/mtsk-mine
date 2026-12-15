@@ -20,6 +20,8 @@ enum ExternalFileImportKind: Equatable {
     case appTheme
     /// 朗读语音包 JSON（Legado HttpTTS 或 `mtsk-voicepack`）。
     case voicePack
+    /// `.mtskconfig`：配置管理导出的功能开关配置文件。
+    case configuration
 
     init?(fileURL: URL) {
         guard fileURL.isFileURL else { return nil }
@@ -39,6 +41,7 @@ enum ExternalFileImportKind: Equatable {
         case "ttf", "otf", "ttc", "xms": self = .appearance
         case ThemePackage.fileExtension: self = .appTheme
         case VoicePackArchiveInstaller.fileExtension: self = .voicePack
+        case ConfigTransferPackage.fileExtension: self = .configuration
         case "zip", "tar", "tbz", "tbz2", "tgz", "txz", "bz2", "gz", "xz":
             guard VoicePackArchiveInstaller.looksLikeOfflineVoicePackArchive(at: fileURL) else {
                 return nil

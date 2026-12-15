@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import Foundation
 import UniformTypeIdentifiers
 import CoreSpotlight
 #if canImport(UIKit)
@@ -246,6 +247,8 @@ struct RootView: View {
     @State private var showsQRSourceScanner = false
     @State private var externalSourceFiles: [(url: URL, didAccess: Bool)] = []
     @State private var externalSourceImportTask: Task<Void, Never>?
+    /// 从「文件」App 打开 `.mtskconfig` 时，用它拉起配置管理页并预载文件。
+    @State private var pendingConfigurationImport: PendingConfigurationImport?
     @SceneStorage("root.navigation.path.snapshot") private var rootNavigationPathSnapshot = ""
     private let isUITesting: Bool = {
         #if DEBUG
@@ -862,6 +865,17 @@ struct RootView: View {
             )
         }
         .onAppear { PerfTrace.markOnce("coldStart.rootAppear") }
+        .sheet(item: $pendingConfigurationImport) { pending in
+            NavigationView {
+                ConfigTransferView(initialFileURL: pending.url)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(String(localized: "关闭")) { pendingConfigurationImport = nil }
+                        }
+                    }
+            }
+            .navigationViewStyle(.stack)
+        }
         .onReceive(NotificationCenter.default.publisher(for: ReaderContentFilterStore.didAutoDisableRulesNotification)) { note in
             guard let names = note.userInfo?["names"] as? [String], !names.isEmpty else { return }
             let message = ReaderContentFilterStore.autoDisabledMessage(names: names)
@@ -1639,7 +1653,7 @@ struct RootView: View {
         }
         if url.isFileURL {
             guard ExternalFileImportKind(fileURL: url) != nil else {
-                appState.showToast(String(localized: "支持 PDF、EPUB、TXT 书籍、JSON/JS/XBS 书源、TTF/OTF/TTC 字体、XMS 阅读主题、MTSKTHEME 界面主题及语音包。"))
+                appState.showToast(String(localized: "支持 PDF、EPUB、TXT 书籍、JSON/JS/XBS 书源、TTF/OTF/TTC 字体、XMS 阅读主题、MTSKTHEME 界面主题、MTSKCONFIG 配置文件及语音包。"))
                 return
             }
             guard !externalSourceFiles.contains(where: { $0.url == url }) else { return }
@@ -1836,6 +1850,14 @@ struct RootView: View {
                 } else if kind == .voicePack {
                     appState.showToast("正在解析语音包…")
                     await voicePackCoordinator.importFromFileURL(file.url)
+                } else if kind == .configuration {
+                    // 配置导入要预览后再写，直接把文件交给配置管理页；页面弹出 sheet。
+                    do {
+                        let staged = try Self.stageConfigurationFileForImport(file.url)
+                        pendingConfigurationImport = PendingConfigurationImport(url: staged)
+                    } catch {
+                        appState.showToast(String(localized: "读取配置文件失败：\(error.localizedDescription)"))
+                    }
                 } else if kind == .appearance {
                     do {
                         let isTheme = file.url.pathExtension.lowercased() == "xms"
@@ -1879,6 +1901,20 @@ struct RootView: View {
                 externalSourceFiles.removeFirst()
             }
         }
+    }
+
+    /// 把外部打开的配置文件复制到临时目录再交给导入页。
+    ///
+    /// 「文件」App 传进来的安全作用域 URL 在外部文件处理循环结束后就会失效，
+    /// 而导入预览是稍后异步进行的，先复制一份最稳。
+    private static func stageConfigurationFileForImport(_ url: URL) throws -> URL {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let destination = directory.appendingPathComponent(
+            "mtsk-config-import-\(UUID().uuidString).\(ConfigTransferPackage.fileExtension)"
+        )
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.copyItem(at: url, to: destination)
+        return destination
     }
 
     private func syncDrawerState(menuWidth: CGFloat) {
@@ -3043,3 +3079,9 @@ private struct RootSkinStateDiagnosticProbe: View {
     }
 }
 #endif
+
+/// 待导入的配置文件（用 UUID 作为 Identifiable，便于同一个文件重复打开时重新弹窗）。
+struct PendingConfigurationImport: Identifiable {
+    let id = UUID()
+    let url: URL
+}
