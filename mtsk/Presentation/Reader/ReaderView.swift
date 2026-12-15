@@ -294,7 +294,15 @@ private struct ReaderScreen: View {
     @State private var isAppChangingBrightness = false
     @State private var appBrightnessWriteDeadline = Date.distantPast
     @State private var pendingPaymentPayload: ReaderPaymentActionPayload?
+    @State private var deferredPaymentAction: DeferredPaymentAction?
     @State private var isExecutingPaymentAction = false
+
+    private enum DeferredPaymentAction {
+        case openBrowser(ReaderPaymentActionPayload)
+        case refreshAfterPaySuccess(ReaderPaymentActionPayload)
+        case executePayAction(ReaderPaymentActionPayload)
+        case openExternalURL(URL)
+    }
     @State private var progressCommitTask: Task<Void, Never>?
     @State private var readerExportDocument: ReaderExportDocument?
     @State private var isReaderExporterPresented = false
@@ -739,37 +747,78 @@ private struct ReaderScreen: View {
                 jumpFromCatalogOverlay(chapter)
             })
             .id(viewModel.bookID)
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(item: $exportPrompt, onDismiss: continueExportAfterPrompt) { prompt in
-            switch prompt {
-            case .scope(let format):
-                ReaderExportScopeSheet(
-                    onSelect: { chooseExportAction(.start(format, currentOnly: $0)) },
-                    onCancel: { exportPrompt = nil }
-                )
-            case .recovery(let recovery):
-                ReaderExportRecoverySheet(
-                    batch: recovery.batch,
-                    onRetry: { chooseExportAction(.retry(recovery)) },
-                    onExportPartial: { chooseExportAction(.partial(recovery)) },
-                    onCancel: { exportPrompt = nil }
-                )
+            Group {
+                switch prompt {
+                case .scope(let format):
+                    ReaderExportScopeSheet(
+                        onSelect: { chooseExportAction(.start(format, currentOnly: $0)) },
+                        onCancel: { exportPrompt = nil }
+                    )
+                case .recovery(let recovery):
+                    ReaderExportRecoverySheet(
+                        batch: recovery.batch,
+                        onRetry: { chooseExportAction(.retry(recovery)) },
+                        onExportPartial: { chooseExportAction(.partial(recovery)) },
+                        onCancel: { exportPrompt = nil }
+                    )
+                }
             }
+            .preferredColorScheme(readerPreferredColorScheme)
         }
-        .confirmationDialog("缓存剩余章节", isPresented: $confirmsRemainingCache, titleVisibility: .visible) {
-            Button("开始缓存") { cacheUpcomingChapters(limit: nil) }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("先读取完整目录，再缓存当前阅读位置之后的章节。已缓存的章节会跳过。")
+        .sheet(isPresented: $confirmsRemainingCache) {
+            ReaderActionChoiceSheet(
+                title: "缓存剩余章节",
+                message: "先读取完整目录，再缓存当前阅读位置之后的章节。已缓存的章节会跳过。",
+                options: [
+                    ReaderActionChoiceOption(
+                        id: "startCache",
+                        title: "开始缓存",
+                        systemImage: "arrow.down.circle",
+                        action: {
+                            confirmsRemainingCache = false
+                            cacheUpcomingChapters(limit: nil)
+                        }
+                    )
+                ],
+                onCancel: { confirmsRemainingCache = false }
+            )
+            .preferredColorScheme(readerPreferredColorScheme)
+        }
+        .sheet(isPresented: $showsBookFanjianDialog) {
+            let selectedMode = ChineseConversionMode(rawValue: viewModel.bookExtra?.fanjianMode ?? -1) ?? .followGlobal
+            let globalTitle = ReaderChineseConversionMode(rawValue: fanjianMode)?.title ?? String(localized: "保持原文")
+            ReaderActionChoiceSheet(
+                title: "繁简转换（仅当前书）",
+                options: ChineseConversionMode.allCases.map { mode in
+                    ReaderActionChoiceOption(
+                        id: "fanjian.\(mode.rawValue)",
+                        title: mode.title,
+                        subtitle: mode == .followGlobal ? "当前全局：\(globalTitle)" : nil,
+                        isSelected: selectedMode == mode,
+                        accessibilityIdentifier: "reader.fanjian.mode.\(mode.rawValue)",
+                        action: {
+                            showsBookFanjianDialog = false
+                            Task { await viewModel.setBookFanjianMode(mode == .followGlobal ? nil : mode.rawValue) }
+                        }
+                    )
+                },
+                onCancel: { showsBookFanjianDialog = false }
+            )
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(isPresented: $showsCacheFailures) {
             if let failures = chapterCacheReport?.failures {
                 ReaderChapterCacheFailuresSheet(failures: failures)
+                    .preferredColorScheme(readerPreferredColorScheme)
             }
         }
         .sheet(isPresented: $showsAppearanceManager) {
             ReaderAppearanceManager(fontName: preferenceBinding(\.fontName), themeIndex: preferenceBinding(\.themeIndex),
                                     bookPreferences: readerPreferences)
+                .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(isPresented: $showsReviewSources) {
             ReaderReviewSourcesSheet(viewModel: viewModel) {
@@ -777,11 +826,13 @@ private struct ReaderScreen: View {
                 openReviewsPanel()
             }
                 .id(viewModel.currentChapter.id)
+                .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(isPresented: $showsBookReviews) {
             if let bookReviewContext {
                 XBSBookReviewSheet(context: bookReviewContext, detailURL: viewModel.readerActionBookURL,
                                    book: viewModel.readerBookReviewMetadata, title: viewModel.bookTitle)
+                    .preferredColorScheme(readerPreferredColorScheme)
             }
         }
         .listeningSetup($listeningRequest)
@@ -789,6 +840,7 @@ private struct ReaderScreen: View {
             CompatibleNavigationRoot {
                 TTSConfigSettingsView()
             }
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(item: $pendingCloudConsent, onDismiss: {
             let action = afterCloudConsent
@@ -801,12 +853,15 @@ private struct ReaderScreen: View {
                 ttsProfileStore.selectProfile(profile)
                 cloudConsentApproved = true
             }
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(isPresented: $showsContentFilter, onDismiss: reloadContentAfterFilterEdit) {
             ReaderContentFilterView(bookScope: viewModel.readerFilterBookScope)
+                .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(isPresented: $showsTapZoneEditor) {
             ReaderTapZoneEditor()
+                .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(isPresented: $showsSwipeGestureEditor) {
             CompatibleNavigationRoot {
@@ -818,6 +873,7 @@ private struct ReaderScreen: View {
                     }
                 )
             }
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(item: $annotationController.activeNoteDraft) { draft in
             ReaderNoteEditorSheet(
@@ -842,11 +898,13 @@ private struct ReaderScreen: View {
                     }
                 }
             )
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(item: $annotationController.activeSharePayload) { payload in
             ReaderQuoteShareSheet(payload: payload) {
                 Task { await showToast("已复制") }
             }
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .hidesNavigationBarCompat(allowsBackGesture: false)
         .alert("加入书架失败", isPresented: Binding(
@@ -1080,64 +1138,14 @@ private struct ReaderScreen: View {
             let progressInfo = conflict.existingChapterTitle != nil ? "（已读至：\(conflict.existingChapterTitle!)）" : ""
             Text("书架中已存在该书源的《\(conflict.bookTitle)》\(progressInfo)。请选择直接打开已有书籍，或使用当前进度覆盖它。")
         }
-        .confirmationDialog(
-            "确认购买或解锁",
-            isPresented: Binding(
-                get: { pendingPaymentPayload != nil },
-                set: { isPresented in
-                    if !isPresented {
-                        pendingPaymentPayload = nil
-                    }
-                }
-            ),
-            titleVisibility: .visible
-        ) {
-            // 对标 Android payAction() 的结果分支处理：
-            //   isAbsUrl() → WebViewActivity（内置浏览器完成支付）
-            //   isTrue()   → delContent + loadChapterList（自动刷新章节）
-            if let payload = pendingPaymentPayload, payload.jsResultIsAbsUrl {
-                // JS 返回了 URL → 需要打开支付网页（对标 Android startActivity<WebViewActivity>）
-                Button("在浏览器中完成支付") {
-                    guard let payload = pendingPaymentPayload else { return }
-                    Task {
-                        await presentPayActionBrowser(payload)
-                    }
-                    pendingPaymentPayload = nil
-                }
-            } else if let payload = pendingPaymentPayload, payload.jsResultIsTrue {
-                // JS 返回 truthy → 购买已完成，自动刷新（对标 Android delContent + loadChapterList）
-                Button("已购买，刷新章节", role: .none) {
-                    guard let payload = pendingPaymentPayload else { return }
-                    Task {
-                        await refreshChapterAfterPaySuccess(payload)
-                    }
-                    pendingPaymentPayload = nil
-                }
-            } else {
-                // 降级模式：直接执行 HTTP 请求（原始行为）
-                Button(isExecutingPaymentAction ? "执行中" : "执行 payAction", role: .destructive) {
-                    guard let payload = pendingPaymentPayload else { return }
-                    Task {
-                        await executePaymentAction(payload)
-                    }
-                }
-                .disabled(isExecutingPaymentAction)
-                if let url = pendingPaymentPayload?.requestURL.flatMap(URL.init(string:)) {
-                    Button("打开付款网页") {
-                        #if canImport(UIKit)
-                        UIApplication.shared.open(url)
-                        #endif
-                        pendingPaymentPayload = nil
-                    }
-                }
-            }
-            Button("取消", role: .cancel) {
-                pendingPaymentPayload = nil
-            }
-        } message: {
-            if let payload = pendingPaymentPayload {
-                Text(paymentConfirmationMessage(for: payload))
-            }
+        .sheet(item: $pendingPaymentPayload, onDismiss: runDeferredPaymentAction) { payload in
+            ReaderActionChoiceSheet(
+                title: "确认购买或解锁",
+                message: paymentConfirmationMessage(for: payload),
+                options: paymentConfirmationOptions(for: payload),
+                onCancel: { pendingPaymentPayload = nil }
+            )
+            .preferredColorScheme(readerPreferredColorScheme)
         }
         .fileExporter(
             isPresented: $isReaderExporterPresented,
@@ -1156,6 +1164,7 @@ private struct ReaderScreen: View {
         .sheet(isPresented: Binding(get: { recapState != nil }, set: { if !$0 { dismissRecap() } })) {
             if let state = recapState {
                 ReaderRecapSheet(bookTitle: viewModel.bookTitle, presentation: state, onDismiss: dismissRecap)
+                    .preferredColorScheme(readerPreferredColorScheme)
             }
         }
         .background {
@@ -2742,14 +2751,6 @@ private struct ReaderScreen: View {
                 }
             }
             .padding(.top, AppSpacing.small)
-            .confirmationDialog("繁简转换（仅当前书）", isPresented: $showsBookFanjianDialog, titleVisibility: .visible) {
-                ForEach(ChineseConversionMode.allCases) { mode in
-                    Button(mode.title) {
-                        Task { await viewModel.setBookFanjianMode(mode == .followGlobal ? nil : mode.rawValue) }
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            }
 
             ReaderSettingsDivider()
 
@@ -5099,6 +5100,81 @@ private struct ReaderScreen: View {
         }
         lines.append("该操作可能触发扣费或解锁，请确认后执行。")
         return lines.joined(separator: "\n")
+    }
+
+    private func paymentConfirmationOptions(for payload: ReaderPaymentActionPayload) -> [ReaderActionChoiceOption] {
+        // 对标 Android payAction() 的结果分支处理：
+        //   isAbsUrl() → WebViewActivity（内置浏览器完成支付）
+        //   isTrue()   → delContent + loadChapterList（自动刷新章节）
+        if payload.jsResultIsAbsUrl {
+            return [
+                ReaderActionChoiceOption(
+                    id: "openPayBrowser",
+                    title: "在浏览器中完成支付",
+                    systemImage: "safari",
+                    action: {
+                        deferredPaymentAction = .openBrowser(payload)
+                        pendingPaymentPayload = nil
+                    }
+                )
+            ]
+        }
+        if payload.jsResultIsTrue {
+            return [
+                ReaderActionChoiceOption(
+                    id: "refreshPaidChapter",
+                    title: "已购买，刷新章节",
+                    systemImage: "arrow.clockwise",
+                    action: {
+                        deferredPaymentAction = .refreshAfterPaySuccess(payload)
+                        pendingPaymentPayload = nil
+                    }
+                )
+            ]
+        }
+        var options: [ReaderActionChoiceOption] = [
+            ReaderActionChoiceOption(
+                id: "executePayAction",
+                title: isExecutingPaymentAction ? "执行中" : "执行 payAction",
+                role: .destructive,
+                isDisabled: isExecutingPaymentAction,
+                action: {
+                    deferredPaymentAction = .executePayAction(payload)
+                    pendingPaymentPayload = nil
+                }
+            )
+        ]
+        if let url = payload.requestURL.flatMap(URL.init(string:)) {
+            options.append(
+                ReaderActionChoiceOption(
+                    id: "openExternalPayURL",
+                    title: "打开付款网页",
+                    systemImage: "arrow.up.right.square",
+                    action: {
+                        deferredPaymentAction = .openExternalURL(url)
+                        pendingPaymentPayload = nil
+                    }
+                )
+            )
+        }
+        return options
+    }
+
+    private func runDeferredPaymentAction() {
+        guard let action = deferredPaymentAction else { return }
+        deferredPaymentAction = nil
+        switch action {
+        case .openBrowser(let payload):
+            Task { await presentPayActionBrowser(payload) }
+        case .refreshAfterPaySuccess(let payload):
+            Task { await refreshChapterAfterPaySuccess(payload) }
+        case .executePayAction(let payload):
+            Task { await executePaymentAction(payload) }
+        case .openExternalURL(let url):
+            #if canImport(UIKit)
+            UIApplication.shared.open(url)
+            #endif
+        }
     }
 
     private func executePaymentAction(_ payload: ReaderPaymentActionPayload) async {
