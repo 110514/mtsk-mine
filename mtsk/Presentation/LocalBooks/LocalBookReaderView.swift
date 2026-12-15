@@ -81,6 +81,9 @@ struct LocalBookReaderView: View {
     @EnvironmentObject private var container: DependencyContainer
     @StateObject private var speech = LocalBookSpeechController()
     @StateObject private var consentGate = ReaderCloudConsentGate()
+    @State private var showsFanjianDialog = false
+    /// 本书繁简覆盖值（nil 跟随全局）。`book` 是传入的快照，改动先落这里再写回书库。
+    @State private var bookFanjianMode: Int?
     @State private var listeningRequest: SpeechListeningRequest?
     @StateObject private var paging: LocalBookPagingStore
     @AppStorage private var prefersOriginalEPUB: Bool?
@@ -243,6 +246,21 @@ struct LocalBookReaderView: View {
         _targetPath = State(initialValue: path)
         _resourcePath = State(initialValue: path)
         _originalTargetPath = State(initialValue: epubResume?.path)
+        _bookFanjianMode = State(initialValue: book.fanjianMode.flatMap { (0...2).contains($0) ? $0 : nil })
+    }
+    /// 生效的繁简模式：本书覆盖优先（0…2），否则跟随全局偏好。
+    private var effectiveFanjianMode: Int {
+        if let bookFanjianMode, (0...2).contains(bookFanjianMode) { return bookFanjianMode }
+        return preferences.fanjianMode
+    }
+
+    private func setBookFanjianMode(_ mode: Int?) {
+        let normalized = mode.flatMap { (0...2).contains($0) ? $0 : nil }
+        bookFanjianMode = normalized
+        let id = book.id
+        Task {
+            try? await library.setFanjianMode(id: id, mode: normalized)
+        }
     }
     private var usesOriginalEPUB: Bool {
         book.format == .epub && (prefersOriginalEPUB ?? epubSpineLayout.isEntirelyFixed)
@@ -478,13 +496,13 @@ struct LocalBookReaderView: View {
             } else { loadingError = "PDF 无法打开，请重新导入。" }
             syncLocalReadingSession()
         }
-        .task(id: "\(chapter):\(chapterCount):\(retryRevision):\(preferences.fanjianMode):\(navigationRevision):\(usesOriginalEPUB):\(pdfDisplayModeRaw)") {
+        .task(id: "\(chapter):\(chapterCount):\(retryRevision):\(effectiveFanjianMode):\(navigationRevision):\(usesOriginalEPUB):\(pdfDisplayModeRaw)") {
             guard !usesOriginalEPUB, chapterCount > 0 else { return }
             let index = chapter, revision = navigationRevision, target = targetPath
             await paging.load(
                 index: index,
                 count: chapterCount,
-                transform: ReadAloudTextTransform(rawValue: preferences.fanjianMode) ?? .original,
+                transform: ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original,
                 pdfDisplayMode: pdfDisplayMode
             )
             syncLocalReadingSession()
@@ -730,6 +748,28 @@ struct LocalBookReaderView: View {
             CloudTTSConsentView(profile: profile) { consentGate.approve() }
                 .preferredColorScheme(theme.isDark ? .dark : .light)
         }
+        .sheet(isPresented: $showsFanjianDialog) {
+            let selectedMode = ChineseConversionMode(rawValue: bookFanjianMode ?? -1) ?? .followGlobal
+            let globalTitle = ReaderChineseConversionMode(rawValue: preferences.fanjianMode)?.title ?? String(localized: "保持原文")
+            ReaderActionChoiceSheet(
+                title: "繁简转换（仅当前书）",
+                options: ChineseConversionMode.allCases.map { mode in
+                    ReaderActionChoiceOption(
+                        id: "fanjian.\(mode.rawValue)",
+                        title: mode.title,
+                        subtitle: mode == .followGlobal ? "当前全局：\(globalTitle)" : nil,
+                        isSelected: selectedMode == mode,
+                        accessibilityIdentifier: "reader.fanjian.mode.\(mode.rawValue)",
+                        action: {
+                            showsFanjianDialog = false
+                            setBookFanjianMode(mode == .followGlobal ? nil : mode.rawValue)
+                        }
+                    )
+                },
+                onCancel: { showsFanjianDialog = false }
+            )
+            .preferredColorScheme(theme.isDark ? .dark : .light)
+        }
         .fileExporter(
             isPresented: $isAnnotationExporterPresented,
             document: annotationExportDocument,
@@ -783,7 +823,7 @@ struct LocalBookReaderView: View {
     private func chooseListeningMode(fromCurrentChapter: Bool = false) {
         autoReadSession.pause()
         let source = LocalBookReadAloudSource.make(book: book, pdfPageCount: pdf?.pageCount ?? 0,
-            transform: ReadAloudTextTransform(rawValue: preferences.fanjianMode) ?? .original)
+            transform: ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original)
         if SpeechListeningQuickStart.startIfReady(
             bookID: source.context.bookID,
             selectProfile: { TTSProfileStore.shared.selectProfile($0) },
@@ -798,7 +838,7 @@ struct LocalBookReaderView: View {
         autoReadSession.pause()
         followsSpeech = true
         speech.start(book: book, currentChapter: chapter, pdfPageCount: pdf?.pageCount ?? 0,
-                     transform: ReadAloudTextTransform(rawValue: preferences.fanjianMode) ?? .original,
+                     transform: ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original,
                      repository: container.readAloudProgressRepository, fromCurrentChapter: fromCurrentChapter, currentTextOffset: usesPDFImageLayout ? 0 : (textOffset ?? 0),
                      currentPageLength: currentPageUTF16Length, checkPositionConflict: !useStored, consentGate: consentGate)
     }
@@ -1028,7 +1068,7 @@ struct LocalBookReaderView: View {
             bookID: LocalBookReadAloudSource.bookID(for: book), chapterID: localChapterID(chapter),
             chapterIndex: chapter, chapterURL: content.path, chapterSourceID: "local",
             bookTitle: book.title, chapterTitle: title,
-            text: content.text, contentRevision: content.contentRevision(bookID: book.id, textTransform: preferences.fanjianMode, retry: retryRevision),
+            text: content.text, contentRevision: content.contentRevision(bookID: book.id, textTransform: effectiveFanjianMode, retry: retryRevision),
             attributedText: nil, adjacentPageCandidates: adjacentCandidates,
             initialPage: visiblePage, initialTextOffset: restoredNativeOffset(in: content), jumpToLastPage: jumpToLastPage,
             gesturesEnabled: panel == nil, fontName: preferences.fontName,
@@ -1130,7 +1170,7 @@ struct LocalBookReaderView: View {
             onReadFromSelection: { selection, _ in
                 followsSpeech = true
                 speech.start(book: book, currentChapter: selection.chapterIndex, pdfPageCount: pdf?.pageCount ?? 0,
-                    transform: ReadAloudTextTransform(rawValue: preferences.fanjianMode) ?? .original,
+                    transform: ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original,
                     repository: container.readAloudProgressRepository, fromCurrentChapter: true,
                     currentTextOffset: selection.range.location, currentPageLength: selection.range.length,
                     checkPositionConflict: false, consentGate: consentGate)
@@ -1147,7 +1187,7 @@ struct LocalBookReaderView: View {
                     onReadFromHere: { selection, _ in
                         followsSpeech = true
                         speech.start(book: book, currentChapter: selection.chapterIndex, pdfPageCount: pdf?.pageCount ?? 0,
-                            transform: ReadAloudTextTransform(rawValue: preferences.fanjianMode) ?? .original,
+                            transform: ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original,
                             repository: container.readAloudProgressRepository, fromCurrentChapter: true,
                             currentTextOffset: selection.range.location, currentPageLength: selection.range.length,
                             checkPositionConflict: false, consentGate: consentGate)
@@ -1177,7 +1217,7 @@ struct LocalBookReaderView: View {
             let item = ChapterItem(sourceID: "local", title: book.format == .pdf ? "第 \(index + 1) 页" : book.chapters[index].title,
                 url: content.path, bookUrl: book.id, index: index)
             return .init(id: localChapterID(index), bookID: LocalBookReadAloudSource.bookID(for: book), chapter: item,
-                chapterIndex: index, contentRevision: content.contentRevision(bookID: book.id, textTransform: preferences.fanjianMode, retry: retryRevision),
+                chapterIndex: index, contentRevision: content.contentRevision(bookID: book.id, textTransform: effectiveFanjianMode, retry: retryRevision),
                 sourceID: "local", finalURL: nil, cleanContent: content.mediaHTML, nativeDisplayText: content.text, nativeChapterID: localChapterID(index))
         }
     }
@@ -1479,6 +1519,10 @@ struct LocalBookReaderView: View {
                 .accessibilityIdentifier("local.reader.more.refresh")
                 ReaderToolbarActionButton(title: usesOriginalEPUB ? "简洁阅读" : "原书", systemImage: "doc.text", action: openOriginal)
                     .accessibilityIdentifier("local.reader.original")
+                ReaderToolbarActionButton(title: "繁简", systemImage: "character.book.closed") {
+                    showsFanjianDialog = true
+                }
+                .accessibilityIdentifier("local.reader.more.fanjian")
             }.padding(.top, AppSpacing.small)
             ReaderSettingsDivider()
             HStack(spacing: 0) {
@@ -1567,7 +1611,7 @@ struct LocalBookReaderView: View {
             isReversed: $catalogReversed, selectedSegment: $catalogSegment, searchText: $catalogSearch,
             onClose: closeCatalogToReading, onSelectChapter: selectCatalogChapter, onSelectBookmark: jumpToBookmark,
             onRefresh: nil, onSwitchSource: nil,
-            conversionMode: preferences.fanjianMode,
+            conversionMode: effectiveFanjianMode,
             annotations: annotationController.annotations,
             showsAnnotations: capabilities.showsAnnotations,
             onSelectAnnotation: { entry in jumpToAnnotation(entry) },
@@ -1877,7 +1921,7 @@ struct LocalBookReaderView: View {
     }
 
     private func openAutoReadChapter(_ index: Int) async -> Bool {
-        let transform = ReadAloudTextTransform(rawValue: preferences.fanjianMode) ?? .original
+        let transform = ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original
         guard (0..<chapterCount).contains(index), await paging.prepareChapter(index, transform: transform, pdfDisplayMode: pdfDisplayMode),
               !Task.isCancelled else { return false }
         goToChapter(index, fromAutoRead: true)
