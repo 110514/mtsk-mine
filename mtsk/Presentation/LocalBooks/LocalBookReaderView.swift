@@ -99,6 +99,7 @@ struct LocalBookReaderView: View {
     @AppStorage("tr_useLongPress") private var longPressSelectText = true
     @State private var showsSwipeGestureEditor = false
     @ObservedObject private var speechSession = ReadAloudSessionStore.shared
+    @ObservedObject private var miniPillDismissal = ListeningMiniPillDismissal.shared
     @State private var readingSession = LocalBookReadingSessionCoordinator()
     @State private var isReaderVisible = false
     @Environment(\.dismiss) private var dismiss
@@ -469,6 +470,7 @@ struct LocalBookReaderView: View {
             }
         }
         .environment(\.colorScheme, AppSkinBehavior.active.readerFollowsThemeColorScheme ? (theme.isDark ? .dark : .light) : inheritedColorScheme)
+        .overlay { listeningOverlay }
         .readerSystemStatusBar(
             followsSystemAppearance: preferences.autoDarkMode && !usesPDFImageLayout,
             isFullPlayerPresented: speech.isPlayerPresented,
@@ -764,6 +766,9 @@ struct LocalBookReaderView: View {
         .fullScreenCover(isPresented: $speech.isPlayerPresented) {
             AudioBookPlayerModalView(sessionStore: speechSession).environmentObject(container)
         }
+        .onChangeCompat(of: speech.isPlayerPresented) { presented in
+            if presented { miniPillDismissal.readAloudPlayerDidOpen() }
+        }
         .listeningSetup($listeningRequest)
         .sheet(isPresented: $speech.needsConfiguration) {
             CompatibleNavigationRoot { TTSConfigSettingsView() }
@@ -869,6 +874,19 @@ struct LocalBookReaderView: View {
                      transform: ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original,
                      repository: container.readAloudProgressRepository, fromCurrentChapter: fromCurrentChapter, currentTextOffset: usesPDFImageLayout ? 0 : (textOffset ?? 0),
                      currentPageLength: currentPageUTF16Length, checkPositionConflict: !useStored, consentGate: consentGate)
+    }
+
+    // 本地书以全屏模态打开，根视图的悬浮层在它下方。
+    @ViewBuilder private var listeningOverlay: some View {
+        if speechSession.readAloudBookID == annotationBookID, !speech.isPlayerPresented {
+            if let pending = miniPillDismissal.pending, pending.kind == .readAloud {
+                ListeningMiniPillUndoOverlay(pending: pending)
+            } else if speechSession.isMiniPillVisible {
+                ReadAloudMiniPillBar(sessionStore: speechSession) {
+                    speech.isPlayerPresented = true
+                }
+            }
+        }
     }
 
     /// 正在播的是否是本书（面板暂停按钮只暂停同书，跨书走切换决策）。
