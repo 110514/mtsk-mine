@@ -16,6 +16,7 @@ struct CatalogPageView: View {
     let onClose: () -> Void
     let onSelectChapter: (ChapterItem) -> Void
     let onSelectBookmark: (BookmarkEntry) -> Void
+    var bookmarkPageIndex: (BookmarkEntry) -> Int? = { $0.pageIndex }
     let onRefresh: (() -> Void)?
     let onSwitchSource: (() -> Void)?
     var catalogSnapshot: ChapterCatalogSnapshot? = nil
@@ -146,16 +147,15 @@ struct CatalogPageView: View {
             },
             center: {
                 if showsBookmarks || showsAnnotations {
-                    Picker("", selection: $selectedSegment) {
-                        Text("目录").tag(0)
-                        if showsBookmarks {
-                            Text("书签").tag(1)
-                        }
-                        if showsAnnotations {
-                            Text("笔记").tag(2)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+                    let options: [(Int, String)] = [(0, String(localized: "目录"))]
+                        + (showsBookmarks ? [(1, String(localized: "书签"))] : [])
+                        + (showsAnnotations ? [(2, String(localized: "笔记"))] : [])
+                    AppSegmentedControl(
+                        options: options,
+                        selection: $selectedSegment,
+                        style: .surface,
+                        height: 34
+                    )
                     .frame(maxWidth: showsBookmarks && showsAnnotations ? 220 : 160)
                 } else {
                     Text("目录")
@@ -377,7 +377,14 @@ struct CatalogPageView: View {
                                         .appFont(size: 15, weight: .regular)
                                         .foregroundStyle(primaryText)
                                         .lineLimit(1)
-                                    Text("第 \(bookmark.pageIndex + 1) 页")
+                                    Group {
+                                        if let page = bookmarkPageIndex(bookmark) {
+                                            Text("第 \(page + 1) 页")
+                                        } else {
+                                            Text(bookmark.anchor.quote.isEmpty ? "打开定位" : bookmark.anchor.quote)
+                                        }
+                                    }
+                                        .lineLimit(1)
                                         .appFont(size: 12)
                                         .foregroundStyle(secondaryText)
                                 }

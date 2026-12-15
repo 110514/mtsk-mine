@@ -972,7 +972,8 @@ struct RootView: View {
 
     private func homeRootPage(screenSize: CGSize, menuWidth: CGFloat, bottomSafeAreaInset: CGFloat) -> some View {
         let counts = shelfCounts
-        return ZStack(alignment: .leading) {
+        let pageHeight = screenSize.height + bottomSafeAreaInset
+        return ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
                 homeHeader(menuWidth: menuWidth, screenWidth: screenSize.width)
                 if HomeHeaderAppearanceKind.active.showsHeaderDivider {
@@ -1070,7 +1071,7 @@ struct RootView: View {
                     }
                 }
             }
-            .frame(width: screenSize.width, height: screenSize.height)
+            .frame(width: screenSize.width, height: pageHeight)
             .background(HomeHeaderAppearanceKind.active.hasTransparentPageBackground ? Color.clear : InkPaper.pageCanvas)
             .modifier(InkDrawerPushEffect(
                 progress: homeMode == .bookshelf && menuWidth > 0 ? min(max(drawerOffset / menuWidth, 0), 1) : 0
@@ -1100,14 +1101,15 @@ struct RootView: View {
                 revealProgress: menuWidth > 0 ? min(max(drawerOffset / menuWidth, 0), 1) : 1,
                 onTapItem: handleDrawerItem
             )
-            .frame(width: menuWidth, height: screenSize.height)
+            .frame(width: menuWidth, height: pageHeight)
             .offset(x: drawerOffset - menuWidth)
             .accessibilityHidden(homeMode != .bookshelf || drawerOffset < 0.5)
             .allowsHitTesting(homeMode == .bookshelf || drawerOffset > 0)
         }
-        .frame(width: screenSize.width, height: screenSize.height, alignment: .leading)
+        .frame(width: screenSize.width, height: pageHeight, alignment: .topLeading)
         .contentShape(Rectangle())
         .modifier(drawerGesture(menuWidth: menuWidth))
+        .ignoresSafeArea(.container, edges: .bottom)
         .onAppear {
             syncDrawerState(menuWidth: menuWidth)
         }
@@ -1145,27 +1147,15 @@ struct RootView: View {
             discoverHomeHeader(metrics: metrics)
         } else {
             ZStack {
-                if HomeHeaderAppearanceKind.active.usesInkControls {
-                    InkSegmentedControl(
-                        options: visibleHomeModes.map { (value: $0, title: $0.title) },
-                        selection: $homeMode,
-                        accessibilityIdentifier: "home.mode.picker",
-                        providesSelectionFeedback: false
-                    )
-                    .frame(width: metrics.modePickerWidth(count: visibleHomeModes.count))
-                } else {
-                    Picker("", selection: $homeMode) {
-                        ForEach(visibleHomeModes) { mode in
-                            Text(mode.title)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.82)
-                                .tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: metrics.modePickerWidth(count: visibleHomeModes.count))
-                    .accessibilityIdentifier("home.mode.picker")
-                }
+                AppSegmentedControl(
+                    options: visibleHomeModes.map { (value: $0, title: $0.title) },
+                    selection: $homeMode,
+                    style: .surface,
+                    height: 34,
+                    accessibilityIdentifier: "home.mode.picker",
+                    providesSelectionFeedback: false
+                )
+                .frame(width: metrics.modePickerWidth(count: visibleHomeModes.count))
 
                 HStack(spacing: metrics.iconSpacing) {
                     homeHeaderLeading(metrics: metrics, menuWidth: menuWidth)
