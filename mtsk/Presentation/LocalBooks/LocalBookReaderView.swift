@@ -325,7 +325,8 @@ struct LocalBookReaderView: View {
         GeometryReader { geometry in
             let safeTop = geometry.safeAreaInsets.top
             let safeBottom = geometry.safeAreaInsets.bottom
-            let chromeVisible = barsVisible && panel == nil
+            let chromeVisible = barsVisible && renderedPanel != .contents
+            let floatingVisible = chromeVisible && panel == nil
             let topBarHeight = safeTop + ReadingChromeStyle.topBarHeight
             let bottomBarHeight = safeBottom + ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight
             let footerHeight = ReaderViewportLayout.footerHeight
@@ -388,6 +389,7 @@ struct LocalBookReaderView: View {
                 }.ignoresSafeArea()
                 .allowsHitTesting(chromeVisible)
                 .accessibilityHidden(!chromeVisible)
+                .zIndex(20)
                 VStack {
                     Spacer()
                     HStack {
@@ -414,11 +416,11 @@ struct LocalBookReaderView: View {
                         }
                     }
                 }.padding(.trailing, AppSpacing.compact).padding(.bottom, ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight + 18)
-                .offset(x: chromeVisible || reduceMotion ? 0 : 60)
-                .opacity(chromeVisible ? 1 : 0)
-                .animation(AppMotion.panel(reduceMotion: reduceMotion), value: chromeVisible)
-                .allowsHitTesting(chromeVisible)
-                .accessibilityHidden(!chromeVisible)
+                .offset(x: floatingVisible || reduceMotion ? 0 : 60)
+                .opacity(floatingVisible ? 1 : 0)
+                .animation(AppMotion.panel(reduceMotion: reduceMotion), value: floatingVisible)
+                .allowsHitTesting(floatingVisible)
+                .accessibilityHidden(!floatingVisible)
                 if speechSession.isMiniPillVisible, panel == nil, !usesOriginalEPUB,
                    speechSession.readAloudBookID == annotationBookID {
                     VStack(spacing: 0) {
@@ -439,7 +441,7 @@ struct LocalBookReaderView: View {
                         action: returnFromOriginalLink)
                         .accessibilityIdentifier("local.reader.original.return")
                         .padding(.leading, AppSpacing.compact)
-                        .padding(.bottom, chromeVisible ? ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight + 18 : AppSpacing.standard)
+                        .padding(.bottom, floatingVisible ? ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight + 18 : AppSpacing.standard)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 }
                 if let renderedPanel {
@@ -992,7 +994,9 @@ struct LocalBookReaderView: View {
                   isSelected: panel == .contents) { open(.contents) },
             .init(id: "settings", title: "设置", text: "A",
                   assetName: "target_zihao", selectedAssetName: "target_zihao_hl",
-                  isSelected: isSettingsPanelSelected) { open(.settings) }
+                  isSelected: isSettingsPanelSelected) {
+                if panel == .settings { closePanel() } else { open(.settings) }
+            }
         ]
         if capabilities.showsChapterCache {
             items.append(.init(id: "cache", title: "缓存", systemImage: "arrow.down.circle",
@@ -1533,6 +1537,8 @@ struct LocalBookReaderView: View {
             horizontalInsets: EdgeInsets(top: 0, leading: geometry.safeAreaInsets.leading,
                                           bottom: geometry.safeAreaInsets.bottom, trailing: geometry.safeAreaInsets.trailing),
             safeBottomInset: geometry.safeAreaInsets.bottom,
+            toolbarHeight: ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight,
+            bottomOffset: ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight + geometry.safeAreaInsets.bottom,
             animation: AppMotion.panel(reduceMotion: reduceMotion),
             cardAccessibilityIdentifier: "local.reader.panel",
             contentAccessibilityIdentifier: nil
@@ -1559,7 +1565,7 @@ struct LocalBookReaderView: View {
     private func panelIdealContentHeight(for target: Panel) -> CGFloat {
         // 与在线统一外壳的理想内容高度对齐（不含 44pt 标题栏）。
         switch target {
-        case .settings: return ReaderSettingsPanelMetrics.settingsIdealHeight - 44
+        case .settings: return ReaderSettingsPanelMetrics.settingsIdealHeight
         case .layout: return 410
         case .fonts: return 348
         case .interaction: return 320
