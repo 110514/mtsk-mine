@@ -84,45 +84,24 @@ struct CatalogPageView: View {
             chapters: chapters
         )
         let currentIndex = resolvedCurrentChapterIndex(for: resolvedCurrentID)
-        // 整页共用这块纸色画布：顶部状态栏/透明导航栏由它补上，不再在视图里堆一层。
-        pageBackground
-            .overlay {
-                VStack(spacing: 0) {
-                    // 三套头部：经典 header、纸墨 inkHeader、灯下 dengxiaHeader。
-                    switch CatalogAppearanceKind.active {
-                    case .dengxia:
-                        dengxiaHeader
-                        if inkSearchMode {
-                            searchField
-                        }
-                    case .ink:
-                        inkHeader
-                        if inkSearchMode {
-                            searchField
-                        }
-                    case .classic:
-                        header
-                        if showsCatalogList {
-                            classicSearchAndActionBar
-                        }
+        Group {
+            if presentationMode.wrappedValue.isPresented {
+                // 本地/漫画/有声书的目录是全屏覆层或 sheet，不是导航推入的页面。
+                // 这里沿用在线阅读器原来的安全区布局，避免把目录头部顶到状态栏外。
+                pageContent(rows: rows, currentIndex: currentIndex, resolvedCurrentID: resolvedCurrentID)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(pageBackground.ignoresSafeArea())
+            } else {
+                // 推入的目录页沿用侧滑阴影修复：整页共用纸色画布，底部铺到窗口底。
+                pageBackground
+                    .overlay {
+                        pageContent(rows: rows, currentIndex: currentIndex, resolvedCurrentID: resolvedCurrentID)
+                            .padding(.top, -topBandClamped)
+                            .ignoresSafeArea(edges: bottomBarOccupiesSpace ? [] : .bottom)
                     }
-                    content(rows: rows, currentIndex: currentIndex, resolvedCurrentID: resolvedCurrentID)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .safeAreaInset(edge: .bottom) {
-                            if CatalogAppearanceKind.active.usesInkLayout, showsCatalogList,
-                               !rows.isEmpty || (showsRefreshButton && onRefresh != nil) {
-                                inkFloatingControls(hasChapters: !rows.isEmpty)
-                            }
-                        }
-                }
-                // 目录页侧滑返回时，系统会给被拖走的这一页在导航容器左缘加一道阴影。
-                // 这道阴影是沿本页内容的边框画的：顶部让开状态栏/透明导航栏、底部让开 tab bar，
-                // 阴影就跟着短了一截。头部本来就不透明，把内容顶到状态栏底下、
-                // 底部在 tab bar 收起后铺到窗口底，都不会改变看得见的内容。
-                .padding(.top, -topBandClamped)
-                .ignoresSafeArea(edges: bottomBarOccupiesSpace ? [] : .bottom)
+                    .ignoresSafeArea()
             }
-            .ignoresSafeArea()
+        }
         #if DEBUG
         .preference(key: CatalogCurrentRowFrameKey.self, value: debugCurrentRowFrame)
         #endif
@@ -191,6 +170,42 @@ struct CatalogPageView: View {
                 guard !Task.isCancelled else { return }
                 debouncedSearchText = value
             }
+        }
+    }
+
+    @ViewBuilder
+    private func pageContent(
+        rows: [ChapterCatalogSnapshot.Row],
+        currentIndex: Int?,
+        resolvedCurrentID: String?
+    ) -> some View {
+        VStack(spacing: 0) {
+            // 三套头部：经典 header、纸墨 inkHeader、灯下 dengxiaHeader。
+            switch CatalogAppearanceKind.active {
+            case .dengxia:
+                dengxiaHeader
+                if inkSearchMode {
+                    searchField
+                }
+            case .ink:
+                inkHeader
+                if inkSearchMode {
+                    searchField
+                }
+            case .classic:
+                header
+                if showsCatalogList {
+                    classicSearchAndActionBar
+                }
+            }
+            content(rows: rows, currentIndex: currentIndex, resolvedCurrentID: resolvedCurrentID)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .safeAreaInset(edge: .bottom) {
+                    if CatalogAppearanceKind.active.usesInkLayout, showsCatalogList,
+                       !rows.isEmpty || (showsRefreshButton && onRefresh != nil) {
+                        inkFloatingControls(hasChapters: !rows.isEmpty)
+                    }
+                }
         }
     }
 
