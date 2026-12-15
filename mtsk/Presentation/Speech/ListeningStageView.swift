@@ -396,6 +396,14 @@ struct ListeningCoverStage: View {
 
 // MARK: - 文稿视图
 
+private struct ListeningCueBoundsKey: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        if let bounds = nextValue() { value = bounds }
+    }
+}
+
 struct ListeningTranscriptView: View {
     @ObservedObject var session: ReadAloudSessionStore
     let clock: ListeningCueClock
@@ -405,7 +413,8 @@ struct ListeningTranscriptView: View {
     @State private var isBrowsing = false
     @State private var resumeTask: Task<Void, Never>?
     @State private var roleEditError: String?
-    @Namespace private var highlight
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var followAnimation: Animation? { reduceMotion ? nil : AppMotion.hero }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -498,6 +507,20 @@ struct ListeningTranscriptView: View {
                 }
                 Color.clear.frame(height: max(height * 0.45, 120))
             }
+            // 高亮跟随文稿一起滚动，只在换句时移动，避免两行各自插入、移除背景。
+            .backgroundPreferenceValue(ListeningCueBoundsKey.self) { bounds in
+                GeometryReader { geometry in
+                    if let bounds {
+                        let rect = geometry[bounds]
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(AudiobookTheme.accent.opacity(0.09))
+                            .frame(width: rect.width, height: rect.height)
+                            .position(x: rect.midX, y: rect.midY)
+                            .animation(followAnimation, value: currentID)
+                    }
+                }
+                .allowsHitTesting(false)
+            }
         }
         .accessibilityIdentifier("speech.transcript")
         .mask(LinearGradient(stops: [
@@ -512,7 +535,7 @@ struct ListeningTranscriptView: View {
         }
         .onChangeCompat(of: session.currentCue?.id) { id in
             guard !isBrowsing, let id else { return }
-            withAnimation(AppMotion.hero) { proxy.scrollTo(id, anchor: Self.anchor) }
+            withAnimation(followAnimation) { proxy.scrollTo(id, anchor: Self.anchor) }
         }
         .onChangeCompat(of: session.currentChapterIndex) { _ in
             isBrowsing = false
@@ -552,36 +575,28 @@ struct ListeningTranscriptView: View {
     @ViewBuilder
     private func row(_ cue: SpeechCue, distance: Int, isCurrent: Bool) -> some View {
         let text = cue.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        Group {
-            if isCurrent {
-                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: session.phase != .playing)) { context in
-                    ListeningKaraokeText(
-                        text: text,
-                        fraction: ListeningCueProgress.fraction(for: cue, session: session, clock: clock, date: context.date),
-                        spoken: AudiobookTheme.primaryText,
-                        pending: AudiobookTheme.primaryText.opacity(0.38)
-                    )
-                }
-            } else {
-                Text(text).foregroundColor(AudiobookTheme.primaryText.opacity(Self.opacity(forDistance: distance)))
-            }
+        // 保持文字视图、换行和行高稳定。只有当前句的时钟需要逐帧运行。
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !isCurrent || session.phase != .playing)) { context in
+            ListeningKaraokeText(
+                text: text,
+                fraction: isCurrent
+                    ? ListeningCueProgress.fraction(for: cue, session: session, clock: clock, date: context.date)
+                    : 0,
+                spoken: AudiobookTheme.primaryText,
+                pending: AudiobookTheme.primaryText.opacity(isCurrent ? 0.38 : Self.opacity(forDistance: distance))
+            )
         }
-        .font(.system(size: 21, weight: isCurrent ? .semibold : .regular))
+        .transaction { $0.animation = nil }
+        .font(.system(size: 21, weight: .medium))
         .lineSpacing(8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .scaleEffect(isCurrent ? 1 : 0.86, anchor: .leading)
-        .padding(.vertical, isCurrent ? 12 : 6)
+        .animation(followAnimation, value: isCurrent)
+        .padding(.vertical, 9)
         .padding(.horizontal, 14)
-        .background {
-            if isCurrent {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(AudiobookTheme.accent.opacity(0.09))
-                    .matchedGeometryEffect(id: "current", in: highlight)
-            }
-        }
+        .anchorPreference(key: ListeningCueBoundsKey.self, value: .bounds) { isCurrent ? $0 : nil }
         .padding(.horizontal, AppSpacing.compact)
         .contentShape(Rectangle())
-        .animation(AppMotion.spring, value: isCurrent)
     }
 
     static func opacity(forDistance distance: Int) -> Double {
@@ -605,7 +620,7 @@ struct ListeningTranscriptView: View {
     private func follow(proxy: ScrollViewProxy, to id: String) {
         resumeTask?.cancel()
         withAnimation(AppMotion.standard) { isBrowsing = false }
-        withAnimation(AppMotion.hero) { proxy.scrollTo(id, anchor: Self.anchor) }
+        withAnimation(followAnimation) { proxy.scrollTo(id, anchor: Self.anchor) }
     }
 
     private func backToCurrentButton(proxy: ScrollViewProxy) -> some View {
