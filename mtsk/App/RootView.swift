@@ -65,6 +65,43 @@ extension CompatibleNavigationRoot where Sidebar == EmptyView {
     }
 }
 
+/// RootView 专用的栈根容器：与 `CompatibleNavigationRoot` 相同的降级结构，但
+/// iOS 16.0–16.3 把根栈绑定到 `RootNavigationCoordinator.path`（path 驱动），
+/// 目的地用值注册（见 `rootRouteDestination`）。
+/// 背景：16.0–16.3 的 `navigationDestination(isPresented:)` 在主题重建视图 /
+/// 嵌套 / 栈 stale 场景下会"绑定置位不 push"（表现为点搜索、设置没反应，大退
+/// App 才能进）；path 驱动 + 值注册在该区间实测可靠（详情页 legacy 通路同源）。
+/// 16.4+ 与旧上游行为保持完全一致（isPresented 包装、无 path 绑定）。
+struct PathBoundNavigationRoot<Content: View>: View {
+    @Binding var path: [AppRoute]
+    private let content: () -> Content
+
+    init(
+        path: Binding<[AppRoute]>,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        _path = path
+        self.content = content
+    }
+
+    var body: some View {
+        if #available(iOS 16.4, *) {
+            NavigationStack {
+                content()
+            }
+        } else if #available(iOS 16.0, *) {
+            NavigationStack(path: $path) {
+                content()
+            }
+        } else {
+            NavigationView {
+                content()
+            }
+            .navigationViewStyle(StackNavigationViewStyle())
+        }
+    }
+}
+
 private enum QuickGroupMoveTarget: Equatable, Identifiable {
     case online(String)
     case local(String)
@@ -423,7 +460,7 @@ struct RootView: View {
         ZStack(alignment: .topLeading) {
             // iPad 与 iPhone 共用香色外壳（头部 + 抽屉）：系统分栏侧栏在 iOS 26 竖屏会浮在
             // 内容和阅读器之上，功能又和抽屉重复。
-            CompatibleNavigationRoot {
+            PathBoundNavigationRoot(path: $navigationCoordinator.path) {
             GeometryReader { geo in
                 // 参考截图实测：抽屉占 338/428（约 79%），右侧露出约 90pt 书架。
                 let visibleRightStrip: CGFloat = 90
@@ -526,7 +563,7 @@ struct RootView: View {
                     appState.showToast(summary)
                 }
             }
-            .compatibleNavigationDestination(item: $navigationCoordinator.route) { route in
+            .rootRouteDestination(route: $navigationCoordinator.route) { route in
                 switch route {
                 case .siteManager:
                     SiteManagerReplicaView(viewModel: sourceLibraryViewModel)
@@ -2790,6 +2827,26 @@ private struct BookshelfVideoReaderView: View {
 // MARK: - View Extensions
 
 extension View {
+    /// 根栈路由目的地注册：iOS 16.0–16.3 用值注册（`navigationDestination(for:)`，
+    /// 与 `PathBoundNavigationRoot` 的 path 驱动配对）；16.4+ / iOS 15 维持
+    /// `compatibleNavigationDestination(item:)` 的既有机制不变。
+    /// 16.0–16.3 的 isPresented 包装在主题重建 / 栈 stale 时会"置位不 push"
+    /// （点搜索、设置没反应，大退 App 才能进），值注册由栈统一按 path 内容
+    /// 重新解析，重建后自动恢复。
+    @ViewBuilder
+    func rootRouteDestination(
+        route: Binding<AppRoute?>,
+        @ViewBuilder destination: @escaping (AppRoute) -> some View
+    ) -> some View {
+        if #available(iOS 16.4, *) {
+            self.compatibleNavigationDestination(item: route, destination: destination)
+        } else if #available(iOS 16.0, *) {
+            self.navigationDestination(for: AppRoute.self, destination: destination)
+        } else {
+            self.compatibleNavigationDestination(item: route, destination: destination)
+        }
+    }
+
     @ViewBuilder
     func compatibleNavigationDestination<Item, Destination: View>(
         item: Binding<Item?>,
