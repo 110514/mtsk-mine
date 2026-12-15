@@ -1364,7 +1364,7 @@ struct LocalBookReaderView: View {
     private func panelHeight(for target: Panel, viewportHeight: CGFloat) -> CGFloat {
         let preferred: CGFloat
         switch target {
-        case .settings: preferred = 368
+        case .settings: preferred = ReaderSettingsPanelMetrics.settingsIdealHeight
         case .interaction: preferred = 340
         case .more: preferred = usesPDFImageLayout ? 314 : 248
         case .contents, .layout, .fonts, .theme, .paging: preferred = 480
@@ -1384,6 +1384,22 @@ struct LocalBookReaderView: View {
         case .more: return "更多功能"
         }
     }
+    /// 与在线阅读器共用的快捷设置面板：参数与在线 `readerSettingsPanel` 对齐，
+    /// 包含左右边距、行距两项本地原先没有的调节。
+    private var quickSettingsPanel: some View {
+        ReaderQuickSettingsPanel(fontSize: $preferences.fontSize, fontWeight: $preferences.fontWeight,
+            horizontalPadding: Binding(get: { preferences.horizontalPadding }, set: { preferences.horizontalPadding = $0 }),
+            lineSpacing: Binding(get: { preferences.lineSpacing }, set: { preferences.lineSpacing = $0 }),
+            brightness: $brightness,
+            selectedTheme: theme, themeChoices: quickThemes,
+            onThemeSelect: { choice in
+                if choice.opensThemePanel { open(.theme) }
+                else { selectTheme(choice.theme) }
+            }, onOpenPageSettings: { open(.paging) }, onOpenLayoutSettings: { open(.layout) },
+            onOpenFontSettings: { open(.fonts) }, onOpenMoreSettings: { open(.interaction) },
+            onBrightnessChange: { UIScreen.main.brightness = CGFloat($0) })
+    }
+
     @ViewBuilder private func panelContent(_ target: Panel) -> some View {
         switch target {
         case .contents: EmptyView()
@@ -1406,14 +1422,7 @@ struct LocalBookReaderView: View {
                     .padding(.vertical, 10)
                     ReaderSettingsDivider()
                     if usesPDFReflow {
-                        ReaderQuickSettingsPanel(fontSize: $preferences.fontSize, fontWeight: $preferences.fontWeight, brightness: $brightness,
-                            selectedTheme: theme, themeChoices: quickThemes,
-                            onThemeSelect: { choice in
-                                if choice.opensThemePanel { open(.theme) }
-                                else { selectTheme(choice.theme) }
-                            }, onOpenPageSettings: { open(.paging) }, onOpenLayoutSettings: { open(.layout) },
-                            onOpenFontSettings: { open(.fonts) }, onOpenMoreSettings: { open(.interaction) },
-                            onBrightnessChange: { UIScreen.main.brightness = CGFloat($0) })
+                        quickSettingsPanel
                     } else {
                         Text(pdfDisplayMode == .trimmed ? "已自动裁剪页面四周留白，点按页面可缩放查看。" : "PDF 保留原书版面，点按页面可缩放查看。")
                             .appChromeFont(size: 13)
@@ -1428,14 +1437,7 @@ struct LocalBookReaderView: View {
                 settingsAction("主题") { open(.theme) }
                 settingsAction("交互") { open(.interaction) }
             } else {
-                ReaderQuickSettingsPanel(fontSize: $preferences.fontSize, fontWeight: $preferences.fontWeight, brightness: $brightness,
-                    selectedTheme: theme, themeChoices: quickThemes,
-                    onThemeSelect: { choice in
-                        if choice.opensThemePanel { open(.theme) }
-                        else { selectTheme(choice.theme) }
-                    }, onOpenPageSettings: { open(.paging) }, onOpenLayoutSettings: { open(.layout) },
-                    onOpenFontSettings: { open(.fonts) }, onOpenMoreSettings: { open(.interaction) },
-                    onBrightnessChange: { UIScreen.main.brightness = CGFloat($0) })
+                quickSettingsPanel
             }
         case .layout:
             VStack(spacing: 0) {

@@ -51,6 +51,11 @@ struct ReaderDrawerHeader: View {
     }
 }
 
+/// 设置面板两边共用的理想高度。在线统一外壳与本地阅读器都从这里取值，避免再写两份 368。
+enum ReaderSettingsPanelMetrics {
+    static let settingsIdealHeight: CGFloat = 368
+}
+
 struct ReaderQuickSettingsPanel: View {
     @Binding var fontSize: Double
     @Binding var fontWeight: Double

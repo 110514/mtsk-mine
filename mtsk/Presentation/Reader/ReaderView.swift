@@ -2317,7 +2317,7 @@ private struct ReaderScreen: View {
     private func toolbarExtensionIdealHeight(for panel: ReaderPanel) -> CGFloat {
         switch panel {
         case .settings:
-            return 368
+            return ReaderSettingsPanelMetrics.settingsIdealHeight
         case .paging:
             return 278
         case .typography:
