@@ -461,3 +461,131 @@ struct ReaderFontPanel: View {
         .background(ReaderSettingsStyle.panelBackground)
     }
 }
+
+/// 听书快捷面板：播放/暂停、语速、模式与配音、继续听、跳到听书进度、上下章、全屏播放器。
+/// 原在线 `readerSpeechToolbarPanel` 抽出，起播与跳章等动作由调用方接各自的数据源。
+struct ReaderSpeechPanel: View {
+    /// 正在播的是否是本书（跨书播放时不高亮，橙色只属于“正在播本书”）。
+    let isPlayingCurrentBook: Bool
+    /// 任意书是否在播（决定播放图标高亮图）。
+    let isPlaying: Bool
+    /// 未在播本书时的主按钮标题（开始听书 / 继续听）。
+    let resumeTitle: String
+    let playbackRate: Double
+    /// 有听书历史且当前会话不在本书时，额外显示「继续听 · 章节 / 从当前位置听」一行。
+    let showsResumeRow: Bool
+    let resumeSubtitle: String
+    let showsSavedPositionJump: Bool
+    let onTogglePlayPause: () -> Void
+    let onSpeedChange: (Double) -> Void
+    let onOpenListeningSetup: () -> Void
+    let onOpenTTSConfig: () -> Void
+    let onResumeLatest: () -> Void
+    let onListenFromCurrent: () -> Void
+    let onJumpToSavedPosition: () -> Void
+    let onPreviousChapter: () -> Void
+    let onNextChapter: () -> Void
+    let onOpenFullPlayer: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // 1. Play / Pause & Speed Control
+            HStack(spacing: 18) {
+                Button(action: onTogglePlayPause) {
+                    VStack(spacing: 6) {
+                        Image(isPlaying ? "target_yudu_hl" : "target_yudu")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 38, height: 38)
+                        Text(isPlayingCurrentBook ? "暂停听书" : resumeTitle)
+                            .appChromeFont(size: 13, weight: .medium)
+                    }
+                    .foregroundStyle(isPlayingCurrentBook ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.68))
+                    .frame(width: 86, height: 76)
+                }
+                .buttonStyle(ReaderToolbarButtonStyle())
+
+                VStack(spacing: 10) {
+                    HStack(spacing: 14) {
+                        Image("target_voice_slow")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 28, height: 28)
+                            .opacity(0.55)
+
+                        // 与播放器同一套 7 档（ListeningSpeed）：滑杆按档位停靠，不再是 0.5–2.0 连续值。
+                        ReaderSettingsValueSlider(
+                            value: ListeningSpeed.sliderFraction(for: playbackRate),
+                            onChange: { onSpeedChange(ListeningSpeed.rate(forSliderFraction: $0)) },
+                            accessibilityLabelText: "语速",
+                            accessibilityValueText: "语速 \(ListeningSpeed.title(playbackRate))"
+                        )
+                        .frame(height: 38)
+
+                        Image("target_voice_fast")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 28, height: 28)
+                            .opacity(0.55)
+                    }
+
+                    Text("语速 \(ListeningSpeed.title(playbackRate))")
+                        .appChromeFont(size: 12, weight: .regular)
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.45))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, AppSpacing.large)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+
+            ReaderSettingsDivider()
+
+            HStack(spacing: 0) {
+                ReaderToolbarTextButton(title: "朗读模式与配音", isSelected: false, action: onOpenListeningSetup)
+                ReaderSettingsVerticalDivider()
+                ReaderToolbarTextButton(title: "语音服务设置", isSelected: false, action: onOpenTTSConfig)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, AppSpacing.small)
+            ReaderSettingsDivider()
+
+            // speech-resume：有历史时主入口为“继续听”，此处保留显式“从当前位置听”。
+            if showsResumeRow {
+                HStack(spacing: 0) {
+                    ReaderToolbarTextButton(title: resumeSubtitle, isSelected: false, action: onResumeLatest)
+                    ReaderSettingsVerticalDivider()
+                    ReaderToolbarTextButton(title: "从当前位置听", isSelected: false, action: onListenFromCurrent)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, AppSpacing.small)
+                ReaderSettingsDivider()
+            }
+
+            if showsSavedPositionJump {
+                ReaderToolbarTextButton(title: "跳到听书进度", isSelected: false, action: onJumpToSavedPosition)
+                    .accessibilityIdentifier("reader.speech.openSavedPosition")
+                    .padding(.vertical, AppSpacing.small)
+                ReaderSettingsDivider()
+            }
+
+            // 4. Navigation & Action Buttons
+            HStack(spacing: 0) {
+                ReaderToolbarTextButton(title: "上一章", isSelected: false, action: onPreviousChapter)
+                ReaderSettingsVerticalDivider()
+                ReaderToolbarTextButton(title: "全屏播放器", isSelected: false, action: onOpenFullPlayer)
+                ReaderSettingsVerticalDivider()
+                ReaderToolbarTextButton(title: "下一章", isSelected: false, action: onNextChapter)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+        }
+        .frame(maxWidth: .infinity)
+        .background(ReaderSettingsStyle.panelBackground)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(ReadingChromeStyle.wellFill)
+                .frame(height: 1)
+        }
+    }
+}

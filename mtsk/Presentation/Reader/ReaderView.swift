@@ -2505,144 +2505,53 @@ private struct ReaderScreen: View {
 
 
     private var readerSpeechToolbarPanel: some View {
-        VStack(spacing: 0) {
-            // 1. Play / Pause & Speed Control
-            HStack(spacing: 18) {
-                Button {
-                    if isReadAloudPlayingCurrentBook {
-                        readAloudSession.pause()
-                    } else {
-                        chooseListeningMode { startReadAloudDefault() }
-                    }
-                } label: {
-                    VStack(spacing: 6) {
-                        Image(readAloudSession.isPlaying ? "target_yudu_hl" : "target_yudu")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 38, height: 38)
-                        Text(isReadAloudPlayingCurrentBook ? "暂停听书" : readAloudResumeTitle)
-                            .appChromeFont(size: 13, weight: .medium)
-                    }
-                    // 跨书播放时不高亮：橙色只属于“正在播本书”（P2）。
-                    .foregroundStyle(isReadAloudPlayingCurrentBook ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.68))
-                    .frame(width: 86, height: 76)
+        ReaderSpeechPanel(
+            isPlayingCurrentBook: isReadAloudPlayingCurrentBook,
+            isPlaying: readAloudSession.isPlaying,
+            resumeTitle: readAloudResumeTitle,
+            playbackRate: Double(readAloudSession.playbackRate),
+            showsResumeRow: readAloudResumeProgress != nil
+                && (readAloudSession.readAloudBookID != viewModel.bookID || readAloudSession.segments.isEmpty),
+            resumeSubtitle: readAloudResumeSubtitle,
+            showsSavedPositionJump: readAloudResumeProgress != nil,
+            onTogglePlayPause: {
+                if isReadAloudPlayingCurrentBook {
+                    readAloudSession.pause()
+                } else {
+                    chooseListeningMode { startReadAloudDefault() }
                 }
-                .buttonStyle(ReaderToolbarButtonStyle())
-
-                VStack(spacing: 10) {
-                    HStack(spacing: 14) {
-                        Image("target_voice_slow")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 28, height: 28)
-                            .opacity(0.55)
-
-                        // 与播放器同一套 7 档（ListeningSpeed）：滑杆按档位停靠，不再是 0.5–2.0 连续值。
-                        ReaderSettingsValueSlider(
-                            value: ListeningSpeed.sliderFraction(for: Double(readAloudSession.playbackRate)),
-                            onChange: { val in
-                                let newRate = Float(ListeningSpeed.rate(forSliderFraction: val))
-                                if readAloudSession.playbackRate != newRate {
-                                    readAloudSession.playbackRate = newRate
-                                }
-                            },
-                            accessibilityLabelText: "语速",
-                            accessibilityValueText: "语速 \(ListeningSpeed.title(Double(readAloudSession.playbackRate)))"
-                        )
-                        .frame(height: 38)
-
-                        Image("target_voice_fast")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 28, height: 28)
-                            .opacity(0.55)
-                    }
-
-                    Text("语速 \(ListeningSpeed.title(Double(readAloudSession.playbackRate)))")
-                        .appChromeFont(size: 12, weight: .regular)
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.45))
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            },
+            onSpeedChange: { rate in
+                let newRate = Float(rate)
+                if readAloudSession.playbackRate != newRate {
+                    readAloudSession.playbackRate = newRate
                 }
-            }
-            .padding(.horizontal, AppSpacing.large)
-            .padding(.top, 14)
-            .padding(.bottom, 10)
-
-            ReaderSettingsDivider()
-
-            HStack {
-                toolbarTextButton("朗读模式与配音", isSelected: false) {
-                    chooseListeningMode(alwaysShowSetup: true) { startReadAloudDefault() }
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("语音服务设置", isSelected: false) { isShowingTTSConfigSheet = true }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, AppSpacing.small)
-            ReaderSettingsDivider()
-
-            // speech-resume：有历史时主入口为“继续听”，此处保留显式“从当前位置听”。
-            if readAloudResumeProgress != nil,
-               readAloudSession.readAloudBookID != viewModel.bookID || readAloudSession.segments.isEmpty {
-                HStack(spacing: 0) {
-                    toolbarTextButton(readAloudResumeSubtitle, isSelected: false) {
-                        // 标签只是展示缓存；明确点了“继续听”就按数据库最新记录续听，不再弹选择。
-                        resumeReadAloudFromLatestRecord()
-                    }
-                    ReaderSettingsVerticalDivider()
-                    toolbarTextButton("从当前位置听", isSelected: false) {
+            },
+            onOpenListeningSetup: { chooseListeningMode(alwaysShowSetup: true) { startReadAloudDefault() } },
+            onOpenTTSConfig: { isShowingTTSConfigSheet = true },
+            onResumeLatest: resumeReadAloudFromLatestRecord,
+            onListenFromCurrent: startReadAloudFromCurrentLocation,
+            onJumpToSavedPosition: jumpToSavedListeningPosition,
+            onPreviousChapter: {
+                Task {
+                    await switchChapter(previous: true, jumpToLastInTarget: false)
+                    if readAloudSession.isPlaying {
                         startReadAloudFromCurrentLocation()
                     }
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, AppSpacing.small)
-                ReaderSettingsDivider()
-            }
-
-            if readAloudResumeProgress != nil {
-                toolbarTextButton("跳到听书进度", isSelected: false) {
-                    jumpToSavedListeningPosition()
-                }
-                .accessibilityIdentifier("reader.speech.openSavedPosition")
-                .padding(.vertical, AppSpacing.small)
-                ReaderSettingsDivider()
-            }
-
-            // 4. Navigation & Action Buttons
-            HStack(spacing: 0) {
-                toolbarTextButton("上一章", isSelected: false) {
-                    Task {
-                        await switchChapter(previous: true, jumpToLastInTarget: false)
-                        if readAloudSession.isPlaying {
-                            startReadAloudFromCurrentLocation()
-                        }
+            },
+            onNextChapter: {
+                Task {
+                    await switchChapter(previous: false, jumpToLastInTarget: false)
+                    if readAloudSession.isPlaying {
+                        startReadAloudFromCurrentLocation()
                     }
                 }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("全屏播放器", isSelected: false) {
-                    readAloudSession.isFullPlayerPresented = true
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("下一章", isSelected: false) {
-                    Task {
-                        await switchChapter(previous: false, jumpToLastInTarget: false)
-                        if readAloudSession.isPlaying {
-                            startReadAloudFromCurrentLocation()
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-        }
-        .frame(maxWidth: .infinity)
-        .background(ReaderSettingsStyle.panelBackground)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(ReadingChromeStyle.wellFill)
-                .frame(height: 1)
-        }
+            },
+            onOpenFullPlayer: { readAloudSession.isFullPlayerPresented = true }
+        )
     }
+
 
     private var readerCacheToolbarPanel: some View {
         VStack(spacing: 0) {
