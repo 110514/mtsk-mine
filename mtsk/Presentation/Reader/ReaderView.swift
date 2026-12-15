@@ -278,7 +278,6 @@ private struct ReaderScreen: View {
     @StateObject private var consentGate = ReaderCloudConsentGate()
     @State private var isShowingTTSConfigSheet = false
     @State private var listeningRequest: SpeechListeningRequest?
-    @State private var paibanSection: ReaderTypographySection = .body
     @State private var didRequestReaderExit = false
     @State private var bookshelfSaveError: String?
     @State private var currentPage = 0
@@ -2378,195 +2377,21 @@ private struct ReaderScreen: View {
     }
 
     private var readerPaibanDrawer: some View {
-        VStack(spacing: 0) {
-            ReaderTypographySectionPicker(selection: $paibanSection)
-                .padding(.horizontal, AppSpacing.large)
-                .padding(.vertical, AppSpacing.compact)
-
-            ReaderSettingsDivider()
-
-            VStack(spacing: 0) {
-                if paibanSection == .body {
-                    // Section 1: 排版方案预设列表 (1:1 香色闺阁 TextReadPaibanList 样式)
-                    ForEach(ReaderLayoutPreset.presets(for: ReaderPreferencesStore.defaultDeviceClass), id: \.id) { preset in
-                        let isSelected = layoutPresetID == preset.id
-                        Button {
-                            layoutPresetID = preset.id
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(preset.title)
-                                        .appChromeFont(size: 16, weight: isSelected ? .semibold : .regular)
-                                        .foregroundStyle(isSelected ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.88))
-                                    Text("行距 \(Int(preset.lineSpacing)) · 段距 \(Int(preset.paragraphSpacing)) · 边距 \(Int(preset.horizontalMargin))")
-                                        .appChromeFont(size: 12)
-                                        .foregroundStyle(ReadingChromeStyle.onChrome(0.44))
-                                }
-                                Spacer()
-                                if isSelected {
-                                    Image(systemName: "checkmark")
-                                        .appChromeFont(size: 15, weight: .bold)
-                                        .foregroundStyle(ReaderSettingsStyle.accent)
-                                }
-                            }
-                            .padding(.horizontal, AppSpacing.large)
-                            .padding(.vertical, AppSpacing.compact)
-                            .contentShape(Rectangle())
-                            .background(isSelected ? ReaderSettingsStyle.accent.opacity(0.08) : Color.clear)
-                        }
-                        .buttonStyle(.plain)
-
-                        ReaderSettingsDivider()
-                    }
-                }
-
-                ReaderTypographyAdjustmentRows(preferences: readerPreferences, theme: readerTheme,
-                                               bookID: viewModel.bookID, viewportInsets: viewportSafeAreaInsets,
-                                               allowsDialogueHighlight: allowsDialogueHighlight,
-                                               selectedSection: $paibanSection)
-                    .padding(.horizontal, AppSpacing.large)
-                    .padding(.vertical, 8)
-
-                if paibanSection == .body {
-                    Text("字距控制文字之间的留白；可按加减按钮微调。调整后保留阅读位置。")
-                        .appChromeFont(size: 12)
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.44))
-                        .padding(.horizontal, AppSpacing.large)
-                        .padding(.bottom, AppSpacing.compact)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .background(ReaderSettingsStyle.panelBackground)
+        ReaderTypographyPanel(preferences: readerPreferences, theme: readerTheme,
+                              bookID: viewModel.bookID, viewportInsets: viewportSafeAreaInsets,
+                              allowsDialogueHighlight: allowsDialogueHighlight)
     }
 
-    @ViewBuilder
     private var readerFontDrawer: some View {
-        if AppSkinLayout.active.readerFontDrawer.isInk {
-            inkFontDrawer
-        } else {
-            classicFontDrawer
-        }
-    }
-
-    /// 新版字体页：每种字体一张卡片，直接用该字体写一句样张；选中的卡片朱砂描边并带勾。
-    private var inkFontDrawer: some View {
-        VStack(spacing: 12) {
-            appearanceManagementButton
-
-            ReaderSettingsFontWeightStepper(fontWeight: preferenceBinding(\.fontWeight))
-
-            VStack(spacing: 8) {
-                ForEach(appearance.fontOptions) { option in
-                    let isSelected = (option.fontName == readerFontName) || (option.fontName.isEmpty && readerFontName.isEmpty)
-                    Button {
-                        AppHaptics.selection()
-                        selectReaderFont(option)
-                    } label: {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("读书之乐乐何如 Aa")
-                                    .font(option.fontName.isEmpty ? .system(size: 19) : .custom(option.fontName, size: 19))
-                                    .foregroundStyle(InkReader.text)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
-                                HStack(spacing: 6) {
-                                    Text(option.title)
-                                        .appChromeFont(size: 12, weight: .semibold)
-                                        .foregroundStyle(isSelected ? InkReader.accent : InkReader.secondary)
-                                    if !option.detail.isEmpty {
-                                        Text(option.detail)
-                                            .appChromeFont(size: 11.5)
-                                            .foregroundStyle(InkReader.tertiary)
-                                    }
-                                }
-                            }
-                            Spacer(minLength: 8)
-                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                .appChromeFont(size: 20, weight: .medium)
-                                .foregroundStyle(isSelected ? InkReader.accent : InkReader.tertiary)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(isSelected ? InkReader.accentSoft.opacity(0.55) : InkReader.fill)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(InkReader.accent.opacity(isSelected ? 0.8 : 0), lineWidth: 1.2)
-                        )
-                        .animation(reduceMotion ? nil : InkReader.selectSpring, value: isSelected)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(InkReaderPressStyle())
-                    .accessibilityIdentifier("reader.font.\(option.id)")
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity)
-    }
-
-    private var classicFontDrawer: some View {
-        VStack(spacing: 0) {
-            appearanceManagementButton
-
-            ReaderSettingsFontWeightStepper(fontWeight: preferenceBinding(\.fontWeight))
-                .padding(.horizontal, AppSpacing.large)
-                .padding(.vertical, AppSpacing.compact)
-
-            ReaderSettingsDivider()
-
-            VStack(spacing: 0) {
-                ForEach(appearance.fontOptions) { option in
-                    let isSelected = (option.fontName == readerFontName) || (option.fontName.isEmpty && readerFontName.isEmpty)
-                    Button {
-                        selectReaderFont(option)
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(option.title)
-                                    .font(option.fontName.isEmpty ? .system(size: 16) : .custom(option.fontName, size: 16))
-                                    .foregroundStyle(isSelected ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.88))
-                                if !option.detail.isEmpty {
-                                    Text(option.detail)
-                                        .appChromeFont(size: 12)
-                                        .foregroundStyle(ReadingChromeStyle.onChrome(0.44))
-                                }
-                            }
-                            Spacer()
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .appChromeFont(size: 15, weight: .bold)
-                                    .foregroundStyle(ReaderSettingsStyle.accent)
-                            }
-                        }
-                        .padding(.horizontal, AppSpacing.large)
-                        .padding(.vertical, AppSpacing.compact)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(isSelected ? ReaderSettingsStyle.accent.opacity(0.08) : Color.clear)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("reader.font.\(option.id)")
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-
-                    ReaderSettingsDivider()
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .background(ReaderSettingsStyle.panelBackground)
+        ReaderFontPanel(fontOptions: appearance.fontOptions, selectedFontName: readerFontName,
+                        fontWeight: preferenceBinding(\.fontWeight), onSelectFont: selectReaderFont,
+                        onOpenAppearanceManager: { showsAppearanceManager = true })
     }
 
     private var themePanelContent: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: AppSpacing.standard) {
-                appearanceManagementButton
+                ReaderAppearanceManagementButton { showsAppearanceManager = true }
                 panelSection("主题") {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: AppSpacing.standard) {
@@ -2590,7 +2415,7 @@ private struct ReaderScreen: View {
 
     private var readerThemeToolbarPanel: some View {
         VStack(spacing: 0) {
-            appearanceManagementButton
+            ReaderAppearanceManagementButton { showsAppearanceManager = true }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 17) {
                     ForEach(appearance.themeOptions) { theme in
@@ -3823,15 +3648,6 @@ private struct ReaderScreen: View {
                 message: "如果章节、目录或换章失败，阅读器会尽量保留当前可读正文，并给出重试正文、重试目录、打开目录、复制诊断等下一步操作。"
             )
         ]
-    }
-
-    private var appearanceManagementButton: some View {
-        Button("导入与管理字体、背景", systemImage: "square.and.arrow.down") {
-            showsAppearanceManager = true
-        }
-        .appChromeFont(size: 14).foregroundStyle(ReaderSettingsStyle.accent)
-        .padding(AppSpacing.compact).frame(maxWidth: .infinity)
-        .accessibilityIdentifier("reader.appearance.manage")
     }
 
     private func selectReaderFont(_ option: ReaderFontOption) {

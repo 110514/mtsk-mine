@@ -1339,15 +1339,15 @@ struct LocalBookReaderView: View {
     }
 
     private func panelIdealContentHeight(for target: Panel) -> CGFloat {
-        let preferred: CGFloat
+        // 与在线统一外壳的理想内容高度对齐（不含 44pt 标题栏）。
         switch target {
-        case .settings: preferred = ReaderSettingsPanelMetrics.settingsIdealHeight
-        case .interaction: preferred = 340
-        case .more: preferred = usesPDFImageLayout ? 314 : 248
-        case .contents, .layout, .fonts, .theme, .paging: preferred = 480
+        case .settings: return ReaderSettingsPanelMetrics.settingsIdealHeight - 44
+        case .layout: return 410
+        case .fonts: return 348
+        case .interaction: return 340 - 44
+        case .more: return (usesPDFImageLayout ? 314 : 248) - 44
+        case .contents, .theme, .paging: return 480 - 44
         }
-        // 原本地面板高度含 44pt 标题栏；共用外壳的理想值只算内容区。
-        return preferred - 44
     }
 
     private func panelTitle(_ target: Panel) -> String {
@@ -1418,28 +1418,16 @@ struct LocalBookReaderView: View {
                 quickSettingsPanel
             }
         case .layout:
-            VStack(spacing: 0) {
-                ForEach(ReaderLayoutPreset.presets(for: ReaderPreferencesStore.defaultDeviceClass)) { preset in
-                    settingsAction(preset.title, selected: preferences.layoutPresetID == preset.id) { preferences.applyLayoutPreset(preset) }
-                }
-                ReaderTypographyAdjustmentRows(preferences: preferences, theme: theme,
-                                               bookID: usesPDFImageLayout ? nil : annotationBookID,
-                                               viewportInsets: viewportSafeAreaInsets,
-                                               allowsDialogueHighlight: allowsDialogueHighlight)
-                    .padding(.horizontal, AppSpacing.large)
-            }
+            ReaderTypographyPanel(preferences: preferences, theme: theme,
+                                  bookID: usesPDFImageLayout ? nil : annotationBookID,
+                                  viewportInsets: viewportSafeAreaInsets,
+                                  allowsDialogueHighlight: allowsDialogueHighlight)
         case .fonts:
-            let selected = ReaderFontOption.normalizedFontName(preferences.fontName)
-            VStack(spacing: 0) {
-                appearanceManagementButton
-                ReaderSettingsFontWeightStepper(fontWeight: $preferences.fontWeight)
-                    .padding(.horizontal, AppSpacing.large)
-                    .padding(.vertical, AppSpacing.compact)
-                ReaderSettingsDivider()
-                ForEach(appearance.fontOptions) { font in
-                    settingsAction(font.title, selected: selected == font.fontName) { preferences.fontName = font.fontName }
-                }
-            }
+            ReaderFontPanel(fontOptions: appearance.fontOptions,
+                            selectedFontName: ReaderFontOption.normalizedFontName(preferences.fontName),
+                            fontWeight: $preferences.fontWeight,
+                            onSelectFont: { preferences.fontName = $0.fontName },
+                            onOpenAppearanceManager: { showsAppearanceManager = true })
         case .theme: themeStrip
         case .paging:
             ReaderPagingPanel(progress: usesPageControls ? bookProgress : progression,
@@ -1596,7 +1584,7 @@ struct LocalBookReaderView: View {
     }
     private var themeStrip: some View {
         VStack {
-            appearanceManagementButton
+            ReaderAppearanceManagementButton { showsAppearanceManager = true }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 80))], spacing: 20) {
             ForEach(appearance.themeOptions) { option in
                 ReaderSettingsThemeSwatch(choice: .init(title: option.title, theme: option), isSelected: theme.id == option.id) {
@@ -1605,11 +1593,6 @@ struct LocalBookReaderView: View {
             }
             }.padding(AppSpacing.large)
         }
-    }
-    private var appearanceManagementButton: some View {
-        Button("导入与管理字体、背景", systemImage: "square.and.arrow.down") { showsAppearanceManager = true }
-            .padding(AppSpacing.compact).foregroundStyle(ReadingChromeStyle.accent)
-            .accessibilityIdentifier("reader.appearance.manage")
     }
     private func settingsAction(_ title: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
