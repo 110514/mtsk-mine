@@ -103,7 +103,6 @@ private struct ReaderPaginationLayoutInputs: Equatable {
 @MainActor
 private final class ReaderUIStore: ObservableObject {
     @Published var barsHidden = true
-    @Published var activePanel: ReaderPanel?
     @Published var cacheToast: String?
     @Published var readerBrightness: Double
     @Published var tutorialStep = 0
@@ -369,19 +368,15 @@ private struct ReaderScreen: View {
     @State private var lastVisiblePageSelectionKey = ""
     @State private var panelNavigation = ReaderPanelNavigation<ReaderPanel>()
     @State private var panelContentDirection = ReaderPanelNavigation<ReaderPanel>.Direction.replace
-    @State private var renderedPanel: ReaderPanel?
-    @State private var isRenderedPanelVisible = false
+    /// 面板三段状态走共用状态机（`ReaderPanelTransitionState`，与本地阅读器同一份）：
+    /// 逻辑打开的面板、实际渲染的面板、是否展示，及退场清理代次都在里面。
+    @State private var panelState = ReaderPanelTransitionState<ReaderPanel>()
     /// speech-resume：本书上次听到的位置（有则主入口显示“继续听”）。
     @State private var readAloudResumeProgress: ReadAloudProgressEntry?
     /// 换源会换掉 bookID；记住上一个 bookID，才能把听书进度和正在播的会话一起迁到新书上。
     @State private var readAloudTrackedBookID: String?
     /// speech-resume 启动请求代次：双击/换源/播放状态变化时，旧异步结果直接丢弃（P1 stale-result）。
     @State private var readAloudStartGeneration: UInt64 = 0
-    /// Panel transition generation: every open/close bumps it, and deferred
-    /// cleanup only retires the panel when its own generation is still
-    /// current. A rapid close A → open B → close B can no longer let A's
-    /// cleanup task touch B's lifecycle.
-    @State private var panelTransitionID = 0
 
     private var thermalStateChanges: NotificationCenter.Publisher {
         _ = ProcessInfo.processInfo.thermalState
@@ -411,10 +406,9 @@ private struct ReaderScreen: View {
         nonmutating set { uiStore.barsHidden = newValue }
     }
 
-    private var activePanel: ReaderPanel? {
-        get { uiStore.activePanel }
-        nonmutating set { uiStore.activePanel = newValue }
-    }
+    private var activePanel: ReaderPanel? { panelState.active }
+    private var renderedPanel: ReaderPanel? { panelState.rendered }
+    private var isRenderedPanelVisible: Bool { panelState.isVisible }
 
     private var tutorialStep: Int {
         get { uiStore.tutorialStep }
@@ -5048,39 +5042,32 @@ private struct ReaderScreen: View {
         cancelCatalogJump()
         ReaderPerformance.event("PanelClose")
         readerPreferences.setTypographyEditing(false)
-        panelTransitionID += 1
         panelNavigation.clear()
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            isRenderedPanelVisible = false
-            activePanel = nil
-            renderedPanel = nil
+            panelState.finishImmediately()
             barsHidden = true
         }
     }
 
     private func closeChrome() {
-        panelTransitionID += 1
-        let transition = panelTransitionID
         withAnimation(readerChromeAnimation) {
-            isRenderedPanelVisible = false
-            activePanel = nil
+            panelState.applyClose()
             barsHidden = true
         }
+        let transition = panelState.transitionID
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: readerPanelCleanupDelayNanoseconds)
-            if transition == panelTransitionID, activePanel == nil {
-                renderedPanel = nil
-                panelNavigation.clear()
-            }
+            try? await Task.sleep(nanoseconds: ReaderPanelTransitionState<ReaderPanel>.cleanupDelayNanoseconds(reduceMotion: reduceMotion))
+            guard panelState.shouldRetireRendered(token: transition) else { return }
+            panelState.retireRendered()
+            panelNavigation.clear()
         }
     }
 
     private func openPanel(_ panel: ReaderPanel, returningToParent: Bool = false) {
         autoReadSession.pause()
         showTutorialNudge = false
-        panelTransitionID += 1
         if panel == .catalog {
             viewModel.cancelBackgroundChapterWork()
             catalogSegmentSelection = 0
@@ -5091,14 +5078,11 @@ private struct ReaderScreen: View {
             }
         }
         panelContentDirection = panelNavigation.open(panel, asDetail: returningToParent || (panel.isSettingsDetail && activePanel != nil))
-        let animation = renderedPanel != nil && isRenderedPanelVisible
-            ? AppMotion.overlay(reduceMotion: reduceMotion) : readerChromeAnimation
+        let animation = panelState.openingAnimation(reduceMotion: reduceMotion)
         ReaderPerformance.event("PanelOpen")
         withAnimation(animation) {
-            renderedPanel = panel
-            activePanel = panel
+            panelState.applyOpen(panel)
             barsHidden = false
-            isRenderedPanelVisible = true
         }
     }
 
@@ -5113,31 +5097,20 @@ private struct ReaderScreen: View {
     private func closeActivePanel() {
         ReaderPerformance.event("PanelClose")
         readerPreferences.setTypographyEditing(false)
-        panelTransitionID += 1
-        let transition = panelTransitionID
         withAnimation(readerChromeAnimation) {
-            isRenderedPanelVisible = false
-            activePanel = nil
+            panelState.applyClose()
         }
+        let transition = panelState.transitionID
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: readerPanelCleanupDelayNanoseconds)
-            if transition == panelTransitionID, activePanel == nil {
-                renderedPanel = nil
-                panelNavigation.clear()
-            }
+            try? await Task.sleep(nanoseconds: ReaderPanelTransitionState<ReaderPanel>.cleanupDelayNanoseconds(reduceMotion: reduceMotion))
+            guard panelState.shouldRetireRendered(token: transition) else { return }
+            panelState.retireRendered()
+            panelNavigation.clear()
         }
     }
 
     private var readerChromeAnimation: Animation {
         AppMotion.panel(reduceMotion: reduceMotion)
-    }
-
-    /// Post-animation cleanup delay, kept in step with the chrome animation
-    /// above (panel duration, shorter when motion is reduced). Business state
-    /// (activePanel/renderedPanel) still drives visibility; this only retires
-    /// the hidden panel's content after it slides out.
-    private var readerPanelCleanupDelayNanoseconds: UInt64 {
-        reduceMotion ? 120_000_000 : 320_000_000
     }
 
     private func openTutorialPanel() {
