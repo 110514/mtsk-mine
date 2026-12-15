@@ -136,8 +136,11 @@ struct MeTabView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .appConfigurationDidImport)) { _ in
             // 导入配置只改了 UserDefaults，后台任务不会自己重排——这里补一次。
-            WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
-            BookshelfBackgroundRefreshScheduler.shared.scheduleFromCurrentSettings()
+            rescheduleBackgroundTasksAfterConfigurationChange()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .appConfigurationDidReset)) { _ in
+            // 恢复默认配置后，后台任务同样需要按新的设置重新安排。
+            rescheduleBackgroundTasksAfterConfigurationChange()
         }
         .onAppear {
             if selectedDestination == nil {
@@ -169,6 +172,11 @@ struct MeTabView: View {
 
     private var currentUpdateTitle: String {
         BookshelfUpdatePolicy.fromPersistedValue(updateTypeRaw).title
+    }
+
+    private func rescheduleBackgroundTasksAfterConfigurationChange() {
+        WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
+        BookshelfBackgroundRefreshScheduler.shared.scheduleFromCurrentSettings()
     }
 
     private func settingsRow(title: String, value: String? = nil, destination: MeDestination) -> some View {

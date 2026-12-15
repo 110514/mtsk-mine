@@ -271,6 +271,51 @@ final class ConfigTransferServiceTests: XCTestCase {
                      "导入前不存在的键，撤销后应被移除而不是留下 true")
     }
 
+    // MARK: 恢复默认
+
+    func testResetToDefaultsRemovesCatalogKeysAndPreservesOtherData() {
+        defaults.set(true, forKey: "bs_autoAddOnRead")
+        defaults.set(22.0, forKey: "tr_fontSize")
+        defaults.set("https://example.com/dav", forKey: "webdav.endpoint")
+        defaults.set("private-token", forKey: "tr_speechHTTPAuthToken")
+        defaults.set("unrelated", forKey: "some.random.key")
+        defaults.set(true, forKey: "reader.bookAppearance.test-book")
+
+        let removed = ConfigTransferService.resetToDefaults(in: defaults)
+
+        XCTAssertEqual(removed, 3)
+        XCTAssertNil(defaults.object(forKey: "bs_autoAddOnRead"))
+        XCTAssertNil(defaults.object(forKey: "tr_fontSize"))
+        XCTAssertNil(defaults.object(forKey: "webdav.endpoint"))
+        XCTAssertEqual(defaults.string(forKey: "tr_speechHTTPAuthToken"), "private-token",
+                       "登录凭据不属于默认配置，恢复时不能清除")
+        XCTAssertEqual(defaults.string(forKey: "some.random.key"), "unrelated")
+        XCTAssertTrue(defaults.bool(forKey: "reader.bookAppearance.test-book"),
+                      "按书的阅读外观属于书籍数据，恢复默认配置不能删除")
+    }
+
+    func testResetToDefaultsPostsNotification() {
+        defaults.set(true, forKey: "bs_autoAddOnRead")
+        let expectation = expectation(forNotification: .appConfigurationDidReset, object: nil)
+
+        _ = ConfigTransferService.resetToDefaults(in: defaults)
+
+        wait(for: [expectation], timeout: 1)
+    }
+
+    func testResetToDefaultsDoesNotNotifyWhenNothingIsConfigured() {
+        let counter = NotificationFlag()
+        let observer = NotificationCenter.default.addObserver(
+            forName: .appConfigurationDidReset, object: nil, queue: nil
+        ) { _ in counter.value = true }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let removed = ConfigTransferService.resetToDefaults(in: defaults)
+
+        XCTAssertEqual(removed, 0)
+        XCTAssertFalse(counter.value, "没有自定义配置时不应触发后台任务重排")
+    }
+
     // MARK: 完整性
 
     func testCatalogHasNoDuplicateKeys() {

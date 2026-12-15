@@ -431,6 +431,26 @@ enum ConfigTransferService {
             NotificationCenter.default.post(name: .appConfigurationDidImport, object: nil)
         }
     }
+
+    /// 清除清单里所有已登记开关的自定义值，让它们回到 App 初始默认值。
+    ///
+    /// 只删除配置白名单里的键：书籍、书源、进度、书签、登录凭据等其它 UserDefaults
+    /// 数据不受影响。返回实际被清除的键数量。
+    @discardableResult
+    static func resetToDefaults(in defaults: UserDefaults) -> Int {
+        var removed = 0
+        for item in ConfigTransferCatalog.switches {
+            guard defaults.object(forKey: item.key) != nil else { continue }
+            defaults.removeObject(forKey: item.key)
+            removed += 1
+        }
+        defaults.synchronize()
+
+        if removed > 0 {
+            NotificationCenter.default.post(name: .appConfigurationDidReset, object: nil)
+        }
+        return removed
+    }
 }
 
 // MARK: - 通知
@@ -441,4 +461,7 @@ extension Notification.Name {
     /// `@AppStorage` 的视图会自己刷新，但后台调度器（WebDAV / 书架刷新 / 皮肤）
     /// 不会——它们需要监听这个通知重读设置。
     static let appConfigurationDidImport = Notification.Name("mtsk.configuration.didImport")
+
+    /// 配置被恢复为默认值后广播，让后台调度器按默认设置重新安排任务。
+    static let appConfigurationDidReset = Notification.Name("mtsk.configuration.didReset")
 }

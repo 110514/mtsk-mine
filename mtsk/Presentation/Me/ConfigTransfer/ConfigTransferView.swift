@@ -59,8 +59,9 @@ struct ConfigTransferView: View {
     @State private var pendingPackage: ConfigTransferPackage?
     @State private var selectedKeys = Set<String>()
     @State private var lastResultMessage: String?
+    @State private var resetResultMessage: String?
     @State private var undoSnapshot: [String: ConfigTransferValue?]?
-    @State private var errorMessage: String?
+    @State private var activeAlert: ConfigTransferAlert?
     @State private var showOnlyChanges = true
 
     init(defaults: UserDefaults = .standard) {
@@ -75,6 +76,7 @@ struct ConfigTransferView: View {
                 previewSection(preview)
             }
             undoSection
+            resetSection
         }
         .appReadableListWidth()
         .navigationTitle("配置导入导出")
@@ -89,7 +91,7 @@ struct ConfigTransferView: View {
             case .success:
                 lastResultMessage = String(localized: "配置已导出，可在另一台设备用「导入配置」载入。")
             case .failure(let error):
-                errorMessage = String(localized: "导出失败：\(error.localizedDescription)")
+                activeAlert = .error(String(localized: "导出失败：\(error.localizedDescription)"))
             }
             exportDocument = nil
         }
@@ -109,18 +111,35 @@ struct ConfigTransferView: View {
                 guard let url = urls.first else { return }
                 loadPreview(from: url)
             case .failure(let error):
-                errorMessage = String(localized: "打开配置失败：\(error.localizedDescription)")
+                activeAlert = .error(String(localized: "打开配置失败：\(error.localizedDescription)"))
             }
         }
         .alert(
-            String(localized: "配置导入导出"),
+            activeAlert?.title ?? "",
             isPresented: Binding(
-                get: { errorMessage != nil },
-                set: { if !$0 { errorMessage = nil } }
+                get: { activeAlert != nil },
+                set: { if !$0 { activeAlert = nil } }
             ),
-            actions: { Button(String(localized: "好")) { errorMessage = nil } },
-            message: { Text(errorMessage ?? "") }
-        )
+            presenting: activeAlert
+        ) { alert in
+            switch alert {
+            case .error:
+                Button(String(localized: "好"), role: .cancel) { activeAlert = nil }
+            case .resetConfirmation:
+                Button(String(localized: "取消"), role: .cancel) { activeAlert = nil }
+                Button(String(localized: "恢复默认"), role: .destructive) {
+                    activeAlert = nil
+                    resetToDefaults()
+                }
+            }
+        } message: { alert in
+            switch alert {
+            case .error(let message):
+                Text(message)
+            case .resetConfirmation:
+                Text(String(localized: "将把 App 内所有功能开关与界面偏好恢复为初始默认值（包括 WebDAV 地址与用户名、朗读接口、书架自定义分组），当前配置会被清除且无法撤销。不会删除书籍、书源、阅读进度、书签、RSS 订阅或登录密码/Token。建议先导出配置备份。"))
+            }
+        }
     }
 
     // MARK: 导出
@@ -284,6 +303,7 @@ struct ConfigTransferView: View {
                 Button(role: .destructive) {
                     ConfigTransferService.revert(undoSnapshot: undoSnapshot, in: defaults)
                     self.undoSnapshot = nil
+                    resetResultMessage = nil
                     lastResultMessage = String(localized: "已撤销上一次导入，设置恢复到导入前的状态。")
                 } label: {
                     Text(String(localized: "撤销上一次导入（\(undoSnapshot.count) 项）"))
@@ -295,9 +315,33 @@ struct ConfigTransferView: View {
         }
     }
 
+    // MARK: 恢复默认
+
+    private var resetSection: some View {
+        Section {
+            Button(role: .destructive) {
+                activeAlert = .resetConfirmation
+            } label: {
+                Label("恢复默认配置", systemImage: "arrow.counterclockwise")
+            }
+            .accessibilityIdentifier("configTransfer.reset")
+
+            if let resetResultMessage {
+                Text(resetResultMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("恢复默认")
+        } footer: {
+            Text("清除本页所列功能开关与界面偏好的自定义值，恢复为 App 初始默认值。")
+        }
+    }
+
     // MARK: 动作
 
     private func export() {
+        resetResultMessage = nil
         do {
             let package = try ConfigTransferService.makePackage(from: defaults)
             let data = try package.encodedData()
@@ -310,11 +354,12 @@ struct ConfigTransferView: View {
             )
             isExporterPresented = true
         } catch {
-            errorMessage = error.localizedDescription
+            activeAlert = .error(error.localizedDescription)
         }
     }
 
     private func loadPreview(from url: URL) {
+        resetResultMessage = nil
         // 外部文件可能来自"文件"App 的其它位置，需要安全作用域访问。
         let needsScoped = url.startAccessingSecurityScopedResource()
         defer { if needsScoped { url.stopAccessingSecurityScopedResource() } }
@@ -331,12 +376,13 @@ struct ConfigTransferView: View {
             self.selectedKeys = Set(preview.changes.map(\.key))
             self.lastResultMessage = nil
         } catch {
-            errorMessage = error.localizedDescription
+            activeAlert = .error(error.localizedDescription)
         }
     }
 
     private func applySelected() {
         guard let pendingPackage else { return }
+        resetResultMessage = nil
         do {
             let result = try ConfigTransferService.apply(
                 pendingPackage,
@@ -347,8 +393,20 @@ struct ConfigTransferView: View {
             lastResultMessage = String(localized: "已导入 \(result.writtenCount) 项，\(result.skippedCount) 项本来就一致。")
             discardPreview(keepMessage: true)
         } catch {
-            errorMessage = error.localizedDescription
+            activeAlert = .error(error.localizedDescription)
         }
+    }
+
+    private func resetToDefaults() {
+        let removed = ConfigTransferService.resetToDefaults(in: defaults)
+        preview = nil
+        pendingPackage = nil
+        selectedKeys = []
+        undoSnapshot = nil
+        lastResultMessage = nil
+        resetResultMessage = removed > 0
+            ? String(localized: "已恢复默认配置，清除了 \(removed) 项自定义设置。")
+            : String(localized: "当前已经是默认配置，没有需要清除的自定义设置。")
     }
 
     private func discardPreview(keepMessage: Bool = false) {
@@ -356,6 +414,27 @@ struct ConfigTransferView: View {
         pendingPackage = nil
         selectedKeys = []
         if !keepMessage { lastResultMessage = nil }
+    }
+}
+
+private enum ConfigTransferAlert: Identifiable {
+    case error(String)
+    case resetConfirmation
+
+    var id: String {
+        switch self {
+        case .error(let message): return "error:\(message)"
+        case .resetConfirmation: return "resetConfirmation"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .error:
+            return String(localized: "配置导入导出")
+        case .resetConfirmation:
+            return String(localized: "恢复默认配置")
+        }
     }
 }
 
