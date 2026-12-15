@@ -3,6 +3,75 @@ import PDFKit
 import UniformTypeIdentifiers
 import WebKit
 
+enum LocalBookReadingSessionPolicy {
+    static func canTrack(
+        isSceneActive: Bool,
+        isViewVisible: Bool,
+        isClosing: Bool,
+        hasBlockingError: Bool,
+        hasReadableContent: Bool
+    ) -> Bool {
+        isSceneActive && isViewVisible && !isClosing && !hasBlockingError && hasReadableContent
+    }
+}
+
+struct LocalBookReadingSessionCoordinator {
+    private(set) var handle: ReadingSessionTracker.Handle?
+    private(set) var bookID: String?
+
+    @MainActor
+    mutating func sync(
+        bookID: String,
+        bookTitle: String,
+        canTrack: Bool,
+        tracker: ReadingSessionTracker = .shared
+    ) {
+        if let existingHandle = handle, self.bookID != bookID {
+            self.handle = nil
+            self.bookID = nil
+            tracker.endImmediately(existingHandle)
+        }
+        if canTrack {
+            if let handle {
+                tracker.resume(handle)
+            } else {
+                self.bookID = bookID
+                self.handle = tracker.begin(
+                    bookID: bookID,
+                    bookTitle: bookTitle,
+                    mediaType: .local,
+                    initiallyActive: true
+                )
+            }
+        } else if let handle {
+            tracker.pauseImmediately(handle)
+        }
+    }
+
+    @MainActor
+    func pause(tracker: ReadingSessionTracker = .shared) {
+        if let handle {
+            tracker.pauseImmediately(handle)
+        }
+    }
+
+    @MainActor
+    mutating func end(tracker: ReadingSessionTracker = .shared) {
+        self.bookID = nil
+        guard let handle else { return }
+        self.handle = nil
+        tracker.endImmediately(handle)
+    }
+
+    @MainActor
+    mutating func endAndWait(tracker: ReadingSessionTracker = .shared) async {
+        self.bookID = nil
+        guard let handle else { return }
+        self.handle = nil
+        await tracker.end(handle)
+    }
+}
+
 struct LocalBookReaderView: View {
     @Environment(\.colorScheme) private var inheritedColorScheme
     @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
@@ -26,6 +95,8 @@ struct LocalBookReaderView: View {
     @AppStorage("tr_useLongPress") private var longPressSelectText = true
     @State private var showsSwipeGestureEditor = false
     @ObservedObject private var speechSession = ReadAloudSessionStore.shared
+    @State private var readingSession = LocalBookReadingSessionCoordinator()
+    @State private var isReaderVisible = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.bookCloseAction) private var bookCloseAction
     @Environment(\.scenePhase) private var scenePhase
@@ -310,7 +381,19 @@ struct LocalBookReaderView: View {
             UIDevice.current.isBatteryMonitoringEnabled = true
             previousIdleTimer = UIApplication.shared.isIdleTimerDisabled
             UIApplication.shared.isIdleTimerDisabled = preferences.keepScreenOn
+            isReaderVisible = true
+            syncLocalReadingSession()
         }
+        .onChangeCompat(of: book.id) { _ in
+            endLocalReadingSession()
+            syncLocalReadingSession()
+        }
+        .onChangeCompat(of: loadingError) { _ in syncLocalReadingSession() }
+        .onChangeCompat(of: webError) { _ in syncLocalReadingSession() }
+        .onChangeCompat(of: paging.error) { _ in syncLocalReadingSession() }
+        .onChangeCompat(of: isCurrentNativeContentReady) { _ in syncLocalReadingSession() }
+        .onChangeCompat(of: usesOriginalEPUB) { _ in syncLocalReadingSession() }
+        .onChangeCompat(of: isClosingEPUB) { _ in syncLocalReadingSession() }
         .onChangeCompat(of: preferences.keepScreenOn) {
             UIApplication.shared.isIdleTimerDisabled = $0 || autoReadSession.phase.isAdvancing
         }
@@ -322,7 +405,10 @@ struct LocalBookReaderView: View {
         .task(id: book.id) {
             await annotationController.load(bookID: annotationBookID, repository: container.bookAnnotationRepository)
         }
-        .onChangeCompat(of: pdf != nil) { _ in catalogChapters = makeCatalogChapters() }
+        .onChangeCompat(of: pdf != nil) { _ in
+            catalogChapters = makeCatalogChapters()
+            syncLocalReadingSession()
+        }
         .task(id: retryRevision) {
             guard book.format == .pdf else { return }
             let url = LocalBookFiles.directory(book.id).appendingPathComponent("original.pdf")
@@ -332,6 +418,7 @@ struct LocalBookReaderView: View {
                 pdfOutline = Self.outlineRows(document)
                 chapter = min(chapter, document.pageCount - 1)
             } else { loadingError = "PDF 无法打开，请重新导入。" }
+            syncLocalReadingSession()
         }
         .task(id: "\(chapter):\(chapterCount):\(retryRevision):\(preferences.fanjianMode):\(navigationRevision):\(usesOriginalEPUB):\(pdfDisplayModeRaw)") {
             guard !usesOriginalEPUB, chapterCount > 0 else { return }
@@ -342,6 +429,7 @@ struct LocalBookReaderView: View {
                 transform: ReadAloudTextTransform(rawValue: preferences.fanjianMode) ?? .original,
                 pdfDisplayMode: pdfDisplayMode
             )
+            syncLocalReadingSession()
             guard book.format != .epub, !Task.isCancelled, chapter == index, navigationRevision == revision, targetPath == target,
                   let target, let url = try? LocalBookFiles.resource(target, in: root), let fragment = url.fragment,
                   let offset = paging.chapters[index]?.anchors[fragment.removingPercentEncoding ?? fragment],
@@ -529,6 +617,8 @@ struct LocalBookReaderView: View {
             await library.saveProgress(id: book.id, chapter: chapter, progression: progression, resourcePath: resourcePath, textOffset: textOffset)
         }
         .onDisappear {
+            isReaderVisible = false
+            endLocalReadingSession()
             autoReadSession.end()
             wallpaperActionTask?.cancel()
             if !isClosingEPUB { save() }
@@ -536,11 +626,15 @@ struct LocalBookReaderView: View {
             UIApplication.shared.isIdleTimerDisabled = previousIdleTimer
         }
         .onReceive(PremiumGate.observedAccess(for: .dialogueHighlight)) { allowsDialogueHighlight = $0 }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            pauseLocalReadingSession()
+        }
         .onChangeCompat(of: scenePhase) { phase in
             if phase != .active {
                 autoReadSession.pause()
                 save()
             }
+            syncLocalReadingSession(phase: phase)
         }
         .alert("书籍页面无法打开", isPresented: Binding(get: { webError != nil && !originalPresented }, set: { if !$0 { webError = nil } })) {
             Button("确定", role: .cancel) { webError = nil }
@@ -782,7 +876,11 @@ struct LocalBookReaderView: View {
         if let error = loadingError ?? paging.error {
             VStack(spacing: AppSpacing.compact) {
                 Text(error)
-                Button("重试") { loadingError = nil; retryRevision += 1 }
+                Button("重试") {
+                    loadingError = nil
+                    retryRevision += 1
+                    syncLocalReadingSession()
+                }
                 Button("原书页面") { openOriginal() }
                 Button("返回书架", action: finish)
             }.padding().background(theme.fallbackBackgroundColor)
@@ -1636,6 +1734,7 @@ struct LocalBookReaderView: View {
         loadingError = nil
         webError = nil
         retryRevision += 1
+        syncLocalReadingSession()
     }
 
     private func save() {
@@ -1690,7 +1789,49 @@ struct LocalBookReaderView: View {
         }
     }
 
+    private var isCurrentNativeContentReady: Bool {
+        paging.chapters[chapter]?.pdfDisplayMode == pdfDisplayMode
+    }
+
+    private func canTrackLocalReadingSession(phase: ScenePhase? = nil) -> Bool {
+        let isSceneActive = (phase ?? scenePhase) == .active
+        if usesOriginalEPUB {
+            return LocalBookReadingSessionPolicy.canTrack(
+                isSceneActive: isSceneActive,
+                isViewVisible: isReaderVisible,
+                isClosing: isClosingEPUB,
+                hasBlockingError: loadingError != nil || webError != nil,
+                hasReadableContent: originalEPUBURL != nil
+            )
+        }
+        return LocalBookReadingSessionPolicy.canTrack(
+            isSceneActive: isSceneActive,
+            isViewVisible: isReaderVisible,
+            isClosing: isClosingEPUB,
+            hasBlockingError: loadingError != nil || paging.error != nil,
+            hasReadableContent: (book.format != .pdf || pdf != nil) && isCurrentNativeContentReady
+        )
+    }
+
+    private func syncLocalReadingSession(phase: ScenePhase? = nil) {
+        readingSession.sync(
+            bookID: annotationBookID,
+            bookTitle: book.title,
+            canTrack: canTrackLocalReadingSession(phase: phase)
+        )
+    }
+
+    private func pauseLocalReadingSession() {
+        readingSession.pause()
+    }
+
+    private func endLocalReadingSession() {
+        readingSession.end()
+    }
+
     private func finish() {
+        isReaderVisible = false
+        endLocalReadingSession()
         autoReadSession.end()
         if book.format == .epub {
             guard !isClosingEPUB else { return }
