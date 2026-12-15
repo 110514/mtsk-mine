@@ -121,6 +121,7 @@ struct LocalBookReaderView: View {
     @State private var catalogChapters: [ChapterItem] = []
     @State private var brightness = Double(UIScreen.main.brightness)
     @State private var navigationRevision = 0
+    @State private var slideLoad = ReaderPageTurnPolicy.SlideChapterLoad()
     @State private var visiblePage = 0
     @State private var visiblePageCount = 1
     @State private var currentPageUTF16Length = 1
@@ -385,10 +386,14 @@ struct LocalBookReaderView: View {
             syncLocalReadingSession()
         }
         .onChangeCompat(of: book.id) { _ in
+            slideLoad.pending = nil
             endLocalReadingSession()
             syncLocalReadingSession()
         }
-        .onChangeCompat(of: loadingError) { _ in syncLocalReadingSession() }
+        .onChangeCompat(of: loadingError) { error in
+            if error != nil { slideLoad.pending = nil }
+            syncLocalReadingSession()
+        }
         .onChangeCompat(of: webError) { _ in syncLocalReadingSession() }
         .onChangeCompat(of: paging.error) { _ in syncLocalReadingSession() }
         .onChangeCompat(of: isCurrentNativeContentReady) { _ in syncLocalReadingSession() }
@@ -587,6 +592,9 @@ struct LocalBookReaderView: View {
             LocalEPUBImagePreview(image: image, gallery: originalImageGallery, background: theme.fallbackBackgroundColor)
         }
         .onChangeCompat(of: navigationRevision) { _ in originalImageInToolbar = nil }
+        .onChangeCompat(of: paging.error) { error in
+            if error != nil { slideLoad.pending = nil }
+        }
         .alert("翻页区域", isPresented: $tutorialPresented) {
             Button("知道了", role: .cancel) {}
         } message: { Text("轻触中间显示工具栏，轻点左上角返回。滑动正文按「手势操作」执行。") }
@@ -936,7 +944,8 @@ struct LocalBookReaderView: View {
                 if !barsVisible, panel == nil, autoReadSession.revealCollapsedControls() { return }
                 setBars(!barsVisible)
             },
-            onReachLeadingEdge: { changeChapter(-1, lastPage: true) }, onReachTrailingEdge: { changeChapter(1) },
+            onReachLeadingEdge: { turnAtEdge(-1) }, onReachTrailingEdge: { turnAtEdge(1) },
+            slideLoad: slideLoad,
             speechPosition: usesPDFImageLayout ? nil : localSpeechPosition,
             speechFollowMode: followsSpeech ? .following : .browsing,
             onUserPageNavigation: { followsSpeech = false },
@@ -1692,6 +1701,7 @@ struct LocalBookReaderView: View {
 
     private func goToChapter(_ index: Int, path: String? = nil, offset: Int = 0, lastPage: Bool = false, fromAutoRead: Bool = false) {
         guard (0..<chapterCount).contains(index) else { return }
+        slideLoad.pending = nil
         if !fromAutoRead { autoReadSession.pause() }
         if book.format != .epub { save() }
         chapter = index
@@ -1723,6 +1733,19 @@ struct LocalBookReaderView: View {
             goToChapter(max(0, chapterCount - 1))
         }
     }
+    private func turnAtEdge(_ step: Int) {
+        let request = slideLoad.pending
+        let target = chapter + step
+        guard (0..<chapterCount).contains(target) else { slideLoad.pending = nil; return }
+        request?.target = target
+        changeChapter(step, lastPage: step < 0)
+        // 本地书没有独立网络回调，加载失败会进入错误页，成功仍须等目标页落定。
+        if let request {
+            slideLoad.pending = request
+            slideLoad.finish(request, success: true)
+        }
+    }
+
     private func changeChapter(_ delta: Int, lastPage: Bool = false) {
         guard (0..<chapterCount).contains(chapter + delta) else { return }
         followsSpeech = false

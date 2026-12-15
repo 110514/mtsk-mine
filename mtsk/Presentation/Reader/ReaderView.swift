@@ -313,6 +313,7 @@ private struct ReaderScreen: View {
     /// 新版：底栏「进度」是否展开章节进度行。
     @State private var cachedChapterIDs: Set<String> = []
     @State private var isHandlingChapterTurn = false
+    @State private var slideLoad = ReaderPageTurnPolicy.SlideChapterLoad()
     @AppStorage(SourceSwitchPreferences.relaxAuthorMatchKey) private var relaxSourceAuthorMatch = false
     @State private var sourceSwitchTask: Task<Void, Never>?
     @State private var sourceSwitchingSourceID: String?
@@ -1375,12 +1376,9 @@ private struct ReaderScreen: View {
                         onCenterTap: {
                             toggleChrome()
                         },
-                        onReachLeadingEdge: {
-                            Task { await handleReachLeadingEdge() }
-                        },
-                        onReachTrailingEdge: {
-                            Task { await handleReachTrailingEdge() }
-                        },
+                        onReachLeadingEdge: { handleChapterEdge(previous: true) },
+                        onReachTrailingEdge: { handleChapterEdge(previous: false) },
+                        slideLoad: slideLoad,
                         speechPosition: readerSpeechPosition,
                         speechFollowMode: speechFollowMode,
                         onUserPageNavigation: handleUserPageNavigation,
@@ -3629,6 +3627,7 @@ private struct ReaderScreen: View {
     ) {
         guard !chapter.isVolume else { return }
         cancelCatalogJump()
+        slideLoad.pending = nil
         handleUserPageNavigation()
         if let textOffset {
             textNavigation.begin(chapterID: chapter.id, offset: textOffset, anchor: anchor)
@@ -4363,6 +4362,7 @@ private struct ReaderScreen: View {
                 await persistCurrentReaderProgress()
                 guard ticket.isCurrent(generation: readAloudStartGeneration, bookID: viewModel.bookID) else { return }
                 autoReadSession.pause()
+                slideLoad.pending = nil
                 pendingJumpToLastPage = false
                 let opened = await viewModel.jumpToChapter(chapter)
                 guard !didRequestReaderExit,
@@ -6257,6 +6257,7 @@ private struct ReaderScreen: View {
         logReaderEvent("speechFollow jump speechChapter=\(position.chapterIndex) readerChapter=\(viewModel.chapterIndex) matchedByID=\(matchingOffset != nil)")
 
         speechFollowTask?.cancel()
+        slideLoad.pending = nil
         speechFollowTargetChapterIndex = position.chapterIndex
         speechFollowTask = Task { @MainActor in
             let success = await viewModel.jumpToChapter(target)
@@ -6287,8 +6288,10 @@ private struct ReaderScreen: View {
 
     @discardableResult
     private func switchChapter(
-        previous: Bool, jumpToLastInTarget: Bool, from baseIndex: Int? = nil, retry: Bool = false
+        previous: Bool, jumpToLastInTarget: Bool, from baseIndex: Int? = nil, retry: Bool = false,
+        preserveSlideRequest: ReaderPageTurnPolicy.SlideChapterLoad.Request? = nil
     ) async -> Bool {
+        if slideLoad.pending !== preserveSlideRequest { slideLoad.pending = nil }
         guard !isHandlingChapterTurn, !Task.isCancelled else { return false }
         isHandlingChapterTurn = true
         defer { isHandlingChapterTurn = false }
@@ -6309,9 +6312,10 @@ private struct ReaderScreen: View {
         // Step from the *visible* chapter, not the store's base chapter:
         // after continuous page turning the two can differ, and stepping
         // from the base would send the user backwards.
+        let sourceIndex = baseIndex ?? visibleChapterIndex
         let succeeded = previous
-            ? await viewModel.goToPreviousChapter(from: visibleChapterIndex)
-            : await viewModel.goToNextChapter(from: baseIndex ?? visibleChapterIndex, retry: retry)
+            ? await viewModel.goToPreviousChapter(from: sourceIndex)
+            : await viewModel.goToNextChapter(from: sourceIndex, retry: retry)
 
         guard !Task.isCancelled else { return false }
         if succeeded {
@@ -6352,20 +6356,25 @@ private struct ReaderScreen: View {
         }
     }
 
-    private func handleReachLeadingEdge() async {
-        guard readableChapterIndex(before: visibleChapterIndex) != nil else {
-            await showToast("已经是第一章")
+    private func handleChapterEdge(previous: Bool) {
+        let request = slideLoad.pending
+        // 连点跨越预排章节时 SwiftUI 的可见章节可能还没收到中间报告，
+        // 以分页容器创建请求时的章号为准。
+        let source = request?.source ?? visibleChapterIndex
+        guard let target = previous ? readableChapterIndex(before: source) : readableChapterIndex(after: source) else {
+            slideLoad.pending = nil
+            Task { await showToast(previous ? "已经是第一章" : "已经是最后一章") }
             return
         }
-        await switchChapter(previous: true, jumpToLastInTarget: true)
-    }
-
-    private func handleReachTrailingEdge() async {
-        guard readableChapterIndex(after: visibleChapterIndex) != nil else {
-            await showToast("已经是最后一章")
-            return
+        request?.target = target
+        Task {
+            guard slideLoad.pending === request else { return }
+            if request == nil, visibleChapterIndex != source { return }
+            let success = await switchChapter(
+                previous: previous, jumpToLastInTarget: previous, from: source, preserveSlideRequest: request
+            )
+            if let request { slideLoad.finish(request, success: success) }
         }
-        await switchChapter(previous: false, jumpToLastInTarget: false)
     }
 
     private func handleReachEdge(

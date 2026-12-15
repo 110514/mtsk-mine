@@ -690,10 +690,18 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     }
 
     private var slide: Slide?
+    var slideLoad = ReaderPageTurnPolicy.SlideChapterLoad()
     private var slideTarget = ReaderPageTurnPolicy.SlideTarget()
 
-    private func turnByTap(_ step: Int) {
+    func turnByTap(_ step: Int) {
         pageDelegate?.pageContainerDidBeginUserNavigation(self)
+        if let request = slideLoad.pending {
+            if step == request.step {
+                request.turns.tap(step, at: CACurrentMediaTime())
+                return
+            }
+            slideLoad.pending = nil
+        }
         guard (turnPageType == 0 || turnPageType == 2), pageTurnAnimationEnabled,
               !UIAccessibility.isReduceMotionEnabled, UIApplication.shared.applicationState == .active,
               view.window != nil, pendingChapter == nil, pendingNavigation == nil else {
@@ -720,6 +728,14 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         if index < 0 || index >= currentChapterPageModels.count {
             chapter += step
             index = step > 0 ? 0 : pageCount(inChapter: chapter) - 1
+            if model(at: index, inChapter: chapter) == nil {
+                // 跨章本身占一步。等该请求加载成功且边界页确实落定再扣除。
+                slideLoad.pending = .init(source: currentChapterIndex, turns: slideTarget)
+                slideTarget = .init()
+                if step > 0 { pageDelegate?.pageContainerDidRequestNextChapter(self) }
+                else { pageDelegate?.pageContainerDidRequestPreviousChapter(self) }
+                return
+            }
         }
         let bounds = view.bounds
         guard let target = model(at: index, inChapter: chapter),
@@ -727,7 +743,6 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
               pageTurnAnimationEnabled, !UIAccessibility.isReduceMotionEnabled,
               UIApplication.shared.applicationState == .active,
               let snapshot = currentVisiblePageVC?.view.snapshotView(afterScreenUpdates: true) else {
-            // 未预排的章节仍走宿主的加载请求。
             slideTarget = .init()
             if step > 0 { gotoNextPage(animated: false) } else { gotoPreviousPage(animated: false) }
             return
@@ -1027,6 +1042,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     private var pendingSpeakingRightRange: NSRange?
 
     public func gotoPage(at index: Int, animated: Bool) {
+        slideLoad.pending = nil
         if slide != nil || slideTarget.distance != 0 { cancelSlide() }
         if isTransitionBusy { pendingHighlight = nil }
         pendingSpeakingPageIndex = nil
@@ -1062,6 +1078,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         autoFollow: Bool,
         animated: Bool
     ) {
+        if autoFollow { slideLoad.pending = nil }
         if autoFollow && (slide != nil || slideTarget.distance != 0) { cancelSlide() }
         if isTransitionBusy {
             let value = SpeechPresentation(pageIndex: pageIndex, left: left, right: right,
@@ -1192,8 +1209,12 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
             }
         }
 
+        let load = slideLoad.pending
         setViewControllers(viewControllersToShow, direction: direction, animated: safeAnimated) { [weak self] completed in
-            guard let self, self.programmaticTransition, self.transitionID == id else { return }
+            guard let self, self.programmaticTransition, self.transitionID == id else {
+                if let load { self?.slideLoad.finish(load, success: false) }
+                return
+            }
             defer {
                 self.waterRipple?.reset()
                 if self.turnPageType == Self.lightWipeTurnPageType {
@@ -1204,8 +1225,21 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
                 }
                 self.finishProgrammaticTransition(id)
             }
-            guard completed, let model = presentedModel else { return }
+            guard completed, let model = presentedModel else {
+                if let load { self.slideLoad.finish(load, success: false) }
+                return
+            }
             self.promoteChapterIfNeeded(to: model.chapterIndex, pageIndex: model.pageIndex)
+            if let load {
+                self.slideLoad.landed(load, chapter: model.chapterIndex, page: model.pageIndex,
+                                      count: self.currentChapterPageModels.count) { [weak self] turns in
+                    guard let self, self.currentChapterIndex == model.chapterIndex,
+                          self.currentPageIndex == model.pageIndex, self.pendingNavigation == nil,
+                          self.pendingChapter == nil else { return }
+                    self.slideTarget = turns
+                    self.schedulePendingPresentation()
+                }
+            }
             self.reportPositionUnlessSuperseded(reason: reason)
         }
     }
@@ -1465,6 +1499,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         currentVisiblePageVC?.clearSelection()
         guard !programmaticTransition else { return }
         isAnimatingTransition = true
+        slideLoad.pending = nil
         if slide != nil { cancelSlide() }
         armTransitionWatchdog()
         pageDelegate?.pageContainerDidBeginUserNavigation(self)

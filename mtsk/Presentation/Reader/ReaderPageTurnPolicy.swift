@@ -112,6 +112,49 @@ enum ReaderPageTurnPolicy {
         }
     }
 
+    /// 由阅读会话持有，加载期间即使 SwiftUI 重建分页容器也不丢失请求。
+    final class SlideChapterLoad {
+        final class Request {
+            let source: Int
+            let step: Int
+            var target: Int?
+            var turns: SlideTarget
+            fileprivate var succeeded = false
+            fileprivate var resume: ((SlideTarget) -> Void)?
+
+            init(source: Int, turns: SlideTarget) {
+                self.source = source
+                self.step = turns.distance.signum()
+                self.turns = turns
+            }
+        }
+
+        var pending: Request?
+
+        func finish(_ request: Request, success: Bool) {
+            guard pending === request else { return }
+            guard success else { pending = nil; return }
+            request.succeeded = true
+            resumeIfReady(request)
+        }
+
+        func landed(_ request: Request, chapter: Int, page: Int, count: Int,
+                    resume: @escaping (SlideTarget) -> Void) {
+            guard pending === request else { return }
+            guard chapter == request.target, count > 0,
+                  page == (request.step > 0 ? 0 : count - 1) else { pending = nil; return }
+            request.resume = resume
+            resumeIfReady(request)
+        }
+
+        private func resumeIfReady(_ request: Request) {
+            guard request.succeeded, let resume = request.resume else { return }
+            pending = nil
+            request.turns.landed(request.step)
+            if request.turns.distance != 0 { resume(request.turns) }
+        }
+    }
+
     // MARK: - Rapid tap accumulation (动画未完成时的连点计数)
 
     /// 动画进行中相对翻页（点按下一页/上一页）的累计步数上限。足够大、

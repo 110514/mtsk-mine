@@ -67,6 +67,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
     let onCenterTap: () -> Void
     let onReachLeadingEdge: () -> Void
     let onReachTrailingEdge: () -> Void
+    let slideLoad: ReaderPageTurnPolicy.SlideChapterLoad
     let onUserPageNavigation: () -> Void
     let onSelectText: ((String) -> Void)?
     var defersAdjacentPagination: Bool = false
@@ -131,6 +132,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         onCenterTap: @escaping () -> Void,
         onReachLeadingEdge: @escaping () -> Void,
         onReachTrailingEdge: @escaping () -> Void,
+        slideLoad: ReaderPageTurnPolicy.SlideChapterLoad,
         onUserPageNavigation: @escaping () -> Void = {},
         onSelectText: ((String) -> Void)? = nil,
         mediaHTML: String = "",
@@ -207,6 +209,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         self.onCenterTap = onCenterTap
         self.onReachLeadingEdge = onReachLeadingEdge
         self.onReachTrailingEdge = onReachTrailingEdge
+        self.slideLoad = slideLoad
         self.onUserPageNavigation = onUserPageNavigation
         self.onSelectText = onSelectText
         self.allowsSwipeUpExit = allowsSwipeUpExit
@@ -232,6 +235,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> MTSKReaderEngineHostViewController {
         let host = MTSKReaderEngineHostViewController()
+        host.slideLoad = slideLoad
         host.delegate = context.coordinator
         context.coordinator.awaitingInitialPageReport = true
         configureHost(host)
@@ -272,6 +276,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ host: MTSKReaderEngineHostViewController, context: Context) {
+        host.slideLoad = slideLoad
         let pageRequestChanged = context.coordinator.requestedPage != currentPage
         context.coordinator.requestedPage = currentPage
         context.coordinator.parent = self
@@ -613,13 +618,17 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         }
 
         func readerHostRequestPreviousChapter(_ host: MTSKReaderEngineHostViewController) {
+            let request = parent.slideLoad.pending
             DispatchQueue.main.async {
+                guard request === self.parent.slideLoad.pending else { return }
                 self.parent.onReachLeadingEdge()
             }
         }
 
         func readerHostRequestNextChapter(_ host: MTSKReaderEngineHostViewController) {
+            let request = parent.slideLoad.pending
             DispatchQueue.main.async {
+                guard request === self.parent.slideLoad.pending else { return }
                 self.parent.onReachTrailingEdge()
             }
         }

@@ -38,6 +38,75 @@ final class ReaderPageTurnPolicyTests: XCTestCase {
         XCTAssertGreaterThan(target.duration(fractionRemaining: 0), 0)
     }
 
+    func testDelayedChapterLoadKeepsRemainingBurstTurns() {
+        // 本章倒数第二页连点三次：第一次到本章末页，另两次要在下一章逐页落定。
+        var target = ReaderPageTurnPolicy.SlideTarget()
+        for tap in 0..<3 { target.tap(1, at: Double(tap) * 0.08) }
+        target.landed(1)
+        XCTAssertEqual(target.distance, 2)
+
+        let load = ReaderPageTurnPolicy.SlideChapterLoad()
+        let request = ReaderPageTurnPolicy.SlideChapterLoad.Request(source: 0, turns: target)
+        request.target = 1
+        load.pending = request
+        // 加载成功可能早于目标章边界页在容器里落定。
+        load.finish(request, success: true)
+        XCTAssertTrue(load.pending === request)
+
+        var resumed: [Int] = []
+        load.landed(request, chapter: 1, page: 0, count: 2) { turns in
+            resumed.append(turns.distance)
+        }
+        XCTAssertNil(load.pending)
+        XCTAssertEqual(resumed, [1])
+    }
+
+    func testChapterLoadCanLandBeforeSuccessIsReported() {
+        var target = ReaderPageTurnPolicy.SlideTarget()
+        for tap in 0..<3 { target.tap(1, at: Double(tap) * 0.08) }
+        target.landed(1)
+        let load = ReaderPageTurnPolicy.SlideChapterLoad()
+        let request = ReaderPageTurnPolicy.SlideChapterLoad.Request(source: 0, turns: target)
+        request.target = 1
+        load.pending = request
+
+        var resumed: [Int] = []
+        load.landed(request, chapter: 1, page: 0, count: 2) { resumed.append($0.distance) }
+        XCTAssertTrue(load.pending === request)
+        XCTAssertTrue(resumed.isEmpty)
+        load.finish(request, success: true)
+        XCTAssertNil(load.pending)
+        XCTAssertEqual(resumed, [1])
+    }
+
+    func testChapterLoadFailureOrWrongLandingDropsRemainingTurns() {
+        var target = ReaderPageTurnPolicy.SlideTarget()
+        for tap in 0..<3 { target.tap(1, at: Double(tap) * 0.08) }
+        target.landed(1)
+        let load = ReaderPageTurnPolicy.SlideChapterLoad()
+        let failed = ReaderPageTurnPolicy.SlideChapterLoad.Request(source: 0, turns: target)
+        failed.target = 1
+        load.pending = failed
+        load.finish(failed, success: false)
+        XCTAssertNil(load.pending)
+
+        let wrongPage = ReaderPageTurnPolicy.SlideChapterLoad.Request(source: 0, turns: target)
+        wrongPage.target = 1
+        load.pending = wrongPage
+        var resumed = false
+        load.landed(wrongPage, chapter: 1, page: 1, count: 2) { _ in resumed = true }
+        XCTAssertNil(load.pending)
+        XCTAssertFalse(resumed)
+
+        let wrongChapter = ReaderPageTurnPolicy.SlideChapterLoad.Request(source: 0, turns: target)
+        wrongChapter.target = 1
+        load.pending = wrongChapter
+        load.finish(wrongChapter, success: true)
+        load.landed(wrongChapter, chapter: 2, page: 0, count: 2) { _ in resumed = true }
+        XCTAssertNil(load.pending)
+        XCTAssertFalse(resumed)
+    }
+
     func testThresholdScalesWithWidth() {
         XCTAssertEqual(ReaderPageTurnPolicy.commitThreshold(containerWidth: 375), 187.5, accuracy: 0.001)
         XCTAssertEqual(ReaderPageTurnPolicy.commitThreshold(containerWidth: 200), 100, accuracy: 0.001)

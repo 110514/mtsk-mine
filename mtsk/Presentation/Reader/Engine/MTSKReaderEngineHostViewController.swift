@@ -510,6 +510,9 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
 
     // 容器实例
     private var pageContainer: MTSKReadPageContainer?
+    var slideLoad = ReaderPageTurnPolicy.SlideChapterLoad() {
+        didSet { pageContainer?.slideLoad = slideLoad }
+    }
     private var scrollContainer: MTSKReadScrollContainer?
     var autoReadNavigation: ReaderAutoReadNavigation?
 
@@ -738,6 +741,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         } else {
             // 分页模式 (0: 左右平移, 1: 仿真翻页, 2: 上下平移, 4: 纸页, 5: 微光)
             let page = MTSKReadPageContainer.create(turnPageType: turnPageType)
+            page.slideLoad = slideLoad
             page.pageTurnAnimationEnabled = pageTurnAnimationEnabled
             page.pageDelegate = self
             page.onInlineAction = { [weak self] action, sourceID, chapterURL, chapterTitle in self?.onInlineAction?(action, sourceID, chapterURL, chapterTitle) }
