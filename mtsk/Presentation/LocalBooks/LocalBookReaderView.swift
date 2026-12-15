@@ -358,6 +358,11 @@ struct LocalBookReaderView: View {
                             }
                             .ignoresSafeArea(edges: .bottom)
                             .transition(AppSkinBehavior.active.readerCatalogSlidesUp ? .appMove(edge: .bottom) : .appMove(edge: .leading))
+                            // 与在线阅读器一致，下拉只收起目录，右滑则直接返回正文。
+                            .panelDismissDrag(isActive: isPanelVisible && panel == .contents) {
+                                guard panel == .contents else { return }
+                                closePanel()
+                            }
                         } else {
                             settingsPanel(renderedPanel, viewportHeight: geometry.size.height, safeBottom: safeBottom)
                                 .environment(\.colorScheme, theme.isDark ? .dark : .light)
@@ -852,9 +857,9 @@ struct LocalBookReaderView: View {
             renderedPanel = nil
         }
     }
-    /// 等待退场动画完成，减弱动态效果时缩短等待时间。
+    /// 与在线阅读器的退场清理时机一致。
     private var panelCleanupDelayNanoseconds: UInt64 {
-        reduceMotion ? 140_000_000 : 300_000_000
+        reduceMotion ? 120_000_000 : 320_000_000
     }
     private func seek(_ value: Double) {
         if usesPageControls {
