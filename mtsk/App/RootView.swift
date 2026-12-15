@@ -282,6 +282,8 @@ struct RootView: View {
     @State private var quickGroupMoveTarget: QuickGroupMoveTarget?
     @State private var didBootstrap = false
     @State private var didCompleteBootstrap = false
+    /// UI 测试启动参数驱动的 deeplink 只处理一次（替代测试里不可编译的 Process/simctl）。
+    @State private var didHandleBootDeeplink = false
     @State private var didAttemptAutoResumeOnLaunch = false
     @State private var autoResumeLaunchTask: Task<Void, Never>?
     @State private var pendingSpotlightIdentifier: String?
@@ -891,6 +893,15 @@ struct RootView: View {
             }
         }
         .onOpenURL { url in
+            handleOpenURL(url)
+        }
+        // UI 测试启动参数：测试目标用 iOS Simulator SDK 编译，不能调 Process/simctl，
+        // 改由这里读取环境变量把 URL scheme 喂给同一套 handleOpenURL 逻辑。
+        .task(id: didCompleteBootstrap) {
+            guard isUITesting, didCompleteBootstrap, !didHandleBootDeeplink else { return }
+            guard let raw = ProcessInfo.processInfo.environment["MTSK_UI_TEST_BOOT_DEEPLINK"],
+                  let url = URL(string: raw) else { return }
+            didHandleBootDeeplink = true
             handleOpenURL(url)
         }
         .onContinueUserActivity(CSSearchableItemActionType) { activity in
