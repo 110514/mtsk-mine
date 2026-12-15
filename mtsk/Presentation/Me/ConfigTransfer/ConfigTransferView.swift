@@ -8,6 +8,7 @@
 //  开关被批量覆盖是"小事但烦人"，预览能避免误操作。
 //
 
+import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -127,8 +128,10 @@ struct ConfigTransferView: View {
             }
             .accessibilityIdentifier("configTransfer.export")
 
-            LabeledContent(String(localized: "本次将导出"), value: String(localized: "\(configuredCount) 项已修改的开关"))
-                .foregroundStyle(.secondary)
+            infoRow(
+                String(localized: "本次将导出"),
+                String(localized: "\(configuredCount) 项已修改的开关")
+            )
         } header: {
             Text("导出")
         } footer: {
@@ -169,14 +172,15 @@ struct ConfigTransferView: View {
     @ViewBuilder
     private func previewSection(_ preview: ConfigTransferPreview) -> some View {
         Section {
-            LabeledContent(String(localized: "文件"), value: preview.fileName)
-            LabeledContent(
+            // 不用 LabeledContent：它要求 iOS 16，而工程的最低版本是 iOS 15。
+            infoRow(String(localized: "文件"), preview.fileName)
+            infoRow(
                 String(localized: "导出时间"),
-                value: preview.exportedAt.formatted(date: .abbreviated, time: .shortened)
+                preview.exportedAt.formatted(date: .abbreviated, time: .shortened)
             )
-            LabeledContent(String(localized: "将修改"), value: "\(preview.changedCount) " + String(localized: "项"))
-            LabeledContent(String(localized: "将新增"), value: "\(preview.addedCount) " + String(localized: "项"))
-            LabeledContent(String(localized: "保持不变"), value: "\(preview.unchangedCount) " + String(localized: "项"))
+            infoRow(String(localized: "将修改"), "\(preview.changedCount) " + String(localized: "项"))
+            infoRow(String(localized: "将新增"), "\(preview.addedCount) " + String(localized: "项"))
+            infoRow(String(localized: "保持不变"), "\(preview.unchangedCount) " + String(localized: "项"))
 
             if !preview.ignoredKeys.isEmpty {
                 Text(String(localized: "已忽略 \(preview.ignoredKeys.count) 个未知键"))
@@ -235,11 +239,11 @@ struct ConfigTransferView: View {
         } label: {
             HStack(alignment: .top, spacing: AppSpacing.small) {
                 Image(systemName: selectedKeys.contains(difference.key) ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(selectedKeys.contains(difference.key) ? XiangseStyle.accent : .secondary)
+                    .foregroundStyle(selectedKeys.contains(difference.key) ? XiangseStyle.accent : Color.secondary)
                     .opacity(isSelectable ? 1 : 0.25)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(difference.title)
-                        .foregroundStyle(isSelectable ? .primary : .secondary)
+                        .foregroundStyle(isSelectable ? Color.primary : Color.secondary)
                     Text("\(difference.local?.displayText ?? String(localized: "未设置")) → \(difference.incoming.displayText)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -252,6 +256,17 @@ struct ConfigTransferView: View {
         }
         .buttonStyle(.plain)
         .disabled(!isSelectable)
+    }
+
+    /// 键值行。`LabeledContent` 要 iOS 16，这里自己拼一个 iOS 15 可用的版本。
+    private func infoRow(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: AppSpacing.small) {
+            Text(title)
+            Spacer(minLength: AppSpacing.small)
+            Text(value)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.trailing)
+        }
     }
 
     // MARK: 撤销
@@ -343,7 +358,7 @@ struct ConfigTransferView: View {
 #if DEBUG
 struct ConfigTransferView_Previews: PreviewProvider {
     static var previews: some View {
-        NavigationStack {
+        NavigationView {
             ConfigTransferView(defaults: UserDefaults(suiteName: "config.transfer.preview") ?? .standard)
         }
     }

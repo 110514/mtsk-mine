@@ -80,7 +80,11 @@ enum ConfigTransferGroup: String, Codable, CaseIterable, Identifiable, Sendable 
 // MARK: - 开关定义
 
 /// 一个可导入导出的开关。
-struct ConfigTransferSwitch: Identifiable, Hashable, Sendable {
+///
+/// 注意这里**不能**声明 `Hashable` / `Equatable`：`validator` 是闭包，
+/// 闭包无法合成相等性，声明了会直接编译失败（此前就犯过这个错）。
+/// 界面只需要 `Identifiable`，用 `id` 做 diff 即可。
+struct ConfigTransferSwitch: Identifiable, Sendable {
     /// UserDefaults 键名。
     let key: String
     /// 存储类型。
