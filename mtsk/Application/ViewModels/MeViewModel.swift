@@ -2155,8 +2155,13 @@ final class MeViewModel: ObservableObject {
             }
         }
 
+        var globalAppearanceFallback = BackupGlobalAppearanceRestoreFallback()
         if !package.settings.isEmpty {
-            try Self.applyBackupSettings(package.settings, userDefaults: userDefaults)
+            globalAppearanceFallback = try Self.applyBackupSettings(
+                package.settings,
+                userDefaults: userDefaults,
+                appearanceLibrary: appearanceLibrary
+            )
         }
 
         let localNotes = package.localBookAnnotations ?? []
@@ -2178,14 +2183,6 @@ final class MeViewModel: ObservableObject {
             }
         }
 
-        var globalAppearanceFallback = BackupGlobalAppearanceRestoreFallback()
-        if !package.settings.isEmpty {
-            globalAppearanceFallback = try Self.applyBackupSettings(
-                package.settings,
-                userDefaults: userDefaults,
-                appearanceLibrary: appearanceLibrary
-            )
-        }
         await loadSummary()
         // 首页书架只在收到这个通知时重载；不发的话恢复的书要下拉或重启才出现。
         NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
