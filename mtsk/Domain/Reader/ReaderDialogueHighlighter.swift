@@ -148,7 +148,9 @@ enum ReaderDialogueHighlighter {
         var openings: [(location: Int, family: QuoteFamily)] = []
         var matched: [MatchedPair] = []
         var location = 0
-        for scalar in text.unicodeScalars {
+        let scalars = text.unicodeScalars
+        for index in scalars.indices {
+            let scalar = scalars[index]
             defer { location += scalar.utf16.count }
             // 引号都是 BMP 内的单码元字符；其它标量只推进位置。
             guard scalar.utf16.count == 1 else { continue }
@@ -162,6 +164,15 @@ enum ReaderDialogueHighlighter {
                 continue
             }
             guard let family = QuoteFamily(ambiguous: scalar) else { continue }
+            if scalar == "'" || scalar == "’",
+               index != scalars.startIndex {
+                let next = scalars.index(after: index)
+                if next != scalars.endIndex,
+                   isASCIIWordCharacter(scalars[scalars.index(before: index)]),
+                   isASCIIWordCharacter(scalars[next]) {
+                    continue
+                }
+            }
             // 同类已有悬空开引号时，这个码元当闭引号用；否则它就是开引号。
             if openings.contains(where: { $0.family == family }) {
                 match(family, closingAt: location, openings: &openings, matched: &matched)
@@ -180,6 +191,13 @@ enum ReaderDialogueHighlighter {
                 ranges.append(NSRange(location: pair.closingLocation, length: 1))
             }
             return ranges
+        }
+    }
+
+    private static func isASCIIWordCharacter(_ scalar: UnicodeScalar) -> Bool {
+        switch scalar.value {
+        case 48...57, 65...90, 97...122: return true
+        default: return false
         }
     }
 
