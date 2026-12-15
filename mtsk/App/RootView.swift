@@ -32,7 +32,10 @@ struct CompatibleNavigationRoot<Sidebar: View, Content: View>: View {
     }
 
     var body: some View {
-        if #available(iOS 16.0, *) {
+        // iOS 16 的 NavigationStack 存在 AttributeGraph 无限布局循环（navigationDestination
+        // 挂在已 push 的子视图上、以及 .searchable+.toolbar 组合），iOS 17 已修复。
+        // iOS 16 回退到久经验证的 NavigationView，iOS 17+ 继续用 NavigationStack。
+        if #available(iOS 17.0, *) {
             if prefersSplitNavigation {
                 NavigationSplitView {
                     sidebar
@@ -2996,7 +2999,7 @@ extension View {
         item: Binding<Item?>,
         @ViewBuilder destination: @escaping (Item) -> Destination
     ) -> some View {
-        if #available(iOS 16.0, *) {
+        if #available(iOS 17.0, *) {
             self.navigationDestination(
                 isPresented: Binding(
                     get: { item.wrappedValue != nil },
@@ -3079,7 +3082,7 @@ extension View {
                                           interactiveClose: interactiveClose, keepsInvisibleBar: true,
                                           onBodySwipeBack: onBodySwipeBack)
                 }
-        } else if #available(iOS 16.0, *) {
+        } else if #available(iOS 17.0, *) {
             toolbar(hidden ? .hidden : .visible, for: .navigationBar)
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
