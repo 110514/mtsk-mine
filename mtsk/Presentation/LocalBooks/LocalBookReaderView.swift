@@ -1559,6 +1559,12 @@ struct LocalBookReaderView: View {
             HStack(spacing: 0) {
                 ReaderToolbarTextButton(title: "常亮", isSelected: preferences.keepScreenOn) { preferences.keepScreenOn.toggle() }
                 ReaderSettingsVerticalDivider()
+                if !usesPDFImageLayout {
+                    // 与在线一致：自动深色跟随系统深浅切换主题；PDF 原版式不走动态主题，不给无效开关。
+                    ReaderToolbarTextButton(title: "自动深色", isSelected: preferences.autoDarkMode) { preferences.autoDarkMode.toggle() }
+                        .accessibilityIdentifier("local.reader.more.autoDark")
+                    ReaderSettingsVerticalDivider()
+                }
                 ReaderToolbarTextButton(title: "隐藏小横条", isSelected: preferences.autoHideHomeIndicator) { preferences.autoHideHomeIndicator.toggle() }
             }.padding(.horizontal, 18).padding(.vertical, 10)
             if usesPDFImageLayout {
