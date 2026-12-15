@@ -308,7 +308,7 @@ struct SearchBooksUseCase {
             let (items, report) = try await withSearchSourceTimeout(seconds: perSourceTimeout) {
                 // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission.withPermit 注释）。
                 // 老系统跳过：搜索结果不做关键字过滤（isEnabled 默认 true），功能降级不崩。
-                if #available(iOS 16.4, *) {
+                if #available(iOS 17.0, *) {
                     return try await XBSSearchKeywordFilter.$isEnabled.withValue(resultFilter != .noFilter) {
                         try await runner.runSearch(source: storedSource.normalized, keyword: trimmed, page: max(page, 1))
                     }
@@ -479,7 +479,7 @@ struct SearchBooksUseCase {
                         try Task.checkCancellation()
                         let success = try await withSearchSourceTimeout(seconds: timeout) {
                             // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission 注释）。
-                            if #available(iOS 16.4, *) {
+                            if #available(iOS 17.0, *) {
                                 return try await XBSSearchKeywordFilter.$isEnabled.withValue(resultFilter != .noFilter) {
                                     try await runner.runSearch(source: stored.normalized, keyword: trimmed, page: searchPage)
                                 }
@@ -1420,7 +1420,7 @@ struct SourceCheckService {
             )
         }
         let contentOutput: (ChapterContentModel, SourceRunReport)
-        if #available(iOS 16.4, *) {
+        if #available(iOS 17.0, *) {
             contentOutput = try await ChapterContentManifestOptions.$decodeInlineImages.withValue(kind != "comic") {
                 try await runChapterContentForProbe()
             }
