@@ -5633,15 +5633,7 @@ private struct ReaderScreen: View {
 
     private func restoreAnchorAfterTypographyCommit(chapterID: String, offset: Int) {
         guard viewModel.currentChapter.id == chapterID, offset > 0 else { return }
-        pendingAnnotationJump = (chapterID: chapterID, offset: offset)
-        annotationJumpRevision += 1
-        let revision = annotationJumpRevision
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            if annotationJumpRevision == revision, pendingAnnotationJump?.chapterID == chapterID {
-                pendingAnnotationJump = nil
-            }
-        }
+        textNavigation.begin(chapterID: chapterID, offset: offset)
     }
 
     private var readerChromeAnimation: Animation {
