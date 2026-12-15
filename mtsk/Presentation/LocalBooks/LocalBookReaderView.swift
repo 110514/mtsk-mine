@@ -1093,6 +1093,11 @@ struct LocalBookReaderView: View {
     private func open(_ target: Panel, returningToParent: Bool = false) {
         autoReadSession.pause()
         brightness = Double(UIScreen.main.brightness)
+        if target == .contents {
+            // 与在线一致：每次打开目录都从头开始，不保留上次的搜索词和分段。
+            catalogSegment = 0
+            catalogSearch = ""
+        }
         panelContentDirection = panelNavigation.open(
             target, asDetail: returningToParent || (target.isSettingsDetail && panel != nil))
         let animation = panelState.openingAnimation(reduceMotion: reduceMotion)
