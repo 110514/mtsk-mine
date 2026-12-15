@@ -1,0 +1,430 @@
+//
+//  ConfigTransferServiceTests.swift
+//  mtskTests
+//
+//  配置管理的行为测试。
+//
+
+import Foundation
+import XCTest
+@testable import mtsk
+
+final class ConfigTransferServiceTests: XCTestCase {
+    private var suiteName = ""
+    private var defaults: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        suiteName = "config.transfer.tests.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)
+        defaults.removePersistentDomain(forName: suiteName)
+    }
+
+    override func tearDown() {
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults = nil
+        super.tearDown()
+    }
+
+    // MARK: 导出
+
+    func testCollectCurrentOnlyIncludesConfiguredKeys() {
+        defaults.set(true, forKey: "bs_autoAddOnRead")
+        defaults.set(22.0, forKey: "tr_fontSize")
+
+        let entries = ConfigTransferService.collectCurrent(from: defaults)
+        let keys = Set(entries.map(\.key))
+
+        XCTAssertEqual(keys, ["bs_autoAddOnRead", "tr_fontSize"],
+                       "只应导出用户真正设置过的键")
+    }
+
+    func testCollectCurrentSkipsKeysWithMismatchedType() {
+        // 文献里登记为 double，却被写成字符串——不该被当作合法配置带出去。
+        defaults.set("not-a-number", forKey: "tr_fontSize")
+        let entries = ConfigTransferService.collectCurrent(from: defaults)
+        XCTAssertTrue(entries.isEmpty)
+    }
+
+    func testCollectCurrentKeepsIntZeroAndOneAsInt() {
+        // UserDefaults 里 Bool 和整数都是 NSNumber，不能把 0/1 误判成 Bool，
+        // 否则 fanjianZi、tr_turnPageType 这类枚举开关会永远导不出去。
+        defaults.set(0, forKey: "fanjianZi")
+        defaults.set(1, forKey: "tr_turnPageType")
+
+        let entries = ConfigTransferService.collectCurrent(from: defaults)
+        let byKey = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0) })
+
+        XCTAssertEqual(byKey["fanjianZi"]?.kind, .int)
+        XCTAssertEqual(byKey["fanjianZi"]?.value, "0")
+        XCTAssertEqual(byKey["tr_turnPageType"]?.kind, .int)
+        XCTAssertEqual(byKey["tr_turnPageType"]?.value, "1")
+    }
+
+    func testCollectCurrentSkipsUnregisteredKeys() {
+        defaults.set(true, forKey: "some.random.key")
+        let entries = ConfigTransferService.collectCurrent(from: defaults)
+        XCTAssertTrue(entries.isEmpty, "未登记的键不得进入导出文件")
+    }
+
+    func testMakePackageThrowsWhenNothingConfigured() {
+        XCTAssertThrowsError(try ConfigTransferService.makePackage(from: defaults)) { error in
+            XCTAssertEqual(error as? ConfigTransferError, .nothingToImport)
+        }
+    }
+
+    // MARK: 编解码
+
+    func testPackageRoundTripsThroughJSON() throws {
+        defaults.set(true, forKey: "bs_autoAddOnRead")
+        defaults.set(22.0, forKey: "tr_fontSize")
+        defaults.set("reader.swipeGesture.up", forKey: "reader.swipeGesture.up")
+        defaults.set(3, forKey: "reader.prefetch.forwardCount")
+
+        let package = try ConfigTransferService.makePackage(from: defaults)
+        let data = try package.encodedData()
+        let decoded = try ConfigTransferPackage.decode(from: data)
+
+        XCTAssertEqual(decoded.format, ConfigTransferPackage.formatIdentifier)
+        XCTAssertEqual(decoded.version, ConfigTransferPackage.currentVersion)
+        XCTAssertEqual(decoded.entries, package.entries)
+    }
+
+    func testDecodeRejectsOversizedFile() {
+        let huge = Data(repeating: 0x20, count: ConfigTransferPackage.maximumBytes + 1)
+        XCTAssertThrowsError(try ConfigTransferPackage.decode(from: huge)) { error in
+            guard case .fileTooLarge = error as? ConfigTransferError else {
+                return XCTFail("应报文件过大，实际：\(error)")
+            }
+        }
+    }
+
+    func testDecodeRejectsForeignFormat() throws {
+        let package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: "bs_autoAddOnRead", value: .bool(true))
+        ])
+        let original = try XCTUnwrap(String(data: try package.encodedData(), encoding: .utf8))
+        let tampered = original.replacingOccurrences(
+            of: ConfigTransferPackage.formatIdentifier,
+            with: "other.app"
+        )
+        XCTAssertNotEqual(original, tampered, "篡改应确实改变了内容")
+
+        XCTAssertThrowsError(
+            try ConfigTransferPackage.decode(from: Data(tampered.utf8))
+        ) { error in
+            guard case .malformed = error as? ConfigTransferError else {
+                return XCTFail("应报格式不符，实际：\(error)")
+            }
+        }
+    }
+
+    func testDecodeRejectsNewerVersion() throws {
+        let package = ConfigTransferPackage(
+            entries: [ConfigTransferEntry(switchKey: "bs_autoAddOnRead", value: .bool(true))],
+            version: ConfigTransferPackage.currentVersion + 1
+        )
+        XCTAssertThrowsError(try ConfigTransferPackage.decode(from: try package.encodedData())) { error in
+            guard case .unsupportedVersion = error as? ConfigTransferError else {
+                return XCTFail("应报版本不支持，实际：\(error)")
+            }
+        }
+    }
+
+    // MARK: 预览
+
+    func testPreviewCategorisesChanges() throws {
+        defaults.set(true, forKey: "bs_autoAddOnRead")
+        let package = ConfigTransferPackage(entries: [
+            // 本机 false、文件 true → 修改
+            ConfigTransferEntry(switchKey: "bs_autoAddOnRead", value: .bool(false)),
+            // 本机没有 → 新增
+            ConfigTransferEntry(switchKey: "bs_showUpdateBadge", value: .bool(true))
+        ])
+
+        let preview = try ConfigTransferService.preview(package, against: defaults, fileName: "x.mtskconfig")
+
+        XCTAssertEqual(preview.changedCount, 1)
+        XCTAssertEqual(preview.addedCount, 1)
+        XCTAssertEqual(preview.unchangedCount, 0)
+    }
+
+    func testPreviewIgnoresUnregisteredKeys() throws {
+        let package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: "bs_autoAddOnRead", value: .bool(true)),
+            ConfigTransferEntry(switchKey: "totally.unknown.key", value: .string("x"))
+        ])
+
+        let preview = try ConfigTransferService.preview(package, against: defaults, fileName: "x.mtskconfig")
+
+        XCTAssertEqual(preview.ignoredKeys, ["totally.unknown.key"])
+        XCTAssertEqual(preview.differences.map(\.key), ["bs_autoAddOnRead"])
+    }
+
+    func testPreviewRejectsOutOfRangeValue() {
+        let package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: "tr_fontSize", value: .double(9_999))
+        ])
+        XCTAssertThrowsError(try ConfigTransferService.preview(package, against: defaults, fileName: "x")) { error in
+            guard case .invalidValue(let key, _) = error as? ConfigTransferError else {
+                return XCTFail("应报取值无效，实际：\(error)")
+            }
+            XCTAssertEqual(key, "tr_fontSize")
+        }
+    }
+
+    func testPreviewRejectsTypeConfusion() {
+        // 登记为 bool 的键，文件里写 int。
+        let package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: "bs_autoAddOnRead", kind: .bool, value: "42")
+        ])
+        XCTAssertThrowsError(try ConfigTransferService.preview(package, against: defaults, fileName: "x"))
+    }
+
+    // MARK: 导入
+
+    func testApplyWritesOnlySelectedKeys() throws {
+        defaults.set(false, forKey: "bs_autoAddOnRead")
+        defaults.set(false, forKey: "bs_showUpdateBadge")
+
+        let package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: "bs_autoAddOnRead", value: .bool(true)),
+            ConfigTransferEntry(switchKey: "bs_showUpdateBadge", value: .bool(true))
+        ])
+
+        let result = try ConfigTransferService.apply(
+            package,
+            to: defaults,
+            selectedKeys: ["bs_autoAddOnRead"]
+        )
+
+        XCTAssertEqual(result.writtenCount, 1)
+        XCTAssertTrue(defaults.bool(forKey: "bs_autoAddOnRead"))
+        XCTAssertFalse(defaults.bool(forKey: "bs_showUpdateBadge"), "未勾选的键必须保持原值")
+    }
+
+    func testApplySkipsIdenticalValues() throws {
+        defaults.set(true, forKey: "bs_autoAddOnRead")
+        let package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: "bs_autoAddOnRead", value: .bool(true))
+        ])
+
+        let result = try ConfigTransferService.apply(package, to: defaults)
+
+        XCTAssertEqual(result.writtenCount, 0)
+        XCTAssertEqual(result.skippedCount, 1)
+    }
+
+    func testApplyNeverWritesUnregisteredKeys() throws {
+        let package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: "bs_autoAddOnRead", value: .bool(true)),
+            ConfigTransferEntry(switchKey: "danger.arbitrary.key", value: .string("pwned"))
+        ])
+
+        _ = try ConfigTransferService.apply(package, to: defaults)
+
+        XCTAssertNil(defaults.object(forKey: "danger.arbitrary.key"),
+                     "白名单之外的键绝不能写进 UserDefaults")
+    }
+
+    func testApplyPostsNotification() throws {
+        let package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: "bs_autoAddOnRead", value: .bool(true))
+        ])
+        let expectation = expectation(forNotification: .appConfigurationDidImport, object: nil)
+        _ = try ConfigTransferService.apply(package, to: defaults)
+        wait(for: [expectation], timeout: 1)
+    }
+
+    func testApplyDoesNotPostNotificationWhenNothingChanges() throws {
+        defaults.set(true, forKey: "bs_autoAddOnRead")
+        let package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: "bs_autoAddOnRead", value: .bool(true))
+        ])
+        let counter = NotificationFlag()
+        let observer = NotificationCenter.default.addObserver(
+            forName: .appConfigurationDidImport, object: nil, queue: nil
+        ) { _ in counter.value = true }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        _ = try ConfigTransferService.apply(package, to: defaults)
+
+        XCTAssertFalse(counter.value, "没有实际改动就不该广播，避免触发无谓的后台重排")
+    }
+
+    // MARK: 撤销
+
+    func testRevertRestoresPreviousValuesAndRemovesAddedKeys() throws {
+        defaults.set(false, forKey: "bs_autoAddOnRead")
+        let package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: "bs_autoAddOnRead", value: .bool(true)),
+            ConfigTransferEntry(switchKey: "bs_showUpdateBadge", value: .bool(true))
+        ])
+
+        let result = try ConfigTransferService.apply(package, to: defaults)
+        XCTAssertTrue(defaults.bool(forKey: "bs_autoAddOnRead"))
+        XCTAssertTrue(defaults.bool(forKey: "bs_showUpdateBadge"))
+
+        ConfigTransferService.revert(undoSnapshot: result.undoSnapshot, in: defaults)
+
+        XCTAssertFalse(defaults.bool(forKey: "bs_autoAddOnRead"))
+        XCTAssertNil(defaults.object(forKey: "bs_showUpdateBadge"),
+                     "导入前不存在的键，撤销后应被移除而不是留下 true")
+    }
+
+    // MARK: 恢复默认
+
+    func testResetToDefaultsRemovesCatalogKeysAndPreservesOtherData() {
+        defaults.set(true, forKey: "bs_autoAddOnRead")
+        defaults.set(22.0, forKey: "tr_fontSize")
+        defaults.set("https://example.com/dav", forKey: "webdav.endpoint")
+        defaults.set("private-token", forKey: "tr_speechHTTPAuthToken")
+        defaults.set("unrelated", forKey: "some.random.key")
+        defaults.set(true, forKey: "reader.bookAppearance.test-book")
+
+        let removed = ConfigTransferService.resetToDefaults(in: defaults)
+
+        XCTAssertEqual(removed, 3)
+        XCTAssertNil(defaults.object(forKey: "bs_autoAddOnRead"))
+        XCTAssertNil(defaults.object(forKey: "tr_fontSize"))
+        XCTAssertNil(defaults.object(forKey: "webdav.endpoint"))
+        XCTAssertEqual(defaults.string(forKey: "tr_speechHTTPAuthToken"), "private-token",
+                       "登录凭据不属于默认配置，恢复时不能清除")
+        XCTAssertEqual(defaults.string(forKey: "some.random.key"), "unrelated")
+        XCTAssertTrue(defaults.bool(forKey: "reader.bookAppearance.test-book"),
+                      "按书的阅读外观属于书籍数据，恢复默认配置不能删除")
+    }
+
+    func testResetToDefaultsPostsNotification() {
+        defaults.set(true, forKey: "bs_autoAddOnRead")
+        let expectation = expectation(forNotification: .appConfigurationDidReset, object: nil)
+
+        _ = ConfigTransferService.resetToDefaults(in: defaults)
+
+        wait(for: [expectation], timeout: 1)
+    }
+
+    func testResetToDefaultsDoesNotNotifyWhenNothingIsConfigured() {
+        let counter = NotificationFlag()
+        let observer = NotificationCenter.default.addObserver(
+            forName: .appConfigurationDidReset, object: nil, queue: nil
+        ) { _ in counter.value = true }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let removed = ConfigTransferService.resetToDefaults(in: defaults)
+
+        XCTAssertEqual(removed, 0)
+        XCTAssertFalse(counter.value, "没有自定义配置时不应触发后台任务重排")
+    }
+
+    // MARK: 完整性
+
+    // MARK: 文件往返兼容
+
+    func testDecodeAcceptsFractionalSecondTimestamp() throws {
+        // 不同 iOS 版本导出的日期串可能带毫秒；解码必须两种都认，
+        // 否则本 App 自己导出的文件会报"无法解析"。
+        let json = """
+        {"format":"mtsk.config-transfer","version":1,"exportedAt":"2026-12-15T09:01:51.123Z","appVersion":"1.0 (1)","entries":[{"key":"bs_autoAddOnRead","kind":"bool","value":"true"}]}
+        """
+        let package = try ConfigTransferPackage.decode(from: Data(json.utf8))
+        XCTAssertEqual(package.entries.count, 1)
+    }
+
+    func testDecodeAcceptsPlainISOTimestamp() throws {
+        let json = """
+        {"format":"mtsk.config-transfer","version":1,"exportedAt":"2026-12-15T09:01:51Z","appVersion":"1.0 (1)","entries":[{"key":"bs_autoAddOnRead","kind":"bool","value":"true"}]}
+        """
+        let package = try ConfigTransferPackage.decode(from: Data(json.utf8))
+        XCTAssertEqual(package.entries.count, 1)
+    }
+
+    func testExportedDataCanBeDecodedBack() throws {
+        defaults.set(true, forKey: "bs_autoAddOnRead")
+        defaults.set(22.0, forKey: "tr_fontSize")
+        let package = try ConfigTransferService.makePackage(from: defaults)
+        let data = try package.encodedData()
+
+        let decoded = try ConfigTransferPackage.decode(from: data)
+        XCTAssertEqual(decoded.entries.count, package.entries.count)
+        XCTAssertEqual(decoded.entries, package.entries)
+    }
+
+    func testConfigFileExtensionIsRecognizedForOpenIn() {
+        // 从「文件」App 用本 App 打开配置文件时必须被识别，否则会走"不支持的文件"提示。
+        let url = URL(fileURLWithPath: "/tmp/mtsk-config-1.\(ConfigTransferPackage.fileExtension)")
+        XCTAssertTrue(ExternalFileImportKind.canAcceptFileURL(url))
+        XCTAssertEqual(ExternalFileImportKind(fileURL: url), .configuration)
+    }
+
+    func testDataBackedSwitchesRoundTrip() throws {
+        // 这两个键在 App 里其实存的是 Data（JSON 编码的小型设置对象）：
+        // - reader.listening.defaultsForNewBooks：`@AppStorage Data?`
+        // - reader.dialogueHighlightDefault：`defaults.data(forKey:)`
+        // 以前登记成 .string 时，collectCurrent 会因类型不符把它们悄悄丢掉，永远导不出去。
+        let quickStart = Data("{\"mode\":\"single\"}".utf8)
+        let highlight = Data("{\"enabled\":true}".utf8)
+        defaults.set(quickStart, forKey: "reader.listening.defaultsForNewBooks")
+        defaults.set(highlight, forKey: "reader.dialogueHighlightDefault")
+
+        let package = try ConfigTransferService.makePackage(from: defaults)
+        let byKey = Dictionary(uniqueKeysWithValues: package.entries.map { ($0.key, $0) })
+        XCTAssertEqual(byKey["reader.listening.defaultsForNewBooks"]?.kind, .data)
+        XCTAssertEqual(byKey["reader.dialogueHighlightDefault"]?.kind, .data)
+
+        let data = try package.encodedData()
+        let decoded = try ConfigTransferPackage.decode(from: data)
+        let targetSuite = "config.transfer.data.target.\(UUID().uuidString)"
+        let target = UserDefaults(suiteName: targetSuite)!
+        target.removePersistentDomain(forName: targetSuite)
+        defer { target.removePersistentDomain(forName: targetSuite) }
+        _ = try ConfigTransferService.apply(decoded, to: target)
+
+        XCTAssertEqual(target.data(forKey: "reader.listening.defaultsForNewBooks"), quickStart)
+        XCTAssertEqual(target.data(forKey: "reader.dialogueHighlightDefault"), highlight)
+    }
+
+    func testInvalidBase64DataValueIsRejected() {
+        // 文件里写了坏 Base64 时整包拒绝，而不是写进半截数据。
+        let package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: "reader.dialogueHighlightDefault", kind: .data, value: "!!!not-base64!!!")
+        ])
+        XCTAssertThrowsError(try ConfigTransferService.apply(package, to: defaults)) { error in
+            XCTAssertEqual(error as? ConfigTransferError,
+                           .invalidValue(key: "reader.dialogueHighlightDefault", title: "对话高亮默认样式"))
+        }
+        XCTAssertNil(defaults.object(forKey: "reader.dialogueHighlightDefault"))
+    }
+
+    func testCatalogHasNoDuplicateKeys() {
+        XCTAssertTrue(ConfigTransferCatalog.duplicateKeys.isEmpty,
+                      "重复登记的键：\(ConfigTransferCatalog.duplicateKeys)")
+    }
+
+    func testCatalogExcludesCredentialKeys() {
+        XCTAssertNil(ConfigTransferCatalog.switchesByKey["tr_speechHTTPAuthToken"],
+                     "鉴权 token 属于凭据，绝不能进配置文件")
+    }
+
+    func testNoKeyIsBothDeclaredAndExcluded() {
+        let declared = Set(ConfigTransferCatalog.switches.map(\.key))
+        let overlap = declared.intersection(ConfigTransferCatalog.excludedKeys)
+        XCTAssertTrue(overlap.isEmpty, "同时出现在登记与排除清单：\(overlap)")
+    }
+
+    func testEveryGroupHasAtLeastOneSwitch() {
+        for group in ConfigTransferGroup.allCases {
+            XCTAssertFalse(
+                ConfigTransferCatalog.switches(in: group).isEmpty,
+                "分组「\(group.title)」没有任何开关"
+            )
+        }
+    }
+}
+
+// MARK: - 测试辅助
+
+/// 通知观察闭包需要 `@Sendable`，用一个引用类型承载标志位。
+private final class NotificationFlag: @unchecked Sendable {
+    var value = false
+}
