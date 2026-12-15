@@ -677,7 +677,12 @@ struct RootView: View {
             .zIndex(9999)
         }
     }
-    .id(skinStore.renderIdentity)
+    // iOS 16 卡死修复：主题切换原本靠 .id(renderIdentity) 把整棵内容树销毁重建，
+    // 在 16.0–16.3 会与纸墨背景的 GeometryReader 形成 AttributeGraph 布局依赖环，
+    // 主线程被占满后被 watchdog 在后台杀掉。SwiftUI 视图靠 .environment(\.appSkin) 与
+    // AppSkin*.active 自动刷新；UIKit 桥接视图（站点管理表格）改由 .appSkinDidChange 通知局部刷新。
+    // iOS 17+ 机制正常，保留原样。
+    .modifier(ThemeRenderIdentity(skinStore: skinStore))
     // 主题导入确认页（设置里「导入主题…」和外部打开共用）。挂在 .id 外面：装好切主题时内容树重建，确认页不受影响。
     .sheet(item: $skinStore.pendingImport, onDismiss: skinStore.importPresentationDidDismiss) { request in
         ThemeImportPreviewView(store: skinStore, request: request)
@@ -3307,6 +3312,22 @@ private final class RootSearchViewModelHolder: ObservableObject {
 
     init(_ searchViewModel: SearchViewModel) {
         self.searchViewModel = searchViewModel
+    }
+}
+
+/// 主题切换时的内容树重建策略。
+/// iOS 17+：沿用 `.id(renderIdentity)` 整树重建（机制正常，UIKit 视图借此重取色）。
+/// iOS 16.0–16.3：不重建整树，避免纸墨背景 + GeometryReader 触发 AttributeGraph 布局循环卡死；
+/// SwiftUI 视图靠 `\.appSkin` 环境与 `AppSkin*.active` 刷新，UIKit 表格靠 `.appSkinDidChange` 通知刷新。
+private struct ThemeRenderIdentity: ViewModifier {
+    @ObservedObject var skinStore: AppSkinStore
+
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content.id(skinStore.renderIdentity)
+        } else {
+            content
+        }
     }
 }
 
