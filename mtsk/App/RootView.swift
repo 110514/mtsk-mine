@@ -2583,10 +2583,13 @@ struct RootView: View {
                 index: chapterIndex
             )
             let detailURL = ReadingDataHealth.detailURL(from: bookID)
-            let isBookshelf = bookshelfViewModel.books.contains(where: { $0.bookID == bookID })
+            let shelfItem = bookshelfViewModel.books.first(where: { $0.bookID == bookID })
+            let isBookshelf = shelfItem != nil
             let vm = ReaderViewModel(
                 bookID: bookID,
                 bookTitle: chapterTitle,
+                bookCoverURL: shelfItem?.coverURL,
+                bookCoverLocalPath: shelfItem?.localCoverPath,
                 bookDetailURL: detailURL,
                 chapter: chapter,
                 chapterListLoader: { forceRefresh, refreshContext in
@@ -2783,6 +2786,7 @@ struct RootView: View {
                 bookTitle: item.title,
                 bookAuthor: item.author == String(localized: "未知作者") ? nil : item.author,
                 bookCoverURL: item.coverURL,
+                bookCoverLocalPath: item.localCoverPath,
                 bookDetailURL: resolvedDetailURL,
                 sourceType: item.sourceType ?? "text",
                 chapter: chapter,
