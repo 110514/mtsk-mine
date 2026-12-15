@@ -2426,32 +2426,32 @@ private struct ReaderScreen: View {
             }
             ReaderSettingsDivider()
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 4), spacing: 0) {
-                toolbarActionButton(title: String(localized: "自动阅读"), systemImage: "play.circle", action: startAutoRead)
+                ReaderToolbarActionButton(title: String(localized: "自动阅读"), systemImage: "play.circle", action: startAutoRead)
                     .accessibilityIdentifier("reader.autoRead.start")
                     .disabled(!canStartAutoRead)
-                toolbarActionButton(title: "刷新", systemImage: "arrow.clockwise") {
+                ReaderToolbarActionButton(title: "刷新", systemImage: "arrow.clockwise") {
                     closeActivePanel()
                     Task { _ = await viewModel.reload() }
                 }
-                toolbarActionButton(title: "全文搜索", systemImage: "text.magnifyingglass") {
+                ReaderToolbarActionButton(title: "全文搜索", systemImage: "text.magnifyingglass") {
                     closeActivePanel()
                     showsBookSearch = true
                 }
-                toolbarActionButton(title: "过滤", systemImage: "line.3.horizontal.decrease") {
+                ReaderToolbarActionButton(title: "过滤", systemImage: "line.3.horizontal.decrease") {
                     closeActivePanel()
                     contentFilterRevisionAtOpen = ReaderContentFilterSnapshot.shared.currentRevision
                     showsContentFilter = true
                 }
-                toolbarActionButton(title: "繁简", systemImage: "character.book.closed") {
+                ReaderToolbarActionButton(title: "繁简", systemImage: "character.book.closed") {
                     showsBookFanjianDialog = true
                 }
-                toolbarActionButton(title: "TXT", systemImage: "doc.text") {
+                ReaderToolbarActionButton(title: "TXT", systemImage: "doc.text") {
                     exportBook(format: .txt)
                 }
-                toolbarActionButton(title: "EPUB", systemImage: "book") {
+                ReaderToolbarActionButton(title: "EPUB", systemImage: "book") {
                     exportBook(format: .epub)
                 }
-                toolbarActionButton(title: "诊断", systemImage: "doc.on.clipboard") {
+                ReaderToolbarActionButton(title: "诊断", systemImage: "doc.on.clipboard") {
                     copyDiagnosticsToPasteboard()
                 }
             }
