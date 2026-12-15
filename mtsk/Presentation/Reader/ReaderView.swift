@@ -1564,124 +1564,36 @@ private struct ReaderScreen: View {
 
     @ViewBuilder
     private var topOverlay: some View {
-        if AppSkinLayout.active.readerBars.isInk {
-            inkTopOverlay
+        let isInk = AppSkinLayout.active.readerBars.isInk
+        let bar = ReaderTopBar(
+            style: isInk ? .ink : .classic,
+            bookTitle: ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode),
+            chapterTitle: ChineseConverter.convert(visibleChapterTitle, mode: effectiveFanjianMode),
+            isBookmarked: isCurrentPageBookmarked,
+            showsBookmark: ReaderCapabilities.online.showsBookmarks,
+            chapterAccessibilityValue: visibleChapterTitle,
+            horizontalInsets: viewportSafeAreaInsets,
+            onBack: { exitReader(reason: "backButton") },
+            onBookmark: toggleBookmark,
+            onMore: { openPanel(.tools) }
+        )
+        .padding(.top, readerSafeAreaTopInset)
+        .frame(height: readerSafeAreaTopInset + ReadingChromeStyle.topBarHeight, alignment: .bottom)
+
+        if isInk {
+            bar
+                .background(InkChrome.paperBar.ignoresSafeArea(edges: .top))
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(InkReader.hairline).frame(height: 0.5)
+                }
         } else {
-            classicTopOverlay
-        }
-    }
-
-    private static let inkTopIconSize: CGFloat = 44
-
-    private var inkTopOverlay: some View {
-        let spacing: CGFloat = 2
-        // Keep the title centered within the window while reserving equal space on both sides.
-        let titleInset = 2 * (Self.inkTopIconSize + spacing)
-            + max(viewportSafeAreaInsets.leading, viewportSafeAreaInsets.trailing)
-        return ZStack {
-            VStack(spacing: 1) {
-                Text(ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode))
-                    .appChromeFont(size: 15.5, weight: .semibold)
-                    .foregroundStyle(InkReader.text)
-                    .lineLimit(1)
-                if !visibleChapterTitle.isEmpty {
-                    Text(ChineseConverter.convert(visibleChapterTitle, mode: effectiveFanjianMode))
-                        .appChromeFont(size: 11)
-                        .foregroundStyle(InkReader.secondary)
-                        .lineLimit(1)
+            bar
+                .background(readerChromeBackground.ignoresSafeArea(edges: .top))
+                .overlay(alignment: .bottom) {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.55))
+                        .frame(height: 1)
                 }
-            }
-            .frame(maxWidth: .infinity)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(viewModel.bookTitle)
-            .accessibilityIdentifier("reader.chapter.title")
-            .accessibilityValue(visibleChapterTitle)
-            .padding(.horizontal, titleInset)
-
-            HStack(spacing: spacing) {
-                inkTopIconButton(systemImage: "chevron.left", accessibilityLabel: "返回") {
-                    exitReader(reason: "backButton")
-                }
-                .accessibilityIdentifier("reader.back.button")
-                Spacer(minLength: 0)
-                ReaderTopBarBookmarkButton(
-                    isBookmarked: isCurrentPageBookmarked,
-                    accessibilityLabel: bookmarkToggleAccessibilityLabel,
-                    action: toggleBookmark
-                )
-                .accessibilityIdentifier("reader.toolbar.bookmark")
-                inkTopIconButton(systemImage: "ellipsis", accessibilityLabel: "更多") {
-                    openPanel(.tools)
-                }
-                .accessibilityIdentifier("reader.toolbar.more")
-            }
-            .padding(.leading, viewportSafeAreaInsets.leading)
-            .padding(.trailing, viewportSafeAreaInsets.trailing)
-        }
-        .padding(.horizontal, 6)
-        .padding(.top, readerSafeAreaTopInset)
-        .frame(height: readerSafeAreaTopInset + ReadingChromeStyle.topBarHeight, alignment: .bottom)
-        .background(InkChrome.paperBar.ignoresSafeArea(edges: .top))
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(InkReader.hairline).frame(height: 0.5)
-        }
-    }
-
-    private func inkTopIconButton(systemImage: String, tint: Color = InkReader.text.opacity(0.88),
-                                  accessibilityLabel: String, action: @escaping () -> Void) -> some View {
-        Button {
-            AppHaptics.light()
-            action()
-        } label: {
-            Image(systemName: systemImage)
-                .appChromeFont(size: 17, weight: .medium)
-                .foregroundStyle(tint)
-                .frame(width: Self.inkTopIconSize, height: Self.inkTopIconSize)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(InkReaderPressStyle())
-        .accessibilityLabel(accessibilityLabel)
-    }
-
-    private var classicTopOverlay: some View {
-        HStack(spacing: 0) {
-            readerChromeIconButton(assetName: "target_back", highlightedAssetName: "target_back_hl", accessibilityLabel: "返回") {
-                exitReader(reason: "backButton")
-            }
-            .accessibilityIdentifier("reader.back.button")
-
-            // 香色顶栏只放书名；章节名在正文页眉里。标识沿用 reader.chapter.title，
-            // value 仍是当前章节（UI 测试按 value 断言章节）。
-            Text(ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode))
-                .appChromeFont(size: 17)
-                .foregroundStyle(ReadingChromeStyle.iconTint)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier("reader.chapter.title")
-                .accessibilityValue(visibleChapterTitle)
-
-            ReaderTopBarBookmarkButton(
-                isBookmarked: isCurrentPageBookmarked,
-                accessibilityLabel: bookmarkToggleAccessibilityLabel,
-                action: toggleBookmark
-            )
-            .accessibilityIdentifier("reader.toolbar.bookmark")
-
-            readerChromeIconButton(assetName: "target_more", highlightedAssetName: "target_more_hl", accessibilityLabel: "更多") {
-                openPanel(.tools)
-            }
-            .accessibilityIdentifier("reader.toolbar.more")
-        }
-        .padding(.horizontal, 6)
-        .padding(.leading, viewportSafeAreaInsets.leading)
-        .padding(.trailing, viewportSafeAreaInsets.trailing)
-        .padding(.top, readerSafeAreaTopInset)
-        .frame(height: readerSafeAreaTopInset + ReadingChromeStyle.topBarHeight, alignment: .bottom)
-        .background(readerChromeBackground.ignoresSafeArea(edges: .top))
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(Color.black.opacity(0.55))
-                .frame(height: 1)
         }
     }
 
@@ -1991,24 +1903,6 @@ private struct ReaderScreen: View {
         case .tutorial:
             return AppSkinLayout.active.readerTutorial.isInk ? 0.42 : 0.28
         }
-    }
-
-    private func readerChromeIconButton(
-        assetName: String,
-        highlightedAssetName: String,
-        accessibilityLabel: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(assetName)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 34, height: 34)
-                .frame(width: 44, height: ReadingChromeStyle.topBarHeight)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(ReaderAssetButtonStyle(highlightedAssetName: highlightedAssetName, imageSize: 34))
-        .accessibilityLabel(accessibilityLabel)
     }
 
     private var compactStatusOverlay: some View {
@@ -6524,10 +6418,6 @@ private struct ReaderScreen: View {
     }
 
     private var isCurrentPageBookmarked: Bool { currentPageBookmark != nil }
-
-    private var bookmarkToggleAccessibilityLabel: String {
-        isCurrentPageBookmarked ? "取消书签" : "添加书签"
-    }
 
     private func toggleBookmark() {
         guard !bookmarkWriteInProgress else { return }

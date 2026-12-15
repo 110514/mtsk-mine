@@ -184,9 +184,14 @@ struct LocalBookReaderView: View {
         LocalBookReadAloudSource.bookID(for: book)
     }
 
+    /// 本地阅读器的能力配置，与在线阅读器共用同一套外壳后只在这里区分入口。
+    private var capabilities: ReaderCapabilities {
+        ReaderCapabilities.local(format: book.format, usesOriginalEPUB: usesOriginalEPUB)
+    }
+
     /// 本地 TXT 和重排 EPUB 使用与在线阅读器相同的书签；PDF、原书排版暂不显示入口。
     private var supportsLocalBookmarks: Bool {
-        book.format != .pdf && !usesOriginalEPUB
+        capabilities.showsBookmarks
     }
 
     private var currentBookmarkChapterURL: String? {
@@ -208,10 +213,6 @@ struct LocalBookReaderView: View {
     }
 
     private var isCurrentPageBookmarked: Bool { currentPageBookmark != nil }
-
-    private var bookmarkToggleAccessibilityLabel: String {
-        isCurrentPageBookmarked ? "取消书签" : "添加书签"
-    }
 
     private var bookAppearanceScope: ReaderBookAppearanceScope? {
         guard !usesPDFImageLayout, !usesOriginalEPUB else { return nil }
@@ -816,38 +817,52 @@ struct LocalBookReaderView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 0) {
-            Button(action: finish) {
-                Image("target_back").resizable().scaledToFit().frame(width: 30, height: 30).frame(width: 44, height: 44)
-            }.accessibilityLabel("返回")
-                .accessibilityIdentifier("local.reader.back")
-            Text(book.title).appChromeFont(size: 17).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-            if let image = originalImageInToolbar {
-                Button {
-                    setBars(false)
-                    originalImagePreview = image
-                } label: {
-                    Text("查看图片").appChromeFont(size: 14).padding(.horizontal, 8).frame(minHeight: 44)
-                }
-                .accessibilityIdentifier("local.reader.image.open")
+        let isInk = AppSkinLayout.active.readerBars.isInk
+        return ReaderTopBar(
+            style: isInk ? .ink : .classic,
+            bookTitle: book.title,
+            chapterTitle: usesPageControls ? "" : (book.chapters[safeLocal: chapter]?.title ?? ""),
+            isBookmarked: isCurrentPageBookmarked,
+            showsBookmark: capabilities.showsBookmarks,
+            isBookmarkDisabled: bookmarkWriteInProgress,
+            titleAccessibilityIdentifier: "local.reader.title",
+            backAccessibilityIdentifier: "local.reader.back",
+            bookmarkAccessibilityIdentifier: "local.reader.bookmark",
+            moreAccessibilityIdentifier: "local.reader.more",
+            trailingAccessory: originalImageInToolbar.map { image in
+                AnyView(localTopImageButton(image, isInk: isInk))
+            },
+            onBack: finish,
+            onBookmark: toggleBookmark,
+            onMore: { open(.more) }
+        )
+        .overlay(alignment: .bottom) {
+            if isInk {
+                Rectangle().fill(InkReader.hairline).frame(height: 0.5)
             }
-            if supportsLocalBookmarks {
-                ReaderTopBarBookmarkButton(
-                    isBookmarked: isCurrentPageBookmarked,
-                    accessibilityLabel: bookmarkToggleAccessibilityLabel,
-                    action: toggleBookmark
-                )
-                .accessibilityIdentifier("local.reader.bookmark")
-                .disabled(bookmarkWriteInProgress)
-            }
-            Button { open(.more) } label: {
-                Image("target_more").resizable().scaledToFit().frame(width: 30, height: 30).frame(width: 44, height: 44)
-            }.accessibilityLabel("更多")
-                .accessibilityIdentifier("local.reader.more")
         }
-        .padding(.horizontal, 6).foregroundStyle(ReadingChromeStyle.iconTint)
-        .buttonStyle(ReaderToolbarButtonStyle())
-        .frame(height: ReadingChromeStyle.topBarHeight)
+    }
+
+    @ViewBuilder
+    private func localTopImageButton(_ image: LocalEPUBImageReference, isInk: Bool) -> some View {
+        let label = Text("查看图片").appChromeFont(size: 14)
+            .foregroundStyle(isInk ? InkReader.accent : ReadingChromeStyle.iconTint)
+            .padding(.horizontal, 8).frame(minHeight: 44)
+        if isInk {
+            Button {
+                setBars(false)
+                originalImagePreview = image
+            } label: { label }
+            .buttonStyle(InkReaderPressStyle())
+            .accessibilityIdentifier("local.reader.image.open")
+        } else {
+            Button {
+                setBars(false)
+                originalImagePreview = image
+            } label: { label }
+            .buttonStyle(ReaderToolbarButtonStyle())
+            .accessibilityIdentifier("local.reader.image.open")
+        }
     }
 
     private var footer: some View {
@@ -1630,7 +1645,7 @@ struct LocalBookReaderView: View {
             onRefresh: nil, onSwitchSource: nil,
             conversionMode: preferences.fanjianMode,
             annotations: annotationController.annotations,
-            showsAnnotations: book.format != .pdf && !usesOriginalEPUB,
+            showsAnnotations: capabilities.showsAnnotations,
             onSelectAnnotation: { entry in jumpToAnnotation(entry) },
             onDeleteAnnotation: { entry in
                 Task {
