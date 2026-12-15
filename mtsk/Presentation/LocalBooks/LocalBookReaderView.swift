@@ -125,6 +125,9 @@ struct LocalBookReaderView: View {
     private var panel: Panel? { panelState.active }
     private var renderedPanel: Panel? { panelState.rendered }
     private var isPanelVisible: Bool { panelState.isVisible }
+    /// 面板钻层导航栈（与在线同一套）：记住来路，返回回上一层，切换带方向动画。
+    @State private var panelNavigation = ReaderPanelNavigation<Panel>()
+    @State private var panelContentDirection = ReaderPanelNavigation<Panel>.Direction.replace
     @State private var catalogReversed = false
     @State private var catalogSegment = 0
     @State private var catalogSearch = ""
@@ -135,7 +138,19 @@ struct LocalBookReaderView: View {
     @State private var visiblePageCount = 1
     @State private var currentPageUTF16Length = 1
     @State private var previousIdleTimer = false
-    private enum Panel { case contents, settings, layout, fonts, theme, paging, interaction, more }
+    private enum Panel: String, Identifiable {
+        case contents, settings, layout, fonts, theme, paging, interaction, more
+
+        var id: String { rawValue }
+
+        /// 是否是设置页的子面板（钻进子面板时入栈，返回回上一层）。
+        var isSettingsDetail: Bool {
+            switch self {
+            case .layout, .fonts, .theme, .paging, .interaction, .more: return true
+            case .contents, .settings: return false
+            }
+        }
+    }
     @State private var pdf: PDFDocument?
     @State private var pdfOutline: [PDFOutlineRow] = []
     @State private var loadingError: String?
@@ -965,9 +980,11 @@ struct LocalBookReaderView: View {
         else { originalImageInToolbar = nil }
         withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) { barsVisible = visible }
     }
-    private func open(_ target: Panel) {
+    private func open(_ target: Panel, returningToParent: Bool = false) {
         autoReadSession.pause()
         brightness = Double(UIScreen.main.brightness)
+        panelContentDirection = panelNavigation.open(
+            target, asDetail: returningToParent || (target.isSettingsDetail && panel != nil))
         let animation = panelState.openingAnimation(reduceMotion: reduceMotion)
         withAnimation(animation) {
             panelState.applyOpen(target)
@@ -980,6 +997,7 @@ struct LocalBookReaderView: View {
     }
     private func finishInteractiveCatalogDismissToReading() {
         guard panel == .contents else { return }
+        panelNavigation.clear()
         originalImageInToolbar = nil
         var transaction = Transaction()
         transaction.disablesAnimations = true
@@ -1000,6 +1018,7 @@ struct LocalBookReaderView: View {
             // 这期间又开了别的面板就别卸了。
             guard panelState.shouldRetireRendered(token: transition) else { return }
             panelState.retireRendered()
+            panelNavigation.clear()
         }
     }
     private func seek(_ value: Double) {
@@ -1387,13 +1406,12 @@ struct LocalBookReaderView: View {
         }
     }
     /// 设置类面板走与在线阅读器相同的共用外壳（`ReaderPanelShell`）：高度预算、标题栏和进出场滑移一致。
-    /// 子面板的返回回到「设置」，与之前抽屉头部的行为相同。
+    /// 返回回导航栈的上一层（通常是「设置」），切换带方向动画，与在线一致。
     private func settingsPanelShell(_ target: Panel, geometry: GeometryProxy) -> some View {
-        let isDetail = target != .settings && target != .more
-        return ReaderPanelShell(
+        ReaderPanelShell(
             title: panelTitle(target),
-            backTitle: isDetail ? "设置" : nil,
-            onBack: isDetail ? { open(.settings) } : nil,
+            backTitle: panelNavigation.parent.map { panelTitle($0) },
+            onBack: panelNavigation.parent.map { parent in { open(parent, returningToParent: true) } },
             onClose: { closePanel() },
             idealContentHeight: panelIdealContentHeight(for: target),
             isVisible: isPanelVisible,
@@ -1406,6 +1424,21 @@ struct LocalBookReaderView: View {
             contentAccessibilityIdentifier: nil
         ) {
             panelContent(target)
+                .id(target.id)
+                .transition(panelContentTransition)
+        }
+    }
+
+    private var panelContentTransition: AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        switch panelContentDirection {
+        case .replace: return .opacity
+        case .forward:
+            return .asymmetric(insertion: .offset(x: 20).combined(with: .opacity),
+                               removal: .offset(x: -20).combined(with: .opacity))
+        case .backward:
+            return .asymmetric(insertion: .offset(x: -20).combined(with: .opacity),
+                               removal: .offset(x: 20).combined(with: .opacity))
         }
     }
 

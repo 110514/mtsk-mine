@@ -367,8 +367,8 @@ private struct ReaderScreen: View {
     @State private var pendingBookmarkJump: BookmarkEntry?
     @State private var pendingEdgeRecenter: ReaderEdgeRecenterRequest?
     @State private var lastVisiblePageSelectionKey = ""
-    @State private var panelNavigation = ReaderPanelNavigation()
-    @State private var panelContentDirection = ReaderPanelNavigation.Direction.replace
+    @State private var panelNavigation = ReaderPanelNavigation<ReaderPanel>()
+    @State private var panelContentDirection = ReaderPanelNavigation<ReaderPanel>.Direction.replace
     @State private var renderedPanel: ReaderPanel?
     @State private var isRenderedPanelVisible = false
     /// speech-resume：本书上次听到的位置（有则主入口显示“继续听”）。
