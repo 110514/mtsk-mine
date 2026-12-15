@@ -131,17 +131,24 @@ struct ConfigTransferView: View {
         self.initialFileURL = initialFileURL
     }
 
+    private var usesInkSurface: Bool { AppSkinLayout.active.listSurface.isInk }
+    private var primaryText: Color { usesInkSurface ? InkPaper.ink : .primary }
+    private var secondaryText: Color { usesInkSurface ? InkPaper.inkSecondary : .secondary }
+    private var destructiveText: Color { usesInkSurface ? InkPaper.danger : .red }
+
     var body: some View {
         Form {
-            exportSection
-            importSection
+            exportSection.inkListRowSurface()
+            importSection.inkListRowSurface()
             if let preview {
-                previewSection(preview)
+                previewSection(preview).inkListRowSurface()
             }
-            undoSection
-            resetSection
+            undoSection.inkListRowSurface()
+            resetSection.inkListRowSurface()
         }
         .appReadableListWidth()
+        .inkScrollBackground()
+        .tint(XiangseStyle.accent)
         .navigationTitle("配置管理")
         .navigationBarTitleDisplayMode(.inline)
         .task {
@@ -220,9 +227,10 @@ struct ConfigTransferView: View {
                 String(localized: "\(configuredCount) 项已修改的开关")
             )
         } header: {
-            Text("导出")
+            Text("导出").foregroundStyle(secondaryText)
         } footer: {
             Text("只导出你改动过的功能开关与界面偏好。书籍、书源、阅读进度、书签、RSS 订阅和登录凭据都不会写入文件。")
+                .foregroundStyle(secondaryText)
         }
     }
 
@@ -245,12 +253,13 @@ struct ConfigTransferView: View {
             if let lastResultMessage {
                 Text(lastResultMessage)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryText)
             }
         } header: {
-            Text("导入")
+            Text("导入").foregroundStyle(secondaryText)
         } footer: {
             Text("导入前会先列出差异，确认后才会写入。文件里未登记的键会被忽略；如果选中的不是配置文件会提示无法导入。")
+                .foregroundStyle(secondaryText)
         }
     }
 
@@ -272,32 +281,36 @@ struct ConfigTransferView: View {
             if !preview.ignoredKeys.isEmpty {
                 Text(String(localized: "已忽略 \(preview.ignoredKeys.count) 个未知键"))
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryText)
             }
             if preview.changes.isEmpty {
                 Text(String(localized: "没有需要导入的项：文件里的配置与当前设置完全一致。"))
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryText)
             }
         } header: {
-            Text("导入预览")
+            Text("导入预览").foregroundStyle(secondaryText)
         }
 
         Section {
             Toggle(String(localized: "只看会变动的项"), isOn: $showOnlyChanges)
+                .foregroundStyle(primaryText)
 
             ForEach(preview.presentGroups) { group in
                 let items = preview.differences(in: group).filter { !showOnlyChanges || $0.change != .unchanged }
                 if !items.isEmpty {
-                    DisclosureGroup(String(localized: "\(group.title)（\(items.count)）")) {
+                    DisclosureGroup {
                         ForEach(items) { difference in
                             differenceRow(difference)
                         }
+                    } label: {
+                        Text(String(localized: "\(group.title)（\(items.count)）"))
+                            .foregroundStyle(primaryText)
                     }
                 }
             }
         } header: {
-            Text("差异清单")
+            Text("差异清单").foregroundStyle(secondaryText)
         }
 
         if preview.changes.isEmpty {
@@ -342,19 +355,19 @@ struct ConfigTransferView: View {
         } label: {
             HStack(alignment: .top, spacing: AppSpacing.small) {
                 Image(systemName: selectedKeys.contains(difference.key) ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(selectedKeys.contains(difference.key) ? XiangseStyle.accent : Color.secondary)
+                    .foregroundStyle(selectedKeys.contains(difference.key) ? XiangseStyle.accent : secondaryText)
                     .opacity(isSelectable ? 1 : 0.25)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(difference.title)
-                        .foregroundStyle(isSelectable ? Color.primary : Color.secondary)
+                        .foregroundStyle(isSelectable ? primaryText : secondaryText)
                     Text("\(difference.local?.displayText ?? String(localized: "未设置")) → \(difference.incoming.displayText)")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondaryText)
                 }
                 Spacer()
                 Text(difference.changeTitle)
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryText)
             }
         }
         .buttonStyle(.plain)
@@ -365,9 +378,10 @@ struct ConfigTransferView: View {
     private func infoRow(_ title: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: AppSpacing.small) {
             Text(title)
+                .foregroundStyle(primaryText)
             Spacer(minLength: AppSpacing.small)
             Text(value)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(secondaryText)
                 .multilineTextAlignment(.trailing)
         }
     }
@@ -385,10 +399,12 @@ struct ConfigTransferView: View {
                     lastResultMessage = String(localized: "已撤销上一次导入，设置恢复到导入前的状态。")
                 } label: {
                     Text(String(localized: "撤销上一次导入（\(undoSnapshot.count) 项）"))
+                        .foregroundStyle(destructiveText)
                 }
                 .accessibilityIdentifier("configTransfer.undo")
             } footer: {
                 Text("撤销只在本次打开页面时可用；离开页面后如需回滚，请导入一份导入前的配置。")
+                    .foregroundStyle(secondaryText)
             }
         }
     }
@@ -401,18 +417,20 @@ struct ConfigTransferView: View {
                 activeAlert = .resetConfirmation
             } label: {
                 Label("恢复默认配置", systemImage: "arrow.counterclockwise")
+                    .foregroundStyle(destructiveText)
             }
             .accessibilityIdentifier("configTransfer.reset")
 
             if let resetResultMessage {
                 Text(resetResultMessage)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryText)
             }
         } header: {
-            Text("恢复默认")
+            Text("恢复默认").foregroundStyle(secondaryText)
         } footer: {
             Text("清除本页所列功能开关与界面偏好的自定义值，恢复为 App 初始默认值。")
+                .foregroundStyle(secondaryText)
         }
     }
 
