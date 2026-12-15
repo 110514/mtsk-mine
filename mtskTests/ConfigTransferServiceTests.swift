@@ -356,6 +356,45 @@ final class ConfigTransferServiceTests: XCTestCase {
         XCTAssertEqual(ExternalFileImportKind(fileURL: url), .configuration)
     }
 
+    func testDataBackedSwitchesRoundTrip() throws {
+        // 这两个键在 App 里其实存的是 Data（JSON 编码的小型设置对象）：
+        // - reader.listening.defaultsForNewBooks：`@AppStorage Data?`
+        // - reader.dialogueHighlightDefault：`defaults.data(forKey:)`
+        // 以前登记成 .string 时，collectCurrent 会因类型不符把它们悄悄丢掉，永远导不出去。
+        let quickStart = Data("{\"mode\":\"single\"}".utf8)
+        let highlight = Data("{\"enabled\":true}".utf8)
+        defaults.set(quickStart, forKey: "reader.listening.defaultsForNewBooks")
+        defaults.set(highlight, forKey: "reader.dialogueHighlightDefault")
+
+        let package = try ConfigTransferService.makePackage(from: defaults)
+        let byKey = Dictionary(uniqueKeysWithValues: package.entries.map { ($0.key, $0) })
+        XCTAssertEqual(byKey["reader.listening.defaultsForNewBooks"]?.kind, .data)
+        XCTAssertEqual(byKey["reader.dialogueHighlightDefault"]?.kind, .data)
+
+        let data = try package.encodedData()
+        let decoded = try ConfigTransferPackage.decode(from: data)
+        let targetSuite = "config.transfer.data.target.\(UUID().uuidString)"
+        let target = UserDefaults(suiteName: targetSuite)!
+        target.removePersistentDomain(forName: targetSuite)
+        defer { target.removePersistentDomain(forName: targetSuite) }
+        _ = try ConfigTransferService.apply(decoded, to: target)
+
+        XCTAssertEqual(target.data(forKey: "reader.listening.defaultsForNewBooks"), quickStart)
+        XCTAssertEqual(target.data(forKey: "reader.dialogueHighlightDefault"), highlight)
+    }
+
+    func testInvalidBase64DataValueIsRejected() {
+        // 文件里写了坏 Base64 时整包拒绝，而不是写进半截数据。
+        let package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: "reader.dialogueHighlightDefault", kind: .data, value: "!!!not-base64!!!")
+        ])
+        XCTAssertThrowsError(try ConfigTransferService.apply(package, to: defaults)) { error in
+            XCTAssertEqual(error as? ConfigTransferError,
+                           .invalidValue(key: "reader.dialogueHighlightDefault", title: "对话高亮默认样式"))
+        }
+        XCTAssertNil(defaults.object(forKey: "reader.dialogueHighlightDefault"))
+    }
+
     func testCatalogHasNoDuplicateKeys() {
         XCTAssertTrue(ConfigTransferCatalog.duplicateKeys.isEmpty,
                       "重复登记的键：\(ConfigTransferCatalog.duplicateKeys)")

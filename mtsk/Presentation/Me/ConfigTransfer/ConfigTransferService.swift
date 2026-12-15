@@ -85,6 +85,9 @@ struct ConfigTransferEntry: Codable, Hashable, Sendable {
             return .double(number)
         case .string:
             return .string(value)
+        case .data:
+            guard let data = Data(base64Encoded: value) else { return nil }
+            return .data(data)
         }
     }
 }
@@ -204,6 +207,7 @@ extension ConfigTransferValue {
         case .int(let value): return String(value)
         case .double(let value): return String(value)
         case .string(let value): return value
+        case .data(let value): return value.base64EncodedString()
         }
     }
 
@@ -214,6 +218,10 @@ extension ConfigTransferValue {
     /// 枚举开关（如 `fanjianZi`、`tr_turnPageType`）被误判成 Bool 而导不出去。
     /// 所以先按 CFTypeID 区分布尔，再看 NSNumber 的 objCType 区分整数与浮点。
     init?(rawObject object: Any) {
+        if let value = object as? Data {
+            self = .data(value)
+            return
+        }
         if let value = object as? String {
             self = .string(value)
             return
@@ -238,6 +246,7 @@ extension ConfigTransferValue {
         case .int(let value): defaults.set(value, forKey: key)
         case .double(let value): defaults.set(value, forKey: key)
         case .string(let value): defaults.set(value, forKey: key)
+        case .data(let value): defaults.set(value, forKey: key)
         }
     }
 }

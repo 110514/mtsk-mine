@@ -20,13 +20,19 @@ import Foundation
 
 /// 开关在 UserDefaults 中的存储类型。
 ///
-/// 只覆盖"功能开关与界面偏好"实际用到的标量类型。刻意**不提供 data 类型**：
-/// 二进制大对象（Cookie、密钥、缓存）不属于配置，也就不可能被导出。
+/// 覆盖"功能开关与界面偏好"实际用到的类型。
+/// `data` 只承接 App 自己编码的小型设置对象（如听书快速开始配置、对话高亮默认样式），
+/// 以 Base64 写入文件；Cookie、密钥、缓存等凭据/大对象不在白名单里，不可能被导出。
 enum ConfigTransferValueKind: String, Codable, CaseIterable, Sendable {
     case bool
     case int
     case double
     case string
+    /// 以 Base64 文本存放的 JSON/二进制偏好（如听书快速开始配置、对话高亮默认样式）。
+    ///
+    /// 仍然不会导出 Cookie、密钥这类"凭据型"二进制——这里只承接 App 自己编码的
+    /// 小型设置对象，文件总大小另有 1 MB 上限。
+    case data
 }
 
 // MARK: - 开关分组
@@ -124,6 +130,7 @@ enum ConfigTransferValue: Hashable, Sendable {
     case int(Int)
     case double(Double)
     case string(String)
+    case data(Data)
 
     var kind: ConfigTransferValueKind {
         switch self {
@@ -131,6 +138,7 @@ enum ConfigTransferValue: Hashable, Sendable {
         case .int: return .int
         case .double: return .double
         case .string: return .string
+        case .data: return .data
         }
     }
 
@@ -141,6 +149,7 @@ enum ConfigTransferValue: Hashable, Sendable {
         case .int(let value): return String(value)
         case .double(let value): return String(format: "%.2f", value)
         case .string(let value): return value.isEmpty ? String(localized: "（空）") : value
+        case .data(let value): return String(localized: "（\(value.count) 字节）")
         }
     }
 }
@@ -182,8 +191,6 @@ enum ConfigTransferCatalog {
         static let headerFontSize = 8.0...24.0
         /// 预加载章节数。
         static let prefetchCount = 0...20
-        /// 全局搜索书源上限。
-        static let sourceLimit = 1...100
         /// 自动同步间隔（小时）。
         static let syncIntervalHours = 1...168
     }
@@ -281,7 +288,9 @@ enum ConfigTransferCatalog {
         ConfigTransferSwitch("reader.layout.widgetTitleTop", .double, "标题上边距", .reader),
         ConfigTransferSwitch("reader.layout.marginsAreExtraSpace.v1", .bool, "边距为额外留白", .reader),
         ConfigTransferSwitch("reader.padding.horizontal", .double, "左右页边距", .reader),
-        ConfigTransferSwitch("reader.padding.vertical", .double, "上下页边距", .reader)
+        ConfigTransferSwitch("reader.padding.vertical", .double, "上下页边距", .reader),
+        /// 全局对话高亮样式（JSON Data；按书的 `reader.dialogueHighlight.<bookID>` 属于书籍数据，不迁移）。
+        ConfigTransferSwitch("reader.dialogueHighlightDefault", .data, "对话高亮默认样式", .reader)
     ]
 
     // MARK: 阅读手势与状态栏
@@ -332,7 +341,8 @@ enum ConfigTransferCatalog {
         ConfigTransferSwitch("tr_speechHTTPBodyTemplate", .string, "在线朗读请求模板", .speech),
         ConfigTransferSwitch("reader.listening.startPositionPreference", .string, "朗读起始位置", .speech),
         /// 新书朗读初始化配置（Data 类型，Base64 存储）。
-        ConfigTransferSwitch("reader.listening.defaultsForNewBooks", .string, "新书朗读默认配置", .speech),
+        /// 实际存储是 Data（Codable），用 Base64 迁移。
+        ConfigTransferSwitch("reader.listening.defaultsForNewBooks", .data, "新书朗读默认配置", .speech),
         ConfigTransferSwitch("com.mtsk.readaloud.pill_edge", .string, "朗读胶囊停靠边", .speech),
         ConfigTransferSwitch("com.mtsk.readaloud.pill_fraction", .double, "朗读胶囊纵向位置", .speech),
         ConfigTransferSwitch("com.mtsk.audiobook.display_mode", .string, "听书界面样式", .speech)
@@ -363,9 +373,7 @@ enum ConfigTransferCatalog {
         ConfigTransferSwitch("search_showFilterTip", .bool, "显示筛选提示", .search),
         ConfigTransferSwitch("search_filterSourceT", .string, "书源类型过滤", .search),
         ConfigTransferSwitch("search_filterResultT", .string, "搜索结果过滤", .search),
-        ConfigTransferSwitch("search.prioritizeUsedSources", .bool, "优先使用常用书源", .search),
-        ConfigTransferSwitch("search.global.sourceLimit", .int, "全局搜索书源上限", .search,
-                             validator: intIn(Bounds.sourceLimit))
+        ConfigTransferSwitch("search.prioritizeUsedSources", .bool, "优先使用常用书源", .search)
     ]
 
     // MARK: 漫画
