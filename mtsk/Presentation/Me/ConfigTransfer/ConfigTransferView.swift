@@ -10,6 +10,7 @@
 
 import Foundation
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 // MARK: - 文件类型
@@ -51,6 +52,56 @@ struct ConfigTransferDocument: FileDocument {
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         FileWrapper(regularFileWithContents: data)
+    }
+}
+
+// MARK: - 文件选择器
+
+/// 导入用的文件选择器。
+///
+/// 不用 SwiftUI 的 `.fileImporter`：实测它在某些 iOS 版本上会把本 App 导出的
+/// `.mtskconfig` 文件置灰、无法选中，哪怕 `allowedContentTypes` 里放了
+/// `.item` / `.data` 也没用（系统对扩展名未知/自定义 UTI 的文件过滤过严）。
+/// 这里直接用 `UIDocumentPickerViewController` 并放开到 `.item`（任意文件可选），
+/// 文件是否合法由 `ConfigTransferPackage.decode` 按内容校验——选错文件也只是提示，
+/// 不会写坏设置。
+private struct ConfigTransferFilePicker: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+    let onCancel: () -> Void
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.item],
+            asCopy: true
+        )
+        picker.delegate = context.coordinator
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        private let parent: ConfigTransferFilePicker
+
+        init(parent: ConfigTransferFilePicker) {
+            self.parent = parent
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let url = urls.first {
+                parent.onPick(url)
+            }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            parent.onCancel()
+        }
     }
 }
 
@@ -112,26 +163,18 @@ struct ConfigTransferView: View {
             }
             exportDocument = nil
         }
-        .fileImporter(
-            isPresented: $isImporterPresented,
-            // `.item` 是文件类型树的根，等于"任何文件都能选"。配置文件最终要靠内容
-            // 校验把关，所以这里放宽到最宽，避免自定义 UTI 在系统里没刷新时导出的
-            // 文件被灰掉、根本点不中（这是"导出后无法再导入"的直接原因之一）。
-            allowedContentTypes: [
-                .appConfigTransfer,
-                .json,
-                .data,
-                .item
-            ],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard let url = urls.first else { return }
-                loadPreview(from: url)
-            case .failure(let error):
-                activeAlert = .error(String(localized: "打开文件选择器失败：\(error.localizedDescription)"))
-            }
+        .sheet(isPresented: $isImporterPresented) {
+            // 直接用 UIDocumentPicker（见 ConfigTransferFilePicker 的说明）：
+            // .fileImporter 会把 .mtskconfig 置灰选不中，这里放开任意文件、按内容校验。
+            ConfigTransferFilePicker(
+                onPick: { url in
+                    isImporterPresented = false
+                    loadPreview(from: url)
+                },
+                onCancel: {
+                    isImporterPresented = false
+                }
+            )
         }
         .alert(
             activeAlert?.title ?? "",
@@ -207,7 +250,7 @@ struct ConfigTransferView: View {
         } header: {
             Text("导入")
         } footer: {
-            Text("导入前会先列出差异，确认后才会写入。文件里未登记的键会被忽略。")
+            Text("导入前会先列出差异，确认后才会写入。文件里未登记的键会被忽略；如果选中的不是配置文件会提示无法导入。")
         }
     }
 
