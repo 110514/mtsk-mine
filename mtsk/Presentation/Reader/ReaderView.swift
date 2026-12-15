@@ -1680,17 +1680,17 @@ private struct ReaderScreen: View {
         .appBlurBackground(in: RoundedRectangle(cornerRadius: AppRadius.large, style: .continuous))
     }
 
-    @ViewBuilder
     private var bottomOverlay: some View {
-        if AppSkinLayout.active.readerBars.isInk {
-            inkBottomOverlay
-        } else {
-            classicBottomOverlay
-        }
+        ReaderBottomControls(layout: panelState.bottomBarLayout, stepper: readerChapterStepper,
+                             items: bottomBarItems, animation: readerChromeAnimation)
+            .padding(.leading, viewportSafeAreaInsets.leading)
+            .padding(.trailing, viewportSafeAreaInsets.trailing)
+            .padding(.bottom, readerSafeAreaBottomInset)
+            .background(panelState.bottomBarLayout.background.ignoresSafeArea(edges: .bottom))
     }
 
     private var bottomBarItems: [ReaderBottomBar.Item] {
-        ReaderBottomBar.onlineItems(
+        ReaderBottomBar.makeItems(
             capabilities: ReaderCapabilities.online,
             isSelected: { id in
                 switch id {
@@ -1740,90 +1740,6 @@ private struct ReaderScreen: View {
         )
     }
 
-    /// 进度控制随底栏出现，二级面板打开时为面板内容让出空间。
-    private var inkBottomOverlay: some View {
-        VStack(spacing: 0) {
-            if inkShowsProgressStrip {
-                readerChapterStepper
-                    .frame(height: Self.inkProgressHeight)
-                    .padding(.horizontal, 8)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-            ReaderBottomBar(items: bottomBarItems, accent: readerChromeAccent, animation: readerChromeAnimation)
-            .frame(height: Self.inkBarHeight)
-        }
-        .padding(.horizontal, 6)
-        .padding(.leading, viewportSafeAreaInsets.leading)
-        .padding(.trailing, viewportSafeAreaInsets.trailing)
-        .padding(.bottom, readerSafeAreaBottomInset)
-        .background(InkChrome.paperBar.ignoresSafeArea(edges: .bottom))
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(ReadingChromeStyle.onChrome(0.07))
-                .frame(height: 0.5)
-                .opacity(activePanel == nil ? 1 : 0)
-        }
-        .animation(readerChromeAnimation, value: inkShowsProgressStrip)
-    }
-
-    private var classicBottomOverlay: some View {
-        VStack(spacing: 0) {
-            ReaderBottomChapterStepper(
-                canGoPrevious: viewModel.canGoPrevious && !viewModel.isLoading,
-                canGoNext: viewModel.canGoNext && !viewModel.isLoading,
-                progress: currentToolbarProgress,
-                currentPage: currentPage,
-                totalPages: totalPages,
-                onPrevious: {
-                    Task { await switchChapter(previous: true, jumpToLastInTarget: false) }
-                },
-                onNext: {
-                    Task { await switchChapter(previous: false, jumpToLastInTarget: false) }
-                },
-                onScrub: { value in
-                    guard let clamped = ReaderPaginationController.pageIndex(
-                        forProgress: value,
-                        totalPages: totalPages
-                    ) else { return }
-                    if clamped != currentPage {
-                        currentPage = clamped
-                    }
-                }
-            )
-            .frame(height: ReadingChromeStyle.stepperHeight)
-            .background(readerChromeControlBackground)
-            .overlay(alignment: .top) {
-                Rectangle()
-                    .fill(ReadingChromeStyle.subtleFill)
-                    .frame(height: 1)
-            }
-            .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(ReadingChromeStyle.wellFill)
-                    .frame(height: 1)
-            }
-
-            ReaderBottomBar(items: bottomBarItems, accent: readerChromeAccent, animation: readerChromeAnimation)
-            .padding(.horizontal, AppSpacing.xSmall)
-            .frame(height: readerMainToolbarHeight)
-            .background(readerChromeBackground)
-            .overlay(alignment: .top) {
-                Rectangle()
-                    .fill(ReadingChromeStyle.hairline)
-                    .frame(height: 1)
-            }
-        }
-        .padding(.leading, viewportSafeAreaInsets.leading)
-        .padding(.trailing, viewportSafeAreaInsets.trailing)
-        .padding(.bottom, readerSafeAreaBottomInset)
-        .background(readerChromeBackground.ignoresSafeArea(edges: .bottom))
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(Color.black.opacity(0.50))
-                .frame(height: 1)
-        }
-    }
-
     private var currentToolbarProgress: Double {
         ReaderPaginationController.progress(currentPage: currentPage, totalPages: totalPages)
     }
@@ -1842,14 +1758,6 @@ private struct ReaderScreen: View {
 
     private var readerChromeBackground: Color {
         ReadingChromeStyle.background
-    }
-
-    private var readerChromeControlBackground: Color {
-        ReadingChromeStyle.controlBackground
-    }
-
-    private var readerChromeAccent: Color {
-        ReadingChromeStyle.accent
     }
 
     private func readerBackdropOpacity(for panel: ReaderPanel) -> Double {
@@ -2201,18 +2109,8 @@ private struct ReaderScreen: View {
         }
     }
 
-    private var readerMainToolbarHeight: CGFloat { ReadingChromeStyle.toolbarHeight }
     private var readerBottomChromeHeight: CGFloat {
-        guard AppSkinLayout.active.readerBars.isInk else { return readerMainToolbarHeight + ReadingChromeStyle.stepperHeight }
-        // 面板打开时收起进度行，保持面板的可用高度。
-        return Self.inkBarHeight + (inkShowsProgressStrip ? Self.inkProgressHeight : 0)
-    }
-
-    private static let inkBarHeight: CGFloat = 56
-    private static let inkProgressHeight: CGFloat = 56
-
-    private var inkShowsProgressStrip: Bool {
-        activePanel == nil && renderedPanel == nil
+        panelState.bottomBarLayout.height
     }
 
     private func bottomMovingPanel<Content: View>(height: CGFloat, @ViewBuilder content: () -> Content) -> some View {

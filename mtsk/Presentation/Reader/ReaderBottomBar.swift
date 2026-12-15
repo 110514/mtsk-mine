@@ -1,9 +1,64 @@
 import SwiftUI
 
+/// 面板退出动画结束后才恢复进度行，避免面板和底栏在退场时互相挤压。
+extension ReaderPanelTransitionState {
+    var bottomBarLayout: ReaderBottomBarLayout {
+        ReaderBottomBarLayout(showsProgress: active == nil && rendered == nil)
+    }
+}
+
+struct ReaderBottomBarLayout {
+    let showsProgress: Bool
+    var isInk: Bool { AppSkinLayout.active.readerBars.isInk }
+    var background: Color { isInk ? InkChrome.paperBar : ReadingChromeStyle.background }
+    var progressHeight: CGFloat { isInk ? 56 : ReadingChromeStyle.stepperHeight }
+    var height: CGFloat { ReadingChromeStyle.toolbarHeight + (showsProgress ? progressHeight : 0) }
+}
+
+struct ReaderBottomControls: View {
+    let layout: ReaderBottomBarLayout
+    let stepper: ReaderBottomChapterStepper
+    let items: [ReaderBottomBar.Item]
+    let animation: Animation
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if layout.showsProgress {
+                stepper
+                    .frame(height: layout.progressHeight)
+                    .padding(.horizontal, layout.isInk ? 8 : 0)
+                    .background(layout.isInk ? Color.clear : ReadingChromeStyle.controlBackground)
+                    .overlay(alignment: .top) {
+                        if !layout.isInk { ReadingChromeStyle.subtleFill.frame(height: 1) }
+                    }
+                    .overlay(alignment: .bottom) {
+                        if !layout.isInk { ReadingChromeStyle.wellFill.frame(height: 1) }
+                    }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            ReaderBottomBar(items: items, accent: ReadingChromeStyle.accent, animation: animation)
+                .padding(.horizontal, layout.isInk ? 0 : AppSpacing.xSmall)
+                .frame(height: ReadingChromeStyle.toolbarHeight)
+                .overlay(alignment: .top) {
+                    if !layout.isInk { ReadingChromeStyle.hairline.frame(height: 1) }
+                }
+        }
+        .padding(.horizontal, layout.isInk ? 6 : 0)
+        .overlay(alignment: .top) {
+            if layout.isInk {
+                ReadingChromeStyle.onChrome(0.07).frame(height: 0.5).opacity(layout.showsProgress ? 1 : 0)
+            } else {
+                Color.black.opacity(0.50).frame(height: 1)
+            }
+        }
+        .animation(animation, value: layout.showsProgress)
+    }
+}
+
 /// 在线阅读器和本地阅读器共用的底栏条目行。
 ///
 /// 只负责条目的视觉切换：纸墨皮肤用 `InkReaderBarIcon`，经典皮肤用位图 `ReaderBottomToolbar`。
-/// 步进条、背景、分隔线和安全区仍由各自页面提供，条目是否显示由调用方按 `ReaderCapabilities` 过滤。
+/// 条目按 `ReaderCapabilities` 过滤。
 struct ReaderBottomBar: View {
     struct Item: Identifiable {
         let id: String
@@ -59,8 +114,8 @@ struct ReaderBottomBar: View {
 // MARK: - 条目构造
 
 extension ReaderBottomBar {
-    /// 在线阅读器底栏条目：目录、缓存、设置、换源，是否显示由能力配置决定。
-    static func onlineItems(capabilities: ReaderCapabilities, isSelected: (String) -> Bool,
+    /// 目录、缓存、设置、换源是否显示由能力配置决定。
+    static func makeItems(capabilities: ReaderCapabilities, isSelected: (String) -> Bool,
                             action: @escaping (String) -> Void) -> [Item] {
         var items: [Item] = []
         items.append(Item(

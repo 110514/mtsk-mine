@@ -4,6 +4,24 @@ import Testing
 
 @Suite("Reader panel transition state")
 struct ReaderPanelTransitionStateTests {
+    @Test @MainActor func settingsReplacesProgressUntilExitCompletes() {
+        var state = ReaderPanelTransitionState<String>()
+        let initialHeight = state.bottomBarLayout.height
+        #expect(state.bottomBarLayout.showsProgress)
+
+        for panel in ["settings", "fonts", "settings"] {
+            state.applyOpen(panel)
+            #expect(!state.bottomBarLayout.showsProgress)
+            #expect(state.bottomBarLayout.height == ReadingChromeStyle.toolbarHeight)
+        }
+
+        state.applyClose()
+        #expect(!state.bottomBarLayout.showsProgress)
+        state.retireRendered()
+        #expect(state.bottomBarLayout.showsProgress)
+        #expect(state.bottomBarLayout.height == initialHeight)
+    }
+
     @Test func openSetsAllThreeStates() {
         var state = ReaderPanelTransitionState<String>()
         state.applyOpen("catalog")

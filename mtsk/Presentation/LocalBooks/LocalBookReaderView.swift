@@ -328,7 +328,8 @@ struct LocalBookReaderView: View {
             let chromeVisible = barsVisible && renderedPanel != .contents
             let floatingVisible = chromeVisible && panel == nil
             let topBarHeight = safeTop + ReadingChromeStyle.topBarHeight
-            let bottomBarHeight = safeBottom + ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight
+            let bottomLayout = panelState.bottomBarLayout
+            let bottomBarHeight = safeBottom + bottomLayout.height
             let footerHeight = ReaderViewportLayout.footerHeight
             ZStack {
                 theme.fallbackBackgroundColor.ignoresSafeArea()
@@ -368,21 +369,11 @@ struct LocalBookReaderView: View {
                         .opacity(chromeVisible ? 1 : 0)
                         .animation(AppMotion.panel(reduceMotion: reduceMotion), value: chromeVisible)
                     Spacer()
-                    VStack(spacing: 0) {
-                        ReaderBottomChapterStepper(canGoPrevious: chapter > 0, canGoNext: chapter + 1 < chapterCount,
-                            progress: usesPageControls ? bookProgress : progression,
-                            currentPage: usesPageControls ? chapter : visiblePage,
-                            totalPages: usesPageControls ? chapterCount : visiblePageCount,
-                            onPrevious: { changeChapter(-1) }, onNext: { changeChapter(1) }, onScrub: seek,
-                            previousTitle: usesPageControls ? "上一页" : "上一章",
-                            nextTitle: usesPageControls ? "下一页" : "下一章")
-                        ReaderBottomBar(items: bottomBarItems, accent: ReadingChromeStyle.accent,
-                                        animation: AppMotion.panel(reduceMotion: reduceMotion))
-                    }
-                    .frame(height: ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight)
+                    ReaderBottomControls(layout: bottomLayout, stepper: readerChapterStepper,
+                                         items: bottomBarItems, animation: AppMotion.panel(reduceMotion: reduceMotion))
                     .padding(.leading, geometry.safeAreaInsets.leading)
                     .padding(.trailing, geometry.safeAreaInsets.trailing)
-                    .padding(.bottom, safeBottom).background(ReadingChromeStyle.background)
+                    .padding(.bottom, safeBottom).background(bottomLayout.background)
                     .offset(y: chromeVisible || reduceMotion ? 0 : bottomBarHeight)
                     .opacity(chromeVisible ? 1 : 0)
                     .animation(AppMotion.panel(reduceMotion: reduceMotion), value: chromeVisible)
@@ -415,7 +406,7 @@ struct LocalBookReaderView: View {
                                 accessibilityLabel: theme.isDark ? "白天模式" : "夜间模式", action: toggleNight)
                         }
                     }
-                }.padding(.trailing, AppSpacing.compact).padding(.bottom, ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight + 18)
+                }.padding(.trailing, AppSpacing.compact).padding(.bottom, bottomLayout.height + 18)
                 .offset(x: floatingVisible || reduceMotion ? 0 : 60)
                 .opacity(floatingVisible ? 1 : 0)
                 .animation(AppMotion.panel(reduceMotion: reduceMotion), value: floatingVisible)
@@ -441,7 +432,7 @@ struct LocalBookReaderView: View {
                         action: returnFromOriginalLink)
                         .accessibilityIdentifier("local.reader.original.return")
                         .padding(.leading, AppSpacing.compact)
-                        .padding(.bottom, floatingVisible ? ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight + 18 : AppSpacing.standard)
+                        .padding(.bottom, floatingVisible ? bottomLayout.height + 18 : AppSpacing.standard)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 }
                 if let renderedPanel {
@@ -986,29 +977,29 @@ struct LocalBookReaderView: View {
         }
     }
 
-    /// 与在线阅读器共用的底栏条目：本地书只显示目录和设置，缓存、换源按能力配置不生成。
+    private var readerChapterStepper: ReaderBottomChapterStepper {
+        ReaderBottomChapterStepper(
+            canGoPrevious: chapter > 0, canGoNext: chapter + 1 < chapterCount,
+            progress: usesPageControls ? bookProgress : progression,
+            currentPage: usesPageControls ? chapter : visiblePage,
+            totalPages: usesPageControls ? chapterCount : visiblePageCount,
+            onPrevious: { changeChapter(-1) }, onNext: { changeChapter(1) }, onScrub: seek,
+            previousTitle: usesPageControls ? "上一页" : "上一章",
+            nextTitle: usesPageControls ? "下一页" : "下一章"
+        )
+    }
+
     private var bottomBarItems: [ReaderBottomBar.Item] {
-        var items: [ReaderBottomBar.Item] = [
-            .init(id: "catalog", title: "目录", systemImage: "list.bullet",
-                  assetName: "target_mulu", selectedAssetName: "target_mulu_hl",
-                  isSelected: panel == .contents) { open(.contents) },
-            .init(id: "settings", title: "设置", text: "A",
-                  assetName: "target_zihao", selectedAssetName: "target_zihao_hl",
-                  isSelected: isSettingsPanelSelected) {
+        ReaderBottomBar.makeItems(capabilities: capabilities, isSelected: { id in
+            (id == "catalog" && panel == .contents) || (id == "settings" && isSettingsPanelSelected)
+        }) { id in
+            switch id {
+            case "catalog": open(.contents)
+            case "settings":
                 if panel == .settings { closePanel() } else { open(.settings) }
+            default: break
             }
-        ]
-        if capabilities.showsChapterCache {
-            items.append(.init(id: "cache", title: "缓存", systemImage: "arrow.down.circle",
-                               assetName: "target_yudu", selectedAssetName: "target_yudu_hl",
-                               isSelected: false) {})
         }
-        if capabilities.showsSourceSwitch {
-            items.append(.init(id: "sourceSwitch", title: "换源", systemImage: "arrow.triangle.2.circlepath",
-                               assetName: "target_shuaxin", selectedAssetName: "target_shuaxin_hl",
-                               isSelected: false) {})
-        }
-        return items
     }
 
     private var topBar: some View {
@@ -1537,8 +1528,8 @@ struct LocalBookReaderView: View {
             horizontalInsets: EdgeInsets(top: 0, leading: geometry.safeAreaInsets.leading,
                                           bottom: geometry.safeAreaInsets.bottom, trailing: geometry.safeAreaInsets.trailing),
             safeBottomInset: geometry.safeAreaInsets.bottom,
-            toolbarHeight: ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight,
-            bottomOffset: ReadingChromeStyle.stepperHeight + ReadingChromeStyle.toolbarHeight + geometry.safeAreaInsets.bottom,
+            toolbarHeight: panelState.bottomBarLayout.height,
+            bottomOffset: panelState.bottomBarLayout.height + geometry.safeAreaInsets.bottom,
             animation: AppMotion.panel(reduceMotion: reduceMotion),
             cardAccessibilityIdentifier: "local.reader.panel",
             contentAccessibilityIdentifier: nil
