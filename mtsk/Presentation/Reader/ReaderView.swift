@@ -275,9 +275,7 @@ private struct ReaderScreen: View {
     }
     @StateObject private var readAloudSession = ReadAloudSessionStore.shared
     @ObservedObject private var ttsProfileStore = TTSProfileStore.shared
-    @State private var pendingCloudConsent: TTSProviderProfile?
-    @State private var afterCloudConsent: (() -> Void)?
-    @State private var cloudConsentApproved = false
+    @StateObject private var consentGate = ReaderCloudConsentGate()
     @State private var isShowingTTSConfigSheet = false
     @State private var listeningRequest: SpeechListeningRequest?
     @State private var paibanSection: ReaderTypographySection = .body
@@ -883,16 +881,10 @@ private struct ReaderScreen: View {
             }
             .preferredColorScheme(readerPreferredColorScheme)
         }
-        .sheet(item: $pendingCloudConsent, onDismiss: {
-            let action = afterCloudConsent
-            afterCloudConsent = nil
-            let approved = cloudConsentApproved
-            cloudConsentApproved = false
-            if approved { action?() }
-        }) { profile in
+        .sheet(item: $consentGate.pendingProfile, onDismiss: { consentGate.presentationDidDismiss() }) { profile in
             CloudTTSConsentView(profile: profile) {
+                consentGate.approve()
                 ttsProfileStore.selectProfile(profile)
-                cloudConsentApproved = true
             }
             .preferredColorScheme(readerPreferredColorScheme)
         }
@@ -4005,11 +3997,7 @@ private struct ReaderScreen: View {
     /// 听书唯一入口：Reader 只负责用当前可见章节启动，
     /// 之后 Session 经独立章节源自己取章节。离开 ReaderView 不再停止播放。
     private func startReadAloudFromSelection(_ selection: ReaderRoleSelection, text: String) {
-        guard CloudTTSConsentStore.shared.isGranted(for: ttsProfileStore.activeProfile) else {
-            afterCloudConsent = { startReadAloudFromSelection(selection, text: text) }
-            pendingCloudConsent = ttsProfileStore.activeProfile
-            return
-        }
+        guard consentGate.requireConsent(for: ttsProfileStore.activeProfile, retry: { startReadAloudFromSelection(selection, text: text) }) else { return }
         guard ttsProfileStore.activeProfile.isCredentialConfigurationComplete else {
             isShowingTTSConfigSheet = true
             return
@@ -4027,11 +4015,7 @@ private struct ReaderScreen: View {
     }
 
     private func startReadAloudFromCurrentLocation() {
-        guard CloudTTSConsentStore.shared.isGranted(for: ttsProfileStore.activeProfile) else {
-            afterCloudConsent = { startReadAloudFromCurrentLocation() }
-            pendingCloudConsent = ttsProfileStore.activeProfile
-            return
-        }
+        guard consentGate.requireConsent(for: ttsProfileStore.activeProfile, retry: { startReadAloudFromCurrentLocation() }) else { return }
         readAloudStartRequestedAt = Date()
         beginFollowingSpeech()
         let chapterIndex = visibleChapterIndex
@@ -4261,11 +4245,7 @@ private struct ReaderScreen: View {
     /// 用整章 UTF-16 offset 恢复到附近当前句。
     /// 入参优先使用启动决策时读取的最新值，回退读缓存展示值。
     private func startReadAloudResume(with resume: ReadAloudProgressEntry? = nil) {
-        guard CloudTTSConsentStore.shared.isGranted(for: ttsProfileStore.activeProfile) else {
-            afterCloudConsent = { startReadAloudResume(with: resume) }
-            pendingCloudConsent = ttsProfileStore.activeProfile
-            return
-        }
+        guard consentGate.requireConsent(for: ttsProfileStore.activeProfile, retry: { startReadAloudResume(with: resume) }) else { return }
         readAloudStartRequestedAt = Date()
         beginFollowingSpeech()
         if !ttsProfileStore.activeProfile.isCredentialConfigurationComplete {

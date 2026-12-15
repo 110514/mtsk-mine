@@ -80,6 +80,7 @@ struct LocalBookReaderView: View {
     private let epubSpineLayout: EPUBPublicationParser.SpineLayout
     @EnvironmentObject private var container: DependencyContainer
     @StateObject private var speech = LocalBookSpeechController()
+    @StateObject private var consentGate = ReaderCloudConsentGate()
     @State private var listeningRequest: SpeechListeningRequest?
     @StateObject private var paging: LocalBookPagingStore
     @AppStorage private var prefersOriginalEPUB: Bool?
@@ -719,8 +720,8 @@ struct LocalBookReaderView: View {
             CompatibleNavigationRoot { TTSConfigSettingsView() }
                 .preferredColorScheme(theme.isDark ? .dark : .light)
         }
-        .sheet(item: $speech.pendingCloudConsent, onDismiss: speech.cloudConsentPresentationDidDismiss) { profile in
-            CloudTTSConsentView(profile: profile) { speech.approveCloudConsent() }
+        .sheet(item: $consentGate.pendingProfile, onDismiss: { consentGate.presentationDidDismiss() }) { profile in
+            CloudTTSConsentView(profile: profile) { consentGate.approve() }
                 .preferredColorScheme(theme.isDark ? .dark : .light)
         }
         .fileExporter(
@@ -793,7 +794,7 @@ struct LocalBookReaderView: View {
         speech.start(book: book, currentChapter: chapter, pdfPageCount: pdf?.pageCount ?? 0,
                      transform: ReadAloudTextTransform(rawValue: preferences.fanjianMode) ?? .original,
                      repository: container.readAloudProgressRepository, fromCurrentChapter: fromCurrentChapter, currentTextOffset: usesPDFImageLayout ? 0 : (textOffset ?? 0),
-                     currentPageLength: currentPageUTF16Length, checkPositionConflict: !useStored)
+                     currentPageLength: currentPageUTF16Length, checkPositionConflict: !useStored, consentGate: consentGate)
     }
 
     private var isSettingsPanelSelected: Bool {
@@ -1126,7 +1127,7 @@ struct LocalBookReaderView: View {
                     transform: ReadAloudTextTransform(rawValue: preferences.fanjianMode) ?? .original,
                     repository: container.readAloudProgressRepository, fromCurrentChapter: true,
                     currentTextOffset: selection.range.location, currentPageLength: selection.range.length,
-                    checkPositionConflict: false)
+                    checkPositionConflict: false, consentGate: consentGate)
             },
             annotations: annotationController.annotations,
             onSelectionAction: { context, chapterText in
@@ -1143,7 +1144,7 @@ struct LocalBookReaderView: View {
                             transform: ReadAloudTextTransform(rawValue: preferences.fanjianMode) ?? .original,
                             repository: container.readAloudProgressRepository, fromCurrentChapter: true,
                             currentTextOffset: selection.range.location, currentPageLength: selection.range.length,
-                            checkPositionConflict: false)
+                            checkPositionConflict: false, consentGate: consentGate)
                     },
                     onToast: { showReaderToast($0) }
                 )
