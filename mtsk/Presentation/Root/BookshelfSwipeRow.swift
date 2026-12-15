@@ -19,6 +19,7 @@ struct BookshelfSwipeRow<Content: View>: View {
         .interactiveSpring(response: 0.28, dampingFraction: 0.88)
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @GestureState private var isGestureActive = false
     @State private var dragOffset: CGFloat = 0
     @State private var dragAnchorX: CGFloat = 0
@@ -37,21 +38,35 @@ struct BookshelfSwipeRow<Content: View>: View {
         return raw
     }
 
+    private var animatesCapsules: Bool {
+        if #available(iOS 26.0, *) { return !reduceMotion }
+        return false
+    }
+
+    private var swipeActions: some View {
+        let visibleWidth = min(max(-currentOffset, 0), actionsWidth)
+        // 以右缘为锚点，让三个胶囊随拖动一起放大、分开，松手时与书籍行共用弹簧动画。
+        let scale = animatesCapsules ? visibleWidth / actionsWidth : 1
+        return HStack(spacing: 0) {
+            actionButton(title: isPinned ? String(localized: "取消置顶") : String(localized: "置顶"),
+                         color: AppRowActionColor.pin, identifier: "bookshelf.swipe.pin", action: onPin)
+            actionButton(title: String(localized: "详情"), color: AppRowActionColor.share,
+                         identifier: "bookshelf.swipe.detail", action: onDetail)
+            actionButton(title: String(localized: "删除"), color: AppRowActionColor.delete,
+                         identifier: "bookshelf.swipe.delete", action: onDelete)
+        }
+        .frame(width: actionsWidth)
+        .scaleEffect(scale, anchor: .trailing)
+        .mask(alignment: .trailing) {
+            Rectangle().frame(width: visibleWidth)
+        }
+        .allowsHitTesting(isRevealed && abs(dragOffset) < 1)
+        .accessibilityHidden(!isRevealed)
+    }
+
     var body: some View {
         ZStack(alignment: .trailing) {
-            HStack(spacing: 0) {
-                actionButton(title: isPinned ? String(localized: "取消置顶") : String(localized: "置顶"),
-                             color: AppRowActionColor.pin, identifier: "bookshelf.swipe.pin", action: onPin)
-                actionButton(title: String(localized: "详情"), color: AppRowActionColor.share,
-                             identifier: "bookshelf.swipe.detail", action: onDetail)
-                actionButton(title: String(localized: "删除"), color: AppRowActionColor.delete,
-                             identifier: "bookshelf.swipe.delete", action: onDelete)
-            }
-            .frame(width: actionsWidth)
-            .mask(alignment: .trailing) {
-                Rectangle().frame(width: min(max(-currentOffset, 0), actionsWidth))
-            }
-            .allowsHitTesting(isRevealed && abs(dragOffset) < 1)
+            swipeActions
 
             content(onTapCover.map { action in { handleTap(action) } })
                 .background(ShelfListAppearanceKind.active.hasTransparentBackground ? Color.clear : InkPaper.pageCanvas)
@@ -188,7 +203,10 @@ struct BookshelfSwipeRow<Content: View>: View {
             shouldReveal = draggedOpen || flickedOpen
         }
         // 在同一个动画事务里同时更新 revealedID 和归零 dragOffset，消除松手瞬间的跳帧抖动。
-        withAnimation(Self.spring) {
+        let animation: Animation = animatesCapsules && shouldReveal
+            ? .interactiveSpring(response: 0.32, dampingFraction: 0.74)
+            : Self.spring
+        withAnimation(animation) {
             revealedID = shouldReveal ? id : (isRevealed ? nil : revealedID)
             dragOffset = 0
         }
