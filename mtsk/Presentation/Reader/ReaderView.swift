@@ -5052,9 +5052,13 @@ private struct ReaderScreen: View {
     }
 
     private func closeChrome() {
+        closePanel(hideBars: true)
+    }
+
+    private func closePanel(hideBars: Bool) {
         withAnimation(readerChromeAnimation) {
             panelState.applyClose()
-            barsHidden = true
+            if hideBars { barsHidden = true }
         }
         let transition = panelState.transitionID
         Task { @MainActor in
@@ -5097,16 +5101,7 @@ private struct ReaderScreen: View {
     private func closeActivePanel() {
         ReaderPerformance.event("PanelClose")
         readerPreferences.setTypographyEditing(false)
-        withAnimation(readerChromeAnimation) {
-            panelState.applyClose()
-        }
-        let transition = panelState.transitionID
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: ReaderPanelTransitionState<ReaderPanel>.cleanupDelayNanoseconds(reduceMotion: reduceMotion))
-            guard panelState.shouldRetireRendered(token: transition) else { return }
-            panelState.retireRendered()
-            panelNavigation.clear()
-        }
+        closePanel(hideBars: false)
     }
 
     private var readerChromeAnimation: Animation {

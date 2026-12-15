@@ -85,7 +85,6 @@ final class LocalBookSpeechController: ObservableObject {
                                             resumeAnchorPrefix: resume == nil ? nil : plan.resume?.anchorPrefix,
                                             resumeChapterLength: resume == nil ? nil : plan.resume?.chapterLength)
                 }
-                self.isPlayerPresented = true
             } catch is CancellationError {
                 // Closing the reader invalidates pending startup, not established playback.
             } catch {

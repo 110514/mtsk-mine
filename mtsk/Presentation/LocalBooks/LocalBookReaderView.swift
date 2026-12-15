@@ -180,9 +180,6 @@ struct LocalBookReaderView: View {
     /// 当前页在章节正文中的 UTF-16 区间。分页完成前为空，避免用上一页/上一章的状态判断书签。
     @State private var visibleBookmarkPageRange: ReaderPageRange?
     @State private var pendingBookmarkJump: PendingBookmarkJump?
-    /// 进度保存防抖：延时合并写入，快照没变不重复写（与在线 `scheduleProgressSave` 同一节奏）。
-    @State private var progressSaveTask: Task<Void, Never>?
-    @State private var lastScheduledProgressKey: String?
     /// 本书已保存的听书进度，只影响听书面板的展示（继续听标题、跳到听书进度），启动决策仍以读库为准。
     @State private var speechResumeProgress: ReadAloudProgressEntry?
     /// 划线导出 PR3：本地书阅读器没有现成的 .fileExporter，单独开一套（在线阅读器复用的是
@@ -737,6 +734,15 @@ struct LocalBookReaderView: View {
             ReaderTapZoneEditor()
                 .preferredColorScheme(theme.isDark ? .dark : .light)
         }
+        // 原排版滚动和原生分页统一监听。快照变化或离场时 SwiftUI 取消上一次等待。
+        .task(id: pendingProgress) { [snapshot = pendingProgress] in
+            guard let snapshot else { return }
+            do { try await Task.sleep(nanoseconds: 800_000_000) }
+            catch { return }
+            guard !Task.isCancelled, snapshot == pendingProgress else { return }
+            await library.saveProgress(id: snapshot.bookID, chapter: snapshot.chapter,
+                progression: snapshot.progression, resourcePath: snapshot.resourcePath, textOffset: snapshot.textOffset)
+        }
         .onDisappear {
             isReaderVisible = false
             endLocalReadingSession()
@@ -965,14 +971,8 @@ struct LocalBookReaderView: View {
             onResumeLatest: { startListening(useStored: true) },
             onListenFromCurrent: { startListening(fromCurrentChapter: true) },
             onJumpToSavedPosition: jumpToSavedListeningPosition,
-            onPreviousChapter: {
-                changeChapter(-1)
-                if isPlayingCurrentBook { startListening(fromCurrentChapter: true) }
-            },
-            onNextChapter: {
-                changeChapter(1)
-                if isPlayingCurrentBook { startListening(fromCurrentChapter: true) }
-            },
+            onPreviousChapter: { changeListeningChapter(-1) },
+            onNextChapter: { changeListeningChapter(1) },
             onOpenFullPlayer: { speech.isPlayerPresented = true }
         )
     }
@@ -1153,7 +1153,6 @@ struct LocalBookReaderView: View {
             visiblePage = Int((value * Double(max(visiblePageCount - 1, 0))).rounded())
             progression = value
         }
-        scheduleProgressSave()
     }
     private func toggleNight() {
         wallpaperActionTask?.cancel()
@@ -1402,7 +1401,6 @@ struct LocalBookReaderView: View {
             self.targetPath = nil
         }
         progression = Double(selection.pageIndex) / Double(max(selection.totalPages - 1, 1))
-        scheduleProgressSave()
     }
 
     private func restoredNativeOffset(in content: LocalBookPublicationChapter) -> Int {
@@ -2132,7 +2130,6 @@ struct LocalBookReaderView: View {
         jumpToLastPage = lastPage; progression = 0; visiblePage = 0; visiblePageCount = 1
         navigationRevision += 1; webError = nil
         if usesOriginalEPUB { loadingError = nil }
-        scheduleProgressSave()
     }
     private var originalSheetTitle: String {
         if originalResourcePath == nil, let currentTitle = book.chapters[safeLocal: chapter]?.title, !currentTitle.isEmpty {
@@ -2150,10 +2147,17 @@ struct LocalBookReaderView: View {
             goToChapter(max(0, chapterCount - 1))
         }
     }
-    private func changeChapter(_ delta: Int, lastPage: Bool = false) {
-        guard (0..<chapterCount).contains(chapter + delta) else { return }
+    private func changeListeningChapter(_ delta: Int) {
+        guard changeChapter(delta), isPlayingCurrentBook else { return }
+        startListening(fromCurrentChapter: true)
+    }
+
+    @discardableResult
+    private func changeChapter(_ delta: Int, lastPage: Bool = false) -> Bool {
+        guard (0..<chapterCount).contains(chapter + delta) else { return false }
         followsSpeech = false
         goToChapter(chapter + delta, lastPage: lastPage)
+        return true
     }
 
     private func retryReading() {
@@ -2164,33 +2168,28 @@ struct LocalBookReaderView: View {
         syncLocalReadingSession()
     }
 
-    private var progressSaveKey: String {
-        "\(chapter)|\(textOffset ?? -1)|\(progression)|\(resourcePath ?? "")|\(pdf != nil)"
+    private struct ProgressSnapshot: Equatable {
+        let bookID: String
+        let chapter: Int
+        let progression: Double
+        let resourcePath: String?
+        let textOffset: Int?
     }
 
-    /// 进度延时合并写：800ms 内有新位置就重新计时，只有停稳后才写一次（与在线节奏一致）。
-    private func scheduleProgressSave() {
-        guard !catalogWasRebuilt else { return }
-        guard book.format != .pdf || pdf != nil else { return }
-        let key = progressSaveKey
-        guard key != lastScheduledProgressKey else { return }
-        lastScheduledProgressKey = key
-        let savedChapter = chapter, savedProgress = progression, savedPath = resourcePath, savedOffset = textOffset
-        progressSaveTask?.cancel()
-        progressSaveTask = Task {
-            try? await Task.sleep(nanoseconds: 800_000_000)
-            guard !Task.isCancelled else { return }
-            await library.saveProgress(id: book.id, chapter: savedChapter, progression: savedProgress, resourcePath: savedPath, textOffset: savedOffset)
-        }
+    // 打开目录编辑器前已保存位置。编辑期间不能把旧章节索引写回重建后的目录。
+    private var canSaveProgress: Bool {
+        !showsChapterEditor && !catalogWasRebuilt && !isClosingEPUB && (book.format != .pdf || pdf != nil)
     }
 
-    /// 立即落盘：离场、切后台和退出阅读器时用（取消等待中的合并写，写完刷新书架进度）。
+    private var pendingProgress: ProgressSnapshot? {
+        guard canSaveProgress, isReaderVisible, scenePhase == .active else { return nil }
+        return ProgressSnapshot(bookID: book.id, chapter: chapter, progression: progression,
+                                resourcePath: resourcePath, textOffset: textOffset)
+    }
+
+    /// 离场和切后台时不等待防抖，立即写入并刷新书架。
     private func save() {
-        guard !catalogWasRebuilt else { return }
-        guard book.format != .pdf || pdf != nil else { return }
-        progressSaveTask?.cancel()
-        progressSaveTask = nil
-        lastScheduledProgressKey = progressSaveKey
+        guard canSaveProgress else { return }
         let savedChapter = chapter, savedProgress = progression, savedPath = resourcePath, savedOffset = textOffset
         var backgroundTask: UIBackgroundTaskIdentifier = .invalid
         func finishBackgroundTask() {
@@ -2289,7 +2288,6 @@ struct LocalBookReaderView: View {
         if book.format == .epub {
             guard !isClosingEPUB else { return }
             isClosingEPUB = true
-            progressSaveTask?.cancel()
             Task {
                 await library.saveProgress(id: book.id, chapter: chapter, progression: progression,
                     resourcePath: resourcePath, textOffset: textOffset, refreshShelf: true)
