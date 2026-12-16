@@ -6,6 +6,9 @@ final class SourceLatencyAdaptationTests: XCTestCase {
     private struct RankableSource: SearchRankable {
         let alias: String
         let weight: Int
+
+        var searchRankAlias: String { alias }
+        var searchRankWeight: Int { weight }
     }
 
     private func candidate(id: String, name: String, ms: Int?, bookScore: Int = 0) -> AlternativeSource {
