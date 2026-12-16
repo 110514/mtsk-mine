@@ -329,6 +329,7 @@ final class BookshelfViewModel: ObservableObject {
             bookTitle: item.originalTitle ?? item.title,
             bookAuthor: item.author,
             bookCoverURL: item.coverURL,
+            bookCoverLocalPath: item.localCoverPath,
             bookDetailURL: item.detailURL,
             chapterListURL: chapterListURL,
             chapter: chapter,
