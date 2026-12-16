@@ -6,6 +6,9 @@
 //
 
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 struct BackupExportArtifact: Sendable {
     let data: Data
@@ -446,6 +449,12 @@ struct BackupPackage: Codable, Sendable {
     ) -> Bool {
         switch setting.kind {
         case .string:
+            if setting.key == ReaderPreferencesStore.globalAppearanceStorageKey {
+                guard let data = setting.value.data(using: .utf8),
+                      (try? JSONDecoder().decode(ReaderBookAppearanceProfile.self, from: data)) != nil else {
+                    return false
+                }
+            }
             if setting.key == BackupConstants.rssSubscriptionsKey {
                 guard let data = setting.value.data(using: .utf8),
                       (try? JSONDecoder.rssBackupDecoder.decode([RSSSubscription].self, from: data)) != nil else {
@@ -457,6 +466,9 @@ struct BackupPackage: Codable, Sendable {
                       (try? JSONDecoder.rssBackupDecoder.decode([RSSArticleRecord].self, from: data)) != nil else {
                     return false
                 }
+            }
+            if setting.key == ReaderLayoutPresetStore.storageKey {
+                return ReaderLayoutPresetStore.validateSerializedLibrary(setting.value)
             }
             return true
         case .bool:
@@ -576,11 +588,41 @@ enum BackupConstants {
 
     static let settingKinds: [String: BackupSettingKind] = [
         "reader.theme.index": .int,
+        "reader.globalAppearance": .string,
+        ReaderLayoutPresetStore.storageKey: .string,
         "tr_fontName": .string,
         "tr_fontSize": .double,
         "reader.line.spacing": .double,
+        "reader.layout.presetID": .string,
+        "reader.layout.topMargin": .double,
+        "reader.layout.bottomMargin": .double,
+        "reader.layout.marginsAreExtraSpace.v1": .bool,
+        ReaderPreferencesStore.widgetVerticalMarginsAreRelativeKey: .bool,
+        "reader.layout.widgetLeft": .double,
+        "reader.layout.widgetRight": .double,
+        "reader.layout.widgetBottom": .double,
+        "reader.layout.widgetTitleLeft": .double,
+        "reader.layout.widgetTitleTop": .double,
+        "reader.layout.headerHorizontalFollowsBody": .bool,
+        "reader.layout.footerHorizontalFollowsBody": .bool,
+        "reader.padding.horizontal": .double,
+        "reader.padding.vertical": .double,
         "reader.typography.headIndentCharacters": .double,
+        "reader.typography.fontWeight": .double,
+        "reader.typography.wordSpacing": .double,
+        "reader.typography.paragraphSpacing": .double,
+        "reader.typography.titleWordSpacing": .double,
+        "reader.typography.titleLineSpacing": .double,
+        "reader.typography.titleParagraphSpacing": .double,
+        "reader.typography.titleFontWeight": .double,
+        "reader.typography.titleFontSizeOffset": .double,
+        "reader.typography.titleAlignment": .int,
         "reader.alignment": .int,
+        "reader.typeset.style": .int,
+        "reader.header.fontSize": .double,
+        "reader.header.fontWeight": .double,
+        "reader.footer.fontSize": .double,
+        "reader.footer.fontWeight": .double,
         "tr_speakType": .int,
         "tr_speechRate": .double,
         "tr_speechPitch": .double,
@@ -1024,6 +1066,7 @@ final class MeViewModel: ObservableObject {
     private let imageCaches: ImageCacheMaintenance?
     private let speechCache: TTSAudioCache
     private let premiumGate: PremiumGate?
+    private let appearanceLibrary: ReaderAppearanceLibrary?
     private let webDAVOperations: WebDAVOperations
     private let now: () -> Date
     private var shouldCancelBookshelfBatchExport = false
@@ -1045,6 +1088,7 @@ final class MeViewModel: ObservableObject {
         imageCaches: ImageCacheMaintenance? = nil,
         premiumGate: PremiumGate? = nil,
         speechCache: TTSAudioCache = .shared,
+        appearanceLibrary: ReaderAppearanceLibrary? = nil,
         webDAVOperations: WebDAVOperations = .live,
         now: @escaping () -> Date = Date.init
     ) {
@@ -1063,6 +1107,7 @@ final class MeViewModel: ObservableObject {
         self.imageCaches = imageCaches
         self.premiumGate = premiumGate
         self.speechCache = speechCache
+        self.appearanceLibrary = appearanceLibrary
         self.webDAVOperations = webDAVOperations
         self.now = now
     }
@@ -1196,7 +1241,9 @@ final class MeViewModel: ObservableObject {
         let searchHistory = category == nil || category == .readingHistory
             ? fetchSearchHistoryUseCase.execute().map(\.keyword)
             : []
-        let settings = category == nil ? try Self.collectBackupSettings(userDefaults: userDefaults) : []
+        let settings = category == nil
+            ? try Self.collectBackupSettings(userDefaults: userDefaults, appearanceLibrary: appearanceLibrary)
+            : []
         // 只有全量和书架备份带书籍资料；阅读足迹与站点备份不带。
         let bookData: BackupBookData?
         if let bookDataStore, category == nil || category == .bookshelf {
@@ -2142,8 +2189,13 @@ final class MeViewModel: ObservableObject {
             }
         }
 
+        var globalAppearanceFallback = BackupGlobalAppearanceRestoreFallback()
         if !package.settings.isEmpty {
-            try Self.applyBackupSettings(package.settings, userDefaults: userDefaults)
+            globalAppearanceFallback = try Self.applyBackupSettings(
+                package.settings,
+                userDefaults: userDefaults,
+                appearanceLibrary: appearanceLibrary
+            )
         }
 
         let localNotes = package.localBookAnnotations ?? []
@@ -2221,11 +2273,12 @@ final class MeViewModel: ObservableObject {
         let localNoteSuffix = localNoteSummaryParts.isEmpty
             ? ""
             : "；" + localNoteSummaryParts.joined(separator: "，")
+        let fallbackSuffix = globalAppearanceFallback.noticeMessage.map { "；\($0)" } ?? ""
 
         if skippedNewerLocalProgressCount > 0 || skippedSourceCount > 0 {
-            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，按“\(strategy.title)”策略跳过 \(skippedSourceCount) 个书源、\(skippedNewerLocalProgressCount) 条书架记录") + localNoteSuffix + String(localized: "。", comment: "Sentence terminator")
+            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，按“\(strategy.title)”策略跳过 \(skippedSourceCount) 个书源、\(skippedNewerLocalProgressCount) 条书架记录") + localNoteSuffix + fallbackSuffix + String(localized: "。", comment: "Sentence terminator")
         } else {
-            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，策略：\(strategy.title)") + localNoteSuffix + String(localized: "。", comment: "Sentence terminator")
+            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，策略：\(strategy.title)") + localNoteSuffix + fallbackSuffix + String(localized: "。", comment: "Sentence terminator")
         }
         return restoredBookIDs
     }
@@ -2384,7 +2437,19 @@ final class MeViewModel: ObservableObject {
         return try? JSONDecoder.webDAVStateDecoder.decode(type, from: data)
     }
 
-    static func collectBackupSettings(userDefaults: UserDefaults) throws -> [BackupSettingRecord] {
+    static func collectBackupSettings(
+        userDefaults: UserDefaults,
+        appearanceLibrary: ReaderAppearanceLibrary? = nil,
+        migrationSafeArea: UIEdgeInsets? = nil
+    ) throws -> [BackupSettingRecord] {
+        let resolvedAppearanceLibrary = appearanceLibrary ?? (userDefaults === UserDefaults.standard ? .shared : nil)
+        if userDefaults.object(forKey: ReaderPreferencesStore.widgetTitleTopKey) != nil
+            || userDefaults.object(forKey: ReaderPreferencesStore.widgetBottomKey) != nil {
+            ReaderPreferencesStore.migrateWidgetVerticalMarginsToRelative(
+                defaults: userDefaults,
+                safeAreaInsets: migrationSafeArea
+            )
+        }
         var settings: [BackupSettingRecord] = BackupConstants.settingKinds.compactMap { entry in
             let key = entry.key
             let kind = entry.value
@@ -2398,6 +2463,33 @@ final class MeViewModel: ObservableObject {
             switch kind {
             case .string:
                 guard let value = object as? String else { return nil }
+                if key == ReaderPreferencesStore.globalAppearanceStorageKey,
+                   let result = ReaderPreferencesStore.decodeAppearanceProfileWithMigrationInfo(
+                       defaults: userDefaults,
+                       key: key,
+                       migrationSafeArea: migrationSafeArea
+                   ) {
+                    let stamped = ReaderPreferencesStore.stampingCustomThemeIDs(
+                        on: result.profile,
+                        using: resolvedAppearanceLibrary
+                    )
+                    let shouldReencode = stamped != result.profile
+                        || (result.didBackfillLegacyFields && !result.hasDeferredVerticalWidgetMigration)
+                    if shouldReencode,
+                       let encoded = try? JSONEncoder().encode(stamped),
+                       let json = String(data: encoded, encoding: .utf8) {
+                        return BackupSettingRecord(key: key, kind: kind, value: json)
+                    }
+                }
+                if key == ReaderLayoutPresetStore.storageKey,
+                   (migrationSafeArea != nil || ReaderViewportLayout.currentWindowSafeAreaInsetsIfAvailable() != nil),
+                   let migrated = ReaderLayoutPresetStore.migrateStoredLibraryIfNeeded(
+                       in: userDefaults,
+                       migrationSafeArea: migrationSafeArea
+                   ),
+                   let json = ReaderLayoutPresetStore.encodeSerializedLibrary(migrated) {
+                    return BackupSettingRecord(key: key, kind: kind, value: json)
+                }
                 return BackupSettingRecord(key: key, kind: kind, value: value)
             case .bool:
                 let value = (object as? Bool) ?? ((object as? NSNumber)?.boolValue)
@@ -2438,11 +2530,14 @@ final class MeViewModel: ObservableObject {
         return settings.sorted { $0.key < $1.key }
     }
 
+    @discardableResult
     static func applyBackupSettings(
         _ settings: [BackupSettingRecord],
         userDefaults: UserDefaults,
-        speechProfileStore: TTSProfileStore? = nil
-    ) throws {
+        speechProfileStore: TTSProfileStore? = nil,
+        appearanceLibrary: ReaderAppearanceLibrary? = nil,
+        migrationSafeArea: UIEdgeInsets? = nil
+    ) throws -> BackupGlobalAppearanceRestoreFallback {
         let rssSubscriptions = try decodeRSSBackupValue(
             [RSSSubscription].self,
             key: BackupConstants.rssSubscriptionsKey,
@@ -2460,13 +2555,47 @@ final class MeViewModel: ObservableObject {
         // Load the live profile store before writing legacy endpoint settings.
         let speechProfiles = speechKeys.isEmpty ? nil
             : (speechProfileStore ?? (userDefaults === UserDefaults.standard ? .shared : nil))
+        let resolvedAppearanceLibrary = appearanceLibrary ?? (userDefaults === UserDefaults.standard ? .shared : nil)
+        var globalAppearanceFallback = BackupGlobalAppearanceRestoreFallback()
         let comicKey = ReaderPopGestureMode.comicPopGestureKey
         if !ordinarySettings.contains(where: { $0.key == comicKey }),
            let legacy = ordinarySettings.first(where: { $0.key == "r_popGestureType" }),
            let mode = Int(legacy.value) {
             userDefaults.set(mode, forKey: comicKey)
         }
+        let resolvedRestoreSafeArea = ordinarySettings.isEmpty
+            ? nil
+            : (migrationSafeArea ?? ReaderViewportLayout.currentWindowSafeAreaInsets())
+        let backupHasRelativeVerticalMargins = ordinarySettings.last(where: {
+            $0.key == ReaderPreferencesStore.widgetVerticalMarginsAreRelativeKey
+        })?.value == "true"
+        let backupHasVerticalWidgetKeys = ordinarySettings.contains(where: {
+            $0.key == ReaderPreferencesStore.widgetTitleTopKey
+                || $0.key == ReaderPreferencesStore.widgetBottomKey
+        })
+        let localWasRelativeBeforeRestore = userDefaults.bool(
+            forKey: ReaderPreferencesStore.widgetVerticalMarginsAreRelativeKey
+        )
+        // 若本机尚未完成旧版垂直边距迁移，先在合并备份前迁移本机原有旧值，
+        // 这样后续仅换算备份里实际出现的字段时，既不会改写本机已迁移字段，也不会遗漏本机未迁移旧字段。
+        if let resolvedRestoreSafeArea,
+           backupHasVerticalWidgetKeys || backupHasRelativeVerticalMargins {
+            ReaderPreferencesStore.migrateWidgetVerticalMarginsToRelative(
+                defaults: userDefaults,
+                safeAreaInsets: resolvedRestoreSafeArea
+            )
+        }
+        var hasGlobalAppearanceSetting = false
         for item in ordinarySettings where item.key != "r_popGestureType" {
+            if item.key == ReaderPreferencesStore.widgetVerticalMarginsAreRelativeKey {
+                // 不重置已完成迁移的共用版本标记，避免重新换算未包含在备份中的本机字段。
+                if item.value == "true" {
+                    userDefaults.set(true, forKey: item.key)
+                } else if !localWasRelativeBeforeRestore && !backupHasVerticalWidgetKeys {
+                    userDefaults.set(false, forKey: item.key)
+                }
+                continue
+            }
             switch item.kind {
             case .string:
                 userDefaults.set(item.value, forKey: item.key)
@@ -2478,13 +2607,60 @@ final class MeViewModel: ObservableObject {
                 }
             case .double:
                 if let value = Double(item.value) {
-                    userDefaults.set(value, forKey: item.key)
+                    if !backupHasRelativeVerticalMargins,
+                       let safeArea = resolvedRestoreSafeArea,
+                       let migrated = ReaderPreferencesStore.migratedLegacyVerticalWidgetMarginValue(
+                           forKey: item.key,
+                           rawValue: value,
+                           safeAreaInsets: safeArea
+                       ) {
+                        userDefaults.set(migrated, forKey: item.key)
+                    } else {
+                        userDefaults.set(value, forKey: item.key)
+                    }
                 }
             case .stringArray:
                 if let data = item.value.data(using: .utf8),
                    let value = try? JSONDecoder().decode([String].self, from: data) {
                     userDefaults.set(value, forKey: item.key)
                 }
+            }
+            if item.key == ReaderPreferencesStore.globalAppearanceStorageKey {
+                hasGlobalAppearanceSetting = true
+            }
+        }
+        if backupHasVerticalWidgetKeys {
+            userDefaults.set(true, forKey: ReaderPreferencesStore.widgetVerticalMarginsAreRelativeKey)
+        }
+        if let resolvedRestoreSafeArea {
+            if hasGlobalAppearanceSetting {
+                if let result = ReaderPreferencesStore.decodeAppearanceProfileWithMigrationInfo(
+                    defaults: userDefaults,
+                    key: ReaderPreferencesStore.globalAppearanceStorageKey,
+                    migrationSafeArea: resolvedRestoreSafeArea
+                ) {
+                    let reconciled = ReaderPreferencesStore.reconcileGlobalAppearanceForRestore(
+                        result.profile,
+                        using: resolvedAppearanceLibrary
+                    )
+                    globalAppearanceFallback = reconciled.fallback
+                    let shouldPersist = reconciled.profile != result.profile
+                        || (result.didBackfillLegacyFields && !result.hasDeferredVerticalWidgetMigration)
+                    if shouldPersist,
+                       let encoded = try? JSONEncoder().encode(reconciled.profile),
+                       let json = String(data: encoded, encoding: .utf8) {
+                        userDefaults.set(json, forKey: ReaderPreferencesStore.globalAppearanceStorageKey)
+                    }
+                }
+                ReaderPreferencesStore.notifyGlobalAppearanceReloaded(in: userDefaults)
+            }
+            ReaderPreferencesStore.notifyStandardLayoutReloaded(in: userDefaults)
+            if ordinarySettings.contains(where: { $0.key == ReaderLayoutPresetStore.storageKey }) {
+                _ = ReaderLayoutPresetStore.migrateStoredLibraryIfNeeded(
+                    in: userDefaults,
+                    migrationSafeArea: resolvedRestoreSafeArea
+                )
+                ReaderLayoutPresetStore.notifyReloaded(in: userDefaults)
             }
         }
         if rssSubscriptions != nil || rssArticles != nil {
@@ -2496,6 +2672,7 @@ final class MeViewModel: ObservableObject {
             }
         }
         speechProfiles?.restoreLegacySpeechSettings(keys: speechKeys)
+        return globalAppearanceFallback
     }
 
     private static func decodeRSSBackupValue<T: Decodable>(
