@@ -1727,20 +1727,29 @@ final class MeViewModel: ObservableObject {
         }
     }
 
-    func refreshWebDAVBackups(configuration: WebDAVBackupConfiguration) async {
-        guard !isRefreshingWebDAV else { return }
+    func clearWebDAVRemoteState() {
+        webDAVRemoteFiles = []
+        webDAVRestorePreview = nil
+        webDAVRestoreDecisions = [:]
+    }
+
+    @discardableResult
+    func refreshWebDAVBackups(configuration: WebDAVBackupConfiguration) async -> Bool {
+        guard !isRefreshingWebDAV else { return false }
         isRefreshingWebDAV = true
         defer { isRefreshingWebDAV = false }
 
         do {
-            webDAVRemoteFiles = try await WebDAVBackupClient().listBackups(configuration: configuration)
+            webDAVRemoteFiles = try await webDAVOperations.listBackups(configuration)
             actionMessage = webDAVRemoteFiles.isEmpty ? String(localized: "WebDAV 目录里没有备份文件。") : String(localized: "已读取 \(webDAVRemoteFiles.count) 个云端备份。")
             recordWebDAVHistory(operation: .list, success: true, message: actionMessage ?? String(localized: "列表读取完成"))
             logBackup("backup list ok: host=\(Self.backupHost(of: configuration)) count=\(webDAVRemoteFiles.count)")
+            return true
         } catch {
             actionMessage = String(localized: "WebDAV 列表读取失败：\(error.localizedDescription)")
             recordWebDAVHistory(operation: .list, success: false, message: actionMessage ?? error.localizedDescription, retry: WebDAVRetryItem(kind: .list, message: error.localizedDescription))
             logBackup("backup list failed: host=\(Self.backupHost(of: configuration)) error=\(error.localizedDescription)", level: .error)
+            return false
         }
     }
 
@@ -1761,12 +1770,13 @@ final class MeViewModel: ObservableObject {
         }
     }
 
+    @discardableResult
     func restoreWebDAVBackup(
         _ file: WebDAVBackupRemoteFile,
         configuration: WebDAVBackupConfiguration,
         strategy: BackupRestoreMergeStrategy = .keepNewer
-    ) async {
-        guard !isSyncingBackup else { return }
+    ) async -> Bool {
+        guard !isSyncingBackup else { return false }
         isSyncingBackup = true
         defer { isSyncingBackup = false }
 
@@ -1775,10 +1785,12 @@ final class MeViewModel: ObservableObject {
             try await restoreBackupPackage(from: data, strategy: strategy, recordDecisions: webDAVRestoreDecisions)
             recordWebDAVHistory(operation: .restore, success: true, message: String(localized: "已恢复 \(file.name)，策略：\(strategy.title)"), fileName: file.name)
             logBackup("backup restore ok: file=\(file.name) size=\(data.count)")
+            return true
         } catch {
             actionMessage = String(localized: "WebDAV 恢复失败：\(error.localizedDescription)")
             recordWebDAVHistory(operation: .restore, success: false, message: actionMessage ?? error.localizedDescription, fileName: file.name, retry: WebDAVRetryItem(kind: .restore, file: file, message: error.localizedDescription))
             logBackup("backup restore failed: file=\(file.name) error=\(error.localizedDescription)", level: .error)
+            return false
         }
     }
 
@@ -1790,40 +1802,46 @@ final class MeViewModel: ObservableObject {
         }
     }
 
-    func deleteWebDAVBackup(_ file: WebDAVBackupRemoteFile, configuration: WebDAVBackupConfiguration) async {
-        guard !isSyncingBackup else { return }
+    @discardableResult
+    func deleteWebDAVBackup(_ file: WebDAVBackupRemoteFile, configuration: WebDAVBackupConfiguration) async -> Bool {
+        guard !isSyncingBackup else { return false }
         isSyncingBackup = true
         defer { isSyncingBackup = false }
 
         do {
-            try await WebDAVBackupClient().delete(file: file, configuration: configuration)
+            try await webDAVOperations.delete(file, configuration)
             webDAVRemoteFiles.removeAll { $0.id == file.id }
             actionMessage = String(localized: "已删除远端备份：\(file.name)")
             recordWebDAVHistory(operation: .delete, success: true, message: actionMessage ?? String(localized: "删除完成"), fileName: file.name)
             logBackup("backup delete ok: file=\(file.name)")
+            return true
         } catch {
             actionMessage = String(localized: "WebDAV 删除失败：\(error.localizedDescription)")
             recordWebDAVHistory(operation: .delete, success: false, message: actionMessage ?? error.localizedDescription, fileName: file.name, retry: WebDAVRetryItem(kind: .delete, file: file, message: error.localizedDescription))
             logBackup("backup delete failed: file=\(file.name) error=\(error.localizedDescription)", level: .error)
+            return false
         }
     }
 
-    func retryWebDAVOperation(_ item: WebDAVRetryItem, configuration: WebDAVBackupConfiguration) async {
+    @discardableResult
+    func retryWebDAVOperation(_ item: WebDAVRetryItem, configuration: WebDAVBackupConfiguration) async -> Bool {
         webDAVRetryQueue.removeAll { $0.id == item.id }
         persistWebDAVRetryQueue()
         switch item.kind {
         case .upload:
-            await uploadBackupToWebDAV(configuration: configuration)
+            return await uploadBackupToWebDAV(configuration: configuration)
         case .list:
-            await refreshWebDAVBackups(configuration: configuration)
+            return await refreshWebDAVBackups(configuration: configuration)
         case .restore:
             if let file = item.file {
-                await restoreWebDAVBackup(file, configuration: configuration)
+                return await restoreWebDAVBackup(file, configuration: configuration)
             }
+            return false
         case .delete:
             if let file = item.file {
-                await deleteWebDAVBackup(file, configuration: configuration)
+                return await deleteWebDAVBackup(file, configuration: configuration)
             }
+            return false
         }
     }
 
@@ -2673,6 +2691,9 @@ final class MeViewModel: ObservableObject {
         )
         let ordinarySettings = settings.filter {
             $0.key != BackupConstants.rssSubscriptionsKey && $0.key != BackupConstants.rssArticlesKey
+        }
+        if ordinarySettings.contains(where: { $0.key == "webdav.endpoint" || $0.key == "webdav.username" }) {
+            WebDAVCredentialStore.rememberLegacyScope(in: userDefaults)
         }
         let speechKeys = Set(ordinarySettings.lazy.map(\.key).filter { $0.hasPrefix("tr_speech") })
         // Load the live profile store before writing legacy endpoint settings.
