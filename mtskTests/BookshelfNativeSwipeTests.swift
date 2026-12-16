@@ -4,6 +4,62 @@ import XCTest
 @testable import mtsk
 
 final class BookshelfNativeSwipeTests: XCTestCase {
+    @available(iOS 26.0, *)
+    @MainActor
+    func testRemoteCoverLoadsOnMountAndRefresh() async throws {
+        let id = UUID().uuidString
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(id)
+        let database = files.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("mtsk").appendingPathComponent(id + ".sqlite")
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ShelfCoverProtocol.self]
+        let network = URLSession(configuration: config)
+        defer {
+            network.invalidateAndCancel()
+            try? files.removeItem(at: directory)
+            for suffix in ["", "-wal", "-shm"] { try? files.removeItem(atPath: database.path + suffix) }
+        }
+        let store = CoverStore(directoryURL: directory, session: network)
+        let container = DependencyContainer(databaseFilename: database.lastPathComponent, coverStore: store)
+        let session = BookshelfSwipeSession()
+        func shelf(_ url: String) -> some View {
+            BookshelfSwipeRow(session: session, rowHeight: 108, isPinned: false,
+                              onPin: {}, onDetail: {}, onDelete: {}, onTap: {}, onTapCover: nil) { _ in
+                HStack {
+                    AppBookCoverView(sourceID: id, coverURL: url, title: "远程封面", preset: .shelfRow)
+                    Text("远程封面")
+                }
+            }
+            .environmentObject(container)
+        }
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let first = "https://covers.invalid/\(id)/first.png"
+        let second = "https://covers.invalid/\(id)/second.png"
+        let host = UIHostingController(rootView: shelf(first))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        for url in [first, second] {
+            if url == second { host.rootView = shelf(second) }
+            window.layoutIfNeeded()
+            // 只有 DecodedCoverImageView 完成异步加载、解码和提交后才会写入此键。
+            let size = AppBookCoverPreset.shelfRow.size
+            let key = RecentCoverImages.key(sourceID: id, coverURL: url, localPath: nil,
+                                            width: size.width, height: size.height) as NSString
+            defer { RecentCoverImages.cache.removeObject(forKey: key) }
+            for _ in 0..<200 {
+                if RecentCoverImages.cache.object(forKey: key) != nil { break }
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            let path = await store.cachedPath(forRemoteURL: url)
+            XCTAssertNotNil(path, "未使用外层容器的 CoverStore 加载 \(url)")
+            XCTAssertNotNil(RecentCoverImages.cache.object(forKey: key), "未完成封面解码 \(url)")
+        }
+    }
+
     @MainActor
     func testCompactActionsKeepFullBookHeightAndHitArea() throws {
         let content = Text("书名").frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -92,4 +148,20 @@ final class BookshelfNativeSwipeTests: XCTestCase {
         session.tap { XCTFail("展开时点击应只收起操作按钮") }
         XCTAssertFalse(BookshelfSwipeGate.isBlockingDrawer)
     }
+}
+
+/// 只替换测试会话的网络响应，保留书源解析、缓存和解码逻辑。
+private final class ShelfCoverProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "covers.invalid" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        // 60 × 84 黑白双色 PNG，避免被当成纯色占位图。
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAADwAAABUCAAAAAD7MAuZAAAALElEQVR4nO3LoQEAAAwCIP9/2n1gXYFOMnXaV5ZlWZZlWZZlWZZlWZbl/ucD45nOsHai4toAAAAASUVORK5CYII=")!
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                       headerFields: ["Content-Type": "image/png"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: png)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }

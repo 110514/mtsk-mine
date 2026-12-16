@@ -55,6 +55,7 @@ final class BookshelfSwipeSession: NSObject, ObservableObject {
 
 /// 保持 LazyVGrid 的分列与懒加载。每个可见格子只承载一行，左滑完全由 UITableView 处理。
 struct BookshelfSwipeRow<Content: View>: View {
+    @EnvironmentObject private var container: DependencyContainer
     let session: BookshelfSwipeSession
     let rowHeight: CGFloat
     let isPinned: Bool
@@ -70,6 +71,8 @@ struct BookshelfSwipeRow<Content: View>: View {
             .background(ShelfListAppearanceKind.active.hasTransparentBackground ? Color.clear : InkPaper.pageCanvas)
             .contentShape(Rectangle())
             .onTapGesture { session.tap(onTap) }
+            // UIKit 托管的独立 SwiftUI 根不会自动继承书架环境。每次生成行内容时都传入同一个容器。
+            .environmentObject(container)
         NativeShelfRow(session: session, rowHeight: rowHeight, isPinned: isPinned,
                        onPin: onPin, onDetail: onDetail, onDelete: onDelete, row: AnyView(book))
             .frame(maxWidth: .infinity)
