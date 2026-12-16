@@ -184,6 +184,7 @@ struct LocalBookReaderView: View {
     @State private var progression: Double
     @StateObject private var preferences = ReaderPreferencesStore()
     @StateObject private var autoReadSession = ReaderAutoReadSession()
+    @StateObject private var brightnessController = ReaderBrightnessController()
     @ObservedObject private var appearance = ReaderAppearanceLibrary.shared
     @State private var allowsDialogueHighlight = PremiumGate.current?.allows(.dialogueHighlight) ?? true
     @State private var appearanceManagerMode: ReaderAppearanceManagerMode?
@@ -208,7 +209,6 @@ struct LocalBookReaderView: View {
         let pattern: String
     }
     @State private var selectionFilterDraft: LocalSelectionFilterDraft?
-    @State private var brightness = Double(UIScreen.main.brightness)
     @State private var navigationRevision = 0
     @State private var visiblePage = 0
     @State private var visiblePageCount = 1
@@ -382,13 +382,11 @@ struct LocalBookReaderView: View {
                 }
                 if barsVisible && panel == nil {
                     TextReaderChromeSurface(
-                        supportedActions: supportedLocalCustomSwipeActions,
+                        allowsRightSwipeExit: !isClosingEPUB,
                         onHideChrome: { setBars(false) },
-                        onSwipeHintChange: updateSwipeGestureHint
-                    ) { direction, action in
-                        guard barsVisible, panel == nil, !isClosingEPUB else { return }
-                        handleCustomSwipeGesture(direction, action: action)
-                    }
+                        onSwipeHintChange: updateSwipeGestureHint,
+                        onExitReader: handleChromeRightSwipeExit
+                    )
                 }
                 if !usesOriginalEPUB && !barsVisible && panel == nil {
                     ReaderAutoReadControls(session: autoReadSession, onStart: startAutoRead)
@@ -520,6 +518,7 @@ struct LocalBookReaderView: View {
             }
             UIApplication.shared.isIdleTimerDisabled = preferences.keepScreenOn || autoReadSession.phase.isAdvancing
             isReaderVisible = true
+            brightnessController.activate(scenePhase: scenePhase)
             syncLocalReadingSession()
         }
         .onChangeCompat(of: book.id) { _ in
@@ -805,6 +804,9 @@ struct LocalBookReaderView: View {
             wallpaperActionTask?.cancel()
             if !isClosingEPUB { save() }
             speech.cancelPendingStart()
+            if originalImagePreview == nil && !speech.isPlayerPresented {
+                brightnessController.deactivate()
+            }
             if let previousIdleTimer {
                 UIApplication.shared.isIdleTimerDisabled = previousIdleTimer
                 self.previousIdleTimer = nil
@@ -815,6 +817,7 @@ struct LocalBookReaderView: View {
             pauseLocalReadingSession()
         }
         .onChangeCompat(of: scenePhase) { phase in
+            brightnessController.handleScenePhaseChange(phase)
             if phase != .active {
                 autoReadSession.pause()
                 save()
@@ -1050,13 +1053,17 @@ struct LocalBookReaderView: View {
     }
 
     private func setBars(_ visible: Bool) {
-        if visible { autoReadSession.pause() }
-        else { originalImageInToolbar = nil }
+        if visible {
+            autoReadSession.pause()
+            updateSwipeGestureHint(nil)
+        } else {
+            originalImageInToolbar = nil
+        }
         withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) { barsVisible = visible }
     }
     private func open(_ target: Panel) {
         autoReadSession.pause()
-        brightness = Double(UIScreen.main.brightness)
+        updateSwipeGestureHint(nil)
         withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) { panel = target; barsVisible = true }
     }
     private func closeCatalogToReading() {
@@ -1565,7 +1572,7 @@ struct LocalBookReaderView: View {
     private func panelHeight(for target: Panel, viewportHeight: CGFloat) -> CGFloat {
         let preferred: CGFloat
         switch target {
-        case .settings: preferred = 368
+        case .settings: preferred = 412
         case .interaction: preferred = usesOriginalEPUB ? 180 : 376
         case .more: preferred = usesPDFImageLayout ? 314 : 248
         case .contents, .fonts, .theme, .paging: preferred = 480
@@ -1606,14 +1613,17 @@ struct LocalBookReaderView: View {
                     .padding(.vertical, 10)
                     ReaderSettingsDivider()
                     if usesPDFReflow {
-                        ReaderQuickSettingsPanel(fontSize: $preferences.fontSize, fontWeight: $preferences.fontWeight, brightness: $brightness,
+                        ReaderQuickSettingsPanel(fontSize: $preferences.fontSize, fontWeight: $preferences.fontWeight,
+                            brightness: brightnessController.displayedBrightness,
+                            followsSystemBrightness: brightnessController.followsSystemBrightness,
                             selectedTheme: theme, themeChoices: quickThemes,
                             onThemeSelect: { choice in
                                 if choice.opensThemePanel { open(.theme) }
                                 else { selectTheme(choice.theme) }
                             }, onOpenPageSettings: { open(.paging) }, onOpenLayoutSettings: { openTypographyEditor() },
                             onOpenFontSettings: { open(.fonts) }, onOpenMoreSettings: { open(.interaction) },
-                            onBrightnessChange: { UIScreen.main.brightness = CGFloat($0) },
+                            onBrightnessChange: { brightnessController.setManualBrightness($0) },
+                            onFollowsSystemBrightnessChange: { brightnessController.setFollowsSystemBrightness($0) },
                             isBookAppearanceEnabled: preferences.isBookAppearanceEnabled,
                             bookAppearanceStatus: preferences.appearanceSchemeSummary,
                             editingScopeNotice: preferences.activeEditingScopeNotice,
@@ -1623,23 +1633,33 @@ struct LocalBookReaderView: View {
                             .appChromeFont(size: 13)
                             .foregroundStyle(ReadingChromeStyle.iconTint)
                             .padding()
+                        ReaderSettingsDivider()
+                        localBrightnessControl
+                        ReaderSettingsDivider()
                         themeStrip
                         settingsAction("翻页方式") { open(.paging) }
                         settingsAction("交互") { open(.interaction) }
                     }
                 }
             } else if usesOriginalEPUB {
-                settingsAction("主题") { open(.theme) }
-                settingsAction("交互") { open(.interaction) }
+                VStack(spacing: 0) {
+                    localBrightnessControl
+                    ReaderSettingsDivider()
+                    settingsAction("主题") { open(.theme) }
+                    settingsAction("交互") { open(.interaction) }
+                }
             } else {
-                ReaderQuickSettingsPanel(fontSize: $preferences.fontSize, fontWeight: $preferences.fontWeight, brightness: $brightness,
+                ReaderQuickSettingsPanel(fontSize: $preferences.fontSize, fontWeight: $preferences.fontWeight,
+                    brightness: brightnessController.displayedBrightness,
+                    followsSystemBrightness: brightnessController.followsSystemBrightness,
                     selectedTheme: theme, themeChoices: quickThemes,
                     onThemeSelect: { choice in
                         if choice.opensThemePanel { open(.theme) }
                         else { selectTheme(choice.theme) }
                     }, onOpenPageSettings: { open(.paging) }, onOpenLayoutSettings: { openTypographyEditor() },
                     onOpenFontSettings: { open(.fonts) }, onOpenMoreSettings: { open(.interaction) },
-                    onBrightnessChange: { UIScreen.main.brightness = CGFloat($0) },
+                    onBrightnessChange: { brightnessController.setManualBrightness($0) },
+                    onFollowsSystemBrightnessChange: { brightnessController.setFollowsSystemBrightness($0) },
                     isBookAppearanceEnabled: preferences.isBookAppearanceEnabled,
                     bookAppearanceStatus: preferences.appearanceSchemeSummary,
                     editingScopeNotice: preferences.activeEditingScopeNotice,
@@ -1670,6 +1690,16 @@ struct LocalBookReaderView: View {
         case .interaction: interactionPanel
         case .more: moreTools
         }
+    }
+    private var localBrightnessControl: some View {
+        ReaderSettingsBrightnessControl(
+            brightness: brightnessController.displayedBrightness,
+            followsSystemBrightness: brightnessController.followsSystemBrightness,
+            onChange: { brightnessController.setManualBrightness($0) },
+            onFollowsSystemBrightnessChange: { brightnessController.setFollowsSystemBrightness($0) }
+        )
+        .padding(.horizontal, AppSpacing.large)
+        .padding(.vertical, 10)
     }
     private var interactionPanel: some View {
         ReaderInteractionPanelView(
@@ -2329,6 +2359,16 @@ struct LocalBookReaderView: View {
         if swipeGestureHint != state {
             swipeGestureHint = state
         }
+    }
+
+    private func handleChromeRightSwipeExit() {
+        guard barsVisible, panel == nil, !isClosingEPUB else { return }
+        let alreadyBuzzed = didFireSwipeThresholdHaptic
+        didFireSwipeThresholdHaptic = false
+        if !alreadyBuzzed {
+            AppHaptics.light()
+        }
+        finish()
     }
 
     private func handleCustomSwipeGesture(_ direction: ReaderSwipeDirection, action: ReaderSwipeGestureAction) {
