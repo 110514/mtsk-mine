@@ -122,6 +122,9 @@ struct LocalBookReaderView: View {
     @State private var initialTextOffset: Int?
     @State private var jumpToLastPage = false
     @State private var localBookmarks: [BookmarkEntry] = []
+    @State private var loadedLocalBookmarksBookID: String?
+    @State private var isWritingLocalBookmark = false
+    @State private var localBookmarkRevision = 0
     @State private var isBookmarked = false
     @State private var legacyProgress: Double?
     @State private var followsSpeech = true
@@ -1979,12 +1982,14 @@ struct LocalBookReaderView: View {
     }
 
     private func loadLocalBookmarks() async {
-        guard book.format != .pdf else { return }
-        let entries = (try? await container.bookmarkRepository.fetch(bookID: annotationBookID)) ?? []
-        await MainActor.run {
-            localBookmarks = entries
-            syncLocalBookmarkStatus()
-        }
+        guard book.format != .pdf, !isWritingLocalBookmark else { return }
+        let revision = localBookmarkRevision
+        let bookID = annotationBookID
+        guard let entries = try? await container.bookmarkRepository.fetch(bookID: bookID),
+              !Task.isCancelled, revision == localBookmarkRevision, bookID == annotationBookID else { return }
+        localBookmarks = entries
+        loadedLocalBookmarksBookID = bookID
+        syncLocalBookmarkStatus()
     }
 
     private var currentLocalPageRange: ReaderPageRange? {
@@ -2009,79 +2014,67 @@ struct LocalBookReaderView: View {
     }
 
     private func toggleLocalBookmark() {
-        guard book.format != .pdf else { return }
-        let chapterURL = currentLocalBookmarkChapterURL
-        let chapterTitle = title
-        let pageIndex = max(visiblePage, 0)
-        let savedTextOffset = usesOriginalEPUB ? nil : (textOffset ?? initialTextOffset)
-        let existing = currentLocalBookmarkEntry
-        let wasBookmarked = existing != nil
-        isBookmarked.toggle()
+        guard book.format != .pdf, !isWritingLocalBookmark else { return }
+        guard loadedLocalBookmarksBookID == annotationBookID else {
+            annotationController.notify("书签尚未加载，请稍后重试")
+            Task { await loadLocalBookmarks() }
+            return
+        }
+        if let existing = currentLocalBookmarkEntry {
+            deleteLocalBookmark(existing)
+            return
+        }
+
+        let offset = usesOriginalEPUB ? nil : textOffset ?? initialTextOffset
+        let chapterText = paging.chapters[chapter]?.text ?? ""
+        let anchor: BookmarkContentAnchor
+        if let offset {
+            anchor = chapterText.isEmpty
+                ? BookmarkContentAnchor(utf16Offset: offset, quote: "", prefix: "", suffix: "")
+                : BookmarkAnchorResolver.capture(in: chapterText, utf16Offset: offset)
+        } else {
+            anchor = .empty
+        }
+        let entry = ReaderBookmarkController.makeEntry(
+            bookID: annotationBookID, bookTitle: book.title, chapterURL: currentLocalBookmarkChapterURL,
+            chapterTitle: title, pageIndex: max(visiblePage, 0), anchor: anchor
+        )
+        isWritingLocalBookmark = true
+        localBookmarkRevision += 1
         Task {
+            defer { isWritingLocalBookmark = false }
             do {
-                if let existing {
-                    try await container.bookmarkRepository.remove(
-                        bookID: annotationBookID,
-                        chapterURL: existing.chapterURL,
-                        pageIndex: existing.pageIndex,
-                        utf16Offset: existing.anchor.utf16Offset
-                    )
-                    await loadLocalBookmarks()
-                    await MainActor.run { annotationController.notify("已移除书签") }
-                } else {
-                    let anchor: BookmarkContentAnchor
-                    if let savedTextOffset {
-                        let chapterText = paging.chapters[chapter]?.text ?? ""
-                        if !chapterText.isEmpty {
-                            anchor = BookmarkAnchorResolver.capture(in: chapterText, utf16Offset: savedTextOffset)
-                        } else {
-                            anchor = BookmarkContentAnchor(
-                                utf16Offset: savedTextOffset,
-                                quote: "",
-                                prefix: "",
-                                suffix: ""
-                            )
-                        }
-                    } else {
-                        anchor = .empty
-                    }
-                    try await container.bookmarkRepository.save(
-                        ReaderBookmarkController.makeEntry(
-                            bookID: annotationBookID,
-                            bookTitle: book.title,
-                            chapterURL: chapterURL,
-                            chapterTitle: chapterTitle,
-                            pageIndex: pageIndex,
-                            anchor: anchor
-                        )
-                    )
-                    await loadLocalBookmarks()
-                    await MainActor.run { annotationController.notify("已添加书签") }
-                }
+                try await container.bookmarkRepository.save(entry)
+                guard entry.bookID == annotationBookID else { return }
+                localBookmarks.removeAll { $0.id == entry.id }
+                localBookmarks.insert(entry, at: 0)
+                syncLocalBookmarkStatus()
+                annotationController.notify("已添加书签")
             } catch {
-                await MainActor.run {
-                    isBookmarked = wasBookmarked
-                    annotationController.notify("书签保存失败：\(error.localizedDescription)")
-                }
+                annotationController.notify("书签保存失败：\(error.localizedDescription)")
             }
         }
     }
 
     private func deleteLocalBookmark(_ bookmark: BookmarkEntry) {
+        guard !isWritingLocalBookmark, bookmark.bookID == annotationBookID else { return }
+        isWritingLocalBookmark = true
+        localBookmarkRevision += 1
         Task {
+            defer { isWritingLocalBookmark = false }
             do {
                 try await container.bookmarkRepository.remove(
-                    bookID: annotationBookID,
+                    bookID: bookmark.bookID,
                     chapterURL: bookmark.chapterURL,
                     pageIndex: bookmark.pageIndex,
                     utf16Offset: bookmark.anchor.utf16Offset
                 )
-                await loadLocalBookmarks()
-                await MainActor.run { annotationController.notify("已移除书签") }
+                guard bookmark.bookID == annotationBookID else { return }
+                localBookmarks.removeAll { $0.id == bookmark.id }
+                syncLocalBookmarkStatus()
+                annotationController.notify("已移除书签")
             } catch {
-                await MainActor.run {
-                    annotationController.notify("书签删除失败：\(error.localizedDescription)")
-                }
+                annotationController.notify("书签删除失败：\(error.localizedDescription)")
             }
         }
     }
