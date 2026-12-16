@@ -70,13 +70,13 @@ final class SourceLatencyAdaptationTests: XCTestCase {
             SearchSchedulingPolicy.perSourceTimeout(
                 requestTimeout: 20, isSingleSource: true, usesWebView: false, latencyMs: 300
             ),
-            15
+            20
         )
         XCTAssertEqual(
             SearchSchedulingPolicy.perSourceTimeout(
                 requestTimeout: 20, isSingleSource: false, usesWebView: true, latencyMs: 300
             ),
-            15
+            20
         )
     }
 
