@@ -6,6 +6,9 @@
 //
 
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 struct BackupExportArtifact: Sendable {
     let data: Data
@@ -94,8 +97,9 @@ struct BackupPackage: Codable, Sendable {
     let settings: [BackupSettingRecord]
     /// 漫画进度、书签、扩展资料；旧备份没有这一节。
     let bookData: BackupBookData?
-    /// Local books have no online bookshelf progress row; iCloud carries their annotations separately.
+    /// Local books have no online bookshelf progress row; backups carry their annotations and bookmarks separately.
     let localBookAnnotations: [BookAnnotationEntry]?
+    let localBookBookmarks: [BookmarkEntry]?
     /// Whether `searchHistory` was explicitly present in the decoded JSON (vs omitted in sparse backups).
     let includesSearchHistory: Bool
 
@@ -106,6 +110,7 @@ struct BackupPackage: Codable, Sendable {
             || !settings.isEmpty
             || !(bookData?.isEmpty ?? true)
             || !(localBookAnnotations?.isEmpty ?? true)
+            || !(localBookBookmarks?.isEmpty ?? true)
     }
 
     init(
@@ -118,6 +123,7 @@ struct BackupPackage: Codable, Sendable {
         settings: [BackupSettingRecord],
         bookData: BackupBookData? = nil,
         localBookAnnotations: [BookAnnotationEntry]? = nil,
+        localBookBookmarks: [BookmarkEntry]? = nil,
         includesSearchHistory: Bool = true
     ) {
         self.version = version
@@ -129,6 +135,7 @@ struct BackupPackage: Codable, Sendable {
         self.settings = settings
         self.bookData = bookData
         self.localBookAnnotations = localBookAnnotations
+        self.localBookBookmarks = localBookBookmarks
         self.includesSearchHistory = includesSearchHistory
     }
 
@@ -142,6 +149,7 @@ struct BackupPackage: Codable, Sendable {
         case settings
         case bookData
         case localBookAnnotations
+        case localBookBookmarks
     }
 
     init(from decoder: Decoder) throws {
@@ -162,6 +170,7 @@ struct BackupPackage: Codable, Sendable {
         settings = try container.decodeIfPresent([BackupSettingRecord].self, forKey: .settings) ?? []
         bookData = try container.decodeIfPresent(BackupBookData.self, forKey: .bookData)
         localBookAnnotations = try container.decodeIfPresent([BookAnnotationEntry].self, forKey: .localBookAnnotations)
+        localBookBookmarks = try container.decodeIfPresent([BookmarkEntry].self, forKey: .localBookBookmarks)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -177,6 +186,7 @@ struct BackupPackage: Codable, Sendable {
         try container.encode(settings, forKey: .settings)
         try container.encodeIfPresent(bookData, forKey: .bookData)
         try container.encodeIfPresent(localBookAnnotations, forKey: .localBookAnnotations)
+        try container.encodeIfPresent(localBookBookmarks, forKey: .localBookBookmarks)
     }
 
     /// Bounded, UTF-8-safe top-level key inspection to distinguish backup JSON files from book sources or theme JSONs.
@@ -371,6 +381,14 @@ struct BackupPackage: Codable, Sendable {
         }
         let validatedLocalNotes = try BackupBookData(annotations: localNotes)
             .validated(bookIDs: Set(localNotes.map(\.bookID))).annotations
+        let localBookmarks = localBookBookmarks ?? []
+        guard localBookmarks.count <= BackupBookData.maxRecordCount,
+              localBookmarks.allSatisfy({ LocalBookReadAloudSource.isLocalBookID($0.bookID) }),
+              category == nil || localBookmarks.isEmpty else {
+            throw ReaderError.storageFailure("备份包含无效的本地书籍书签。")
+        }
+        let validatedLocalBookmarks = try BackupBookData(bookmarks: localBookmarks)
+            .validated(bookIDs: Set(localBookmarks.map(\.bookID))).bookmarks
         switch category {
         case .sources where !validatedProgress.isEmpty || !searchHistory.isEmpty || !settings.isEmpty || !(bookData?.isEmpty ?? true):
             throw ReaderError.storageFailure(String(localized: "站点备份包含其他分类的数据。"))
@@ -392,6 +410,7 @@ struct BackupPackage: Codable, Sendable {
             settings: validatedSettings,
             bookData: validatedBookData,
             localBookAnnotations: validatedLocalNotes.isEmpty ? nil : validatedLocalNotes,
+            localBookBookmarks: validatedLocalBookmarks.isEmpty ? nil : validatedLocalBookmarks,
             includesSearchHistory: effectiveIncludesSearchHistory
         )
         guard validatedPackage.hasRestorableContent else {
@@ -446,6 +465,12 @@ struct BackupPackage: Codable, Sendable {
     ) -> Bool {
         switch setting.kind {
         case .string:
+            if setting.key == ReaderPreferencesStore.globalAppearanceStorageKey {
+                guard let data = setting.value.data(using: .utf8),
+                      (try? JSONDecoder().decode(ReaderBookAppearanceProfile.self, from: data)) != nil else {
+                    return false
+                }
+            }
             if setting.key == BackupConstants.rssSubscriptionsKey {
                 guard let data = setting.value.data(using: .utf8),
                       (try? JSONDecoder.rssBackupDecoder.decode([RSSSubscription].self, from: data)) != nil else {
@@ -457,6 +482,15 @@ struct BackupPackage: Codable, Sendable {
                       (try? JSONDecoder.rssBackupDecoder.decode([RSSArticleRecord].self, from: data)) != nil else {
                     return false
                 }
+            }
+            if setting.key == ReaderLayoutPresetStore.storageKey {
+                return ReaderLayoutPresetStore.validateSerializedLibrary(setting.value)
+            }
+            if setting.key == ReaderTapZoneConfiguration.key {
+                return ReaderTapZoneConfiguration.isValidRawValue(setting.value)
+            }
+            if setting.key == BookReadingModeOverrideStore.storageKey {
+                return BookReadingModeOverrideStore.isValidBackupJSON(setting.value)
             }
             return true
         case .bool:
@@ -485,6 +519,7 @@ struct BackupImportSummary: Identifiable, Equatable, Sendable {
     let settingsCount: Int
     let bookDataRecordCount: Int
     let localBookAnnotationCount: Int
+    let localBookBookmarkCount: Int
     let includesSearchHistory: Bool
     let searchHistoryCount: Int
 
@@ -505,6 +540,7 @@ struct BackupImportSummary: Identifiable, Equatable, Sendable {
             self.bookDataRecordCount = 0
         }
         self.localBookAnnotationCount = package.localBookAnnotations?.count ?? 0
+        self.localBookBookmarkCount = package.localBookBookmarks?.count ?? 0
         self.includesSearchHistory = package.includesSearchHistory
         self.searchHistoryCount = package.searchHistory.count
     }
@@ -532,6 +568,9 @@ struct BackupImportSummary: Identifiable, Equatable, Sendable {
         }
         if localBookAnnotationCount > 0 {
             lines.append(String(localized: "本地书籍笔记：\(localBookAnnotationCount) 条"))
+        }
+        if localBookBookmarkCount > 0 {
+            lines.append(String(localized: "本地书籍书签：\(localBookBookmarkCount) 条"))
         }
         if settingsCount > 0 {
             lines.append(String(localized: "应用与阅读设置：\(settingsCount) 项（将覆盖对应项）"))
@@ -576,11 +615,41 @@ enum BackupConstants {
 
     static let settingKinds: [String: BackupSettingKind] = [
         "reader.theme.index": .int,
+        "reader.globalAppearance": .string,
+        ReaderLayoutPresetStore.storageKey: .string,
         "tr_fontName": .string,
         "tr_fontSize": .double,
         "reader.line.spacing": .double,
+        "reader.layout.presetID": .string,
+        "reader.layout.topMargin": .double,
+        "reader.layout.bottomMargin": .double,
+        "reader.layout.marginsAreExtraSpace.v1": .bool,
+        ReaderPreferencesStore.widgetVerticalMarginsAreRelativeKey: .bool,
+        "reader.layout.widgetLeft": .double,
+        "reader.layout.widgetRight": .double,
+        "reader.layout.widgetBottom": .double,
+        "reader.layout.widgetTitleLeft": .double,
+        "reader.layout.widgetTitleTop": .double,
+        "reader.layout.headerHorizontalFollowsBody": .bool,
+        "reader.layout.footerHorizontalFollowsBody": .bool,
+        "reader.padding.horizontal": .double,
+        "reader.padding.vertical": .double,
         "reader.typography.headIndentCharacters": .double,
+        "reader.typography.fontWeight": .double,
+        "reader.typography.wordSpacing": .double,
+        "reader.typography.paragraphSpacing": .double,
+        "reader.typography.titleWordSpacing": .double,
+        "reader.typography.titleLineSpacing": .double,
+        "reader.typography.titleParagraphSpacing": .double,
+        "reader.typography.titleFontWeight": .double,
+        "reader.typography.titleFontSizeOffset": .double,
+        "reader.typography.titleAlignment": .int,
         "reader.alignment": .int,
+        "reader.typeset.style": .int,
+        "reader.header.fontSize": .double,
+        "reader.header.fontWeight": .double,
+        "reader.footer.fontSize": .double,
+        "reader.footer.fontWeight": .double,
         "tr_speakType": .int,
         "tr_speechRate": .double,
         "tr_speechPitch": .double,
@@ -607,6 +676,8 @@ enum BackupConstants {
         ReaderSwipeDirection.down.storageKey: .string,
         ReaderSwipeDirection.left.storageKey: .string,
         ReaderSwipeDirection.right.storageKey: .string,
+        ReaderSwipeGestureConfiguration.hintEnabledStorageKey: .bool,
+        ReaderTapZoneConfiguration.key: .string,
         "reader.page.turn.animation": .bool,
         "tr_showTime": .bool,
         "tr_showBatView": .bool,
@@ -615,6 +686,7 @@ enum BackupConstants {
         "tr_showProgress": .bool,
         "tr_showFProgress": .bool,
         "tr_useLongPress": .bool,
+        ReaderSelectionMenuConfiguration.storageKey: .string,
         "search_showHis": .bool,
         "search_showRel": .bool,
         "search_showFilterTip": .bool,
@@ -639,6 +711,7 @@ enum BackupConstants {
         "webdav.lastAutoSyncAt": .double,
         rssSubscriptionsKey: .string,
         rssArticlesKey: .string,
+        BookReadingModeOverrideStore.storageKey: .string,
         "reader.bookmarks": .stringArray
     ]
 }
@@ -1024,6 +1097,7 @@ final class MeViewModel: ObservableObject {
     private let imageCaches: ImageCacheMaintenance?
     private let speechCache: TTSAudioCache
     private let premiumGate: PremiumGate?
+    private let appearanceLibrary: ReaderAppearanceLibrary?
     private let webDAVOperations: WebDAVOperations
     private let now: () -> Date
     private var shouldCancelBookshelfBatchExport = false
@@ -1045,6 +1119,7 @@ final class MeViewModel: ObservableObject {
         imageCaches: ImageCacheMaintenance? = nil,
         premiumGate: PremiumGate? = nil,
         speechCache: TTSAudioCache = .shared,
+        appearanceLibrary: ReaderAppearanceLibrary? = nil,
         webDAVOperations: WebDAVOperations = .live,
         now: @escaping () -> Date = Date.init
     ) {
@@ -1063,6 +1138,7 @@ final class MeViewModel: ObservableObject {
         self.imageCaches = imageCaches
         self.premiumGate = premiumGate
         self.speechCache = speechCache
+        self.appearanceLibrary = appearanceLibrary
         self.webDAVOperations = webDAVOperations
         self.now = now
     }
@@ -1196,7 +1272,9 @@ final class MeViewModel: ObservableObject {
         let searchHistory = category == nil || category == .readingHistory
             ? fetchSearchHistoryUseCase.execute().map(\.keyword)
             : []
-        let settings = category == nil ? try Self.collectBackupSettings(userDefaults: userDefaults) : []
+        let settings = category == nil
+            ? try Self.collectBackupSettings(userDefaults: userDefaults, appearanceLibrary: appearanceLibrary)
+            : []
         // 只有全量和书架备份带书籍资料；阅读足迹与站点备份不带。
         let bookData: BackupBookData?
         if let bookDataStore, category == nil || category == .bookshelf {
@@ -1207,11 +1285,15 @@ final class MeViewModel: ObservableObject {
         }
 
         let localNotes: [BookAnnotationEntry]
+        let localBookmarks: [BookmarkEntry]
         if category == nil, let bookDataStore {
             let ids = localBooks.filter { $0.pendingArchiveRestore != true }.map { LocalBookReadAloudSource.bookID(for: $0) }
-            localNotes = try await bookDataStore.export(bookIDs: ids).annotations
+            let localExported = try await bookDataStore.export(bookIDs: ids)
+            localNotes = localExported.annotations
+            localBookmarks = localExported.bookmarks
         } else {
             localNotes = []
+            localBookmarks = []
         }
 
         let package = BackupPackage(
@@ -1223,7 +1305,8 @@ final class MeViewModel: ObservableObject {
             searchHistory: searchHistory,
             settings: settings,
             bookData: bookData,
-            localBookAnnotations: localNotes.isEmpty ? nil : localNotes
+            localBookAnnotations: localNotes.isEmpty ? nil : localNotes,
+            localBookBookmarks: localBookmarks.isEmpty ? nil : localBookmarks
         )
 
         let encoder = JSONEncoder()
@@ -1246,7 +1329,7 @@ final class MeViewModel: ObservableObject {
         return BackupExportArtifact(
             data: encodedData,
             suggestedFilename: "mtsk\(categoryPrefix)-backup-\(formatter.string(from: package.exportedAt)).mtskbackup",
-            isEmptyForAutomaticICloudBackup: sources.isEmpty && progressEntries.isEmpty && localNotes.isEmpty
+            isEmptyForAutomaticICloudBackup: sources.isEmpty && progressEntries.isEmpty && localNotes.isEmpty && localBookmarks.isEmpty
         )
     }
 
@@ -2142,26 +2225,44 @@ final class MeViewModel: ObservableObject {
             }
         }
 
+        var globalAppearanceFallback = BackupGlobalAppearanceRestoreFallback()
         if !package.settings.isEmpty {
-            try Self.applyBackupSettings(package.settings, userDefaults: userDefaults)
+            globalAppearanceFallback = try Self.applyBackupSettings(
+                package.settings,
+                userDefaults: userDefaults,
+                appearanceLibrary: appearanceLibrary
+            )
         }
 
         let localNotes = package.localBookAnnotations ?? []
+        let localBookmarks = package.localBookBookmarks ?? []
         var localNoteReport = BackupAnnotationRestoreReport()
+        var localBookmarkReport = BackupBookmarkRestoreReport()
+        let acceptedLocalIDs = Set(
+            localBooks
+                .filter { $0.pendingArchiveRestore != true }
+                .map { LocalBookReadAloudSource.bookID(for: $0) }
+        )
         if !localNotes.isEmpty {
             if let bookDataStore {
-                let localIDs = Set(
-                    localBooks
-                        .filter { $0.pendingArchiveRestore != true }
-                        .map { LocalBookReadAloudSource.bookID(for: $0) }
-                )
                 localNoteReport = try await bookDataStore.restoreAnnotations(
                     localNotes,
-                    accepted: localIDs,
+                    accepted: acceptedLocalIDs,
                     overwrite: { _ in strategy == .remoteWins }
                 )
             } else {
                 localNoteReport = BackupAnnotationRestoreReport(storeUnavailableCount: localNotes.count)
+            }
+        }
+        if !localBookmarks.isEmpty {
+            if let bookDataStore {
+                localBookmarkReport = try await bookDataStore.restoreBookmarks(
+                    localBookmarks,
+                    accepted: acceptedLocalIDs,
+                    overwrite: { _ in strategy == .remoteWins }
+                )
+            } else {
+                localBookmarkReport = BackupBookmarkRestoreReport(storeUnavailableCount: localBookmarks.count)
             }
         }
 
@@ -2175,59 +2276,125 @@ final class MeViewModel: ObservableObject {
             || !package.settings.isEmpty
             || !(package.bookData?.isEmpty ?? true)
 
-        if !localNotes.isEmpty && !hasOtherRestorableContent {
-            if localNoteReport.storeUnavailableCount > 0 {
-                actionMessage = String(localized: "未恢复本地书籍笔记：当前环境暂不支持写入笔记数据，已跳过 \(localNoteReport.storeUnavailableCount) 条。")
-            } else if localNoteReport.restoredCount == 0 && localNoteReport.skippedNewerOrSameCount == 0 {
-                actionMessage = String(localized: "未恢复本地书籍笔记：本机未找到对应的本地书籍，已跳过 \(localNoteReport.skippedMissingBookCount) 条。")
-            } else if localNoteReport.restoredCount == 0 {
-                var parts: [String] = [
-                    String(localized: "保留本机较新或相同笔记 \(localNoteReport.skippedNewerOrSameCount) 条")
-                ]
-                if localNoteReport.skippedMissingBookCount > 0 {
-                    parts.append(String(localized: "因未找到对应本地书籍跳过 \(localNoteReport.skippedMissingBookCount) 条"))
-                }
-                actionMessage = String(localized: "本地书籍笔记无需更新：") + parts.joined(separator: "，") + String(localized: "。", comment: "Sentence terminator")
+        if (!localNotes.isEmpty || !localBookmarks.isEmpty) && !hasOtherRestorableContent {
+            if localBookmarks.isEmpty {
+                actionMessage = Self.localOnlyRestoreActionMessage(
+                    subject: "本地书籍笔记",
+                    itemLabel: "笔记",
+                    report: localNoteReport
+                )
+            } else if localNotes.isEmpty {
+                actionMessage = Self.localOnlyRestoreActionMessage(
+                    subject: "本地书籍书签",
+                    itemLabel: "书签",
+                    report: localBookmarkReport
+                )
             } else {
-                var parts: [String] = [
-                    String(localized: "已恢复本地书籍笔记 \(localNoteReport.restoredCount) 条")
-                ]
-                if localNoteReport.skippedNewerOrSameCount > 0 {
-                    parts.append(String(localized: "保留较新或相同笔记 \(localNoteReport.skippedNewerOrSameCount) 条"))
+                let totalRestored = localNoteReport.restoredCount + localBookmarkReport.restoredCount
+                let totalSkippedNewer = localNoteReport.skippedNewerOrSameCount + localBookmarkReport.skippedNewerOrSameCount
+                let parts = Self.localMixedRestoreParts(
+                    restoredLabel: "本地书籍笔记",
+                    itemLabel: "本地笔记",
+                    report: localNoteReport
+                ) + Self.localMixedRestoreParts(
+                    restoredLabel: "本地书籍书签",
+                    itemLabel: "本地书签",
+                    report: localBookmarkReport
+                )
+                if totalRestored == 0 && totalSkippedNewer == 0 {
+                    actionMessage = String(localized: "未恢复本地书籍数据：") + parts.joined(separator: "，") + String(localized: "。", comment: "Sentence terminator")
+                } else if totalRestored == 0 {
+                    actionMessage = String(localized: "本地书籍数据无需更新：") + parts.joined(separator: "，") + String(localized: "。", comment: "Sentence terminator")
+                } else {
+                    actionMessage = String(localized: "恢复完成：") + parts.joined(separator: "，") + String(localized: "。", comment: "Sentence terminator")
                 }
-                if localNoteReport.skippedMissingBookCount > 0 {
-                    parts.append(String(localized: "因未找到对应本地书籍跳过 \(localNoteReport.skippedMissingBookCount) 条"))
-                }
-                actionMessage = String(localized: "恢复完成：") + parts.joined(separator: "，") + String(localized: "。", comment: "Sentence terminator")
             }
             return restoredBookIDs
         }
 
-        var localNoteSummaryParts: [String] = []
+        var localSummaryParts: [String] = []
         if !localNotes.isEmpty {
-            if localNoteReport.restoredCount > 0 {
-                localNoteSummaryParts.append(String(localized: "已恢复本地书籍笔记 \(localNoteReport.restoredCount) 条"))
-            }
-            if localNoteReport.skippedNewerOrSameCount > 0 {
-                localNoteSummaryParts.append(String(localized: "保留较新或相同本地笔记 \(localNoteReport.skippedNewerOrSameCount) 条"))
-            }
-            if localNoteReport.skippedMissingBookCount > 0 {
-                localNoteSummaryParts.append(String(localized: "因未找到对应本地书籍跳过 \(localNoteReport.skippedMissingBookCount) 条本地笔记"))
-            }
-            if localNoteReport.storeUnavailableCount > 0 {
-                localNoteSummaryParts.append(String(localized: "因当前环境无法写入跳过 \(localNoteReport.storeUnavailableCount) 条本地笔记"))
-            }
+            localSummaryParts.append(
+                contentsOf: Self.localMixedRestoreParts(
+                    restoredLabel: "本地书籍笔记",
+                    itemLabel: "本地笔记",
+                    report: localNoteReport
+                )
+            )
         }
-        let localNoteSuffix = localNoteSummaryParts.isEmpty
+        if !localBookmarks.isEmpty {
+            localSummaryParts.append(
+                contentsOf: Self.localMixedRestoreParts(
+                    restoredLabel: "本地书籍书签",
+                    itemLabel: "本地书签",
+                    report: localBookmarkReport
+                )
+            )
+        }
+        let localDataSuffix = localSummaryParts.isEmpty
             ? ""
-            : "；" + localNoteSummaryParts.joined(separator: "，")
+            : "；" + localSummaryParts.joined(separator: "，")
+        let fallbackSuffix = globalAppearanceFallback.noticeMessage.map { "；\($0)" } ?? ""
 
         if skippedNewerLocalProgressCount > 0 || skippedSourceCount > 0 {
-            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，按“\(strategy.title)”策略跳过 \(skippedSourceCount) 个书源、\(skippedNewerLocalProgressCount) 条书架记录") + localNoteSuffix + String(localized: "。", comment: "Sentence terminator")
+            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，按“\(strategy.title)”策略跳过 \(skippedSourceCount) 个书源、\(skippedNewerLocalProgressCount) 条书架记录") + localDataSuffix + fallbackSuffix + String(localized: "。", comment: "Sentence terminator")
         } else {
-            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，策略：\(strategy.title)") + localNoteSuffix + String(localized: "。", comment: "Sentence terminator")
+            actionMessage = String(localized: "恢复完成：已合并 \(restoredSourceCount) 个书源、\(restoredProgressCount) 条书架记录，策略：\(strategy.title)") + localDataSuffix + fallbackSuffix + String(localized: "。", comment: "Sentence terminator")
         }
         return restoredBookIDs
+    }
+
+    private static func localOnlyRestoreActionMessage(
+        subject: String,
+        itemLabel: String,
+        report: BackupAnnotationRestoreReport
+    ) -> String {
+        if report.storeUnavailableCount > 0 {
+            return String(localized: "未恢复\(subject)：当前环境暂不支持写入\(itemLabel)数据，已跳过 \(report.storeUnavailableCount) 条。")
+        }
+        if report.restoredCount == 0 && report.skippedNewerOrSameCount == 0 {
+            return String(localized: "未恢复\(subject)：本机未找到对应的本地书籍，已跳过 \(report.skippedMissingBookCount) 条。")
+        }
+        if report.restoredCount == 0 {
+            var parts: [String] = [
+                String(localized: "保留本机较新或相同\(itemLabel) \(report.skippedNewerOrSameCount) 条")
+            ]
+            if report.skippedMissingBookCount > 0 {
+                parts.append(String(localized: "因未找到对应本地书籍跳过 \(report.skippedMissingBookCount) 条"))
+            }
+            return String(localized: "\(subject)无需更新：") + parts.joined(separator: "，") + String(localized: "。", comment: "Sentence terminator")
+        }
+        var parts: [String] = [
+            String(localized: "已恢复\(subject) \(report.restoredCount) 条")
+        ]
+        if report.skippedNewerOrSameCount > 0 {
+            parts.append(String(localized: "保留较新或相同\(itemLabel) \(report.skippedNewerOrSameCount) 条"))
+        }
+        if report.skippedMissingBookCount > 0 {
+            parts.append(String(localized: "因未找到对应本地书籍跳过 \(report.skippedMissingBookCount) 条"))
+        }
+        return String(localized: "恢复完成：") + parts.joined(separator: "，") + String(localized: "。", comment: "Sentence terminator")
+    }
+
+    private static func localMixedRestoreParts(
+        restoredLabel: String,
+        itemLabel: String,
+        report: BackupAnnotationRestoreReport
+    ) -> [String] {
+        var parts: [String] = []
+        if report.restoredCount > 0 {
+            parts.append(String(localized: "已恢复\(restoredLabel) \(report.restoredCount) 条"))
+        }
+        if report.skippedNewerOrSameCount > 0 {
+            parts.append(String(localized: "保留较新或相同\(itemLabel) \(report.skippedNewerOrSameCount) 条"))
+        }
+        if report.skippedMissingBookCount > 0 {
+            parts.append(String(localized: "因未找到对应本地书籍跳过 \(report.skippedMissingBookCount) 条\(itemLabel)"))
+        }
+        if report.storeUnavailableCount > 0 {
+            parts.append(String(localized: "因当前环境无法写入跳过 \(report.storeUnavailableCount) 条\(itemLabel)"))
+        }
+        return parts
     }
 
     func decodeValidatedICloudBackup(from data: Data) throws -> BackupPackage {
@@ -2384,7 +2551,20 @@ final class MeViewModel: ObservableObject {
         return try? JSONDecoder.webDAVStateDecoder.decode(type, from: data)
     }
 
-    static func collectBackupSettings(userDefaults: UserDefaults) throws -> [BackupSettingRecord] {
+    static func collectBackupSettings(
+        userDefaults: UserDefaults,
+        appearanceLibrary: ReaderAppearanceLibrary? = nil,
+        migrationSafeArea: UIEdgeInsets? = nil
+    ) throws -> [BackupSettingRecord] {
+        let resolvedAppearanceLibrary = appearanceLibrary ?? (userDefaults === UserDefaults.standard ? .shared : nil)
+        if userDefaults.object(forKey: ReaderPreferencesStore.widgetTitleTopKey) != nil
+            || userDefaults.object(forKey: ReaderPreferencesStore.widgetBottomKey) != nil {
+            ReaderPreferencesStore.migrateWidgetVerticalMarginsToRelative(
+                defaults: userDefaults,
+                safeAreaInsets: migrationSafeArea
+            )
+        }
+        ReaderLongPressSelectionPreference.migrateLegacyTrialKeyIfNeeded(defaults: userDefaults)
         var settings: [BackupSettingRecord] = BackupConstants.settingKinds.compactMap { entry in
             let key = entry.key
             let kind = entry.value
@@ -2398,6 +2578,41 @@ final class MeViewModel: ObservableObject {
             switch kind {
             case .string:
                 guard let value = object as? String else { return nil }
+                if key == ReaderPreferencesStore.globalAppearanceStorageKey,
+                   let result = ReaderPreferencesStore.decodeAppearanceProfileWithMigrationInfo(
+                       defaults: userDefaults,
+                       key: key,
+                       migrationSafeArea: migrationSafeArea
+                   ) {
+                    let stamped = ReaderPreferencesStore.stampingCustomThemeIDs(
+                        on: result.profile,
+                        using: resolvedAppearanceLibrary
+                    )
+                    let shouldReencode = stamped != result.profile
+                        || (result.didBackfillLegacyFields && !result.hasDeferredVerticalWidgetMigration)
+                    if shouldReencode,
+                       let encoded = try? JSONEncoder().encode(stamped),
+                       let json = String(data: encoded, encoding: .utf8) {
+                        return BackupSettingRecord(key: key, kind: kind, value: json)
+                    }
+                }
+                if key == ReaderLayoutPresetStore.storageKey,
+                   (migrationSafeArea != nil || ReaderViewportLayout.currentWindowSafeAreaInsetsIfAvailable() != nil),
+                   let migrated = ReaderLayoutPresetStore.migrateStoredLibraryIfNeeded(
+                       in: userDefaults,
+                       migrationSafeArea: migrationSafeArea
+                   ),
+                   let json = ReaderLayoutPresetStore.encodeSerializedLibrary(migrated) {
+                    return BackupSettingRecord(key: key, kind: kind, value: json)
+                }
+                if key == ReaderTapZoneConfiguration.key,
+                   !ReaderTapZoneConfiguration.isValidRawValue(value) {
+                    return BackupSettingRecord(
+                        key: key,
+                        kind: kind,
+                        value: ReaderTapZoneConfiguration(rawValue: value).rawValue
+                    )
+                }
                 return BackupSettingRecord(key: key, kind: kind, value: value)
             case .bool:
                 let value = (object as? Bool) ?? ((object as? NSNumber)?.boolValue)
@@ -2438,11 +2653,14 @@ final class MeViewModel: ObservableObject {
         return settings.sorted { $0.key < $1.key }
     }
 
+    @discardableResult
     static func applyBackupSettings(
         _ settings: [BackupSettingRecord],
         userDefaults: UserDefaults,
-        speechProfileStore: TTSProfileStore? = nil
-    ) throws {
+        speechProfileStore: TTSProfileStore? = nil,
+        appearanceLibrary: ReaderAppearanceLibrary? = nil,
+        migrationSafeArea: UIEdgeInsets? = nil
+    ) throws -> BackupGlobalAppearanceRestoreFallback {
         let rssSubscriptions = try decodeRSSBackupValue(
             [RSSSubscription].self,
             key: BackupConstants.rssSubscriptionsKey,
@@ -2460,13 +2678,47 @@ final class MeViewModel: ObservableObject {
         // Load the live profile store before writing legacy endpoint settings.
         let speechProfiles = speechKeys.isEmpty ? nil
             : (speechProfileStore ?? (userDefaults === UserDefaults.standard ? .shared : nil))
+        let resolvedAppearanceLibrary = appearanceLibrary ?? (userDefaults === UserDefaults.standard ? .shared : nil)
+        var globalAppearanceFallback = BackupGlobalAppearanceRestoreFallback()
         let comicKey = ReaderPopGestureMode.comicPopGestureKey
         if !ordinarySettings.contains(where: { $0.key == comicKey }),
            let legacy = ordinarySettings.first(where: { $0.key == "r_popGestureType" }),
            let mode = Int(legacy.value) {
             userDefaults.set(mode, forKey: comicKey)
         }
+        let resolvedRestoreSafeArea = ordinarySettings.isEmpty
+            ? nil
+            : (migrationSafeArea ?? ReaderViewportLayout.currentWindowSafeAreaInsets())
+        let backupHasRelativeVerticalMargins = ordinarySettings.last(where: {
+            $0.key == ReaderPreferencesStore.widgetVerticalMarginsAreRelativeKey
+        })?.value == "true"
+        let backupHasVerticalWidgetKeys = ordinarySettings.contains(where: {
+            $0.key == ReaderPreferencesStore.widgetTitleTopKey
+                || $0.key == ReaderPreferencesStore.widgetBottomKey
+        })
+        let localWasRelativeBeforeRestore = userDefaults.bool(
+            forKey: ReaderPreferencesStore.widgetVerticalMarginsAreRelativeKey
+        )
+        // 若本机尚未完成旧版垂直边距迁移，先在合并备份前迁移本机原有旧值，
+        // 这样后续仅换算备份里实际出现的字段时，既不会改写本机已迁移字段，也不会遗漏本机未迁移旧字段。
+        if let resolvedRestoreSafeArea,
+           backupHasVerticalWidgetKeys || backupHasRelativeVerticalMargins {
+            ReaderPreferencesStore.migrateWidgetVerticalMarginsToRelative(
+                defaults: userDefaults,
+                safeAreaInsets: resolvedRestoreSafeArea
+            )
+        }
+        var hasGlobalAppearanceSetting = false
         for item in ordinarySettings where item.key != "r_popGestureType" {
+            if item.key == ReaderPreferencesStore.widgetVerticalMarginsAreRelativeKey {
+                // 不重置已完成迁移的共用版本标记，避免重新换算未包含在备份中的本机字段。
+                if item.value == "true" {
+                    userDefaults.set(true, forKey: item.key)
+                } else if !localWasRelativeBeforeRestore && !backupHasVerticalWidgetKeys {
+                    userDefaults.set(false, forKey: item.key)
+                }
+                continue
+            }
             switch item.kind {
             case .string:
                 userDefaults.set(item.value, forKey: item.key)
@@ -2478,13 +2730,60 @@ final class MeViewModel: ObservableObject {
                 }
             case .double:
                 if let value = Double(item.value) {
-                    userDefaults.set(value, forKey: item.key)
+                    if !backupHasRelativeVerticalMargins,
+                       let safeArea = resolvedRestoreSafeArea,
+                       let migrated = ReaderPreferencesStore.migratedLegacyVerticalWidgetMarginValue(
+                           forKey: item.key,
+                           rawValue: value,
+                           safeAreaInsets: safeArea
+                       ) {
+                        userDefaults.set(migrated, forKey: item.key)
+                    } else {
+                        userDefaults.set(value, forKey: item.key)
+                    }
                 }
             case .stringArray:
                 if let data = item.value.data(using: .utf8),
                    let value = try? JSONDecoder().decode([String].self, from: data) {
                     userDefaults.set(value, forKey: item.key)
                 }
+            }
+            if item.key == ReaderPreferencesStore.globalAppearanceStorageKey {
+                hasGlobalAppearanceSetting = true
+            }
+        }
+        if backupHasVerticalWidgetKeys {
+            userDefaults.set(true, forKey: ReaderPreferencesStore.widgetVerticalMarginsAreRelativeKey)
+        }
+        if let resolvedRestoreSafeArea {
+            if hasGlobalAppearanceSetting {
+                if let result = ReaderPreferencesStore.decodeAppearanceProfileWithMigrationInfo(
+                    defaults: userDefaults,
+                    key: ReaderPreferencesStore.globalAppearanceStorageKey,
+                    migrationSafeArea: resolvedRestoreSafeArea
+                ) {
+                    let reconciled = ReaderPreferencesStore.reconcileGlobalAppearanceForRestore(
+                        result.profile,
+                        using: resolvedAppearanceLibrary
+                    )
+                    globalAppearanceFallback = reconciled.fallback
+                    let shouldPersist = reconciled.profile != result.profile
+                        || (result.didBackfillLegacyFields && !result.hasDeferredVerticalWidgetMigration)
+                    if shouldPersist,
+                       let encoded = try? JSONEncoder().encode(reconciled.profile),
+                       let json = String(data: encoded, encoding: .utf8) {
+                        userDefaults.set(json, forKey: ReaderPreferencesStore.globalAppearanceStorageKey)
+                    }
+                }
+                ReaderPreferencesStore.notifyGlobalAppearanceReloaded(in: userDefaults)
+            }
+            ReaderPreferencesStore.notifyStandardLayoutReloaded(in: userDefaults)
+            if ordinarySettings.contains(where: { $0.key == ReaderLayoutPresetStore.storageKey }) {
+                _ = ReaderLayoutPresetStore.migrateStoredLibraryIfNeeded(
+                    in: userDefaults,
+                    migrationSafeArea: resolvedRestoreSafeArea
+                )
+                ReaderLayoutPresetStore.notifyReloaded(in: userDefaults)
             }
         }
         if rssSubscriptions != nil || rssArticles != nil {
@@ -2495,7 +2794,11 @@ final class MeViewModel: ObservableObject {
                 throw ReaderError.storageFailure(String(localized: "RSS 备份恢复失败，原有 RSS 快照已保留。"))
             }
         }
+        if ordinarySettings.contains(where: { $0.key == ReaderLongPressSelectionPreference.storageKey }) {
+            userDefaults.removeObject(forKey: ReaderLongPressSelectionPreference.legacyTrialStorageKey)
+        }
         speechProfiles?.restoreLegacySpeechSettings(keys: speechKeys)
+        return globalAppearanceFallback
     }
 
     private static func decodeRSSBackupValue<T: Decodable>(
