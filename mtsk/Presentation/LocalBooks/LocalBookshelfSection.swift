@@ -19,6 +19,9 @@ struct LocalBookshelfSection: View {
     let canChangeSelection: Bool
     let onSelectBook: (String) -> Void
     let onRemoveBook: (LocalBook) async -> Bool
+    @Binding var revealedSwipeID: String?
+    let pinnedBookIDs: [String]
+    let onTogglePin: (String) -> Void
     @State private var readingBook: LocalBook?
     /// 打开前在后台读取版式及识别漫画，呈现时直接使用结果。
     @State private var comicBookIDs: Set<String> = []
@@ -185,7 +188,7 @@ struct LocalBookshelfSection: View {
                 } else {
                     LazyVGrid(columns: listColumns, alignment: .leading, spacing: 0) {
                         ForEach(displayedBooks) { book in
-                            localBookCell(book) { localListRow(book) }
+                            localListCell(book)
                         }
                     }
                 }
@@ -260,27 +263,64 @@ struct LocalBookshelfSection: View {
             .buttonStyle(AppRowHighlightButtonStyle())
             .accessibilityAddTraits(focusedBookID == book.id ? .isSelected : [])
             .accessibilityIdentifier(identifier)
-            .contextMenu {
-                if book.format == .txt {
-                    Button { recognizingBook = book } label: { Label("重新识别目录", systemImage: "list.bullet.rectangle") }
-                }
-                BookshelfMoveGroupMenu(
-                    bookID: "local:\(book.id)",
-                    currentGroupID: book.groupID,
-                    customGroups: customGroups,
-                    onSelectGroup: { groupID in move(book, to: groupID) },
-                    onCreateAndMove: onCreateGroupAndMove.map { handler in { handler(book.id) } }
-                )
-                Button { detailBook = book } label: { Label("书籍详情", systemImage: "info.circle") }
-                Button(role: .destructive) { deletingBook = book } label: { Label("删除本地书籍", systemImage: "trash") }
-            }
+            .contextMenu { localBookshelfContextMenu(book) }
 
         }
     }
 
-    private func localListRow(_ book: LocalBook) -> some View {
+    /// 本地书列表行左滑：与在线书共用同一套「置顶 / 详情 / 删除」动作与手势门禁。
+    @ViewBuilder
+    private func localListCell(_ book: LocalBook) -> some View {
+        let swipeID = BookshelfPinStore.localKey(book.id)
+        let identifier = "bookshelf.local.\(book.id)"
+        if isEditing {
+            localBookCell(book) { localListRow(book) }
+        } else {
+            BookshelfSwipeRow(
+                id: swipeID,
+                isPinned: pinnedBookIDs.contains(swipeID),
+                revealedID: $revealedSwipeID,
+                onPin: { onTogglePin(swipeID) },
+                onDetail: { detailBook = book },
+                onDelete: { deletingBook = book },
+                onTap: { open(book) },
+                onTapCover: tapCoverOpensDetail ? { detailBook = book } : nil
+            ) { coverAction in
+                localListRow(book, coverAction: coverAction)
+                    .contextMenu { localBookshelfContextMenu(book) }
+                    .accessibilityElement(children: coverAction == nil ? .combine : .contain)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAddTraits(focusedBookID == book.id ? .isSelected : [])
+                    .accessibilityHint("轻点继续阅读，左滑置顶、查看详情或删除，长按移动分组或删除")
+                    .accessibilityIdentifier(identifier)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func localBookshelfContextMenu(_ book: LocalBook) -> some View {
+        let key = BookshelfPinStore.localKey(book.id)
+        let isPinned = pinnedBookIDs.contains(key)
+        Button { onTogglePin(key) } label: {
+            Label(isPinned ? "取消置顶" : "置顶", systemImage: isPinned ? "pin.slash" : "pin")
+        }
+        if book.format == .txt {
+            Button { recognizingBook = book } label: { Label("重新识别目录", systemImage: "list.bullet.rectangle") }
+        }
+        BookshelfMoveGroupMenu(
+            bookID: key,
+            currentGroupID: book.groupID,
+            customGroups: customGroups,
+            onSelectGroup: { groupID in move(book, to: groupID) },
+            onCreateAndMove: onCreateGroupAndMove.map { handler in { handler(book.id) } }
+        )
+        Button { detailBook = book } label: { Label("书籍详情", systemImage: "info.circle") }
+        Button(role: .destructive) { deletingBook = book } label: { Label("删除本地书籍", systemImage: "trash") }
+    }
+
+    private func localListRow(_ book: LocalBook, coverAction: (() -> Void)? = nil) -> some View {
         HStack(alignment: .top, spacing: 16) {
-            localCover(book, preset: .shelfRow)
+            localListCover(book, action: coverAction)
             VStack(alignment: .leading, spacing: 0) {
                 Text(book.title)
                     .appFont(size: 18)
@@ -302,6 +342,18 @@ struct LocalBookshelfSection: View {
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func localListCover(_ book: LocalBook, action: (() -> Void)?) -> some View {
+        if let action {
+            Button(action: action) { localCover(book, preset: .shelfRow) }
+                .buttonStyle(.plain)
+                .accessibilityLabel("查看《\(book.title)》详情")
+                .accessibilityIdentifier("bookshelf.cover.detail.\(book.title)")
+        } else {
+            localCover(book, preset: .shelfRow)
+        }
     }
 
     private func localCoverCard(_ book: LocalBook, preset: AppBookCoverPreset) -> some View {

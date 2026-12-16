@@ -279,7 +279,8 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     }
 
     private var filteredLocalBooks: [LocalBook] {
-        localLibrary.books.filter { $0.matchesShelf(selectedShelf, validGroupIDs: validGroupIDs) }
+        let books = localLibrary.books.filter { $0.matchesShelf(selectedShelf, validGroupIDs: validGroupIDs) }
+        return BookshelfPinStore.ordered(books, pinned: pinnedBookIDs, id: { BookshelfPinStore.localKey($0.id) })
     }
 
     private var filteredBooks: [BookshelfItemViewData] {
@@ -295,11 +296,15 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
 
     private var selectedBookCount: Int { selectedOnlineBookIDs.count + selectedLocalBookIDs.count }
 
-    private func togglePin(_ item: BookshelfItemViewData) {
+    private func togglePin(bookID: String) {
         withAnimation(.easeInOut(duration: 0.25)) {
-            pinnedBookIDs = BookshelfPinStore.toggle(item.bookID, in: pinnedBookIDs)
+            pinnedBookIDs = BookshelfPinStore.toggle(bookID, in: pinnedBookIDs)
         }
         UserDefaults.standard.set(pinnedBookIDs, forKey: BookshelfPinStore.key)
+    }
+
+    private func togglePin(_ item: BookshelfItemViewData) {
+        togglePin(bookID: item.bookID)
     }
 
     var body: some View {
@@ -348,7 +353,10 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                             selectedBookIDs: selectedLocalBookIDs,
                             canChangeSelection: !isApplyingBookSelection,
                             onSelectBook: { id in Self.toggleSelection(id, in: &selectedLocalBookIDs) },
-                            onRemoveBook: removeLocalBook
+                            onRemoveBook: removeLocalBook,
+                            revealedSwipeID: $revealedSwipeID,
+                            pinnedBookIDs: pinnedBookIDs,
+                            onTogglePin: { bookID in togglePin(bookID: bookID) }
                         )
                     }
                     if filteredBooks.isEmpty {
