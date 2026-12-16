@@ -15,8 +15,9 @@ struct SpeechRoleAISettingsView: View {
     @State private var message: String?
 
     var body: some View {
+        let isOfficialConfigured = OfficialReaderSpeechWebsite.isConfigured()
         Form {
-            if !customOnly {
+            if !customOnly && isOfficialConfigured {
                 Section("角色识别来源") {
                     Picker("识别模型", selection: Binding(
                         get: { settings.usesOfficialGateway },
@@ -26,6 +27,12 @@ struct SpeechRoleAISettingsView: View {
                         Text("自定义").tag(false)
                     }
                     .accessibilityIdentifier("speech.roles.ai.source")
+                }
+            } else if !customOnly && !isOfficialConfigured {
+                Section("角色识别来源") {
+                    Text(OfficialReaderSpeechWebsite.unavailableInSelfBuiltMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
             }
             if !settings.usesOfficialGateway {
@@ -47,8 +54,13 @@ struct SpeechRoleAISettingsView: View {
                 Toggle("允许发送本章进行角色分析", isOn: $allowed)
                     .accessibilityIdentifier("speech.roles.ai.consent")
                 if settings.usesOfficialGateway {
-                    Text("主动获取说话人或角色音色建议时，当前章节正文会发送给小米 MiMo。")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    if !OfficialReaderSpeechWebsite.isConfigured() {
+                        Text(OfficialReaderSpeechWebsite.unavailableInSelfBuiltMessage)
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        Text("主动获取说话人或角色音色建议时，当前章节正文会发送给小米 MiMo。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 } else {
                     Text("点击“获取 AI 建议”后，当前章节正文和待确认对白会发送至上方服务，用于建议候选角色。服务可能收费，其数据处理规则由服务商决定。更改接口或模型后需重新允许。")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -85,6 +97,9 @@ struct SpeechRoleAISettingsView: View {
     private func save() {
         // Normalize a copy: mutating the fields here would trigger onChange and revoke the just-saved consent.
         var draft = settings
+        if !OfficialReaderSpeechWebsite.isConfigured() {
+            draft.useOfficialGateway = false
+        }
         draft.endpoint = draft.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         draft.model = draft.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard draft.isConfigured else { return }

@@ -84,6 +84,13 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         }
     }
 
+    public var supportedSelectionMenuItems: Set<ReaderSelectionMenuItem> = Set(ReaderSelectionMenuItem.allCases) {
+        didSet {
+            guard oldValue != supportedSelectionMenuItems else { return }
+            forEachKnownPageVC { $0.supportedSelectionMenuItems = supportedSelectionMenuItems }
+        }
+    }
+
     var viewportLayout: ReaderViewportLayout? {
         didSet {
             guard oldValue != viewportLayout else { return }
@@ -1018,6 +1025,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
         let newVC = MTSKReadPageViewController()
         newVC.delegate = self
+        newVC.supportedSelectionMenuItems = supportedSelectionMenuItems
         idlePageVCPool.append(newVC)
         return newVC
     }

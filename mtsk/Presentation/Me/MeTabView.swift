@@ -241,10 +241,7 @@ private struct ReaderSettingsPage: View {
     @AppStorage("changLiang") private var keepScreenOn = false
     @AppStorage("tr_autoHomeIndicator") private var autoHideHomeIndicator = true
     @AppStorage("reader.page.turn.animation") private var pageTurnAnimationEnabled = true
-    @State private var showsTapZoneEditor = false
     @AppStorage(ReaderPrefetchPolicy.forwardCountKey) private var prefetchForwardCount = ReaderPrefetchPolicy.normalForwardCount
-    @AppStorage("tr_useLongPress") private var longPressSelectText = true
-    @AppStorage(ReaderPreferencesStore.readerTutorialNeverShowKey) private var hidesReaderTutorial = false
 
     private var currentWindowSafeAreaInsets: UIEdgeInsets {
         #if canImport(UIKit)
@@ -421,20 +418,18 @@ private struct ReaderSettingsPage: View {
             }
 
             Section("交互") {
-                Toggle("长按选择文字", isOn: $longPressSelectText)
-                Button("点击区域设置") {
-                    showsTapZoneEditor = true
+                NavigationLink {
+                    ReaderInteractionSettingsPage()
+                } label: {
+                    HStack {
+                        Text("阅读交互")
+                        Spacer()
+                        Text("滑动、点击与选字")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                .accessibilityIdentifier("reader.settings.tapZones")
-                NavigationLink("手势操作") {
-                    ReaderSwipeGestureEditor()
-                }
-                .accessibilityIdentifier("reader.settings.swipeGestures")
-                Toggle("显示阅读提示按钮", isOn: Binding(
-                    get: { !hidesReaderTutorial },
-                    set: { hidesReaderTutorial = !$0 }
-                ))
-                .accessibilityIdentifier("reader.settings.tutorial.button")
+                .accessibilityIdentifier("reader.settings.interaction")
             }
         }
         .appReadableListWidth()
@@ -443,9 +438,6 @@ private struct ReaderSettingsPage: View {
         }
         .sheet(item: $globalAppearanceDraft) { draft in
             ReaderBookAppearanceEditor(draft: draft, preferences: appearancePreferences, appearance: appearance)
-        }
-        .sheet(isPresented: $showsTapZoneEditor) {
-            ReaderTapZoneEditor()
         }
         .premiumPaywallSheet(feature: $paywallFeature)
         .background(
