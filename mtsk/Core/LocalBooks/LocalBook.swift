@@ -19,7 +19,7 @@ struct LocalBook: Codable, Identifiable, Equatable, Sendable {
     }
     let id: String
     var title: String
-    let author: String
+    var author: String
     let format: Format
     var chapters: [Chapter]
     var navigation: [Chapter]
@@ -27,6 +27,9 @@ struct LocalBook: Codable, Identifiable, Equatable, Sendable {
     var txtChapterTitleReplacement: String? = nil
     let coverPath: String?
     var customCoverPath: String? = nil
+    var introduction: String? = nil
+    /// 从其他书源匹配到的分类/标签，和本地文件自身的格式分开保存。
+    var tags: [String]? = nil
     var effectiveCoverPath: String? { customCoverPath ?? coverPath }
     let importedAt: Date
     var chapterIndex: Int = 0

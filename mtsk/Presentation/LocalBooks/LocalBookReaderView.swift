@@ -248,6 +248,7 @@ struct LocalBookReaderView: View {
     @State private var targetPath: String?
     @State private var resourcePath: String?
     @State private var originalResourcePath: String?
+    @State private var pendingCatalogResource: String?
     @State private var originalPDFPageIndex: Int?
     @State private var originalTargetPath: String?
     @State private var originalImagePreview: LocalEPUBImageReference?
@@ -292,7 +293,8 @@ struct LocalBookReaderView: View {
     }
 
     init(book: LocalBook, library: LocalBookLibrary, epubSpineLayout: EPUBPublicationParser.SpineLayout,
-         preloadedPaging: LocalBookPagingStore? = nil) {
+         preloadedPaging: LocalBookPagingStore? = nil,
+         initialChapter: Int? = nil, initialChapterPath: String? = nil) {
         self.book = book
         self.library = library
         self.epubSpineLayout = epubSpineLayout
@@ -304,14 +306,27 @@ struct LocalBookReaderView: View {
         let path = epubResume == nil ? book.lastResourcePath : epubResume?.path
         let progress = epubResume?.progression ?? book.progression
         let chapter = book.format == .pdf ? max(0, book.chapterIndex) : min(max(0, book.chapterIndex), max(0, book.chapters.count - 1))
-        _textOffset = State(initialValue: book.format == .epub ? offset : (offset ?? 0))
-        _initialTextOffset = State(initialValue: offset)
-        _legacyProgress = State(initialValue: offset == nil && progress > 0 && book.format != .pdf ? progress : nil)
-        _chapter = State(initialValue: epubResume?.chapter ?? chapter)
-        _progression = State(initialValue: progress)
-        _targetPath = State(initialValue: path)
-        _resourcePath = State(initialValue: path)
-        _originalTargetPath = State(initialValue: epubResume?.path)
+        let requestedChapter = initialChapter.map {
+            book.format == .pdf ? max(0, $0) : min(max(0, $0), max(0, book.chapters.count - 1))
+        }
+        let startsAtRequestedChapter = requestedChapter != nil
+        _pendingCatalogResource = State(initialValue: book.format == .epub && !startsAtRequestedChapter ? initialChapterPath : nil)
+        let requestedChapterPath: String? = {
+            guard let requestedChapter else { return nil }
+            if book.format == .pdf { return "pdf-page-\(requestedChapter)" }
+            return book.chapters.indices.contains(requestedChapter) ? book.chapters[requestedChapter].path : nil
+        }()
+        let requestedPath = initialChapterPath ?? (book.format == .epub ? requestedChapterPath : nil)
+        let requestedResourcePath: String? = initialChapterPath ?? requestedChapterPath
+        _textOffset = State(initialValue: startsAtRequestedChapter ? 0 : (book.format == .epub ? offset : (offset ?? 0)))
+        _initialTextOffset = State(initialValue: startsAtRequestedChapter ? 0 : offset)
+        _legacyProgress = State(initialValue: startsAtRequestedChapter ? nil
+            : (offset == nil && progress > 0 && book.format != .pdf ? progress : nil))
+        _chapter = State(initialValue: requestedChapter ?? epubResume?.chapter ?? chapter)
+        _progression = State(initialValue: startsAtRequestedChapter ? 0 : progress)
+        _targetPath = State(initialValue: startsAtRequestedChapter ? requestedPath : path)
+        _resourcePath = State(initialValue: startsAtRequestedChapter ? requestedResourcePath : path)
+        _originalTargetPath = State(initialValue: startsAtRequestedChapter ? requestedPath : epubResume?.path)
     }
     private var usesOriginalEPUB: Bool {
         book.format == .epub && (prefersOriginalEPUB ?? epubSpineLayout.isEntirelyFixed)
@@ -556,7 +571,13 @@ struct LocalBookReaderView: View {
             UIApplication.shared.isIdleTimerDisabled = preferences.keepScreenOn || advancing
         }
         .onChangeCompat(of: preferences.turnPageType) { autoReadSession.readingModeChanged(to: $0) }
-        .onAppear { catalogChapters = makeCatalogChapters() }
+        .onAppear {
+            catalogChapters = makeCatalogChapters()
+            if let path = pendingCatalogResource {
+                pendingCatalogResource = nil
+                _ = openBookResource(path)
+            }
+        }
         .task(id: book.id) {
             await annotationController.load(bookID: annotationBookID, repository: container.bookAnnotationRepository)
             await loadLocalBookmarks()
@@ -2097,10 +2118,7 @@ struct LocalBookReaderView: View {
     }
     private func makeCatalogChapters() -> [ChapterItem] {
         if book.format == .pdf {
-            let titles = Dictionary(pdfOutline.map { ($0.page, $0.title) }, uniquingKeysWith: { first, _ in first })
-            return (0..<chapterCount).map { page in
-                ChapterItem(sourceID: "local", title: titles[page] ?? "第 \(page + 1) 页", url: "pdf-page-\(page)", bookUrl: book.id, index: page)
-            }
+            return Self.pdfChapters(bookID: book.id, pageCount: chapterCount, outline: pdfOutline)
         }
         return book.catalogEntries.enumerated().map { index, item in
             ChapterItem(sourceID: "local", title: item.title, url: item.path, bookUrl: book.id, index: index)
@@ -2618,7 +2636,21 @@ struct LocalBookReaderView: View {
         let page: Int
         let depth: Int
     }
-    private static func outlineRows(_ document: PDFDocument) -> [PDFOutlineRow] {
+    nonisolated static func pdfCatalog(for book: LocalBook, in directory: URL? = nil) -> [ChapterItem]? {
+        guard book.format == .pdf else { return nil }
+        let url = (directory ?? LocalBookFiles.directory(book.id)).appendingPathComponent("original.pdf")
+        guard let document = PDFDocument(url: url), !document.isLocked, document.pageCount > 0 else { return nil }
+        return pdfChapters(bookID: book.id, pageCount: document.pageCount, outline: outlineRows(document))
+    }
+
+    nonisolated private static func pdfChapters(bookID: String, pageCount: Int, outline: [PDFOutlineRow]) -> [ChapterItem] {
+        let titles = Dictionary(outline.map { ($0.page, $0.title) }, uniquingKeysWith: { first, _ in first })
+        return (0..<pageCount).map { page in
+            ChapterItem(sourceID: "local", title: titles[page] ?? "第 \(page + 1) 页", url: "pdf-page-\(page)", bookUrl: bookID, index: page)
+        }
+    }
+
+    nonisolated private static func outlineRows(_ document: PDFDocument) -> [PDFOutlineRow] {
         var result: [PDFOutlineRow] = []
         func visit(_ node: PDFOutline, depth: Int, path: String) {
             guard depth < 32, result.count < 10_000 else { return }

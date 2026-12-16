@@ -52,19 +52,47 @@ enum RecentCoverImages {
         ].joined(separator: "|")
     }
 
-    /// 封面位从 `previousKey` 换到新的一组参数时，能不能先留着正在显示的图：书源、网址、尺寸都没变，
-    /// 只是本地路径不同。书架冷启动先摆的临时行没有封面缓存路径，补全后才带上，图还是同一张；
-    /// 清掉会闪回占位、再解码一遍才出图。网址为空时图只来自本地路径，路径不同就是不同的图。
+    private static let localRoot = LocalBookFiles.root.path + "/"
+    private static let customRoot = BookCustomCoverFiles.root.path + "/"
+
+    private static func localBookID(_ path: String) -> Substring? {
+        guard path.hasPrefix(localRoot) else { return nil }
+        let parts = path.dropFirst(localRoot.count).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count >= 2, !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
+              let id = parts.first, id.count == 64,
+              id.allSatisfy({ "0123456789abcdef".contains($0) }) else { return nil }
+        return id
+    }
+
+    /// 只认两个写入器生成的路径。网络缓存和 EPUB 内的同名图片仍按原规则过滤。
+    static func isCustomCover(_ path: String) -> Bool {
+        guard path.hasSuffix(".jpg") else { return false }
+        let stem: Substring
+        if path.hasPrefix(customRoot) {
+            stem = path.dropFirst(customRoot.count).dropLast(4)
+        } else if let id = localBookID(path) {
+            let prefix = localRoot + String(id) + "/custom-cover-"
+            guard path.hasPrefix(prefix) else { return false }
+            stem = path.dropFirst(prefix.count).dropLast(4)
+        } else { return false }
+        return stem.count == 36 && UUID(uuidString: String(stem)) != nil
+    }
+
+    /// 同一网址可能被多本书共用，不能把前一本的自选图暂借给下一本。
     static func keepsShownImage(
         previousKey: String?,
         sourceID: String,
         coverURL: String?,
+        localPath: String? = nil,
         width: CGFloat,
         height: CGFloat
     ) -> Bool {
-        guard let previousKey,
-              coverURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else { return false }
-        return previousKey.hasPrefix(remoteKey(sourceID: sourceID, coverURL: coverURL, width: width, height: height) + "|")
+        let prefix = remoteKey(sourceID: sourceID, coverURL: coverURL, width: width, height: height) + "|"
+        guard let previousKey, previousKey.hasPrefix(prefix) else { return false }
+        let previousPath = String(previousKey.dropFirst(prefix.count))
+        if let id = localBookID(previousPath) { return id == localBookID(localPath ?? "") }
+        return coverURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            && !previousPath.hasPrefix(customRoot) && localBookID(localPath ?? "") == nil
     }
 }
 
@@ -86,7 +114,7 @@ struct DecodedCoverImageView<Placeholder: View>: View {
     @State private var shownKey: String?
     @State private var loadID = UUID()
     /// 占位已经在屏幕上停留过一会儿：此后到的封面才值得淡入，首帧就有的直接显示。
-    @State private var hasRenderedPlaceholder = false
+    @State private var placeholderSince: TimeInterval?
 
     init(
         sourceID: String,
@@ -125,9 +153,17 @@ struct DecodedCoverImageView<Placeholder: View>: View {
         Self.recentKey(sourceID: sourceID, coverURL: coverURL, localPath: localPath, width: width, height: height)
     }
 
+    private var canKeepDisplayedImage: Bool {
+        shownKey == recentKey || RecentCoverImages.keepsShownImage(
+            previousKey: shownKey, sourceID: sourceID, coverURL: coverURL, localPath: localPath,
+            width: width, height: height
+        )
+    }
+
     var body: some View {
         Group {
-            if let loadedImage {
+            // SwiftUI 复用视图时，首帧早于 .task 执行，不能短暂显示另一本书的封面。
+            if let loadedImage = canKeepDisplayedImage ? loadedImage : Self.recentImages.object(forKey: recentKey as NSString) {
                 if AppBookCoverAppearanceKind.active.usesInkCover && showsSpine {
                     // 新版：真封面也有一道书脊，和占位封面同一种「立在纸上的书」质感；加载完淡入。
                     Image(uiImage: loadedImage)
@@ -148,13 +184,7 @@ struct DecodedCoverImageView<Placeholder: View>: View {
         }
         .frame(width: width, height: height)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .task(id: taskKey) {
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 120_000_000)
-                hasRenderedPlaceholder = true
-            }
-            await loadImage()
-        }
+        .task(id: taskKey) { await loadImage() }
     }
 
     private var taskKey: String {
@@ -173,12 +203,18 @@ struct DecodedCoverImageView<Placeholder: View>: View {
         // 同一封面位重新加载时保留正在显示的图（有变化时下面会换掉）；换了封面才清空，回到占位。
         if shownKey != recentKey {
             let recent = Self.recentImages.object(forKey: recentKey as NSString)
-            if recent != nil || !RecentCoverImages.keepsShownImage(
-                previousKey: shownKey, sourceID: sourceID, coverURL: coverURL, width: width, height: height
-            ) {
+            if recent != nil || !canKeepDisplayedImage {
                 loadedImage = recent
+                shownKey = recent == nil ? nil : recentKey
             }
-            shownKey = recentKey
+        }
+        placeholderSince = loadedImage == nil ? ProcessInfo.processInfo.systemUptime : nil
+        // 暂留图只有解码成功才能替换。失败时清掉旧图，取消的请求不得清掉后继请求的结果。
+        defer {
+            if !Task.isCancelled, loadID == currentID, shownKey != recentKey {
+                loadedImage = nil
+                shownKey = nil
+            }
         }
 
         let rawCoverURL = coverURL?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -233,7 +269,8 @@ struct DecodedCoverImageView<Placeholder: View>: View {
         RecentCoverImages.store(image, forKey: recentKey)
         shownKey = recentKey
         // 新版：网络/磁盘取回的封面从占位淡入；内存里已有的（首帧前就拿到）不做动画。经典原样替换。
-        if AppSkinBehavior.active.coverFadeIn, !AppMotion.reduceMotionEnabled, loadedImage == nil, hasRenderedPlaceholder {
+        if AppSkinBehavior.active.coverFadeIn, !AppMotion.reduceMotionEnabled, loadedImage == nil,
+           let placeholderSince, ProcessInfo.processInfo.systemUptime - placeholderSince >= 0.12 {
             withAnimation(.easeOut(duration: 0.28)) { loadedImage = image }
         } else {
             loadedImage = image
@@ -244,16 +281,16 @@ struct DecodedCoverImageView<Placeholder: View>: View {
         guard let path = path?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else {
             return nil
         }
-        return await decodedImage(contentsOfFile: path)
+        return await decodedImage(contentsOfFile: path, rejectsPlaceholder: !RecentCoverImages.isCustomCover(path))
     }
 
-    private func decodedImage(contentsOfFile path: String, cacheSalt: String? = nil) async -> UIImage? {
+    private func decodedImage(contentsOfFile path: String, cacheSalt: String? = nil, rejectsPlaceholder: Bool = true) async -> UIImage? {
         await DisplayImageDecoder.shared.image(
             contentsOfFile: path,
             identity: sourceID + "|" + (cacheSalt ?? ""),
             size: CGSize(width: width, height: height),
             scale: displayScale,
-            rejectsPlaceholder: true
+            rejectsPlaceholder: rejectsPlaceholder
         )
     }
 }

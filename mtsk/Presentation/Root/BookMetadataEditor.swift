@@ -98,12 +98,8 @@ struct BookMetadataEditor: View {
             }
         }
         .interactiveDismissDisabled(busy)
-        .sheet(isPresented: $pickingPhoto) {
-            BookCoverPhotoPicker { result in
-                pickingPhoto = false
-                if let result { acceptImage(result) }
-            }
-        }
+        .modifier(BookCoverImporters(pickingPhoto: $pickingPhoto, importingFile: $importingFile,
+                                     busy: $busy, acceptImage: acceptImage))
 #if canImport(UIKit)
         .sheet(isPresented: $pickingRemoteCover) {
             if let searchBookCoversUseCase {
@@ -122,20 +118,6 @@ struct BookMetadataEditor: View {
             }
         }
 #endif
-        .fileImporter(isPresented: $importingFile, allowedContentTypes: [.image]) { result in
-            switch result {
-            case .success(let url):
-                busy = true
-                Task { @MainActor in
-                    let result = await Task.detached(priority: .utility) {
-                        Result { try BookCoverPhotoPicker.read(url) }
-                    }.value
-                    busy = false
-                    acceptImage(result)
-                }
-            case .failure(let error): message = error.localizedDescription
-            }
-        }
     }
 
     private func acceptImage(_ result: Result<Data, Error>) {
@@ -149,6 +131,34 @@ struct BookMetadataEditor: View {
                 message = nil
             } catch { message = error.localizedDescription }
         }
+    }
+}
+
+/// 详情页直接保存，编辑器先预览，两处共用图片选择和文件读取逻辑。
+struct BookCoverImporters: ViewModifier {
+    @Binding var pickingPhoto: Bool
+    @Binding var importingFile: Bool
+    @Binding var busy: Bool
+    let acceptImage: @MainActor (Result<Data, Error>) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $pickingPhoto) {
+                BookCoverPhotoPicker { result in
+                    pickingPhoto = false
+                    if let result { acceptImage(result) }
+                }
+            }
+            .fileImporter(isPresented: $importingFile, allowedContentTypes: [.image]) { result in
+                busy = true
+                Task { @MainActor in
+                    let image = await Task.detached(priority: .utility) {
+                        result.flatMap { url in Result { try BookCoverPhotoPicker.read(url) } }
+                    }.value
+                    busy = false
+                    acceptImage(image)
+                }
+            }
     }
 }
 

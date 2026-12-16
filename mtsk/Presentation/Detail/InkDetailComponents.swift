@@ -51,7 +51,7 @@ struct InkDetailCatalogCard: View {
     @ObservedObject var list: ChapterListViewModel
     let progress: ReadingProgressEntry?
     let latestTitle: String?
-    let conversionMode: Int
+    var showsPages = false
 
     var body: some View {
         let chapters = list.chapters
@@ -63,7 +63,7 @@ struct InkDetailCatalogCard: View {
                     .modifier(CatalogCardTitleFont())
                     .foregroundStyle(InkPaper.ink)
                 if !chapters.isEmpty {
-                    Text("共 \(chapters.count) 章")
+                    Text(showsPages ? "共 \(chapters.count) 页" : "共 \(chapters.count) 章")
                         .appFont(size: 14)
                         .foregroundStyle(InkPaper.inkTertiary)
                 }
@@ -90,7 +90,7 @@ struct InkDetailCatalogCard: View {
                         } else {
                             let chapter = chapters[offset]
                             row(number: chapter.index + 1,
-                                title: ChineseConverter.convert(ChapterCatalogSnapshot.displayTitle(chapter.title), mode: conversionMode),
+                                title: ChapterCatalogSnapshot.displayTitle(chapter.title),
                                 isCurrent: currentOffset == offset, isCached: !chapter.isVolume && cachedIDs.contains(chapter.id))
                         }
                         if position < rows.count - 1 {

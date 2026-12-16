@@ -2704,6 +2704,13 @@ struct RootView: View {
         detailURL: String,
         bookID: String? = nil
     ) -> BookDetailView {
+        // 书架里已有这本书时，用已有标题/作者/封面先渲染，避免详情页在网络返回前显示占位标题。
+        if let bookID,
+           let shelfItem = bookshelfViewModel.books.first(where: { $0.bookID == bookID }),
+           shelfItem.sourceID == sourceID,
+           let item = shelfItem.asSearchBookItem(sourceName: sourceDisplayName(for: sourceID)) {
+            return makeBookDetailView(item, preferredBookID: bookID)
+        }
         let name = sourceDisplayName(for: sourceID)
         let placeholderItem = SearchBookItem(
             sourceID: sourceID,
@@ -3289,6 +3296,8 @@ extension View {
         }
     }
 
+    /// - Parameter fullScreenBack: 传入后启用全屏右滑返回；配合
+    ///   `disableMisTouchDuringSwipeBack(_:)` 可在滑动期间屏蔽页面点击。
     @ViewBuilder
     func hidesNavigationBarCompat(
         _ hidden: Bool = true,
@@ -3296,7 +3305,7 @@ extension View {
         onInterceptedBack: (() -> Void)? = nil,
         interactiveClose: BookInteractiveCloseAction? = nil,
         isNavigationRoot: Bool = false,
-        onBodySwipeBack: (() -> Void)? = nil
+        fullScreenBack: FullScreenBackAction? = nil
     ) -> some View {
         // 栈底页没有可返回的地方，照旧真隐藏：它的安全区会随首页内容自己变，透明栏的高度校正跟不住。
         if #available(iOS 26.0, *), hidden, !isNavigationRoot {
@@ -3308,19 +3317,19 @@ extension View {
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
                                           interactiveClose: interactiveClose, keepsInvisibleBar: true,
-                                          onBodySwipeBack: onBodySwipeBack)
+                                          fullScreenBack: fullScreenBack)
                 }
         } else if #available(iOS 16.0, *) {
             toolbar(hidden ? .hidden : .visible, for: .navigationBar)
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
-                                          interactiveClose: interactiveClose, onBodySwipeBack: onBodySwipeBack)
+                                          interactiveClose: interactiveClose, fullScreenBack: fullScreenBack)
                 }
         } else {
             navigationBarHidden(hidden)
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
-                                          interactiveClose: interactiveClose, onBodySwipeBack: onBodySwipeBack)
+                                          interactiveClose: interactiveClose, fullScreenBack: fullScreenBack)
                 }
         }
     }
@@ -3328,11 +3337,11 @@ extension View {
     @ViewBuilder
     private func navigationBackGesture(isEnabled: Bool, onInterceptedBack: (() -> Void)?,
                                        interactiveClose: BookInteractiveCloseAction?, keepsInvisibleBar: Bool = false,
-                                       onBodySwipeBack: (() -> Void)? = nil) -> some View {
+                                       fullScreenBack: FullScreenBackAction? = nil) -> some View {
         #if canImport(UIKit)
         NavigationBackGesture(isEnabled: isEnabled, onInterceptedBack: onInterceptedBack,
                               interactiveClose: interactiveClose, keepsInvisibleBar: keepsInvisibleBar,
-                              onBodySwipeBack: onBodySwipeBack)
+                              fullScreenBack: fullScreenBack)
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)

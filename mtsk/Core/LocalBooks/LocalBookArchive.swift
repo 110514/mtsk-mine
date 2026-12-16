@@ -165,6 +165,18 @@ enum LocalBookArchive {
         if saved.title != imported.title || coverData != nil {
             try await library.edit(id: imported.id, title: saved.title, coverData: coverData, removeCustomCover: false)
         }
+        let current = library.books.first(where: { $0.id == imported.id }) ?? imported
+        // 旧备份没有作者/标签/简介字段：缺失时保留导入后已有的值，避免恢复备份把后来匹配的信息清空。
+        let restoredAuthor = saved.author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? current.author : saved.author
+        let restoredTags = saved.tags ?? current.tags
+        let restoredIntroduction = saved.introduction ?? current.introduction
+        if restoredAuthor != current.author
+            || restoredTags != current.tags
+            || restoredIntroduction != current.introduction {
+            try await library.updateInfo(id: imported.id, author: restoredAuthor, tags: restoredTags,
+                                         introduction: restoredIntroduction)
+        }
         if imported.format == .txt, let pattern = saved.txtChapterPattern,
            pattern != imported.txtChapterPattern || saved.txtChapterTitleReplacement != imported.txtChapterTitleReplacement {
             try await library.rebuildTXTChapters(id: imported.id, pattern: pattern,
