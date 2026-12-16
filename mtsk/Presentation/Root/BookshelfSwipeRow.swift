@@ -1,257 +1,206 @@
 import SwiftUI
+import UIKit
 
-/// 书架列表行左滑露出「置顶 / 详情 / 删除」。书架是 ScrollView + LazyVGrid，用不了 List 的
-/// swipeActions，这里自己实现：只认横向为主的拖动，竖向滑动交给外层 ScrollView；
-/// 同一时间只展开一行（由外层传入的 revealedID 控制）。
+/// 每个书架只允许一行展开。外层 ScrollView 开始滚动时，结束当前行的系统编辑状态。
+@MainActor
+final class BookshelfSwipeSession: NSObject, ObservableObject {
+    private weak var activeTable: UITableView?
+    private weak var outerPan: UIPanGestureRecognizer?
+
+    func begin(_ table: UITableView) {
+        guard table !== activeTable else { return }
+        close(animated: true)
+        activeTable = table
+        BookshelfSwipeGate.isBlockingDrawer = true
+        var ancestor = table.superview
+        while let view = ancestor {
+            if let scroll = view as? UIScrollView {
+                outerPan = scroll.panGestureRecognizer
+                outerPan?.addTarget(self, action: #selector(scrollBegan(_:)))
+                break
+            }
+            ancestor = view.superview
+        }
+    }
+
+    @objc private func scrollBegan(_ gesture: UIPanGestureRecognizer) {
+        if gesture.state == .began { close(animated: true) }
+    }
+
+    func end(_ table: UITableView) {
+        // 前一行的关闭动画可能在下一行展开后才结束。
+        guard table === activeTable else { return }
+        outerPan?.removeTarget(self, action: #selector(scrollBegan(_:)))
+        outerPan = nil
+        activeTable = nil
+        BookshelfSwipeGate.isBlockingDrawer = false
+        BookshelfSwipeGate.noteHorizontalDragEnded()
+    }
+
+    func close(animated: Bool) {
+        guard let table = activeTable else { return }
+        end(table)
+        table.setEditing(false, animated: animated)
+    }
+
+    func tap(_ action: () -> Void) {
+        if activeTable != nil {
+            close(animated: true)
+            return
+        }
+        guard !BookshelfSwipeGate.isDrawerDragging, !BookshelfSwipeGate.shouldSuppressTap() else { return }
+        action()
+    }
+}
+
+/// 保持 LazyVGrid 的分列与懒加载。每个可见格子只承载一行，左滑完全由 UITableView 处理。
 struct BookshelfSwipeRow<Content: View>: View {
-    let id: String
+    let session: BookshelfSwipeSession
+    let rowHeight: CGFloat
     let isPinned: Bool
-    @Binding var revealedID: String?
     let onPin: () -> Void
     let onDetail: () -> Void
     let onDelete: () -> Void
-    /// 打开书。由这里决定是否算点击：刚发生过横向拖动、或有任意行处于展开状态时都不打开。
     let onTap: () -> Void
     let onTapCover: (() -> Void)?
     @ViewBuilder let content: ((_ coverAction: (() -> Void)?) -> Content)
 
-    private static var spring: Animation {
-        .interactiveSpring(response: 0.28, dampingFraction: 0.88)
-    }
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @GestureState private var isGestureActive = false
-    @State private var dragOffset: CGFloat = 0
-    @State private var dragAnchorX: CGFloat = 0
-    @State private var axisDecision: BookshelfDrawerPolicy.AxisDecision = .undecided
-    @State private var closesOtherRowOnly = false
-
-    private let buttonWidth: CGFloat = 68
-    private var actionsWidth: CGFloat { buttonWidth * 3 }
-    private var isRevealed: Bool { revealedID == id }
-
-    private var restingOffset: CGFloat { isRevealed ? -actionsWidth : 0 }
-    private var currentOffset: CGFloat {
-        let raw = restingOffset + dragOffset
-        if raw > 0 { return raw * 0.15 }
-        if raw < -actionsWidth { return -actionsWidth + (raw + actionsWidth) * 0.25 }
-        return raw
-    }
-
-    private var animatesCapsules: Bool {
-        if #available(iOS 26.0, *) { return !reduceMotion }
-        return false
-    }
-
-    private var swipeActions: some View {
-        let visibleWidth = min(max(-currentOffset, 0), actionsWidth)
-        // 以右缘为锚点，让三个胶囊随拖动一起放大、分开，松手时与书籍行共用弹簧动画。
-        let scale = animatesCapsules ? visibleWidth / actionsWidth : 1
-        return HStack(spacing: 0) {
-            actionButton(title: isPinned ? String(localized: "取消置顶") : String(localized: "置顶"),
-                         color: AppRowActionColor.pin, identifier: "bookshelf.swipe.pin", action: onPin)
-            actionButton(title: String(localized: "详情"), color: AppRowActionColor.share,
-                         identifier: "bookshelf.swipe.detail", action: onDetail)
-            actionButton(title: String(localized: "删除"), color: AppRowActionColor.delete,
-                         identifier: "bookshelf.swipe.delete", action: onDelete)
-        }
-        .frame(width: actionsWidth)
-        .scaleEffect(scale, anchor: .trailing)
-        .mask(alignment: .trailing) {
-            Rectangle().frame(width: visibleWidth)
-        }
-        .allowsHitTesting(isRevealed && abs(dragOffset) < 1)
-        .accessibilityHidden(!isRevealed)
-    }
-
     var body: some View {
-        ZStack(alignment: .trailing) {
-            swipeActions
+        let book = content(onTapCover.map { action in { session.tap(action) } })
+            .background(ShelfListAppearanceKind.active.hasTransparentBackground ? Color.clear : InkPaper.pageCanvas)
+            .contentShape(Rectangle())
+            .onTapGesture { session.tap(onTap) }
+        NativeShelfRow(session: session, rowHeight: rowHeight, isPinned: isPinned,
+                       onPin: onPin, onDetail: onDetail, onDelete: onDelete, row: AnyView(book))
+            .frame(maxWidth: .infinity)
+            .frame(height: rowHeight)
+    }
+}
 
-            content(onTapCover.map { action in { handleTap(action) } })
-                .background(ShelfListAppearanceKind.active.hasTransparentBackground ? Color.clear : InkPaper.pageCanvas)
-                .contentShape(Rectangle())
-                .offset(x: currentOffset)
-                // 点击与拖动分开处理：拖过的手势不会再被当成点击打开书；展开时点一下只收起。
-                .onTapGesture {
-                    handleTap(onTap)
-                }
+struct NativeShelfRow: UIViewControllerRepresentable {
+    let session: BookshelfSwipeSession
+    let rowHeight: CGFloat
+    let isPinned: Bool
+    let onPin: () -> Void
+    let onDetail: () -> Void
+    let onDelete: () -> Void
+    let row: AnyView
+
+    func makeUIViewController(context: Context) -> Controller { Controller(self) }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.update(self)
+    }
+
+    static func dismantleUIViewController(_ controller: Controller, coordinator: ()) {
+        controller.detach()
+    }
+
+    final class Controller: UIViewController, UITableViewDataSource, UITableViewDelegate {
+        private var parentRow: NativeShelfRow
+        private let table = UITableView(frame: .zero, style: .plain)
+        private let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
+        private var legacyHost: UIHostingController<AnyView>?
+
+        init(_ row: NativeShelfRow) {
+            parentRow = row
+            super.init(nibName: nil, bundle: nil)
         }
-        .clipped()
-        .modifier(horizontalDrag)
-        // 行被滚出、切到封面模式或换书架时不会走 close()：在这里收起并放开抽屉手势，
-        // 否则全局 gate 一直为 true，之后所有右滑都拉不出抽屉。
-        .onDisappear {
-            axisDecision = .undecided
-            dragAnchorX = 0
-            closesOtherRowOnly = false
-            dragOffset = 0
-            if revealedID == id { revealedID = nil }
-            if revealedID == nil { BookshelfSwipeGate.isBlockingDrawer = false }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func loadView() {
+            view = table
+            table.backgroundColor = .clear
+            table.separatorStyle = .none
+            table.contentInsetAdjustmentBehavior = .never
+            table.cellLayoutMarginsFollowReadableWidth = false
+            table.insetsContentViewsToSafeArea = false
+            table.rowHeight = parentRow.rowHeight
+            table.estimatedRowHeight = 0
+            table.scrollsToTop = false
+            // 只禁用表格自身的滚动 pan，保留 UIKit 的行操作识别器。
+            table.panGestureRecognizer.isEnabled = false
+            table.delaysContentTouches = false
+            table.dataSource = self
+            table.delegate = self
+            cell.backgroundColor = .clear
+            cell.selectionStyle = .none
+            cell.preservesSuperviewLayoutMargins = false
+            cell.layoutMargins = .zero
+            update(parentRow)
         }
-        .onChangeCompat(of: isGestureActive) { active in
-            guard !active else { return }
-            // 外层 ScrollView 接管滚动时会取消子视图 DragGesture 并跳过 onEnded，必须兜底归位。
-            Task { @MainActor in
-                await Task.yield()
-                guard !isGestureActive, axisDecision != .undecided || dragOffset != 0 else { return }
-                settleSwipe(translation: dragOffset, predicted: dragOffset)
+
+        func update(_ row: NativeShelfRow) {
+            parentRow = row
+            guard isViewLoaded else { return }
+            // 更新书籍信息时不 reloadData，避免打断正在进行的原生左滑。
+            if #available(iOS 16.0, *) {
+                cell.contentConfiguration = UIHostingConfiguration { row.row }.margins(.all, 0)
+            } else if let legacyHost {
+                legacyHost.rootView = row.row
+            } else {
+                let host = UIHostingController(rootView: row.row)
+                addChild(host)
+                host.view.backgroundColor = .clear
+                host.view.frame = cell.contentView.bounds
+                host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                cell.contentView.addSubview(host.view)
+                host.didMove(toParent: self)
+                legacyHost = host
             }
         }
-        .accessibilityAction(named: Text(isPinned ? String(localized: "取消置顶") : String(localized: "置顶")), onPin)
-        .accessibilityAction(named: Text("详情"), onDetail)
-        .accessibilityAction(named: Text("删除"), onDelete)
-    }
 
-    private func handleTap(_ action: () -> Void) {
-        guard !BookshelfSwipeGate.isDrawerDragging,
-              !BookshelfSwipeGate.shouldSuppressTap(),
-              axisDecision != .horizontal,
-              abs(dragOffset) < 1 else { return }
-        if revealedID != nil {
-            withAnimation(Self.spring) {
-                revealedID = nil
-                dragOffset = 0
+        func detach() {
+            parentRow.session.end(table)
+            table.delegate = nil
+            table.dataSource = nil
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            parentRow.session.end(table)
+            table.setEditing(false, animated: false)
+        }
+
+        func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { 1 }
+
+        func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell { cell }
+
+        func tableView(_ tableView: UITableView, canEditRowAt indexPath: IndexPath) -> Bool {
+            !BookshelfSwipeGate.isDrawerDragging
+        }
+
+        func tableView(_ tableView: UITableView, willBeginEditingRowAt indexPath: IndexPath) {
+            parentRow.session.begin(tableView)
+        }
+
+        func tableView(_ tableView: UITableView, didEndEditingRowAt indexPath: IndexPath?) {
+            parentRow.session.end(tableView)
+        }
+
+        func tableView(_ tableView: UITableView,
+                       trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+            guard !BookshelfSwipeGate.isDrawerDragging else { return nil }
+            let delete = action(String(localized: "删除"), .destructive, AppRowActionColor.delete, parentRow.onDelete)
+            let detail = action(String(localized: "详情"), .normal, AppRowActionColor.share, parentRow.onDetail)
+            let pinTitle = parentRow.isPinned ? String(localized: "取消置顶") : String(localized: "置顶")
+            let pin = action(pinTitle, .normal, AppRowActionColor.pin, parentRow.onPin)
+            let config = UISwipeActionsConfiguration(actions: [delete, detail, pin])
+            config.performsFirstActionWithFullSwipe = false
+            return config
+        }
+
+        private func action(_ title: String, _ style: UIContextualAction.Style, _ color: UIColor,
+                            _ perform: @escaping () -> Void) -> UIContextualAction {
+            let action = UIContextualAction(style: style, title: title) { _, _, completion in
+                completion(true)
+                perform()
             }
-            BookshelfSwipeGate.isBlockingDrawer = false
-        } else {
-            action()
+            action.backgroundColor = color
+            return action
         }
-    }
-
-    private var horizontalDrag: BookshelfHorizontalDrag {
-        BookshelfHorizontalDrag(isActive: $isGestureActive, canBegin: { velocity in
-            BookshelfDrawerPolicy.classifyRowSwipe(isRevealed: isRevealed,
-                hasAnyRevealed: revealedID != nil, translation: velocity,
-                isDrawerActive: BookshelfSwipeGate.isDrawerDragging) == .horizontal
-        }, onChanged: { value in
-                if axisDecision == .undecided {
-                    let decision = BookshelfDrawerPolicy.classifyRowSwipe(
-                        isRevealed: isRevealed,
-                        hasAnyRevealed: revealedID != nil,
-                        translation: value.translation,
-                        isDrawerActive: BookshelfSwipeGate.isDrawerDragging
-                    )
-                    guard decision != .undecided else { return }
-                    axisDecision = decision
-                    if decision == .vertical {
-                        // 对齐 UITableView：开始竖向滚动时自动收起已展开的行。
-                        if revealedID != nil {
-                            withAnimation(Self.spring) {
-                                revealedID = nil
-                                dragOffset = 0
-                            }
-                            BookshelfSwipeGate.isBlockingDrawer = false
-                        }
-                        return
-                    }
-                    dragAnchorX = value.translation.width
-                    BookshelfSwipeGate.isBlockingDrawer = true
-                    if let currentRevealed = revealedID, currentRevealed != id {
-                        withAnimation(Self.spring) { revealedID = nil }
-                        if value.translation.width > 0 {
-                            closesOtherRowOnly = true
-                            return
-                        }
-                    }
-                }
-                guard axisDecision == .horizontal, !closesOtherRowOnly else { return }
-                let deltaX = value.translation.width - dragAnchorX
-                if !isRevealed, deltaX > 0 {
-                    dragOffset = 0
-                    return
-                }
-                dragOffset = deltaX
-        }, onEnded: { value in
-            let deltaX = value.translation.width - dragAnchorX
-            let predictedDeltaX = value.predictedEndTranslation.width - dragAnchorX
-            settleSwipe(translation: deltaX, predicted: predictedDeltaX)
-        })
-    }
-
-    private func settleSwipe(translation: CGFloat, predicted: CGFloat) {
-        let wasHorizontal = axisDecision == .horizontal
-        let onlyClosedOther = closesOtherRowOnly
-        axisDecision = .undecided
-        dragAnchorX = 0
-        closesOtherRowOnly = false
-        guard wasHorizontal else {
-            if dragOffset != 0 {
-                withAnimation(Self.spring) { dragOffset = 0 }
-            }
-            BookshelfSwipeGate.isBlockingDrawer = revealedID != nil
-            return
-        }
-        BookshelfSwipeGate.noteHorizontalDragEnded()
-        if onlyClosedOther {
-            withAnimation(Self.spring) { dragOffset = 0 }
-            BookshelfSwipeGate.isBlockingDrawer = revealedID != nil
-            return
-        }
-        let current = restingOffset + translation
-        let projected = restingOffset + predicted
-        let shouldReveal: Bool
-        if isRevealed {
-            // 已展开状态：向右拖回超过 30% 或快速向右甩动即收起。
-            let draggedClosed = current > -actionsWidth * 0.7
-            let flickedClosed = translation > 16 && projected > -actionsWidth * 0.45
-            shouldReveal = !(draggedClosed || flickedClosed)
-        } else {
-            // 增加第三个按钮后仍保持约 62pt 的展开距离。
-            let draggedOpen = current <= -62
-            let flickedOpen = translation <= -22 && projected <= -actionsWidth * 0.55
-            shouldReveal = draggedOpen || flickedOpen
-        }
-        // 在同一个动画事务里同时更新 revealedID 和归零 dragOffset，消除松手瞬间的跳帧抖动。
-        let animation: Animation = animatesCapsules && shouldReveal
-            ? .interactiveSpring(response: 0.32, dampingFraction: 0.74)
-            : Self.spring
-        withAnimation(animation) {
-            revealedID = shouldReveal ? id : (isRevealed ? nil : revealedID)
-            dragOffset = 0
-        }
-        BookshelfSwipeGate.isBlockingDrawer = revealedID != nil
-    }
-
-    private func close() {
-        withAnimation(Self.spring) {
-            if revealedID == id { revealedID = nil }
-            dragOffset = 0
-        }
-        BookshelfSwipeGate.isBlockingDrawer = false
-    }
-
-    private func actionButton(
-        title: String,
-        color: UIColor,
-        identifier: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button {
-            close()
-            action()
-        } label: {
-            Text(title)
-                .font(.body)
-                .foregroundStyle(.white)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-                .padding(.horizontal, 4)
-                .frame(width: buttonWidth)
-                .frame(maxHeight: .infinity)
-                .background {
-                    if #available(iOS 26.0, *) {
-                        Capsule().fill(Color(uiColor: color))
-                            .frame(maxHeight: 52)
-                            .padding(3)
-                    } else {
-                        Color(uiColor: color)
-                    }
-                }
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(identifier)
     }
 }
 
