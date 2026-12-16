@@ -230,6 +230,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var viewModel: BookshelfViewModel
     @ObservedObject var localLibrary: LocalBookLibrary
+    @ObservedObject private var readingModeOverrides = BookReadingModeOverrideStore.shared
     let viewportWidth: CGFloat
     let bottomSafeAreaInset: CGFloat
     let displayMode: BookshelfDisplayMode
@@ -1031,6 +1032,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                     isPinned: pinnedBookIDs.contains(item.bookID),
                     revealedID: $revealedSwipeID,
                     onPin: { togglePin(item) },
+                    onDetail: { openBookDetail(item) },
                     onDelete: { onDelete(item) },
                     onTap: { openReader(item) },
                     onTapCover: tapCoverOpensDetail ? { openBookDetail(item) } : nil
@@ -1042,7 +1044,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                         .accessibilityElement(children: coverAction == nil ? .combine : .contain)
                         .accessibilityAddTraits(.isButton)
                         .accessibilityAddTraits(focused ? .isSelected : [])
-                        .accessibilityHint("轻点继续阅读，左滑置顶或删除，长按编辑书籍、查看详情、换源")
+                        .accessibilityHint("轻点继续阅读，左滑置顶、查看详情或删除，长按编辑书籍、查看详情、换源")
                         .accessibilityIdentifier("bookshelf.item.\(item.title)")
                 }
             }
@@ -1550,7 +1552,12 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     }
 
     private func resolvedSourceType(for item: BookshelfItemViewData) -> String? {
-        BookRuntimeKindStore.shared.sourceType(sourceID: item.sourceID, urls: [item.detailURL]) ?? item.sourceType
+        _ = readingModeOverrides.revision
+        return BookRuntimeKindStore.shared.sourceType(
+            sourceID: item.sourceID,
+            bookID: item.bookID,
+            urls: [item.detailURL]
+        ) ?? item.sourceType
     }
 
     private func isAudioBook(_ item: BookshelfItemViewData) -> Bool {

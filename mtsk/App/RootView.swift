@@ -66,6 +66,43 @@ extension CompatibleNavigationRoot where Sidebar == EmptyView {
     }
 }
 
+/// RootView 专用的栈根容器：与 `CompatibleNavigationRoot` 相同的降级结构，但
+/// iOS 16.0–16.3 把根栈绑定到 `RootNavigationCoordinator.path`（path 驱动），
+/// 目的地用值注册（见 `rootRouteDestination`）。
+/// 背景：16.0–16.3 的 `navigationDestination(isPresented:)` 在主题重建视图 /
+/// 嵌套 / 栈 stale 场景下会"绑定置位不 push"（表现为点搜索、设置没反应，大退
+/// App 才能进）；path 驱动 + 值注册在该区间实测可靠（详情页 legacy 通路同源）。
+/// 16.4+ 与旧上游行为保持完全一致（isPresented 包装、无 path 绑定）。
+struct PathBoundNavigationRoot<Content: View>: View {
+    @Binding var path: [AppRoute]
+    private let content: () -> Content
+
+    init(
+        path: Binding<[AppRoute]>,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        _path = path
+        self.content = content
+    }
+
+    var body: some View {
+        if #available(iOS 16.4, *) {
+            NavigationStack {
+                content()
+            }
+        } else if #available(iOS 16.0, *) {
+            NavigationStack(path: $path) {
+                content()
+            }
+        } else {
+            NavigationView {
+                content()
+            }
+            .navigationViewStyle(StackNavigationViewStyle())
+        }
+    }
+}
+
 private enum QuickGroupMoveTarget: Equatable, Identifiable {
     case online(String)
     case local(String)
@@ -188,6 +225,18 @@ private struct PendingExternalBackup: Identifiable {
     let summary: BackupImportSummary
 }
 
+private struct PendingExternalLayoutPreset: Identifiable {
+    let id = UUID()
+    let transferFile: ReaderLayoutPresetTransferFile
+}
+
+private struct PendingExternalLayoutTrial: Identifiable {
+    let id = UUID()
+    let preset: ReaderCustomLayoutPreset
+    let preferences: ReaderPreferencesStore
+    let previewContext: ReaderLivePreviewContext
+}
+
 struct RootView: View {
     let container: DependencyContainer
     @ObservedObject private var skinStore: AppSkinStore
@@ -229,6 +278,9 @@ struct RootView: View {
     @State private var historyTrialReaderItem: ReadingHistoryItem?
     @State private var historyDetailItem: ReadingHistoryItem?
     @State private var pendingExternalBackup: PendingExternalBackup?
+    @State private var pendingExternalLayoutPreset: PendingExternalLayoutPreset?
+    @State private var queuedExternalLayoutTrial: ReaderCustomLayoutPreset?
+    @State private var pendingExternalLayoutTrial: PendingExternalLayoutTrial?
     @State private var isRestoringExternalBackup = false
     @State private var historyStatsPresentationID: UUID?
     @State private var historyRefreshRevision = 0
@@ -246,6 +298,8 @@ struct RootView: View {
     @State private var quickGroupMoveTarget: QuickGroupMoveTarget?
     @State private var didBootstrap = false
     @State private var didCompleteBootstrap = false
+    /// UI 测试启动参数驱动的 deeplink 只处理一次（替代测试里不可编译的 Process/simctl）。
+    @State private var didHandleBootDeeplink = false
     @State private var didAttemptAutoResumeOnLaunch = false
     @State private var autoResumeLaunchTask: Task<Void, Never>?
     @State private var pendingSpotlightIdentifier: String?
@@ -437,7 +491,7 @@ struct RootView: View {
         ZStack(alignment: .topLeading) {
             // iPad 与 iPhone 共用香色外壳（头部 + 抽屉）：系统分栏侧栏在 iOS 26 竖屏会浮在
             // 内容和阅读器之上，功能又和抽屉重复。
-            CompatibleNavigationRoot {
+            PathBoundNavigationRoot(path: $navigationCoordinator.path) {
             GeometryReader { geo in
                 // 参考截图实测：抽屉占 338/428（约 79%），右侧露出约 90pt 书架。
                 let visibleRightStrip: CGFloat = 90
@@ -540,7 +594,7 @@ struct RootView: View {
                     appState.showToast(summary)
                 }
             }
-            .compatibleNavigationDestination(item: $navigationCoordinator.route) { route in
+            .rootRouteDestination(route: $navigationCoordinator.route) { route in
                 switch route {
                 case .siteManager:
                     SiteManagerReplicaView(viewModel: sourceLibraryViewModel)
@@ -583,13 +637,7 @@ struct RootView: View {
                         }
                     )
                 case .search(let query, let scopeID):
-                    SearchView(
-                        viewModel: searchViewModel,
-                        currentSourceID: scopeID ?? discoverViewModel.currentSearchSourceID,
-                        initialQuery: query,
-                        initialScope: scopeID.map { .single(sourceID: $0, sourceName: sourceDisplayName(for: $0)) },
-                        detailFactory: { makeBookDetailView($0) }
-                    )
+                    searchRouteView(query: query, scopeID: scopeID)
                 case .discoverSourcePicker:
                     sourcePickerPage
                 case .bookDetail(let sourceID, let detailURL, let bookID):
@@ -649,7 +697,12 @@ struct RootView: View {
             .zIndex(9999)
         }
     }
-    .id(skinStore.renderIdentity)
+    // iOS 16 卡死修复：主题切换原本靠 .id(renderIdentity) 把整棵内容树销毁重建，
+    // 在 16.0–16.3 会与纸墨背景的 GeometryReader 形成 AttributeGraph 布局依赖环，
+    // 主线程被占满后被 watchdog 在后台杀掉。SwiftUI 视图靠 .environment(\.appSkin) 与
+    // AppSkin*.active 自动刷新；UIKit 桥接视图（站点管理表格）改由 .appSkinDidChange 通知局部刷新。
+    // iOS 17+ 机制正常，保留原样。
+    .modifier(ThemeRenderIdentity(skinStore: skinStore))
     // 主题导入确认页（设置里「导入主题…」和外部打开共用）。挂在 .id 外面：装好切主题时内容树重建，确认页不受影响。
     .sheet(item: $skinStore.pendingImport, onDismiss: skinStore.importPresentationDidDismiss) { request in
         ThemeImportPreviewView(store: skinStore, request: request)
@@ -661,6 +714,7 @@ struct RootView: View {
         VoicePackImportPreviewSheet(coordinator: voicePackCoordinator, pending: pending)
     }
     .background(externalBackupConfirmationHook)
+    .background(externalLayoutPresetHooks)
     .premiumPaywallSheet(feature: Binding(
         get: { voicePackCoordinator.isPresentedInManager ? nil : voicePackCoordinator.paywallFeature },
         set: { voicePackCoordinator.paywallFeature = $0 }
@@ -858,6 +912,15 @@ struct RootView: View {
             }
         }
         .onOpenURL { url in
+            handleOpenURL(url)
+        }
+        // UI 测试启动参数：测试目标用 iOS Simulator SDK 编译，不能调 Process/simctl，
+        // 改由这里读取环境变量把 URL scheme 喂给同一套 handleOpenURL 逻辑。
+        .task(id: didCompleteBootstrap) {
+            guard isUITesting, didCompleteBootstrap, !didHandleBootDeeplink else { return }
+            guard let raw = ProcessInfo.processInfo.environment["MTSK_UI_TEST_BOOT_DEEPLINK"],
+                  let url = URL(string: raw) else { return }
+            didHandleBootDeeplink = true
             handleOpenURL(url)
         }
         .onContinueUserActivity(CSSearchableItemActionType) { activity in
@@ -1843,6 +1906,11 @@ struct RootView: View {
             || pendingSpotlightIdentifier != nil
             || !externalSourceFiles.isEmpty
             || externalSourceImportTask != nil
+            || pendingExternalBackup != nil
+            || pendingExternalLayoutPreset != nil
+            || queuedExternalLayoutTrial != nil
+            || pendingExternalLayoutTrial != nil
+            || isRestoringExternalBackup
             || sourceLibraryViewModel.isExternalImportPreviewPending
         let hasActiveRoute = homeMode != .bookshelf || drawerOffset >= 0.5
             || !navigationCoordinator.path.isEmpty
@@ -1900,6 +1968,11 @@ struct RootView: View {
                 && pendingSpotlightIdentifier == nil
                 && externalSourceFiles.isEmpty
                 && externalSourceImportTask == nil
+                && pendingExternalBackup == nil
+                && pendingExternalLayoutPreset == nil
+                && queuedExternalLayoutTrial == nil
+                && pendingExternalLayoutTrial == nil
+                && !isRestoringExternalBackup
                 && !sourceLibraryViewModel.isExternalImportPreviewPending
                 && !readAloudSession.isFullPlayerPresented
                 && !audioBookSession.isFullPlayerPresented
@@ -1949,7 +2022,7 @@ struct RootView: View {
     }
 
     private static var unsupportedExternalFileMessage: String {
-        String(localized: "支持 PDF、EPUB、TXT 书籍、JSON/JS/XBS 书源、MTSKBACKUP 备份、MTSKCONFIG 配置文件、TTF/OTF/TTC 字体、XMS 阅读主题、MTSKTHEME 界面主题及语音包。")
+        String(localized: "支持 PDF、EPUB、TXT 书籍、JSON/JS/XBS 书源、MTSKBACKUP 备份、MTSKCONFIG 配置文件、排版方案、TTF/OTF/TTC 字体、XMS 阅读主题、MTSKTHEME 界面主题及语音包。")
     }
 
     private var externalBackupConfirmationHook: some View {
@@ -2008,11 +2081,113 @@ struct RootView: View {
         }
     }
 
+    private var externalLayoutPresetHooks: some View {
+        ZStack {
+            Color.clear
+                .sheet(
+                    item: $pendingExternalLayoutPreset,
+                    onDismiss: handleExternalLayoutPresetSheetDismissed
+                ) { pending in
+                    ReaderLayoutPresetImportSheet(
+                        presetStore: ReaderLayoutPresetStore.shared,
+                        appearanceLibrary: ReaderAppearanceLibrary.shared,
+                        transferFile: pending.transferFile,
+                        onImported: { preset, applyNow in
+                            handleExternalLayoutPresetImported(preset, applyNow: applyNow)
+                        }
+                    )
+                }
+
+            Color.clear
+                .fullScreenCover(
+                    item: $pendingExternalLayoutTrial,
+                    onDismiss: {
+                        processExternalSourceFilesIfNeeded()
+                    }
+                ) { trial in
+                    ReaderUnifiedTypographyEditorView(
+                        preferences: trial.preferences,
+                        presetStore: ReaderLayoutPresetStore.shared,
+                        appearance: ReaderAppearanceLibrary.shared,
+                        previewContext: trial.previewContext,
+                        forceStandardScope: true,
+                        bookID: nil,
+                        allowsDialogueHighlight: false,
+                        showDialogueHighlight: false,
+                        initialTrialPreset: trial.preset,
+                        onDidCommit: { _ in
+                            ReaderPreferencesStore.notifyStandardLayoutReloaded(in: .standard)
+                            appState.showToast(String(localized: "已保存默认排版设置。"))
+                        },
+                        onDidCancel: {
+                            appState.showToast(String(localized: "已取消试用，方案「\(trial.preset.name)」已保留在方案库。"))
+                        }
+                    )
+                }
+        }
+    }
+
+    private var currentKeyWindowSafeAreaInsets: UIEdgeInsets {
+        #if canImport(UIKit)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        if let window = scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first {
+            return window.safeAreaInsets
+        }
+        #endif
+        return .zero
+    }
+
+    private func handleExternalLayoutPresetImported(
+        _ preset: ReaderCustomLayoutPreset,
+        applyNow: Bool
+    ) {
+        guard applyNow else {
+            appState.showToast(String(localized: "已导入排版方案「\(preset.name)」到方案库。"))
+            return
+        }
+        if pendingExternalLayoutPreset != nil {
+            queuedExternalLayoutTrial = preset
+        } else {
+            presentExternalLayoutTrial(preset)
+        }
+    }
+
+    private func handleExternalLayoutPresetSheetDismissed() {
+        if let preset = queuedExternalLayoutTrial {
+            queuedExternalLayoutTrial = nil
+            presentExternalLayoutTrial(preset)
+            return
+        }
+        processExternalSourceFilesIfNeeded()
+    }
+
+    private func presentExternalLayoutTrial(_ preset: ReaderCustomLayoutPreset) {
+        let preferences = ReaderPreferencesStore()
+        preferences.syncStandardPreferencesFromDefaults()
+        let theme = ReaderAppearanceLibrary.shared.theme(for: preferences.themeIndex)
+        let previewContext = ReaderLivePreviewContext.sample(
+            referenceViewportSize: WindowMetrics.current.size,
+            referenceSafeAreaInsets: currentKeyWindowSafeAreaInsets,
+            theme: theme,
+            allowsDoubleColumn: preferences.iPadDoubleCol,
+            turnPageType: preferences.turnPageType
+        )
+        pendingExternalLayoutTrial = PendingExternalLayoutTrial(
+            preset: preset,
+            preferences: preferences,
+            previewContext: previewContext
+        )
+    }
+
     private func processExternalSourceFilesIfNeeded() {
         guard didCompleteBootstrap,
               externalSourceImportTask == nil,
               pendingExternalBackup == nil,
               pendingConfigurationImport == nil,
+              pendingExternalLayoutPreset == nil,
+              queuedExternalLayoutTrial == nil,
+              pendingExternalLayoutTrial == nil,
               !isRestoringExternalBackup,
               !externalSourceFiles.isEmpty else { return }
         externalSourceImportTask = Task { @MainActor in
@@ -2045,6 +2220,16 @@ struct RootView: View {
                         )
                     } catch {
                         appState.showToast(String(localized: "读取备份失败：\(error.localizedDescription)"))
+                    }
+                case .layoutPreset:
+                    appState.showToast(String(localized: "正在解析排版方案…"))
+                    do {
+                        let transferFile = try await Task.detached(priority: .userInitiated) {
+                            try ReaderLayoutPresetTransferFile.readTransferFile(from: fileURL)
+                        }.value
+                        pendingExternalLayoutPreset = PendingExternalLayoutPreset(transferFile: transferFile)
+                    } catch {
+                        appState.showToast(String(localized: "读取排版方案失败：\(error.localizedDescription)"))
                     }
                 case .appTheme:
                     // 先确认再安装：确认页会列出主题信息，或把校验问题列出来供复制给 AI。
@@ -2103,7 +2288,8 @@ struct RootView: View {
                 }
                 if file.didAccess { file.url.stopAccessingSecurityScopedResource() }
                 externalSourceFiles.removeFirst()
-                if pendingExternalBackup != nil || pendingConfigurationImport != nil {
+                if pendingExternalBackup != nil || pendingConfigurationImport != nil
+                    || pendingExternalLayoutPreset != nil {
                     break
                 }
             }
@@ -2501,6 +2687,28 @@ struct RootView: View {
         }
     }
 
+    /// iOS 16.0–16.x 搜索页开详情：搜索页内嵌套 destination 不可用（16.0-16.3 不 push、
+    /// NavigationLink(isActive:) 在 NavigationStack 内闪退），走栈根路由——与书架/发现页
+    /// 开书同一通路，NavigationStack(path:) 数组驱动在 iOS 16 上可靠。
+    private func pushSearchDetailLegacy(_ item: SearchBookItem) {
+        navigationCoordinator.push(
+            .bookDetail(sourceID: item.sourceID, detailURL: item.detailUrl, bookID: nil)
+        )
+    }
+
+    /// 搜索页路由视图。SearchView 是泛型构造且带闭包参数，直接写在巨型 body 里会让
+    /// 类型推断超时（"unable to type-check in reasonable time"），必须隔离成独立方法。
+    private func searchRouteView(query: String?, scopeID: String?) -> some View {
+        SearchView(
+            viewModel: searchViewModel,
+            currentSourceID: scopeID ?? discoverViewModel.currentSearchSourceID,
+            initialQuery: query,
+            initialScope: scopeID.map { .single(sourceID: $0, sourceName: sourceDisplayName(for: $0)) },
+            detailFactory: { makeBookDetailView($0) },
+            pushDetailLegacy: { pushSearchDetailLegacy($0) }
+        )
+    }
+
     private func makeBookDetailView(
         _ item: SearchBookItem,
         preferredBookID: String? = nil,
@@ -2621,10 +2829,13 @@ struct RootView: View {
                 index: chapterIndex
             )
             let detailURL = ReadingDataHealth.detailURL(from: bookID)
-            let isBookshelf = bookshelfViewModel.books.contains(where: { $0.bookID == bookID })
+            let shelfItem = bookshelfViewModel.books.first(where: { $0.bookID == bookID })
+            let isBookshelf = shelfItem != nil
             let vm = ReaderViewModel(
                 bookID: bookID,
                 bookTitle: chapterTitle,
+                bookCoverURL: shelfItem?.coverURL,
+                bookCoverLocalPath: shelfItem?.localCoverPath,
                 bookDetailURL: detailURL,
                 chapter: chapter,
                 chapterListLoader: { forceRefresh, refreshContext in
@@ -2821,6 +3032,7 @@ struct RootView: View {
                 bookTitle: item.title,
                 bookAuthor: item.author == String(localized: "未知作者") ? nil : item.author,
                 bookCoverURL: item.coverURL,
+                bookCoverLocalPath: item.localCoverPath,
                 bookDetailURL: resolvedDetailURL,
                 sourceType: item.sourceType ?? "text",
                 chapter: chapter,
@@ -3029,6 +3241,26 @@ private struct BookshelfVideoReaderView: View {
 // MARK: - View Extensions
 
 extension View {
+    /// 根栈路由目的地注册：iOS 16.0–16.3 用值注册（`navigationDestination(for:)`，
+    /// 与 `PathBoundNavigationRoot` 的 path 驱动配对）；16.4+ / iOS 15 维持
+    /// `compatibleNavigationDestination(item:)` 的既有机制不变。
+    /// 16.0–16.3 的 isPresented 包装在主题重建 / 栈 stale 时会"置位不 push"
+    /// （点搜索、设置没反应，大退 App 才能进），值注册由栈统一按 path 内容
+    /// 重新解析，重建后自动恢复。
+    @ViewBuilder
+    func rootRouteDestination(
+        route: Binding<AppRoute?>,
+        @ViewBuilder destination: @escaping (AppRoute) -> some View
+    ) -> some View {
+        if #available(iOS 16.4, *) {
+            self.compatibleNavigationDestination(item: route, destination: destination)
+        } else if #available(iOS 16.0, *) {
+            self.navigationDestination(for: AppRoute.self, destination: destination)
+        } else {
+            self.compatibleNavigationDestination(item: route, destination: destination)
+        }
+    }
+
     @ViewBuilder
     func compatibleNavigationDestination<Item, Destination: View>(
         item: Binding<Item?>,
@@ -3272,6 +3504,22 @@ private final class RootSearchViewModelHolder: ObservableObject {
 
     init(_ searchViewModel: SearchViewModel) {
         self.searchViewModel = searchViewModel
+    }
+}
+
+/// 主题切换时的内容树重建策略。
+/// iOS 17+：沿用 `.id(renderIdentity)` 整树重建（机制正常，UIKit 视图借此重取色）。
+/// iOS 16.0–16.3：不重建整树，避免纸墨背景 + GeometryReader 触发 AttributeGraph 布局循环卡死；
+/// SwiftUI 视图靠 `\.appSkin` 环境与 `AppSkin*.active` 刷新，UIKit 表格靠 `.appSkinDidChange` 通知刷新。
+private struct ThemeRenderIdentity: ViewModifier {
+    @ObservedObject var skinStore: AppSkinStore
+
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content.id(skinStore.renderIdentity)
+        } else {
+            content
+        }
     }
 }
 

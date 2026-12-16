@@ -178,7 +178,12 @@ final class BookshelfViewModel: ObservableObject {
         catalogHydrationTask?.cancel()
         let targets = books.enumerated()
             .filter { index, item in
-                index < Self.hydratedCatalogCount || ReaderDestinationKind(sourceType: item.sourceType) == .comic
+                let resolvedType = BookRuntimeKindStore.shared.sourceType(
+                    sourceID: item.sourceID,
+                    bookID: item.bookID,
+                    urls: [item.detailURL]
+                ) ?? item.sourceType
+                return index < Self.hydratedCatalogCount || ReaderDestinationKind(sourceType: resolvedType) == .comic
                     || item.comicChapterFinished != nil
             }
             .map(\.element)
@@ -329,6 +334,7 @@ final class BookshelfViewModel: ObservableObject {
             bookTitle: item.originalTitle ?? item.title,
             bookAuthor: item.author,
             bookCoverURL: item.coverURL,
+            bookCoverLocalPath: item.localCoverPath,
             bookDetailURL: item.detailURL,
             chapterListURL: chapterListURL,
             chapter: chapter,

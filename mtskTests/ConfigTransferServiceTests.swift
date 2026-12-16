@@ -181,6 +181,60 @@ final class ConfigTransferServiceTests: XCTestCase {
         XCTAssertThrowsError(try ConfigTransferService.preview(package, against: defaults, fileName: "x"))
     }
 
+    // MARK: 设备绑定的背景索引
+
+    func testCustomThemeIndexIsNotExported() throws {
+        // 选到导入的自定义阅读主题时，索引是 ReaderAppearanceLibrary 按本机主题库
+        // 顺序分配的负数（首个是 -1）。换设备后同一索引可能没有主题或指向别的图片，
+        // 所以不写进文件；同一次导出里的普通设置照常带上。
+        defaults.set(-1, forKey: "reader.theme.index")
+        defaults.set(22.0, forKey: "tr_fontSize")
+
+        let keys = Set(ConfigTransferService.collectCurrent(from: defaults).map(\.key))
+
+        XCTAssertFalse(keys.contains("reader.theme.index"), "自定义主题索引是设备绑定的，不该导出")
+        XCTAssertTrue(keys.contains("tr_fontSize"))
+    }
+
+    func testBuiltInThemeIndexIsExported() {
+        // 内置主题各设备编号一致，应当照常导出。
+        defaults.set(3, forKey: "reader.theme.index")
+        let entries = ConfigTransferService.collectCurrent(from: defaults)
+        XCTAssertTrue(entries.contains { $0.key == "reader.theme.index" })
+    }
+
+    func testPreviewSkipsCustomThemeIndexButKeepsFontSize() throws {
+        // 旧版本导出的文件里可能带着本机的负数索引。导入时应只跳过这一项，
+        // 其余设置（这里是最典型的字号）仍然能恢复，而不是整份文件被拒。
+        defaults.set(16.0, forKey: "tr_fontSize")
+        let package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(switchKey: "reader.theme.index", value: .int(-1)),
+            ConfigTransferEntry(switchKey: "tr_fontSize", value: .double(22.0))
+        ])
+
+        let preview = try ConfigTransferService.preview(package, against: defaults, fileName: "x.mtskconfig")
+
+        XCTAssertEqual(preview.differences.map(\.key), ["tr_fontSize"])
+        XCTAssertEqual(preview.differences.first?.change, .changed)
+        XCTAssertEqual(preview.ignoredKeys, ["reader.theme.index"])
+        XCTAssertNil(defaults.object(forKey: "reader.theme.index"), "预览不应写入任何东西")
+    }
+
+    func testCustomThemeIndexRoundTripPreview() throws {
+        // 「选中自定义主题 + 修改字号 → 导出 → 导入预览」整条链路。
+        defaults.set(-2, forKey: "reader.theme.index")
+        defaults.set(22.0, forKey: "tr_fontSize")
+        let data = try ConfigTransferService.makePackage(from: defaults).encodedData()
+
+        defaults.set(3, forKey: "reader.theme.index")
+        defaults.set(16.0, forKey: "tr_fontSize")
+        let package = try ConfigTransferPackage.decode(from: data)
+        let preview = try ConfigTransferService.preview(package, against: defaults, fileName: "roundtrip.mtskconfig")
+
+        XCTAssertEqual(preview.differences.map(\.key), ["tr_fontSize"])
+        XCTAssertNil(preview.ignoredKeys.first, "导出时已剔除，导入预览不应再出现忽略项")
+    }
+
     // MARK: 导入
 
     func testApplyWritesOnlySelectedKeys() throws {

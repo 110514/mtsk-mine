@@ -333,7 +333,22 @@ enum ConfigTransferService {
                   value.kind == item.kind else {
                 return nil
             }
+            // 设备绑定的值（如本机自定义背景的负数索引）在别的设备上没有意义，不导出。
+            if item.isDeviceLocal, !Self.isPortable(value, for: item) { return nil }
             return ConfigTransferEntry(switchKey: item.key, value: value)
+        }
+    }
+
+    /// 设备绑定的值是否仍能跨设备使用。
+    ///
+    /// 目前只有阅读背景索引是设备绑定的：`0` 及以上的内置主题各设备编号一致，
+    /// 负数索引指向本机导入的自定义主题，换个设备就可能没有或用成另一张图。
+    private static func isPortable(_ value: ConfigTransferValue, for item: ConfigTransferSwitch) -> Bool {
+        switch value {
+        case .int(let number):
+            return number >= 0
+        default:
+            return true
         }
     }
 
@@ -371,6 +386,12 @@ enum ConfigTransferService {
                 throw ConfigTransferError.invalidValue(key: entry.key, title: item.title)
             }
             if let validator = item.validator, !validator(value) {
+                // 设备绑定的值（旧版本导出的自定义背景索引等）只跳过这一项，
+                // 不因此拒绝整份文件；否则同一文件里的字号等设置也无法恢复。
+                if item.isDeviceLocal {
+                    ignored.append(entry.key)
+                    continue
+                }
                 throw ConfigTransferError.invalidValue(key: entry.key, title: item.title)
             }
             accepted.append((item, value))

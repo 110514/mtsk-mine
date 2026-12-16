@@ -105,6 +105,14 @@ struct ConfigTransferSwitch: Identifiable, Sendable {
     /// 避免一个越界的整数把阅读器写进非法状态。
     let validator: (@Sendable (ConfigTransferValue) -> Bool)?
 
+    /// 取值是否与**当前设备**绑定。
+    ///
+    /// 阅读背景选到导入的自定义主题时，`ReaderAppearanceLibrary` 会按本机主题库顺序
+    /// 分配负数索引（首个是 `-1`）。这个索引只在本机有意义：别的设备可能没有这个主题，
+    /// 或者同一个索引对应完全不同的图片。所以这类值不导出，导入时也只跳过这一项，
+    /// 不因此拒绝整份文件（同一文件里的字号等设置照常恢复）。
+    let isDeviceLocal: Bool
+
     var id: String { key }
 
     init(
@@ -112,13 +120,15 @@ struct ConfigTransferSwitch: Identifiable, Sendable {
         _ kind: ConfigTransferValueKind,
         _ title: String,
         _ group: ConfigTransferGroup,
-        validator: (@Sendable (ConfigTransferValue) -> Bool)? = nil
+        validator: (@Sendable (ConfigTransferValue) -> Bool)? = nil,
+        isDeviceLocal: Bool = false
     ) {
         self.key = key
         self.kind = kind
         self.title = title
         self.group = group
         self.validator = validator
+        self.isDeviceLocal = isDeviceLocal
     }
 }
 
@@ -164,6 +174,10 @@ enum ConfigTransferCatalog {
     /// 有界枚举类开关的取值范围。
     private enum Bounds {
         /// 阅读主题索引（0…N），阅读器越界会回退默认，但仍做上限保护。
+        ///
+        /// 导入的自定义主题用负数索引，它们只在本机有意义：导出时已被剔除，
+        /// 旧版本文件里若带着，`validate` 会把这一项计入忽略清单而不是拒绝整份文件
+        /// （见 `ConfigTransferSwitch.isDeviceLocal`）。
         static let themeIndex = 0...64
         /// 繁体模式 / 字体转换。
         static let conversionMode = 0...4
@@ -251,7 +265,7 @@ enum ConfigTransferCatalog {
 
     private static let readerSwitches: [ConfigTransferSwitch] = [
         ConfigTransferSwitch("reader.theme.index", .int, "阅读背景", .reader,
-                             validator: intIn(Bounds.themeIndex)),
+                             validator: intIn(Bounds.themeIndex), isDeviceLocal: true),
         ConfigTransferSwitch("tr_fontName", .string, "阅读字体", .reader),
         ConfigTransferSwitch("tr_fontSize", .double, "正文字号", .reader,
                              validator: doubleIn(Bounds.fontSize)),
