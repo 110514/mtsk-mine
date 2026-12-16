@@ -10,7 +10,6 @@ import SwiftUI
 
 /// 新版列表的尺寸（经典保持 44 / 28 不变）。
 enum SiteManagerTableMetrics {
-    static let inkRowHeight: CGFloat = 50
     static let inkHeaderHeight: CGFloat = 34
 }
 
@@ -45,7 +44,7 @@ struct SiteManagerTableView: UIViewRepresentable {
             tableView.separatorColor = InkPaper.uiHairline
         }
         tableView.separatorInset = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 0)
-        tableView.rowHeight = ink ? SiteManagerTableMetrics.inkRowHeight : 44
+        tableView.rowHeight = AppRowSwipeActions.rowHeight
         tableView.estimatedRowHeight = tableView.rowHeight
         tableView.sectionHeaderHeight = ink ? SiteManagerTableMetrics.inkHeaderHeight : 28
         tableView.estimatedSectionHeaderHeight = tableView.sectionHeaderHeight
@@ -271,37 +270,12 @@ struct SiteManagerTableView: UIViewRepresentable {
             let source = parent.sections[indexPath.section].sources[indexPath.row]
             let isTop = parent.pinnedTopIDs.contains(source.id)
 
-            let deleteAction = UIContextualAction(
-                style: .destructive,
-                title: "删除"
-            ) { [weak self] _, _, completion in
-                self?.parent.onDelete(source)
-                completion(true)
-            }
-            deleteAction.backgroundColor = AppRowActionColor.delete
-
-            let shareAction = UIContextualAction(
-                style: .normal,
-                title: "分享"
-            ) { [weak self] _, _, completion in
-                self?.parent.onShare(source)
-                completion(true)
-            }
-            shareAction.backgroundColor = AppRowActionColor.share
-
-            let topTitle = isTop ? "取消置顶" : "置顶"
-            let topAction = UIContextualAction(
-                style: .normal,
-                title: topTitle
-            ) { [weak self] _, _, completion in
-                self?.parent.onToggleTop(source)
-                completion(true)
-            }
-            topAction.backgroundColor = AppRowActionColor.pin
-
-            let config = UISwipeActionsConfiguration(actions: [deleteAction, shareAction, topAction])
-            config.performsFirstActionWithFullSwipe = false
-            return config
+            return AppRowSwipeActions.configuration(
+                isPinned: isTop, middleTitle: String(localized: "分享"),
+                onDelete: { [weak self] in self?.parent.onDelete(source) },
+                onMiddle: { [weak self] in self?.parent.onShare(source) },
+                onPin: { [weak self] in self?.parent.onToggleTop(source) }
+            )
         }
 
         // MARK: - Long Press to Select

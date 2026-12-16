@@ -96,10 +96,38 @@ struct NativeShelfRow: UIViewControllerRepresentable {
         controller.detach()
     }
 
+    /// 表格只有一本书，上下留白也属于同一行，允许从封面顶部或底部起滑。
+    private final class BookTable: UITableView {
+        override func indexPathForRow(at point: CGPoint) -> IndexPath? {
+            guard bounds.contains(point), contentInset.top > 0 else {
+                return super.indexPathForRow(at: point)
+            }
+            return super.indexPathForRow(at: CGPoint(x: point.x, y: bounds.midY))
+        }
+    }
+
+    /// 仅扩大书籍内容的纵向范围，横向位置仍由系统左滑动画控制。
+    private final class BookCell: UITableViewCell {
+        var bookHeight: CGFloat = 0
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard bookHeight > bounds.height else { return }
+            var frame = contentView.frame
+            frame.origin.y = bounds.midY - bookHeight / 2
+            frame.size.height = bookHeight
+            contentView.frame = frame
+        }
+
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            super.point(inside: point, with: event) || contentView.frame.contains(point)
+        }
+    }
+
     final class Controller: UIViewController, UITableViewDataSource, UITableViewDelegate {
         private var parentRow: NativeShelfRow
-        private let table = UITableView(frame: .zero, style: .plain)
-        private let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
+        private let table = BookTable(frame: .zero, style: .plain)
+        private let cell = BookCell(style: .default, reuseIdentifier: nil)
         private var legacyHost: UIHostingController<AnyView>?
 
         init(_ row: NativeShelfRow) {
@@ -117,7 +145,6 @@ struct NativeShelfRow: UIViewControllerRepresentable {
             table.contentInsetAdjustmentBehavior = .never
             table.cellLayoutMarginsFollowReadableWidth = false
             table.insetsContentViewsToSafeArea = false
-            table.rowHeight = parentRow.rowHeight
             table.estimatedRowHeight = 0
             table.scrollsToTop = false
             // 只禁用表格自身的滚动 pan，保留 UIKit 的行操作识别器。
@@ -126,6 +153,7 @@ struct NativeShelfRow: UIViewControllerRepresentable {
             table.dataSource = self
             table.delegate = self
             cell.backgroundColor = .clear
+            cell.clipsToBounds = false
             cell.selectionStyle = .none
             cell.preservesSuperviewLayoutMargins = false
             cell.layoutMargins = .zero
@@ -135,6 +163,21 @@ struct NativeShelfRow: UIViewControllerRepresentable {
         func update(_ row: NativeShelfRow) {
             parentRow = row
             guard isViewLoaded else { return }
+            // iOS 26 的原生胶囊沿用书源行高，旧系统的矩形操作仍铺满整行。
+            let height: CGFloat
+            if #available(iOS 26.0, *) {
+                height = min(row.rowHeight, AppRowSwipeActions.rowHeight)
+            } else {
+                height = row.rowHeight
+            }
+            if table.rowHeight != height || cell.bookHeight != row.rowHeight {
+                let inset = (row.rowHeight - height) / 2
+                table.rowHeight = height
+                table.contentInset = UIEdgeInsets(top: inset, left: 0, bottom: inset, right: 0)
+                table.contentOffset = CGPoint(x: 0, y: -inset)
+                cell.bookHeight = row.rowHeight
+                cell.setNeedsLayout()
+            }
             // 更新书籍信息时不 reloadData，避免打断正在进行的原生左滑。
             if #available(iOS 16.0, *) {
                 cell.contentConfiguration = UIHostingConfiguration { row.row }.margins(.all, 0)
@@ -183,23 +226,10 @@ struct NativeShelfRow: UIViewControllerRepresentable {
         func tableView(_ tableView: UITableView,
                        trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
             guard !BookshelfSwipeGate.isDrawerDragging else { return nil }
-            let delete = action(String(localized: "删除"), .destructive, AppRowActionColor.delete, parentRow.onDelete)
-            let detail = action(String(localized: "详情"), .normal, AppRowActionColor.share, parentRow.onDetail)
-            let pinTitle = parentRow.isPinned ? String(localized: "取消置顶") : String(localized: "置顶")
-            let pin = action(pinTitle, .normal, AppRowActionColor.pin, parentRow.onPin)
-            let config = UISwipeActionsConfiguration(actions: [delete, detail, pin])
-            config.performsFirstActionWithFullSwipe = false
-            return config
-        }
-
-        private func action(_ title: String, _ style: UIContextualAction.Style, _ color: UIColor,
-                            _ perform: @escaping () -> Void) -> UIContextualAction {
-            let action = UIContextualAction(style: style, title: title) { _, _, completion in
-                completion(true)
-                perform()
-            }
-            action.backgroundColor = color
-            return action
+            return AppRowSwipeActions.configuration(
+                isPinned: parentRow.isPinned, middleTitle: String(localized: "详情"),
+                onDelete: parentRow.onDelete, onMiddle: parentRow.onDetail, onPin: parentRow.onPin
+            )
         }
     }
 }

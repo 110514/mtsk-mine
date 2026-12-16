@@ -5,6 +5,33 @@ import XCTest
 
 final class BookshelfNativeSwipeTests: XCTestCase {
     @MainActor
+    func testCompactActionsKeepFullBookHeightAndHitArea() throws {
+        let row = NativeShelfRow(session: BookshelfSwipeSession(), rowHeight: 108, isPinned: true,
+                                 onPin: {}, onDetail: {}, onDelete: {}, row: AnyView(Text("书名")))
+        let controller = NativeShelfRow.Controller(row)
+        let table = try XCTUnwrap(controller.view as? UITableView)
+        table.frame = CGRect(x: 0, y: 0, width: 390, height: 108)
+        table.layoutIfNeeded()
+        let index = IndexPath(row: 0, section: 0)
+        let cell = try XCTUnwrap(table.cellForRow(at: index))
+        cell.layoutIfNeeded()
+        if #available(iOS 26.0, *) {
+            XCTAssertEqual(table.rowHeight, AppRowSwipeActions.rowHeight)
+        } else {
+            XCTAssertEqual(table.rowHeight, 108)
+        }
+        XCTAssertEqual(cell.frame.midY, table.bounds.midY, accuracy: 0.5)
+        XCTAssertEqual(cell.contentView.frame.height, 108, accuracy: 0.5)
+        for y in [table.bounds.minY + 4, table.bounds.midY, table.bounds.maxY - 4] {
+            let point = CGPoint(x: 32, y: y)
+            XCTAssertEqual(table.indexPathForRow(at: point), index)
+            XCTAssertTrue(cell.point(inside: cell.convert(point, from: table), with: nil))
+        }
+        let config = try XCTUnwrap(controller.tableView(table, trailingSwipeActionsConfigurationForRowAt: index))
+        XCTAssertEqual(config.actions.last?.title, String(localized: "取消置顶"))
+    }
+
+    @MainActor
     func testNativeSwipeActionsAndDrawer() throws {
         let session = BookshelfSwipeSession()
         let row = NativeShelfRow(session: session, rowHeight: 108, isPinned: false,
