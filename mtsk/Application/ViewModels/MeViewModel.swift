@@ -486,6 +486,9 @@ struct BackupPackage: Codable, Sendable {
             if setting.key == ReaderLayoutPresetStore.storageKey {
                 return ReaderLayoutPresetStore.validateSerializedLibrary(setting.value)
             }
+            if setting.key == ReaderTapZoneConfiguration.key {
+                return ReaderTapZoneConfiguration.isValidRawValue(setting.value)
+            }
             return true
         case .bool:
             return setting.value == "true" || setting.value == "false"
@@ -670,6 +673,8 @@ enum BackupConstants {
         ReaderSwipeDirection.down.storageKey: .string,
         ReaderSwipeDirection.left.storageKey: .string,
         ReaderSwipeDirection.right.storageKey: .string,
+        ReaderSwipeGestureConfiguration.hintEnabledStorageKey: .bool,
+        ReaderTapZoneConfiguration.key: .string,
         "reader.page.turn.animation": .bool,
         "tr_showTime": .bool,
         "tr_showBatView": .bool,
@@ -678,6 +683,7 @@ enum BackupConstants {
         "tr_showProgress": .bool,
         "tr_showFProgress": .bool,
         "tr_useLongPress": .bool,
+        ReaderSelectionMenuConfiguration.storageKey: .string,
         "search_showHis": .bool,
         "search_showRel": .bool,
         "search_showFilterTip": .bool,
@@ -2554,6 +2560,7 @@ final class MeViewModel: ObservableObject {
                 safeAreaInsets: migrationSafeArea
             )
         }
+        ReaderLongPressSelectionPreference.migrateLegacyTrialKeyIfNeeded(defaults: userDefaults)
         var settings: [BackupSettingRecord] = BackupConstants.settingKinds.compactMap { entry in
             let key = entry.key
             let kind = entry.value
@@ -2593,6 +2600,14 @@ final class MeViewModel: ObservableObject {
                    ),
                    let json = ReaderLayoutPresetStore.encodeSerializedLibrary(migrated) {
                     return BackupSettingRecord(key: key, kind: kind, value: json)
+                }
+                if key == ReaderTapZoneConfiguration.key,
+                   !ReaderTapZoneConfiguration.isValidRawValue(value) {
+                    return BackupSettingRecord(
+                        key: key,
+                        kind: kind,
+                        value: ReaderTapZoneConfiguration(rawValue: value).rawValue
+                    )
                 }
                 return BackupSettingRecord(key: key, kind: kind, value: value)
             case .bool:
@@ -2774,6 +2789,9 @@ final class MeViewModel: ObservableObject {
             guard rssStore.replaceAll(subscriptions: subscriptions, articles: articles) else {
                 throw ReaderError.storageFailure(String(localized: "RSS 备份恢复失败，原有 RSS 快照已保留。"))
             }
+        }
+        if ordinarySettings.contains(where: { $0.key == ReaderLongPressSelectionPreference.storageKey }) {
+            userDefaults.removeObject(forKey: ReaderLongPressSelectionPreference.legacyTrialStorageKey)
         }
         speechProfiles?.restoreLegacySpeechSettings(keys: speechKeys)
         return globalAppearanceFallback
