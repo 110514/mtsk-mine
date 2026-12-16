@@ -2569,6 +2569,9 @@ final class MeViewModel: ObservableObject {
         let ordinarySettings = settings.filter {
             $0.key != BackupConstants.rssSubscriptionsKey && $0.key != BackupConstants.rssArticlesKey
         }
+        if ordinarySettings.contains(where: { $0.key == "webdav.endpoint" || $0.key == "webdav.username" }) {
+            WebDAVCredentialStore.rememberLegacyScope(in: userDefaults)
+        }
         let speechKeys = Set(ordinarySettings.lazy.map(\.key).filter { $0.hasPrefix("tr_speech") })
         // Load the live profile store before writing legacy endpoint settings.
         let speechProfiles = speechKeys.isEmpty ? nil

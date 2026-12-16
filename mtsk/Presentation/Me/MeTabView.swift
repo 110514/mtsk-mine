@@ -1420,7 +1420,11 @@ struct CloudBackupPage: View {
             .premiumPaywallSheet(feature: $exportPaywallFeature)
             .tint(XiangseStyle.accent)
             .onAppear {
-                webDAVCredentialState.loadInitial(endpoint: webDAVEndpoint, username: webDAVUsername)
+                webDAVCredentialState.loadInitial(
+                    endpoint: webDAVEndpoint,
+                    username: webDAVUsername,
+                    allowLegacyFallback: WebDAVCredentialStore.canMigrateLegacyPassword(for: webDAVEndpoint, username: webDAVUsername)
+                )
                 let initialConfiguration = webDAVConfiguration
                 Task {
                     await viewModel.loadSummary()

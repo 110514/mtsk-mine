@@ -717,6 +717,25 @@ final class WebDAVBackupClientTests: XCTestCase {
         XCTAssertEqual(recorder.snapshot().first?.hasAuth, true)
     }
 
+    @MainActor
+    func testRestoringWebDAVAccountCannotClaimPreviousAccountsLegacyCredential() throws {
+        let name = "webdav-legacy-scope-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let endpoint = "https://dav.example.invalid/backup/"
+        defaults.set(endpoint, forKey: "webdav.endpoint")
+        defaults.set("original", forKey: "webdav.username")
+
+        try MeViewModel.applyBackupSettings(
+            [BackupSettingRecord(key: "webdav.username", kind: .string, value: "restored")],
+            userDefaults: defaults
+        )
+
+        XCTAssertEqual(defaults.string(forKey: "webdav.username"), "restored")
+        XCTAssertFalse(WebDAVCredentialStore.canMigrateLegacyPassword(for: endpoint, username: "restored", defaults: defaults))
+        XCTAssertTrue(WebDAVCredentialStore.canMigrateLegacyPassword(for: endpoint, username: "original", defaults: defaults))
+    }
+
     func testBasicAuthenticationChallengeMustMatchConfiguredServerAndDirectory() throws {
         let endpoint = try XCTUnwrap(URL(string: "https://dav.example.invalid:8443/backup/"))
         let policy = try XCTUnwrap(WebDAVURLTrustPolicy(endpoint: endpoint))
