@@ -3,6 +3,47 @@ import PDFKit
 import UniformTypeIdentifiers
 import WebKit
 
+enum LocalBookFilteredContentResolver {
+    static func resolve(
+        text: String,
+        anchors: [String: Int],
+        filter: ReaderContentFilter,
+        allowsFilter: Bool
+    ) -> ReaderContentFilter.FilteredTextResult {
+        guard allowsFilter, !text.isEmpty, filter.isActive else {
+            return ReaderContentFilter.FilteredTextResult(text: text, anchors: anchors)
+        }
+        return filter.apply(to: text, mappingAnchors: anchors)
+    }
+
+    static func anchorOffset(
+        forFragment fragment: String,
+        in resolved: ReaderContentFilter.FilteredTextResult
+    ) -> Int? {
+        if let direct = resolved.anchors[fragment] {
+            return direct
+        }
+        if let decoded = fragment.removingPercentEncoding,
+           let mapped = resolved.anchors[decoded] {
+            return mapped
+        }
+        return nil
+    }
+
+    static func shouldClearTargetPath(
+        fragment: String,
+        in resolved: ReaderContentFilter.FilteredTextResult,
+        visiblePageOffset: Int,
+        visiblePageUTF16Length: Int
+    ) -> Bool {
+        guard let anchor = anchorOffset(forFragment: fragment, in: resolved) else {
+            return false
+        }
+        let span = max(1, visiblePageUTF16Length)
+        return visiblePageOffset <= anchor && anchor < visiblePageOffset + span
+    }
+}
+
 enum LocalBookReadingSessionPolicy {
     static func canTrack(
         isSceneActive: Bool,
@@ -92,8 +133,8 @@ struct LocalBookReaderView: View {
     @State private var originalPresented = false
     @State private var tutorialPresented = false
     @State private var showsTapZoneEditor = false
-    @AppStorage("tr_useLongPress") private var longPressSelectText = true
-    @State private var showsSwipeGestureEditor = false
+    @AppStorage(ReaderLongPressSelectionPreference.storageKey) private var longPressSelectText = true
+    @State private var showsSelectionMenuEditor = false
     @ObservedObject private var speechSession = ReadAloudSessionStore.shared
     @State private var readingSession = LocalBookReadingSessionCoordinator()
     @State private var isReaderVisible = false
@@ -115,10 +156,18 @@ struct LocalBookReaderView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var barsVisible = false
     @State private var panel: Panel?
+    @State private var swipeGestureHint: ReaderSwipeGestureHintState?
+    @State private var didFireSwipeThresholdHaptic = false
     @State private var catalogReversed = false
     @State private var catalogSegment = 0
     @State private var catalogSearch = ""
     @State private var catalogChapters: [ChapterItem] = []
+    @State private var contentFilterRevision = ReaderContentFilterSnapshot.shared.currentRevision
+    private struct LocalSelectionFilterDraft: Identifiable {
+        let id = UUID()
+        let pattern: String
+    }
+    @State private var selectionFilterDraft: LocalSelectionFilterDraft?
     @State private var brightness = Double(UIScreen.main.brightness)
     @State private var navigationRevision = 0
     @State private var visiblePage = 0
@@ -263,7 +312,8 @@ struct LocalBookReaderView: View {
                 if barsVisible && panel == nil {
                     TextReaderChromeSurface(
                         supportedActions: Self.supportedCustomSwipeActions,
-                        onHideChrome: { setBars(false) }
+                        onHideChrome: { setBars(false) },
+                        onSwipeHintChange: updateSwipeGestureHint
                     ) { direction, action in
                         guard barsVisible, panel == nil, !isClosingEPUB else { return }
                         handleCustomSwipeGesture(direction, action: action)
@@ -363,6 +413,15 @@ struct LocalBookReaderView: View {
                     .ignoresSafeArea(edges: .bottom)
                     .transition(.appMove(edge: .bottom))
                 }
+                ReaderSwipeGestureHintOverlay(
+                    hint: swipeGestureHint,
+                    context: currentSwipeActionContext,
+                    topInset: safeTop,
+                    isDarkTheme: theme.isDark,
+                    onThresholdHaptic: {
+                        didFireSwipeThresholdHaptic = true
+                    }
+                )
             }
         }
         .environment(\.colorScheme, AppSkinBehavior.active.readerFollowsThemeColorScheme ? (theme.isDark ? .dark : .light) : inheritedColorScheme)
@@ -378,6 +437,7 @@ struct LocalBookReaderView: View {
             preferences.clearSessionAppearanceOverride()
         }
         .onAppear {
+            ReaderLongPressSelectionPreference.migrateLegacyTrialKeyIfNeeded()
             UIDevice.current.isBatteryMonitoringEnabled = true
             previousIdleTimer = UIApplication.shared.isIdleTimerDisabled
             UIApplication.shared.isIdleTimerDisabled = preferences.keepScreenOn
@@ -432,7 +492,11 @@ struct LocalBookReaderView: View {
             syncLocalReadingSession()
             guard book.format != .epub, !Task.isCancelled, chapter == index, navigationRevision == revision, targetPath == target,
                   let target, let url = try? LocalBookFiles.resource(target, in: root), let fragment = url.fragment,
-                  let offset = paging.chapters[index]?.anchors[fragment.removingPercentEncoding ?? fragment],
+                  let chapterContent = paging.chapters[index],
+                  let offset = LocalBookFilteredContentResolver.anchorOffset(
+                      forFragment: fragment,
+                      in: filteredLocalContent(for: chapterContent)
+                  ),
                   initialTextOffset != offset else { return }
             initialTextOffset = offset; textOffset = offset; navigationRevision += 1
         }
@@ -589,24 +653,45 @@ struct LocalBookReaderView: View {
         .onChangeCompat(of: navigationRevision) { _ in originalImageInToolbar = nil }
         .alert("翻页区域", isPresented: $tutorialPresented) {
             Button("知道了", role: .cancel) {}
-        } message: { Text("轻触中间显示工具栏，轻点左上角返回。滑动正文按「手势操作」执行。") }
-        .sheet(isPresented: $showsSwipeGestureEditor) {
+        } message: { Text("轻触中间显示工具栏，展开时可点左上角返回或直接右滑退出。正文四向滑动可在「设置 → 交互」中自定义。") }
+        .sheet(isPresented: $showsTapZoneEditor) {
+            ReaderTapZoneEditor(
+                onBackToInteraction: {
+                    showsTapZoneEditor = false
+                    open(.interaction)
+                }
+            )
+            .preferredColorScheme(theme.isDark ? .dark : .light)
+        }
+        .sheet(item: $selectionFilterDraft) { draft in
+            ReaderFilterRuleEditorSheet(
+                initialRule: nil,
+                currentBook: localFilterBookScope,
+                prefilledPattern: draft.pattern,
+                defaultToCurrentBook: true
+            ) { rule in
+                let saved = ReaderContentFilterStore.shared.update { config in
+                    config.rules.insert(rule, at: 0)
+                }
+                if saved {
+                    contentFilterRevision = ReaderContentFilterSnapshot.shared.currentRevision
+                    annotationController.notify("已添加净化规则")
+                } else {
+                    annotationController.notify("规则数量已达上限")
+                }
+            }
+        }
+        .sheet(isPresented: $showsSelectionMenuEditor) {
             CompatibleNavigationRoot {
-                ReaderSwipeGestureEditor(
+                ReaderSelectionMenuEditorView(
                     showsDoneButton: true,
-                    allowsSourceSwitch: false,
-                    allowsBookmark: false,
-                    onShowTutorial: {
-                        showsSwipeGestureEditor = false
-                        tutorialPresented = true
+                    supportedItems: supportedLocalSelectionMenuItems,
+                    onBackToInteraction: {
+                        showsSelectionMenuEditor = false
+                        open(.interaction)
                     }
                 )
             }
-            .preferredColorScheme(theme.isDark ? .dark : .light)
-        }
-        .sheet(isPresented: $showsTapZoneEditor) {
-            ReaderTapZoneEditor()
-                .preferredColorScheme(theme.isDark ? .dark : .light)
         }
         .task(id: locationKey) {
             guard !catalogWasRebuilt else { return }
@@ -895,13 +980,15 @@ struct LocalBookReaderView: View {
     }
 
     private func nativeReader(_ content: LocalBookPublicationChapter, date: Date) -> some View {
-        ReaderRendererHost(
+        let filtered = filteredLocalContent(for: content)
+        return ReaderRendererHost(
             bookID: LocalBookReadAloudSource.bookID(for: book), chapterID: localChapterID(chapter),
             chapterIndex: chapter, chapterURL: content.path, chapterSourceID: "local",
             bookTitle: book.title, chapterTitle: title,
-            text: content.text, contentRevision: content.contentRevision(bookID: book.id, textTransform: preferences.fanjianMode, retry: retryRevision),
+            text: filtered.text,
+            contentRevision: localChapterContentRevision(content),
             attributedText: nil, adjacentPageCandidates: adjacentCandidates,
-            initialPage: visiblePage, initialTextOffset: restoredNativeOffset(in: content), jumpToLastPage: jumpToLastPage,
+            initialPage: visiblePage, initialTextOffset: restoredNativeOffset(in: content, filtered: filtered), jumpToLastPage: jumpToLastPage,
             gesturesEnabled: panel == nil, fontName: preferences.fontName,
             fontSize: preferences.fontSize, lineSpacing: preferences.lineSpacing, alignment: readerAlignment,
             typography: .init(headIndentCharacters: preferences.headIndentCharacters, fontWeight: preferences.fontWeight,
@@ -994,10 +1081,12 @@ struct LocalBookReaderView: View {
             defersAdjacentPagination: preferences.isAdjustingTypography,
             allowsCustomSwipeGestures: allowsCustomLocalSwipeGestures,
             supportedCustomSwipeActions: Self.supportedCustomSwipeActions,
+            supportedSelectionMenuItems: supportedLocalSelectionMenuItems,
             onCustomSwipeGesture: { direction, action in
                 guard allowsCustomLocalSwipeGestures else { return }
                 handleCustomSwipeGesture(direction, action: action)
             },
+            onSwipeHintChange: updateSwipeGestureHint,
             onReadFromSelection: { selection, _ in
                 followsSpeech = true
                 speech.start(book: book, currentChapter: selection.chapterIndex, pdfPageCount: pdf?.pageCount ?? 0,
@@ -1008,6 +1097,12 @@ struct LocalBookReaderView: View {
             },
             annotations: annotationController.annotations,
             onSelectionAction: { context, chapterText in
+                if context.action == .filterContent {
+                    let trimmed = context.selection.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, book.format != .pdf else { return }
+                    selectionFilterDraft = LocalSelectionFilterDraft(pattern: trimmed)
+                    return
+                }
                 annotationController.handleSelectionAction(
                     context,
                     chapterText: chapterText,
@@ -1048,8 +1143,8 @@ struct LocalBookReaderView: View {
             let item = ChapterItem(sourceID: "local", title: book.format == .pdf ? "第 \(index + 1) 页" : book.chapters[index].title,
                 url: content.path, bookUrl: book.id, index: index)
             return .init(id: localChapterID(index), bookID: LocalBookReadAloudSource.bookID(for: book), chapter: item,
-                chapterIndex: index, contentRevision: content.contentRevision(bookID: book.id, textTransform: preferences.fanjianMode, retry: retryRevision),
-                sourceID: "local", finalURL: nil, cleanContent: content.mediaHTML, nativeDisplayText: content.text, nativeChapterID: localChapterID(index))
+                chapterIndex: index, contentRevision: localChapterContentRevision(content),
+                sourceID: "local", finalURL: nil, cleanContent: content.mediaHTML, nativeDisplayText: filteredLocalText(content.text), nativeChapterID: localChapterID(index))
         }
     }
     private func receivePage(_ selection: ReaderVisiblePageSelection) {
@@ -1064,20 +1159,30 @@ struct LocalBookReaderView: View {
         currentPageUTF16Length = max(1, selection.location.pageText.utf16.count)
         initialTextOffset = offset
         if let targetPath, let fragment = try? LocalBookFiles.resource(targetPath, in: root).fragment,
-           let anchor = paging.chapters[chapter]?.anchors[fragment], offset <= anchor, anchor < offset + currentPageUTF16Length {
+           let chapterContent = paging.chapters[chapter],
+           LocalBookFilteredContentResolver.shouldClearTargetPath(
+               fragment: fragment,
+               in: filteredLocalContent(for: chapterContent),
+               visiblePageOffset: offset,
+               visiblePageUTF16Length: currentPageUTF16Length
+           ) {
             self.targetPath = nil
         }
         progression = Double(selection.pageIndex) / Double(max(selection.totalPages - 1, 1))
     }
 
-    private func restoredNativeOffset(in content: LocalBookPublicationChapter) -> Int {
+    private func restoredNativeOffset(
+        in content: LocalBookPublicationChapter,
+        filtered: ReaderContentFilter.FilteredTextResult? = nil
+    ) -> Int {
+        let resolved = filtered ?? filteredLocalContent(for: content)
         guard book.format == .epub else { return initialTextOffset }
         if let targetPath, let fragment = try? LocalBookFiles.resource(targetPath, in: root).fragment,
-           let anchor = content.anchors[fragment] {
+           let anchor = LocalBookFilteredContentResolver.anchorOffset(forFragment: fragment, in: resolved) {
             return anchor
         }
         if let legacyProgress {
-            return Int((legacyProgress * Double(max(0, content.text.utf16.count - 1))).rounded())
+            return Int((legacyProgress * Double(max(0, resolved.text.utf16.count - 1))).rounded())
         }
         return initialTextOffset
     }
@@ -1184,7 +1289,16 @@ struct LocalBookReaderView: View {
     }
     @ViewBuilder private func panelHeader(_ target: Panel) -> some View {
         if target != .settings && target != .more {
-            ReaderDrawerHeader(title: panelTitle(target)) { open(.settings) }
+            ReaderDrawerHeader(
+                title: panelTitle(target),
+                onBack: { open(.settings) },
+                trailingAccessory: target == .interaction
+                    ? AnyView(ReaderInteractionHelpMenu(chromeStyle: .readerChrome) {
+                        closePanel()
+                        tutorialPresented = true
+                    })
+                    : nil
+            )
         } else {
         HStack {
             Button { closePanel() } label: {
@@ -1203,7 +1317,7 @@ struct LocalBookReaderView: View {
         let preferred: CGFloat
         switch target {
         case .settings: preferred = 368
-        case .interaction: preferred = 340
+        case .interaction: preferred = usesOriginalEPUB ? 180 : 376
         case .more: preferred = usesPDFImageLayout ? 314 : 248
         case .contents, .layout, .fonts, .theme, .paging: preferred = 480
         }
@@ -1313,88 +1427,28 @@ struct LocalBookReaderView: View {
         }
     }
     private var interactionPanel: some View {
-        VStack(spacing: 0) {
-            if !usesOriginalEPUB {
-                interactionActionRow(
-                    "手势操作",
-                    subtitle: "自定义正文的上下左右滑动动作",
-                    accessibilityID: "local.reader.interaction.swipeGestures"
-                ) {
-                    closePanel()
-                    showsSwipeGestureEditor = true
-                }
-                interactionActionRow(
-                    "点击区域设置",
-                    subtitle: "自定义 3×3 轻点翻页与菜单区域",
-                    accessibilityID: "local.reader.interaction.tapZones"
-                ) {
-                    closePanel()
-                    showsTapZoneEditor = true
-                }
-                HStack {
-                    Text("长按选择文字")
-                        .appChromeFont(size: 15)
-                        .foregroundStyle(ReadingChromeStyle.iconTint)
-                    Spacer()
-                    Toggle("长按选择文字", isOn: $longPressSelectText)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .tint(ReaderSettingsStyle.accent)
-                        .accessibilityIdentifier("local.reader.interaction.longPress")
-                }
-                .padding(.horizontal, AppSpacing.large)
-                .frame(minHeight: 52)
-                .overlay(alignment: .bottom) { ReaderSettingsDivider() }
-            }
-            interactionActionRow(
-                "阅读手势说明",
-                subtitle: "翻页区域与滑动手势",
-                accessibilityID: "local.reader.interaction.tutorial"
-            ) {
+        ReaderInteractionPanelView(
+            style: .readerChrome,
+            allowsSourceSwitch: false,
+            allowsBookmark: false,
+            supportedSelectionItems: supportedLocalSelectionMenuItems,
+            isOriginalEPUB: usesOriginalEPUB,
+            onOpenTapZoneEditor: {
+                closePanel()
+                showsTapZoneEditor = true
+            },
+            onOpenSelectionMenuEditor: {
+                closePanel()
+                showsSelectionMenuEditor = true
+            },
+            onShowTutorial: {
                 closePanel()
                 tutorialPresented = true
             }
-            Text("轻点工具栏左上角可返回。")
-                .appChromeFont(size: 12)
-                .foregroundStyle(ReadingChromeStyle.onChrome(0.55))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, AppSpacing.large)
-                .padding(.vertical, 12)
-        }
+        )
+        .frame(maxWidth: .infinity)
         .background(ReaderSettingsStyle.panelBackground)
         .environment(\.colorScheme, AppSkinBehavior.active.readerFollowsThemeColorScheme ? (theme.isDark ? .dark : .light) : .dark)
-    }
-    private func interactionActionRow(
-        _ title: String,
-        subtitle: String? = nil,
-        accessibilityID: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .appChromeFont(size: 15)
-                        .foregroundStyle(ReadingChromeStyle.iconTint)
-                    if let subtitle {
-                        Text(subtitle)
-                            .appChromeFont(size: 12)
-                            .foregroundStyle(ReadingChromeStyle.onChrome(0.55))
-                    }
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .appChromeFont(size: 12, weight: .semibold)
-                    .foregroundStyle(ReadingChromeStyle.onChrome(0.45))
-            }
-            .padding(.horizontal, AppSpacing.large)
-            .padding(.vertical, 10)
-            .frame(minHeight: 52)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(accessibilityID)
-        .overlay(alignment: .bottom) { ReaderSettingsDivider() }
     }
     private var moreTools: some View {
         let actionColumns = Array(repeating: GridItem(.flexible(), spacing: 0), count: (book.format != .pdf && !usesOriginalEPUB) ? 3 : 2)
@@ -1758,6 +1812,57 @@ struct LocalBookReaderView: View {
             finishBackgroundTask()
         }
     }
+    private var localFilterBookScope: ReaderFilterBookScope? {
+        guard book.format != .pdf else { return nil }
+        return ReaderFilterBookScope(
+            sourceID: "local",
+            context: [
+                "bookName": book.title,
+                "author": book.author ?? "",
+                "bookUrl": book.id
+            ]
+        )
+    }
+
+    private func filteredLocalText(_ raw: String) -> String {
+        filteredLocalContent(text: raw, anchors: [:]).text
+    }
+
+    private func filteredLocalContent(for content: LocalBookPublicationChapter) -> ReaderContentFilter.FilteredTextResult {
+        filteredLocalContent(text: content.text, anchors: content.anchors)
+    }
+
+    private func filteredLocalContent(
+        text: String,
+        anchors: [String: Int]
+    ) -> ReaderContentFilter.FilteredTextResult {
+        LocalBookFilteredContentResolver.resolve(
+            text: text,
+            anchors: anchors,
+            filter: ReaderContentFilterSnapshot.shared.snapshot.filter.forBook(localFilterBookScope),
+            allowsFilter: book.format != .pdf
+        )
+    }
+
+    private func localChapterContentRevision(_ content: LocalBookPublicationChapter) -> String {
+        let base = content.contentRevision(
+            bookID: book.id,
+            textTransform: preferences.fanjianMode,
+            retry: retryRevision
+        )
+        guard book.format != .pdf else { return base }
+        return "\(base)-f\(contentFilterRevision)"
+    }
+
+    private var supportedLocalSelectionMenuItems: Set<ReaderSelectionMenuItem> {
+        var items = Set(ReaderSelectionMenuItem.allCases)
+        items.remove(.searchInBook)
+        if book.format == .pdf {
+            items.remove(.filterContent)
+        }
+        return items
+    }
+
     private static let supportedCustomSwipeActions: Set<ReaderSwipeGestureAction> = [
         .exitReader, .openCatalog, .toggleNightMode, .toggleReadAloud, .toggleMenu
     ]
@@ -1766,9 +1871,34 @@ struct LocalBookReaderView: View {
         !barsVisible && panel == nil && !usesOriginalEPUB && !isClosingEPUB
     }
 
+    private var currentSwipeActionContext: ReaderSwipeActionContext {
+        let isPlayingCurrentBook = speechSession.readAloudBookID == LocalBookReadAloudSource.bookID(for: book)
+            && speechSession.isPlaying
+        return ReaderSwipeActionContext(
+            isBookmarked: false,
+            isDarkMode: theme.isDark,
+            isMenuVisible: barsVisible,
+            willPauseReadAloud: isPlayingCurrentBook,
+            isReadAloudActive: isPlayingCurrentBook
+        )
+    }
+
+    private func updateSwipeGestureHint(_ state: ReaderSwipeGestureHintState?) {
+        if swipeGestureHint == nil && state != nil {
+            didFireSwipeThresholdHaptic = false
+        }
+        if swipeGestureHint != state {
+            swipeGestureHint = state
+        }
+    }
+
     private func handleCustomSwipeGesture(_ direction: ReaderSwipeDirection, action: ReaderSwipeGestureAction) {
         guard Self.supportedCustomSwipeActions.contains(action) else { return }
-        AppHaptics.light()
+        let alreadyBuzzed = didFireSwipeThresholdHaptic
+        didFireSwipeThresholdHaptic = false
+        if !alreadyBuzzed {
+            AppHaptics.light()
+        }
         switch action {
         case .exitReader:
             finish()

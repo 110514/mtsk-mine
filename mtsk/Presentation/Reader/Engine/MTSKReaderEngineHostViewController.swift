@@ -37,6 +37,10 @@ public protocol MTSKReaderEngineHostDelegate: AnyObject {
         didTriggerSwipeGesture direction: ReaderSwipeDirection,
         action: ReaderSwipeGestureAction
     )
+    func readerHost(
+        _ host: MTSKReaderEngineHostViewController,
+        didUpdateSwipeHint state: ReaderSwipeGestureHintState?
+    )
 }
 
 public extension MTSKReaderEngineHostDelegate {
@@ -63,6 +67,10 @@ public extension MTSKReaderEngineHostDelegate {
         _ host: MTSKReaderEngineHostViewController,
         didTriggerSwipeGesture direction: ReaderSwipeDirection,
         action: ReaderSwipeGestureAction
+    ) {}
+    func readerHost(
+        _ host: MTSKReaderEngineHostViewController,
+        didUpdateSwipeHint state: ReaderSwipeGestureHintState?
     ) {}
 }
 
@@ -576,7 +584,14 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
     }
     /// 当前阅读器支持执行的四向自定义动作集合（本地书籍可排除换源/书签等在线专属动作）。
     public var supportedCustomSwipeActions: Set<ReaderSwipeGestureAction> = Set(ReaderSwipeGestureAction.allCases)
+    public var supportedSelectionMenuItems: Set<ReaderSelectionMenuItem> = Set(ReaderSelectionMenuItem.allCases) {
+        didSet {
+            pageContainer?.supportedSelectionMenuItems = supportedSelectionMenuItems
+            scrollContainer?.supportedSelectionMenuItems = supportedSelectionMenuItems
+        }
+    }
     private var customSwipeGesture: UIPanGestureRecognizer?
+    private var customSwipeTracker = ReaderSwipeGestureTracker()
 
     private func activeCustomSwipeConfiguration() -> ReaderSwipeGestureConfiguration {
         ReaderSwipeGestureConfiguration.current().filtering(supportedActions: supportedCustomSwipeActions)
@@ -592,23 +607,72 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
     }
 
     @objc private func handleCustomSwipe(_ gesture: UIPanGestureRecognizer) {
-        guard gesture.state == .ended, allowsCustomSwipeGestures else { return }
+        guard allowsCustomSwipeGestures else {
+            if customSwipeTracker.lockedDirection != nil || customSwipeTracker.isCancelled {
+                customSwipeTracker.reset()
+                delegate?.readerHost(self, didUpdateSwipeHint: nil)
+            }
+            return
+        }
         let config = activeCustomSwipeConfiguration()
-        guard let (direction, action) = ReaderSwipeGesturePolicy.resolvedAction(
-            translation: gesture.translation(in: view),
-            velocity: gesture.velocity(in: view),
-            configuration: config
-        ) else { return }
-        delegate?.readerHost(self, didTriggerSwipeGesture: direction, action: action)
+        let translation = gesture.translation(in: view)
+        let velocity = gesture.velocity(in: view)
+
+        switch gesture.state {
+        case .began:
+            customSwipeTracker.reset()
+            let hint = customSwipeTracker.update(
+                translation: translation,
+                velocity: velocity,
+                configuration: config
+            )
+            delegate?.readerHost(self, didUpdateSwipeHint: hint)
+        case .changed:
+            let hint = customSwipeTracker.update(
+                translation: translation,
+                velocity: velocity,
+                configuration: config
+            )
+            delegate?.readerHost(self, didUpdateSwipeHint: hint)
+        case .ended:
+            delegate?.readerHost(self, didUpdateSwipeHint: nil)
+            guard let (direction, action) = customSwipeTracker.finish(
+                translation: translation,
+                velocity: velocity,
+                configuration: config
+            ) else { return }
+            delegate?.readerHost(self, didTriggerSwipeGesture: direction, action: action)
+        case .cancelled, .failed:
+            customSwipeTracker.reset()
+            delegate?.readerHost(self, didUpdateSwipeHint: nil)
+        default:
+            break
+        }
     }
 
     @objc private func handleSwipeUpExit(_ gesture: UIPanGestureRecognizer) {
-        guard gesture.state == .ended, allowsSwipeUpExit,
-              ReaderSwipeUpExitPolicy.shouldExit(
-                translation: gesture.translation(in: view),
-                velocity: gesture.velocity(in: view)
-              ) else { return }
-        delegate?.readerHostDidRequestSwipeUpExit(self)
+        guard allowsSwipeUpExit else {
+            delegate?.readerHost(self, didUpdateSwipeHint: nil)
+            return
+        }
+        let translation = gesture.translation(in: view)
+        let velocity = gesture.velocity(in: view)
+
+        switch gesture.state {
+        case .began, .changed:
+            delegate?.readerHost(self, didUpdateSwipeHint: ReaderSwipeUpExitPolicy.liveHintState(translation: translation))
+        case .ended:
+            delegate?.readerHost(self, didUpdateSwipeHint: nil)
+            guard ReaderSwipeUpExitPolicy.shouldExit(
+                translation: translation,
+                velocity: velocity
+            ) else { return }
+            delegate?.readerHostDidRequestSwipeUpExit(self)
+        case .cancelled, .failed:
+            delegate?.readerHost(self, didUpdateSwipeHint: nil)
+        default:
+            break
+        }
     }
 
     /// 选词/拖光标期间，竖向拖动属于选区。
@@ -714,6 +778,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
             scroll.themeTextColor = themeTextColor
             scroll.themeSubTextColor = backgroundTheme.map { UIColor($0.subTextColor) }
             scroll.speakingColor = speakingColor
+            scroll.supportedSelectionMenuItems = supportedSelectionMenuItems
             scroll.fontSize = fontSize
             scroll.fontName = fontName
             scroll.fontWeight = fontWeight
@@ -745,6 +810,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
             page.themeSubTextColor = backgroundTheme.map { UIColor($0.subTextColor) }
             page.themeTextColor = themeTextColor
             page.speakingColor = speakingColor
+            page.supportedSelectionMenuItems = supportedSelectionMenuItems
             page.topMargin = topMargin
             page.bottomMargin = bottomMargin
             page.leftMargin = horizontalPadding
@@ -1950,6 +2016,7 @@ extension MTSKReaderEngineHostViewController: UIGestureRecognizerDelegate {
     public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         if gestureRecognizer === customSwipeGesture {
             guard allowsCustomSwipeGestures,
+                  !hasActiveTextSelection,
                   !ReaderInlineMedia.isControlTouch(touch),
                   activeCustomSwipeConfiguration().hasAnyAction else {
                 return false
