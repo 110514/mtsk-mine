@@ -10,7 +10,7 @@ enum SourceImportFileTypes {
     }
 }
 
-/// Classifies external file opens before they enter the source, publication, backup or appearance importer.
+/// Classifies external file opens before they enter the source, publication, backup, layout preset or appearance importer.
 /// Content validation remains the responsibility of the selected importer.
 enum ExternalFileImportKind: Equatable, Sendable {
     case source
@@ -22,10 +22,15 @@ enum ExternalFileImportKind: Equatable, Sendable {
     case voicePack
     /// `.mtskbackup` 或包含备份结构的 `.json` 备份文件。
     case backup
+    /// `.hjmy-layout.json` 或包含 `format: "hjmy.reader-layout"` 的排版方案 JSON。
+    case layoutPreset
 
     /// Fast extension-only check for main-thread URL intake so large files are not read synchronously on the main thread.
     static func canAcceptFileURL(_ fileURL: URL) -> Bool {
         guard fileURL.isFileURL else { return false }
+        if fileURL.lastPathComponent.lowercased().hasSuffix(ReaderLayoutPresetTransferFile.fileExtensionSuffix) {
+            return true
+        }
         switch fileURL.pathExtension.lowercased() {
         case "mtskbackup", "json", "js", "xbs",
              "pdf", "epub", "txt",
@@ -41,14 +46,20 @@ enum ExternalFileImportKind: Equatable, Sendable {
 
     init?(fileURL: URL) {
         guard fileURL.isFileURL else { return nil }
+        if fileURL.lastPathComponent.lowercased().hasSuffix(ReaderLayoutPresetTransferFile.fileExtensionSuffix) {
+            self = .layoutPreset
+            return
+        }
         switch fileURL.pathExtension.lowercased() {
         case "mtskbackup":
             self = .backup
         // xbs：香色书源包（官方 App 声明的 `xsreader.config.xbs`，我们导入同一个类型，微信、隔空投送、文件里可直接用本 App 打开）。
-        // 单独的备份 JSON、theme.json（AI 生成的界面主题）、语音包 JSON 均按顶层结构和书源区分开。
+        // 单独的排版方案 JSON、备份 JSON、theme.json（AI 生成的界面主题）、语音包 JSON 均按顶层结构和书源区分开。
         case "json":
             if let inspection = ExternalJSONStructureInspector.inspect(at: fileURL) {
-                if inspection.looksLikeBackup {
+                if inspection.looksLikeLayoutPreset {
+                    self = .layoutPreset
+                } else if inspection.looksLikeBackup {
                     self = .backup
                 } else if inspection.mayBeThemeManifest,
                           ThemePackage.looksLikeThemeManifest(at: fileURL) {
@@ -93,6 +104,10 @@ enum ExternalJSONStructureInspector {
         let rootKind: RootKind
         let matchedKeys: Set<String>
         let formatValue: String?
+
+        var looksLikeLayoutPreset: Bool {
+            rootKind == .object && formatValue == ReaderLayoutPresetTransferFile.formatIdentifier
+        }
 
         var looksLikeBackup: Bool {
             rootKind == .object
@@ -381,6 +396,10 @@ enum ExternalJSONStructureInspector {
                        currentKey == "format",
                        let value = Self.decodeCapturedString(bytes: captureBytes, hasEscape: captureHasEscape) {
                         formatValue = value
+                        if result.looksLikeLayoutPreset {
+                            phase = .finished
+                            return
+                        }
                     }
                     phase = .expectCommaOrEnd
                 } else {
