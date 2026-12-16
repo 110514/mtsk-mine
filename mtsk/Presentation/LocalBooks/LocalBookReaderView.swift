@@ -493,10 +493,7 @@ struct LocalBookReaderView: View {
             guard book.format != .epub, !Task.isCancelled, chapter == index, navigationRevision == revision, targetPath == target,
                   let target, let url = try? LocalBookFiles.resource(target, in: root), let fragment = url.fragment,
                   let chapterContent = paging.chapters[index],
-                  let offset = LocalBookFilteredContentResolver.anchorOffset(
-                      forFragment: fragment,
-                      in: filteredLocalContent(for: chapterContent)
-                  ),
+                  let offset = chapterContent.anchors[fragment] ?? fragment.removingPercentEncoding.flatMap({ chapterContent.anchors[$0] }),
                   initialTextOffset != offset else { return }
             initialTextOffset = offset; textOffset = offset; navigationRevision += 1
         }
@@ -980,6 +977,7 @@ struct LocalBookReaderView: View {
     }
 
     private func nativeReader(_ content: LocalBookPublicationChapter, date: Date) -> some View {
+        let index = chapter
         let filtered = filteredLocalContent(for: content)
         return ReaderRendererHost(
             bookID: LocalBookReadAloudSource.bookID(for: book), chapterID: localChapterID(chapter),
@@ -1012,7 +1010,9 @@ struct LocalBookReaderView: View {
             textColor: theme.textColor, readerBackgroundColor: theme.fallbackBackgroundColor,
             currentPage: $visiblePage, totalPages: $visiblePageCount,
             onConsumeJumpToLast: { jumpToLastPage = false },
-            onPageSelectionChange: receivePage,
+            onPageSelectionChange: { selection in
+                receivePage(selection, filtered: selection.chapterIndex == index ? filtered : nil)
+            },
             onPaginationComplete: { total in
                 if book.format != .epub, let ratio = legacyProgress {
                     legacyProgress = nil
@@ -1024,7 +1024,7 @@ struct LocalBookReaderView: View {
                 setBars(!barsVisible)
             },
             onReachLeadingEdge: { changeChapter(-1, lastPage: true) }, onReachTrailingEdge: { changeChapter(1) },
-            speechPosition: usesPDFImageLayout ? nil : localSpeechPosition,
+            speechPosition: usesPDFImageLayout ? nil : displaySpeechPosition(in: filtered),
             speechFollowMode: followsSpeech ? .following : .browsing,
             onUserPageNavigation: { followsSpeech = false },
             restoreTextOffset: true, navigationRevision: navigationRevision,
@@ -1088,14 +1088,15 @@ struct LocalBookReaderView: View {
             },
             onSwipeHintChange: updateSwipeGestureHint,
             onReadFromSelection: { selection, _ in
+                let sourceRange = sourceSelectionRange(selection, displayedChapter: index, filtered: filtered)
                 followsSpeech = true
                 speech.start(book: book, currentChapter: selection.chapterIndex, pdfPageCount: pdf?.pageCount ?? 0,
                     transform: ReadAloudTextTransform(rawValue: preferences.fanjianMode) ?? .original,
                     repository: container.readAloudProgressRepository, fromCurrentChapter: true,
-                    currentTextOffset: selection.range.location, currentPageLength: selection.range.length,
+                    currentTextOffset: sourceRange.location, currentPageLength: sourceRange.length,
                     checkPositionConflict: false)
             },
-            annotations: annotationController.annotations,
+            annotations: annotationsForDisplay(current: filtered, chapterIndex: index),
             onSelectionAction: { context, chapterText in
                 if context.action == .filterContent {
                     let trimmed = context.selection.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1103,19 +1104,22 @@ struct LocalBookReaderView: View {
                     selectionFilterDraft = LocalSelectionFilterDraft(pattern: trimmed)
                     return
                 }
+                let annotationInput = self.annotationInput(context, chapterText: chapterText, displayedChapter: index, filtered: filtered)
+                guard let annotationInput else { return }
                 annotationController.handleSelectionAction(
-                    context,
-                    chapterText: chapterText,
+                    annotationInput.context,
+                    chapterText: annotationInput.chapterText,
                     bookID: annotationBookID,
                     bookTitle: book.title,
                     author: book.author,
                     repository: container.bookAnnotationRepository,
                     onReadFromHere: { selection, _ in
+                        let sourceRange = sourceSelectionRange(selection, displayedChapter: index, filtered: filtered)
                         followsSpeech = true
                         speech.start(book: book, currentChapter: selection.chapterIndex, pdfPageCount: pdf?.pageCount ?? 0,
                             transform: ReadAloudTextTransform(rawValue: preferences.fanjianMode) ?? .original,
                             repository: container.readAloudProgressRepository, fromCurrentChapter: true,
-                            currentTextOffset: selection.range.location, currentPageLength: selection.range.length,
+                            currentTextOffset: sourceRange.location, currentPageLength: sourceRange.length,
                             checkPositionConflict: false)
                     },
                     onToast: { _ in }
@@ -1127,6 +1131,77 @@ struct LocalBookReaderView: View {
                 openChapter: { _, index, _ in await openAutoReadChapter(index) }
             )
         )
+    }
+
+    private func displaySpeechPosition(in projection: ReaderContentFilter.FilteredTextResult) -> ReadAloudSpeechPosition? {
+        guard let position = localSpeechPosition, position.chapterIndex == chapter else { return nil }
+        let range = projection.displayRange(forSourceRange: position.range)
+        guard range.length > 0 else { return nil }
+        return ReadAloudSpeechPosition(bookID: position.bookID, sourceID: position.sourceID,
+            chapterID: position.chapterID, chapterIndex: position.chapterIndex, range: range)
+    }
+
+    private func sourceSelectionRange(
+        _ selection: ReaderRoleSelection,
+        displayedChapter: Int,
+        filtered: ReaderContentFilter.FilteredTextResult
+    ) -> NSRange {
+        let projection = selection.chapterIndex == displayedChapter
+            ? filtered : paging.chapters[selection.chapterIndex].map { filteredLocalContent(for: $0) }
+        return projection?.sourceRange(forDisplayRange: selection.range) ?? selection.range
+    }
+
+    private func annotationInput(
+        _ context: ReaderSelectionActionContext,
+        chapterText: String,
+        displayedChapter: Int,
+        filtered: ReaderContentFilter.FilteredTextResult
+    ) -> (context: ReaderSelectionActionContext, chapterText: String)? {
+        switch context.action {
+        case .underline, .writeNote:
+            let selection = context.selection
+            guard let content = paging.chapters[selection.chapterIndex] else { return (context, chapterText) }
+            let range = sourceSelectionRange(selection, displayedChapter: displayedChapter, filtered: filtered)
+            guard range.length > 0 else { return nil }
+            let rawSelection = ReaderRoleSelection(chapterID: selection.chapterID, sourceID: selection.sourceID,
+                chapterIndex: selection.chapterIndex, range: range, text: selection.text)
+            let rawContext = ReaderSelectionActionContext(selection: rawSelection, chapterTitle: context.chapterTitle,
+                chapterURL: context.chapterURL, action: context.action, pendingAnnotationID: context.pendingAnnotationID)
+            return (rawContext, content.text)
+        default:
+            return (context, chapterText)
+        }
+    }
+
+    private func annotationsForDisplay(
+        current: ReaderContentFilter.FilteredTextResult,
+        chapterIndex: Int
+    ) -> [BookAnnotationEntry] {
+        let annotations = annotationController.annotations
+        guard !annotations.isEmpty, book.format != .pdf else { return annotations }
+
+        var projections = [chapterIndex: current]
+        for index in [chapterIndex - 1, chapterIndex + 1] {
+            if let content = paging.chapters[index] { projections[index] = filteredLocalContent(for: content) }
+        }
+        return annotations.compactMap { entry in
+            guard let projection = projections[entry.chapterIndex], projection.hasEdits,
+                  let content = paging.chapters[entry.chapterIndex],
+                  BookAnnotationAnchorResolver.belongs(entry, toChapterID: localChapterID(entry.chapterIndex),
+                      chapterURL: content.path, chapterIndex: entry.chapterIndex, sourceID: "local")
+            else { return entry }
+            guard let sourceRange = BookAnnotationAnchorResolver.resolveRange(for: entry, in: content.text)
+            else { return nil }
+            let range = projection.displayRange(forSourceRange: sourceRange)
+            let context = BookAnnotationAnchorResolver.captureContext(in: projection.text, range: range)
+            guard !context.quote.isEmpty else { return nil }
+            return BookAnnotationEntry(id: entry.id, bookID: entry.bookID, sourceID: entry.sourceID,
+                chapterID: entry.chapterID, chapterURL: entry.chapterURL, chapterTitle: entry.chapterTitle,
+                chapterIndex: entry.chapterIndex, utf16Location: range.location, utf16Length: range.length,
+                quoteText: context.quote, prefixContext: context.prefix, suffixContext: context.suffix,
+                style: entry.style, color: entry.color, noteText: entry.noteText, createdAt: entry.createdAt,
+                updatedAt: entry.updatedAt)
+        }
     }
 
     private var localSpeechPosition: ReadAloudSpeechPosition? {
@@ -1147,24 +1222,29 @@ struct LocalBookReaderView: View {
                 sourceID: "local", finalURL: nil, cleanContent: content.mediaHTML, nativeDisplayText: filteredLocalText(content.text), nativeChapterID: localChapterID(index))
         }
     }
-    private func receivePage(_ selection: ReaderVisiblePageSelection) {
+    private func receivePage(
+        _ selection: ReaderVisiblePageSelection,
+        filtered: ReaderContentFilter.FilteredTextResult?
+    ) {
         guard !usesOriginalEPUB, selection.bookID == LocalBookReadAloudSource.bookID(for: book),
               (0..<chapterCount).contains(selection.chapterIndex), selection.chapterID == localChapterID(selection.chapterIndex) else { return }
         if book.format == .epub { legacyProgress = nil }
         chapter = selection.chapterIndex
         resourcePath = book.chapters[safeLocal: chapter]?.path
         visiblePage = selection.pageIndex; visiblePageCount = selection.totalPages
-        let offset = selection.location.textOffset
-        textOffset = offset
-        currentPageUTF16Length = max(1, selection.location.pageText.utf16.count)
-        initialTextOffset = offset
+        let displayRange = NSRange(location: selection.location.textOffset, length: selection.location.pageText.utf16.count)
+        let projection = filtered ?? paging.chapters[chapter].map { filteredLocalContent(for: $0) }
+        let sourceRange = projection?.sourceRange(forDisplayRange: displayRange) ?? displayRange
+        textOffset = sourceRange.location
+        currentPageUTF16Length = max(1, sourceRange.length)
+        initialTextOffset = sourceRange.location
         if let targetPath, let fragment = try? LocalBookFiles.resource(targetPath, in: root).fragment,
-           let chapterContent = paging.chapters[chapter],
+           let projection,
            LocalBookFilteredContentResolver.shouldClearTargetPath(
                fragment: fragment,
-               in: filteredLocalContent(for: chapterContent),
-               visiblePageOffset: offset,
-               visiblePageUTF16Length: currentPageUTF16Length
+               in: projection,
+               visiblePageOffset: displayRange.location,
+               visiblePageUTF16Length: displayRange.length
            ) {
             self.targetPath = nil
         }
@@ -1176,7 +1256,7 @@ struct LocalBookReaderView: View {
         filtered: ReaderContentFilter.FilteredTextResult? = nil
     ) -> Int {
         let resolved = filtered ?? filteredLocalContent(for: content)
-        guard book.format == .epub else { return initialTextOffset }
+        guard book.format == .epub else { return resolved.displayOffset(forSourceOffset: initialTextOffset) }
         if let targetPath, let fragment = try? LocalBookFiles.resource(targetPath, in: root).fragment,
            let anchor = LocalBookFilteredContentResolver.anchorOffset(forFragment: fragment, in: resolved) {
             return anchor
@@ -1184,7 +1264,7 @@ struct LocalBookReaderView: View {
         if let legacyProgress {
             return Int((legacyProgress * Double(max(0, resolved.text.utf16.count - 1))).rounded())
         }
-        return initialTextOffset
+        return resolved.displayOffset(forSourceOffset: initialTextOffset)
     }
     @ViewBuilder private var originalEPUBContent: some View {
         if let loadingError {
@@ -1825,7 +1905,8 @@ struct LocalBookReaderView: View {
     }
 
     private func filteredLocalText(_ raw: String) -> String {
-        filteredLocalContent(text: raw, anchors: [:]).text
+        guard book.format != .pdf else { return raw }
+        return ReaderContentFilterSnapshot.shared.snapshot.filter.forBook(localFilterBookScope).apply(to: raw)
     }
 
     private func filteredLocalContent(for content: LocalBookPublicationChapter) -> ReaderContentFilter.FilteredTextResult {
