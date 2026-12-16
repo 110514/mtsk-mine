@@ -18,7 +18,9 @@ jobs:
   # iOS 模拟器 UI 冒烟：复现"发现页点书 → 详情页闪退"。
   # 一旦崩溃，XCUITest 失败日志会带上崩溃堆栈，直接定位根因。
   ui-test:
-    runs-on: macos-latest
+    # 固定 macos-15：macos-latest 指向的机群 12 月中旬容量紧张（job 排队 15 分钟后被取消），
+    # 改用明确标签落到更稳定的机群；昨天新镜像发布，容量正在投放。
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -84,7 +86,7 @@ jobs:
           retention-days: 7
 
   build:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
