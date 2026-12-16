@@ -1365,7 +1365,7 @@ struct CloudBackupPage: View {
     @AppStorage("webdav.autoSyncIntervalHours") private var webDAVAutoSyncIntervalHours = 24
     @AppStorage("bookshelf.batchExportFormat") private var batchExportFormatRaw = ReaderExportFormat.txt.rawValue
     @AppStorage("webdav.restoreStrategy") private var webDAVRestoreStrategyRaw = BackupRestoreMergeStrategy.keepNewer.rawValue
-    @State private var webDAVPassword = ""
+    @State private var webDAVCredentialState = WebDAVCredentialFormState()
     @State private var exportSelectionExpanded = false
     @State private var webDAVHistoryExpanded = false
     @State private var exportDocument: BackupFileDocument?
@@ -1420,22 +1420,34 @@ struct CloudBackupPage: View {
             .premiumPaywallSheet(feature: $exportPaywallFeature)
             .tint(XiangseStyle.accent)
             .onAppear {
-                webDAVPassword = WebDAVCredentialStore.password(for: webDAVEndpoint)
+                webDAVCredentialState.loadInitial(endpoint: webDAVEndpoint, username: webDAVUsername)
+                let initialConfiguration = webDAVConfiguration
                 Task {
                     await viewModel.loadSummary()
                     await viewModel.loadBookshelfExportItems()
+                    let currentConfiguration = webDAVConfiguration
+                    guard currentConfiguration == initialConfiguration else { return }
                     await viewModel.performWebDAVAutoSyncIfNeeded(
-                        configuration: webDAVConfiguration,
+                        configuration: currentConfiguration,
                         enabled: webDAVAutoSync,
                         intervalHours: webDAVAutoSyncIntervalHours
                     )
                 }
             }
             .onChangeCompat(of: webDAVEndpoint) { endpoint in
-                webDAVPassword = WebDAVCredentialStore.password(for: endpoint)
+                if webDAVCredentialState.handleEndpointChange(endpoint, username: webDAVUsername) {
+                    viewModel.clearWebDAVRemoteState()
+                }
+                WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
+            }
+            .onChangeCompat(of: webDAVUsername) { username in
+                if webDAVCredentialState.handleUsernameChange(username, endpoint: webDAVEndpoint) {
+                    viewModel.clearWebDAVRemoteState()
+                }
                 WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
             }
             .onChangeCompat(of: webDAVAutoSync) { _ in
+                webDAVCredentialState.handleAutoSyncToggle()
                 WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
             }
             .onChangeCompat(of: webDAVAutoSyncIntervalHours) { _ in
@@ -1629,7 +1641,7 @@ struct CloudBackupPage: View {
             TextField("用户名", text: $webDAVUsername)
                 .textInputAutocapitalization(.never)
                 .disableAutocorrection(true)
-            SecureField("密码", text: $webDAVPassword)
+            SecureField("密码", text: webDAVPasswordBinding)
                 .textContentType(.password)
             Toggle("自动同步到 WebDAV", isOn: $webDAVAutoSync)
             if webDAVAutoSync {
@@ -1645,8 +1657,11 @@ struct CloudBackupPage: View {
                 Task {
                     do {
                         try await PremiumBackupAccess.requireExport(using: container.premiumGate)
-                        WebDAVCredentialStore.save(password: webDAVPassword, for: webDAVEndpoint)
-                        await viewModel.uploadBackupToWebDAV(configuration: webDAVConfiguration)
+                        let configuration = webDAVConfiguration
+                        let succeeded = await viewModel.uploadBackupToWebDAV(configuration: configuration)
+                        if succeeded {
+                            webDAVCredentialState.commitConfirmedPassword(for: configuration)
+                        }
                     } catch { handleExportError(error, prefix: String(localized: "WebDAV 备份未执行")) }
                 }
             } label: {
@@ -1655,9 +1670,12 @@ struct CloudBackupPage: View {
             .disabled(viewModel.isSyncingBackup || !webDAVConfigurationIsUsable)
 
             Button {
-                WebDAVCredentialStore.save(password: webDAVPassword, for: webDAVEndpoint)
                 Task {
-                    await viewModel.refreshWebDAVBackups(configuration: webDAVConfiguration)
+                    let configuration = webDAVConfiguration
+                    let succeeded = await viewModel.refreshWebDAVBackups(configuration: configuration)
+                    if succeeded {
+                        webDAVCredentialState.commitConfirmedPassword(for: configuration)
+                    }
                 }
             } label: {
                 if viewModel.isRefreshingWebDAV {
@@ -1673,7 +1691,7 @@ struct CloudBackupPage: View {
         } header: {
             Text("WebDAV")
         } footer: {
-            Text("地址填写到目录即可，上传时会自动使用当前备份文件名。密码存入系统钥匙串，不进入备份文件；自动同步会注册 iOS 后台刷新任务，进入本页时也会按间隔补触发一次。")
+            Text("地址填写到目录即可（坚果云直接填 https://dav.jianguoyun.com/dav/ 会自动使用 mtsk 子目录，请使用坚果云第三方应用密码），上传时会自动使用当前备份文件名。密码存入系统钥匙串，不进入备份文件；自动同步会注册 iOS 后台刷新任务，进入本页时也会按间隔补触发一次。")
         }
 
         Section("WebDAV 云端文件") {
@@ -1736,7 +1754,11 @@ struct CloudBackupPage: View {
                         Spacer()
                         Button("重试") {
                             Task {
-                                await viewModel.retryWebDAVOperation(item, configuration: webDAVConfiguration)
+                                let configuration = webDAVConfiguration
+                                let succeeded = await viewModel.retryWebDAVOperation(item, configuration: configuration)
+                                if succeeded {
+                                    webDAVCredentialState.commitConfirmedPassword(for: configuration)
+                                }
                             }
                         }
                         .buttonStyle(.borderless)
@@ -1966,11 +1988,28 @@ struct CloudBackupPage: View {
         )
     }
 
+    private var webDAVPasswordBinding: Binding<String> {
+        Binding(
+            get: {
+                webDAVCredentialState.displayedPassword(
+                    endpoint: webDAVEndpoint,
+                    username: webDAVUsername
+                )
+            },
+            set: { newValue in
+                webDAVCredentialState.updatePassword(
+                    newValue,
+                    endpoint: webDAVEndpoint,
+                    username: webDAVUsername
+                )
+            }
+        )
+    }
+
     private var webDAVConfiguration: WebDAVBackupConfiguration {
-        WebDAVBackupConfiguration(
+        webDAVCredentialState.configuration(
             endpoint: webDAVEndpoint,
-            username: webDAVUsername,
-            password: webDAVPassword
+            username: webDAVUsername
         )
     }
 
