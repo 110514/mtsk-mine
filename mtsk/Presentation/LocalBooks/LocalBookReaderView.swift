@@ -3,6 +3,39 @@ import PDFKit
 import UniformTypeIdentifiers
 import WebKit
 
+struct LocalBookmarkNavigationTarget: Equatable {
+    let chapterIndex: Int
+    let pageIndex: Int
+    let initialTextOffset: Int?
+
+    var restoresTextOffset: Bool {
+        initialTextOffset != nil
+    }
+
+    static func resolve(
+        bookmark: BookmarkEntry,
+        chapterIndex: Int,
+        chapterText: String? = nil,
+        usesOriginalEPUB: Bool
+    ) -> LocalBookmarkNavigationTarget {
+        let safePage = max(bookmark.pageIndex, 0)
+        let resolvedOffset: Int?
+        if usesOriginalEPUB || !bookmark.anchor.isResolved {
+            resolvedOffset = nil
+        } else if let chapterText, !chapterText.isEmpty {
+            resolvedOffset = ReaderBookmarkController.textOffset(for: bookmark.anchor, in: chapterText)
+                ?? max(bookmark.anchor.utf16Offset, 0)
+        } else {
+            resolvedOffset = max(bookmark.anchor.utf16Offset, 0)
+        }
+        return LocalBookmarkNavigationTarget(
+            chapterIndex: chapterIndex,
+            pageIndex: safePage,
+            initialTextOffset: resolvedOffset
+        )
+    }
+}
+
 enum LocalBookReadingSessionPolicy {
     static func canTrack(
         isSceneActive: Bool,
@@ -86,8 +119,10 @@ struct LocalBookReaderView: View {
     @AppStorage private var prefersOriginalEPUB: Bool?
     @AppStorage private var pdfDisplayModeRaw: Int
     @State private var textOffset: Int?
-    @State private var initialTextOffset: Int
+    @State private var initialTextOffset: Int?
     @State private var jumpToLastPage = false
+    @State private var localBookmarks: [BookmarkEntry] = []
+    @State private var isBookmarked = false
     @State private var legacyProgress: Double?
     @State private var followsSpeech = true
     @State private var originalPresented = false
@@ -201,7 +236,7 @@ struct LocalBookReaderView: View {
         let progress = epubResume?.progression ?? book.progression
         let chapter = book.format == .pdf ? max(0, book.chapterIndex) : min(max(0, book.chapterIndex), max(0, book.chapters.count - 1))
         _textOffset = State(initialValue: book.format == .epub ? offset : (offset ?? 0))
-        _initialTextOffset = State(initialValue: offset ?? 0)
+        _initialTextOffset = State(initialValue: offset)
         _legacyProgress = State(initialValue: offset == nil && progress > 0 && book.format != .pdf ? progress : nil)
         _chapter = State(initialValue: epubResume?.chapter ?? chapter)
         _progression = State(initialValue: progress)
@@ -295,7 +330,7 @@ struct LocalBookReaderView: View {
                 }
                 if barsVisible && panel == nil {
                     TextReaderChromeSurface(
-                        supportedActions: Self.supportedCustomSwipeActions,
+                        supportedActions: supportedLocalCustomSwipeActions,
                         onHideChrome: { setBars(false) }
                     ) { direction, action in
                         guard barsVisible, panel == nil, !isClosingEPUB else { return }
@@ -445,6 +480,18 @@ struct LocalBookReaderView: View {
         .onAppear { catalogChapters = makeCatalogChapters() }
         .task(id: book.id) {
             await annotationController.load(bookID: annotationBookID, repository: container.bookAnnotationRepository)
+            await loadLocalBookmarks()
+        }
+        .onChangeCompat(of: chapter) { _ in
+            syncLocalBookmarkStatus()
+        }
+        .onChangeCompat(of: visiblePage) { _ in
+            syncLocalBookmarkStatus()
+        }
+        .onChangeCompat(of: panel == .contents) { isCatalogOpen in
+            if isCatalogOpen && book.format != .pdf {
+                Task { await loadLocalBookmarks() }
+            }
         }
         .onChangeCompat(of: pdf != nil) { _ in
             catalogChapters = makeCatalogChapters()
@@ -640,7 +687,7 @@ struct LocalBookReaderView: View {
                 ReaderSwipeGestureEditor(
                     showsDoneButton: true,
                     allowsSourceSwitch: false,
-                    allowsBookmark: false,
+                    allowsBookmark: book.format != .pdf,
                     onShowTutorial: {
                         showsSwipeGestureEditor = false
                         tutorialPresented = true
@@ -1014,13 +1061,14 @@ struct LocalBookReaderView: View {
     }
 
     private func nativeReader(_ content: LocalBookPublicationChapter, date: Date) -> some View {
-        ReaderRendererHost(
+        let resolvedInitialTextOffset = restoredNativeOffset(in: content)
+        return ReaderRendererHost(
             bookID: LocalBookReadAloudSource.bookID(for: book), chapterID: localChapterID(chapter),
             chapterIndex: chapter, chapterURL: content.path, chapterSourceID: "local",
             bookTitle: book.title, chapterTitle: title,
             text: content.text, contentRevision: content.contentRevision(bookID: book.id, textTransform: preferences.fanjianMode, retry: retryRevision),
             attributedText: nil, adjacentPageCandidates: adjacentCandidates,
-            initialPage: visiblePage, initialTextOffset: restoredNativeOffset(in: content), jumpToLastPage: jumpToLastPage,
+            initialPage: visiblePage, initialTextOffset: resolvedInitialTextOffset ?? 0, jumpToLastPage: jumpToLastPage,
             gesturesEnabled: panel == nil, fontName: preferences.fontName,
             fontSize: preferences.fontSize, lineSpacing: preferences.lineSpacing, alignment: readerAlignment,
             typography: .init(headIndentCharacters: preferences.headIndentCharacters, fontWeight: preferences.fontWeight,
@@ -1056,7 +1104,7 @@ struct LocalBookReaderView: View {
             speechPosition: usesPDFImageLayout ? nil : localSpeechPosition,
             speechFollowMode: followsSpeech ? .following : .browsing,
             onUserPageNavigation: { followsSpeech = false },
-            restoreTextOffset: true, navigationRevision: navigationRevision,
+            restoreTextOffset: resolvedInitialTextOffset != nil, navigationRevision: navigationRevision,
             mediaHTML: content.mediaHTML,
             onInlineAction: { action, _, chapterPath, _ in
                 let owner = paging.chapters.values.first { $0.path == chapterPath }
@@ -1109,7 +1157,7 @@ struct LocalBookReaderView: View {
             isViewportReady: hasMeasuredViewport,
             defersAdjacentPagination: preferences.isAdjustingTypography,
             allowsCustomSwipeGestures: allowsCustomLocalSwipeGestures,
-            supportedCustomSwipeActions: Self.supportedCustomSwipeActions,
+            supportedCustomSwipeActions: supportedLocalCustomSwipeActions,
             onCustomSwipeGesture: { direction, action in
                 guard allowsCustomLocalSwipeGestures else { return }
                 handleCustomSwipeGesture(direction, action: action)
@@ -1184,9 +1232,10 @@ struct LocalBookReaderView: View {
             self.targetPath = nil
         }
         progression = Double(selection.pageIndex) / Double(max(selection.totalPages - 1, 1))
+        syncLocalBookmarkStatus()
     }
 
-    private func restoredNativeOffset(in content: LocalBookPublicationChapter) -> Int {
+    private func restoredNativeOffset(in content: LocalBookPublicationChapter) -> Int? {
         guard book.format == .epub else { return initialTextOffset }
         if let targetPath, let fragment = try? LocalBookFiles.resource(targetPath, in: root).fragment,
            let anchor = content.anchors[fragment] {
@@ -1262,7 +1311,7 @@ struct LocalBookReaderView: View {
         originalLinkOrigin = nil
         if usesOriginalEPUB {
             targetPath = resourcePath
-            initialTextOffset = textOffset ?? 0
+            initialTextOffset = textOffset
             legacyProgress = textOffset == nil && progression > 0 ? progression : nil
         } else {
             originalTargetPath = targetPath ?? resourcePath
@@ -1624,10 +1673,10 @@ struct LocalBookReaderView: View {
                 visibleChapterID: currentCatalogChapterID, bookID: LocalBookReadAloudSource.bookID(for: book),
                 sourceID: "", speech: speechSession.activeChapterPosition, followsSpeech: followsSpeech,
                 chapters: catalogChapters), cachedChapterIDs: Set(catalogChapters.map(\.id)),
-            bookmarks: [], showsBookmarks: false, isLoading: book.format == .pdf && pdf == nil,
+            bookmarks: localBookmarks, showsBookmarks: book.format != .pdf, isLoading: book.format == .pdf && pdf == nil,
             errorMessage: loadingError, continuationTitle: nil,
             isReversed: $catalogReversed, selectedSegment: $catalogSegment, searchText: $catalogSearch,
-            onClose: closeCatalogToReading, onSelectChapter: selectCatalogChapter, onSelectBookmark: { _ in },
+            onClose: closeCatalogToReading, onSelectChapter: selectCatalogChapter, onSelectBookmark: jumpToLocalBookmark,
             onRefresh: nil, onSwitchSource: nil,
             conversionMode: preferences.fanjianMode,
             annotations: annotationController.annotations,
@@ -1643,6 +1692,9 @@ struct LocalBookReaderView: View {
                     )
                 }
             },
+            onDeleteBookmark: book.format != .pdf ? { bookmark in
+                deleteLocalBookmark(bookmark)
+            } : nil,
             onExportAnnotations: exportAnnotations)
         }
     }
@@ -1826,21 +1878,37 @@ struct LocalBookReaderView: View {
         return true
     }
 
-    private func goToChapter(_ index: Int, path: String? = nil, offset: Int = 0, lastPage: Bool = false, fromAutoRead: Bool = false) {
+    private func goToChapter(
+        _ index: Int,
+        path: String? = nil,
+        offset: Int? = 0,
+        pageIndex: Int = 0,
+        lastPage: Bool = false,
+        fromAutoRead: Bool = false
+    ) {
         guard (0..<chapterCount).contains(index) else { return }
         if !fromAutoRead { autoReadSession.pause() }
         if book.format != .epub { save() }
+        let isSameChapter = (chapter == index)
+        let targetPage = lastPage ? 0 : max(pageIndex, 0)
+        let targetOffset = lastPage ? nil : offset.map { max($0, 0) }
         chapter = index
         targetPath = path
         originalTargetPath = path
         originalResourcePath = nil
         originalLinkOrigin = nil
         resourcePath = path ?? book.chapters[safeLocal: index]?.path
-        textOffset = usesOriginalEPUB ? nil : offset
-        initialTextOffset = offset
+        textOffset = usesOriginalEPUB ? nil : targetOffset
+        initialTextOffset = targetOffset
         legacyProgress = nil
-        jumpToLastPage = lastPage; progression = 0; visiblePage = 0; visiblePageCount = 1
-        navigationRevision += 1; webError = nil
+        jumpToLastPage = lastPage
+        progression = 0
+        visiblePage = usesOriginalEPUB ? 0 : targetPage
+        if !isSameChapter {
+            visiblePageCount = 1
+        }
+        navigationRevision += 1
+        webError = nil
         if usesOriginalEPUB { loadingError = nil }
     }
     private var originalSheetTitle: String {
@@ -1894,20 +1962,181 @@ struct LocalBookReaderView: View {
             finishBackgroundTask()
         }
     }
-    private static let supportedCustomSwipeActions: Set<ReaderSwipeGestureAction> = [
-        .exitReader, .openCatalog, .toggleNightMode, .toggleReadAloud, .toggleMenu
-    ]
+    private var supportedLocalCustomSwipeActions: Set<ReaderSwipeGestureAction> {
+        var actions: Set<ReaderSwipeGestureAction> = [
+            .exitReader, .openCatalog, .toggleNightMode, .toggleReadAloud, .toggleMenu
+        ]
+        if book.format != .pdf {
+            actions.insert(.toggleBookmark)
+        }
+        return actions
+    }
+
+    private var currentLocalBookmarkChapterURL: String {
+        paging.chapters[chapter]?.path
+            ?? book.chapters[safeLocal: chapter]?.path
+            ?? "local-chapter-\(chapter)"
+    }
+
+    private func loadLocalBookmarks() async {
+        guard book.format != .pdf else { return }
+        let entries = (try? await container.bookmarkRepository.fetch(bookID: annotationBookID)) ?? []
+        await MainActor.run {
+            localBookmarks = entries
+            syncLocalBookmarkStatus()
+        }
+    }
+
+    private var currentLocalPageRange: ReaderPageRange? {
+        guard !usesOriginalEPUB, let start = textOffset ?? initialTextOffset else { return nil }
+        return ReaderPageRange(location: max(start, 0), length: max(currentPageUTF16Length, 1))
+    }
+
+    private var currentLocalBookmarkEntry: BookmarkEntry? {
+        guard book.format != .pdf else { return nil }
+        let currentURL = currentLocalBookmarkChapterURL
+        return ReaderBookmarkController.entry(
+            in: localBookmarks,
+            chapterURL: currentURL,
+            pageIndex: visiblePage,
+            pageRange: currentLocalPageRange,
+            currentChapterURL: currentURL
+        )
+    }
+
+    private func syncLocalBookmarkStatus() {
+        isBookmarked = currentLocalBookmarkEntry != nil
+    }
+
+    private func toggleLocalBookmark() {
+        guard book.format != .pdf else { return }
+        let chapterURL = currentLocalBookmarkChapterURL
+        let chapterTitle = title
+        let pageIndex = max(visiblePage, 0)
+        let savedTextOffset = usesOriginalEPUB ? nil : (textOffset ?? initialTextOffset)
+        let existing = currentLocalBookmarkEntry
+        let wasBookmarked = existing != nil
+        isBookmarked.toggle()
+        Task {
+            do {
+                if let existing {
+                    try await container.bookmarkRepository.remove(
+                        bookID: annotationBookID,
+                        chapterURL: existing.chapterURL,
+                        pageIndex: existing.pageIndex,
+                        utf16Offset: existing.anchor.utf16Offset
+                    )
+                    await loadLocalBookmarks()
+                    await MainActor.run { annotationController.notify("已移除书签") }
+                } else {
+                    let anchor: BookmarkContentAnchor
+                    if let savedTextOffset {
+                        let chapterText = paging.chapters[chapter]?.text ?? ""
+                        if !chapterText.isEmpty {
+                            anchor = BookmarkAnchorResolver.capture(in: chapterText, utf16Offset: savedTextOffset)
+                        } else {
+                            anchor = BookmarkContentAnchor(
+                                utf16Offset: savedTextOffset,
+                                quote: "",
+                                prefix: "",
+                                suffix: ""
+                            )
+                        }
+                    } else {
+                        anchor = .empty
+                    }
+                    try await container.bookmarkRepository.save(
+                        ReaderBookmarkController.makeEntry(
+                            bookID: annotationBookID,
+                            bookTitle: book.title,
+                            chapterURL: chapterURL,
+                            chapterTitle: chapterTitle,
+                            pageIndex: pageIndex,
+                            anchor: anchor
+                        )
+                    )
+                    await loadLocalBookmarks()
+                    await MainActor.run { annotationController.notify("已添加书签") }
+                }
+            } catch {
+                await MainActor.run {
+                    isBookmarked = wasBookmarked
+                    annotationController.notify("书签保存失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func deleteLocalBookmark(_ bookmark: BookmarkEntry) {
+        Task {
+            do {
+                try await container.bookmarkRepository.remove(
+                    bookID: annotationBookID,
+                    chapterURL: bookmark.chapterURL,
+                    pageIndex: bookmark.pageIndex,
+                    utf16Offset: bookmark.anchor.utf16Offset
+                )
+                await loadLocalBookmarks()
+                await MainActor.run { annotationController.notify("已移除书签") }
+            } catch {
+                await MainActor.run {
+                    annotationController.notify("书签删除失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func jumpToLocalBookmark(_ bookmark: BookmarkEntry) {
+        followsSpeech = false
+        let targetIndex: Int? = {
+            if let idx = book.chapters.firstIndex(where: { $0.path == bookmark.chapterURL }) {
+                return idx
+            }
+            if bookmark.chapterURL.hasPrefix("local-chapter-"),
+               let parsed = Int(bookmark.chapterURL.dropFirst("local-chapter-".count)),
+               (0..<chapterCount).contains(parsed) {
+                return parsed
+            }
+            if let item = catalogChapters.first(where: { $0.url == bookmark.chapterURL }),
+               (0..<chapterCount).contains(item.index) {
+                return item.index
+            }
+            return nil
+        }()
+        guard let targetIndex else {
+            annotationController.notify("书签章节不存在")
+            return
+        }
+        let target = LocalBookmarkNavigationTarget.resolve(
+            bookmark: bookmark,
+            chapterIndex: targetIndex,
+            chapterText: paging.chapters[targetIndex]?.text,
+            usesOriginalEPUB: usesOriginalEPUB
+        )
+        goToChapter(
+            target.chapterIndex,
+            offset: target.initialTextOffset,
+            pageIndex: target.pageIndex
+        )
+        catalogSearch = ""
+        withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) {
+            panel = nil
+            barsVisible = false
+        }
+    }
 
     private var allowsCustomLocalSwipeGestures: Bool {
         !barsVisible && panel == nil && !usesOriginalEPUB && !isClosingEPUB
     }
 
     private func handleCustomSwipeGesture(_ direction: ReaderSwipeDirection, action: ReaderSwipeGestureAction) {
-        guard Self.supportedCustomSwipeActions.contains(action) else { return }
+        guard supportedLocalCustomSwipeActions.contains(action) else { return }
         AppHaptics.light()
         switch action {
         case .exitReader:
             finish()
+        case .toggleBookmark:
+            toggleLocalBookmark()
         case .openCatalog:
             open(.contents)
         case .toggleNightMode:
@@ -1920,7 +2149,7 @@ struct LocalBookReaderView: View {
             }
         case .toggleMenu:
             setBars(!barsVisible)
-        case .none, .toggleBookmark, .openSourceSwitch:
+        case .none, .openSourceSwitch:
             break
         }
     }
