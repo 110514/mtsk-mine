@@ -218,7 +218,7 @@ struct LocalBookReaderView: View {
         let id = UUID()
         let context: ReaderLivePreviewContext
         let anchorChapter: Int
-        let anchorTextOffset: Int
+        let anchorTextOffset: Int?
     }
 
     private enum Panel { case contents, settings, fonts, theme, paging, interaction, more }
@@ -1013,12 +1013,13 @@ struct LocalBookReaderView: View {
         let context: ReaderLivePreviewContext
         if let content = paging.chapters[chapter],
            !content.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let projection = filteredLocalContent(for: content)
             context = ReaderLivePreviewContext(
                 chapterTitle: title,
                 contentTitle: nil,
-                bodyText: content.text,
+                bodyText: projection.text,
                 mediaHTML: content.mediaHTML,
-                textOffset: anchorOffset,
+                textOffset: projection.displayOffset(forSourceOffset: anchorOffset ?? 0),
                 isSampleContent: false,
                 referenceViewportSize: viewportSize,
                 referenceSafeAreaInsets: safeInsets,
