@@ -243,7 +243,8 @@ struct RootView: View {
     @State private var pendingExternalLayoutPreset: PendingExternalLayoutPreset?
     @State private var queuedExternalLayoutTrial: ReaderCustomLayoutPreset?
     @State private var pendingExternalLayoutTrial: PendingExternalLayoutTrial?
-    @State private var isRestoringExternalBackup = false    @State private var historyStatsPresentationID: UUID?
+    @State private var isRestoringExternalBackup = false
+    @State private var historyStatsPresentationID: UUID?
     @State private var historyRefreshRevision = 0
     @StateObject private var appState = RootAppStateController()
     @ObservedObject private var checkJobs: SourceCheckCoordinator
