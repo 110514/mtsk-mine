@@ -106,21 +106,23 @@ struct NativeShelfRow: UIViewControllerRepresentable {
         }
     }
 
-    /// 仅扩大书籍内容的纵向范围，横向位置仍由系统左滑动画控制。
+    /// 保留 UIKit 管理的 contentView 尺寸。书籍上下超出胶囊行的部分也要响应封面点击和长按。
     private final class BookCell: UITableViewCell {
-        var bookHeight: CGFloat = 0
+        weak var bookView: UIView?
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            guard bookHeight > bounds.height else { return }
-            var frame = contentView.frame
-            frame.origin.y = bounds.midY - bookHeight / 2
-            frame.size.height = bookHeight
-            contentView.frame = frame
+            // 进入或退出系统编辑状态时，重新确认上下溢出的书名和章节不被裁掉。
+            guard bookView != nil else { return }
+            if clipsToBounds { clipsToBounds = false }
+            if contentView.clipsToBounds { contentView.clipsToBounds = false }
         }
 
-        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-            super.point(inside: point, with: event) || contentView.frame.contains(point)
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            if let hit = super.hitTest(point, with: event) { return hit }
+            guard !isHidden, alpha > 0.01, isUserInteractionEnabled,
+                  !bounds.contains(point), let bookView else { return nil }
+            return bookView.hitTest(bookView.convert(point, from: self), with: event)
         }
     }
 
@@ -128,7 +130,8 @@ struct NativeShelfRow: UIViewControllerRepresentable {
         private var parentRow: NativeShelfRow
         private let table = BookTable(frame: .zero, style: .plain)
         private let cell = BookCell(style: .default, reuseIdentifier: nil)
-        private var legacyHost: UIHostingController<AnyView>?
+        private var bookHost: UIHostingController<AnyView>?
+        private var bookHeight: NSLayoutConstraint?
 
         init(_ row: NativeShelfRow) {
             parentRow = row
@@ -170,29 +173,49 @@ struct NativeShelfRow: UIViewControllerRepresentable {
             } else {
                 height = row.rowHeight
             }
-            if table.rowHeight != height || cell.bookHeight != row.rowHeight {
-                let inset = (row.rowHeight - height) / 2
+            let inset = (row.rowHeight - height) / 2
+            if table.rowHeight != height || table.contentInset.top != inset {
                 table.rowHeight = height
                 table.contentInset = UIEdgeInsets(top: inset, left: 0, bottom: inset, right: 0)
                 table.contentOffset = CGPoint(x: 0, y: -inset)
-                cell.bookHeight = row.rowHeight
-                cell.setNeedsLayout()
             }
-            // 更新书籍信息时不 reloadData，避免打断正在进行的原生左滑。
-            if #available(iOS 16.0, *) {
+            if #available(iOS 26.0, *) {
+                updateBookHost(row)
+            } else if #available(iOS 16.0, *) {
                 cell.contentConfiguration = UIHostingConfiguration { row.row }.margins(.all, 0)
-            } else if let legacyHost {
-                legacyHost.rootView = row.row
             } else {
-                let host = UIHostingController(rootView: row.row)
-                addChild(host)
-                host.view.backgroundColor = .clear
-                host.view.frame = cell.contentView.bounds
-                host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                cell.contentView.addSubview(host.view)
-                host.didMove(toParent: self)
-                legacyHost = host
+                updateBookHost(row)
             }
+        }
+
+        private func updateBookHost(_ row: NativeShelfRow) {
+            if let bookHost {
+                bookHeight?.constant = row.rowHeight
+                bookHost.rootView = row.row
+                return
+            }
+            // 左滑时系统可能反复重排 contentView。只约束自己的视图，不改写系统的 frame，
+            // 也不让 SwiftUI 在编辑状态变化时按胶囊的高度重新测量书籍。
+            let host = UIHostingController(rootView: row.row)
+            if #available(iOS 16.4, *) { host.safeAreaRegions = [] }
+            addChild(host)
+            let book = host.view!
+            let content = cell.contentView
+            content.clipsToBounds = false
+            book.backgroundColor = .clear
+            book.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(book)
+            let height = book.heightAnchor.constraint(equalToConstant: row.rowHeight)
+            NSLayoutConstraint.activate([
+                book.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                book.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                book.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+                height
+            ])
+            cell.bookView = book
+            host.didMove(toParent: self)
+            bookHeight = height
+            bookHost = host
         }
 
         func detach() {
