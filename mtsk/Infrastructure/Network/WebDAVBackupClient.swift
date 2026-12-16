@@ -677,6 +677,16 @@ struct WebDAVURLTrustPolicy: Sendable {
         return Array(candidateSegments.prefix(rootSegments.count)) == rootSegments
     }
 
+    func allowsBasicAuthentication(in space: URLProtectionSpace, requestURL: URL) -> Bool {
+        allowsCredentialTransport &&
+            !space.isProxy() &&
+            space.authenticationMethod == NSURLAuthenticationMethodHTTPBasic &&
+            space.protocol?.lowercased() == scheme &&
+            space.host.lowercased() == host &&
+            space.port == port &&
+            allows(requestURL)
+    }
+
     func allowsCollectionForCreation(_ url: URL) -> Bool {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
               components.scheme?.lowercased() == scheme,
@@ -791,12 +801,10 @@ private final class WebDAVRedirectDelegate: NSObject, URLSessionTaskDelegate, @u
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodHTTPBasic,
-              challenge.previousFailureCount == 0,
+        guard challenge.previousFailureCount == 0,
               let credentials,
-              policy.allowsCredentialTransport,
-              let url = task.currentRequest?.url ?? task.originalRequest?.url,
-              policy.allows(url) else {
+              let url = task.currentRequest?.url,
+              policy.allowsBasicAuthentication(in: challenge.protectionSpace, requestURL: url) else {
             completionHandler(.performDefaultHandling, nil)
             return
         }
