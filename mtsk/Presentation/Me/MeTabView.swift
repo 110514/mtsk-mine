@@ -139,7 +139,7 @@ struct MeTabView: View {
             }
         }
         .alert("提示", isPresented: Binding(
-            get: { viewModel.actionMessage != nil },
+            get: { selectedDestination != .cloudBackup && viewModel.actionMessage != nil },
             set: { newValue in
                 if !newValue {
                     viewModel.dismissMessage()
@@ -220,90 +220,161 @@ struct MeTabView: View {
 }
 
 private struct ReaderSettingsPage: View {
+    private struct TypographyEditorPresentation: Identifiable {
+        let id = UUID()
+        let context: ReaderLivePreviewContext
+    }
+
     @ObservedObject private var appearance = ReaderAppearanceLibrary.shared
-    @State private var showsAppearanceManager = false
+    @ObservedObject private var presetStore = ReaderLayoutPresetStore.shared
+    @StateObject private var appearancePreferences = ReaderPreferencesStore()
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.windowMetrics) private var windowMetrics
+    @State private var appearanceManagerMode: ReaderAppearanceManagerMode?
+    @State private var globalAppearanceDraft: ReaderBookAppearanceDraft?
+    @State private var typographyEditorPresentation: TypographyEditorPresentation?
+    @State private var paywallFeature: PremiumFeature?
+    @State private var themeSelectionTask: Task<Void, Never>?
     @AppStorage("reader.theme.index") private var themeIndex = 0
-    @AppStorage("tr_fontName") private var fontName = ""
-    @AppStorage("tr_fontSize") private var fontSize = 20.0
-    @AppStorage("reader.line.spacing") private var lineSpacing = 8.0
-    @AppStorage("reader.typography.paragraphSpacing") private var paragraphSpacing = 14.0
-    @AppStorage("reader.typography.headIndentCharacters") private var headIndentCharacters = 2.0
-    @AppStorage("reader.alignment") private var alignmentRaw = ReaderLayoutPreset.defaultAlignmentRaw
-    @AppStorage("reader.typeset.style") private var typesetStyleRaw = ReaderTypesetStyle.classic.rawValue
     @AppStorage("fanjianZi") private var fanjianMode = 0
     @AppStorage("tr_iPadDoubleCol") private var iPadDoubleCol = false
     @AppStorage("changLiang") private var keepScreenOn = false
-    @AppStorage("tr_autoDarkModel") private var autoDarkMode = false
     @AppStorage("tr_autoHomeIndicator") private var autoHideHomeIndicator = true
     @AppStorage("reader.page.turn.animation") private var pageTurnAnimationEnabled = true
-    @State private var showsTapZoneEditor = false
     @AppStorage(ReaderPrefetchPolicy.forwardCountKey) private var prefetchForwardCount = ReaderPrefetchPolicy.normalForwardCount
-    @AppStorage("tr_showTime") private var showTime = false
-    @AppStorage("tr_showBatView") private var showBatteryView = false
-    @AppStorage("tr_showBatLabel") private var showBatteryLabel = false
-    @AppStorage("reader.header.fontSize") private var headerFontSize = 12.0
-    @AppStorage("reader.header.fontWeight") private var headerFontWeight = 0.0
-    @AppStorage("tr_showCpTitle") private var showChapterTitle = true
-    @AppStorage("tr_showProgress") private var showChapterProgress = true
-    @AppStorage("tr_showFProgress") private var showBookProgress = false
-    @AppStorage("tr_useLongPress") private var longPressSelectText = true
-    @AppStorage(ReaderPreferencesStore.readerTutorialNeverShowKey) private var hidesReaderTutorial = false
+
+    private var currentWindowSafeAreaInsets: UIEdgeInsets {
+        #if canImport(UIKit)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        if let window = scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first {
+            return window.safeAreaInsets
+        }
+        #endif
+        return .zero
+    }
+
+    private var activePresetSummary: String {
+        switch presetStore.matchState(for: appearancePreferences.currentLayoutPreferences, deviceClass: windowMetrics.readerDeviceClass) {
+        case .exact(let entry):
+            return entry.name
+        case .modified(let entry):
+            return "\(entry.name) · 已修改"
+        case .unsaved:
+            return "自定义排版"
+        }
+    }
+
+    private var typographyDetailSummary: String {
+        let headerStatus = appearancePreferences.showChapterTitle ? "页眉开" : "页眉关"
+        let footerStatus = appearancePreferences.pageInfoVisibility.showsFooter ? "页脚开" : "页脚关"
+        return "字号 \(Int(appearancePreferences.fontSize)) · 行距 \(Int(appearancePreferences.lineSpacing)) · \(headerStatus) · \(footerStatus)"
+    }
+
+    private func openTypographyEditor() {
+        appearancePreferences.syncStandardPreferencesFromDefaults()
+        let context = ReaderLivePreviewContext.sample(
+            referenceViewportSize: windowMetrics.size,
+            referenceSafeAreaInsets: currentWindowSafeAreaInsets,
+            theme: appearance.theme(for: themeIndex),
+            allowsDoubleColumn: iPadDoubleCol,
+            turnPageType: appearancePreferences.turnPageType
+        )
+        typographyEditorPresentation = TypographyEditorPresentation(context: context)
+    }
+
+    private var fontNameBinding: Binding<String> {
+        Binding(
+            get: { appearancePreferences.fontName },
+            set: { newValue in
+                appearancePreferences.fontName = newValue
+                ReaderPreferencesStore.notifyStandardLayoutReloaded(in: .standard)
+            }
+        )
+    }
 
     var body: some View {
         Form {
             Section {
-                Button("导入与管理字体、背景") { showsAppearanceManager = true }
-                Picker("字体", selection: $fontName) {
+                Button {
+                    themeSelectionTask?.cancel()
+                    appearancePreferences.syncStandardPreferencesFromDefaults()
+                    themeSelectionTask = Task {
+                        do {
+                            globalAppearanceDraft = try await appearancePreferences.editGlobalAppearance(
+                                using: appearance,
+                                systemIsDark: colorScheme == .dark
+                            )
+                        } catch is CancellationError {
+                        } catch let required as PremiumRequiredError {
+                            paywallFeature = required.feature
+                        } catch {}
+                    }
+                } label: {
+                    HStack {
+                        Text("全局昼夜阅读方案")
+                        Spacer()
+                        Text(appearancePreferences.hasEnabledGlobalAppearance ? "已启用" : "未启用")
+                            .foregroundStyle(appearancePreferences.hasEnabledGlobalAppearance ? XiangseStyle.accent : .secondary)
+                    }
+                }
+                .accessibilityIdentifier("reader.settings.globalAppearance")
+                Picker("默认背景", selection: Binding(
+                    get: { appearance.theme(for: themeIndex).storageIndex },
+                    set: { nextIndex in
+                        let option = appearance.theme(for: nextIndex)
+                        guard option.storageIndex != themeIndex else { return }
+                        themeSelectionTask?.cancel()
+                        themeSelectionTask = Task {
+                            do {
+                                try await appearance.requireThemeSelection(option)
+                                themeIndex = option.storageIndex
+                            } catch is CancellationError {
+                            } catch let required as PremiumRequiredError {
+                                paywallFeature = required.feature
+                            } catch {}
+                        }
+                    }
+                )) {
+                    ForEach(appearance.themeOptions) { option in
+                        Text(option.title).tag(option.storageIndex)
+                    }
+                }
+                .accessibilityIdentifier("reader.settings.defaultBackground")
+                Button("自定义背景与 XMS 主题") { appearanceManagerMode = .backgrounds }
+                    .accessibilityIdentifier("reader.settings.manageBackgrounds")
+                Picker("字体", selection: fontNameBinding) {
                     ForEach(appearance.fontOptions.filter { $0.fontName.isEmpty || UIFont(name: $0.fontName, size: 20) != nil }) { option in
                         Text(option.title).tag(option.fontName)
                     }
                 }
-                HStack {
-                    Text("字号")
-                    Slider(value: $fontSize, in: ReaderTypographyLimits.fontSize, step: 1)
-                    Text("\(Int(fontSize))")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                HStack {
-                    Text("行距")
-                    Slider(value: $lineSpacing, in: 0...20, step: 1)
-                    Text("\(Int(lineSpacing))")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                HStack {
-                    Text("段间距")
-                    Slider(value: $paragraphSpacing, in: 0...40, step: 1)
-                    Text("\(Int(paragraphSpacing))")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                HStack {
-                    Text("首行缩进")
-                    Slider(value: $headIndentCharacters, in: ReaderTypographyLimits.headIndentCharacters, step: 1)
-                    Text("\(Int(headIndentCharacters))字")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                Text("0 字为不缩进，默认 2 字。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Picker("对齐", selection: $alignmentRaw) {
-                    Text("左对齐").tag(0)
-                    Text("居中").tag(1)
-                    Text("右对齐").tag(2)
-                    Text("两端对齐").tag(3)
-                }
-                Picker("排版算法", selection: $typesetStyleRaw) {
-                    ForEach(ReaderTypesetStyle.allCases) { style in
-                        Text("\(style.title) · \(style.detail)").tag(style.rawValue)
+                Button("字体管理") { appearanceManagerMode = .fonts }
+                    .accessibilityIdentifier("reader.settings.manageFonts")
+                Button {
+                    openTypographyEditor()
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("排版设置")
+                                .foregroundStyle(.primary)
+                            Text(typographyDetailSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Text(activePresetSummary)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
                     }
                 }
+                .accessibilityIdentifier("reader.settings.typographyEditor")
             } header: {
                 Text("字体与排版（默认值）")
             } footer: {
-                Text("此处为全局默认外观与排版设置；若单本书启用了独立外观，将优先使用该书设置。")
+                Text("在「排版设置」中可实时预览并调整正文、标题、页眉、页脚与自定义排版方案。优先级：单书独立方案 > 全局昼夜方案 > 默认阅读设置。")
             }
 
             Section {
@@ -320,10 +391,18 @@ private struct ReaderSettingsPage: View {
 
             Section("设备行为") {
                 Toggle("阅读时屏幕常亮", isOn: $keepScreenOn)
-                Toggle("阅读时自动深色模式", isOn: $autoDarkMode)
+                Toggle("阅读时自动深色模式", isOn: Binding(
+                    get: { appearancePreferences.globalOrStandardAutoDarkMode },
+                    set: { appearancePreferences.setGlobalOrStandardAutoDarkMode($0, systemIsDark: colorScheme == .dark) }
+                ))
+                if appearancePreferences.hasEnabledGlobalAppearance {
+                    Text("当前已启用全局昼夜方案，此开关同步控制全局方案是否跟随系统切换。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Toggle("阅读时自动隐藏小横条", isOn: $autoHideHomeIndicator)
                 ReaderStatusBarSettings()
-                Text("控制系统状态栏的时间、信号和电量。章节标题、阅读进度、时间与电池请在下方「页眉页脚」中调整。")
+                Text("控制系统状态栏的时间、信号和电量。章节标题、阅读进度、时间与电池请在上方「排版设置」中调整。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Toggle("轻点翻页动画", isOn: $pageTurnAnimationEnabled)
@@ -338,44 +417,54 @@ private struct ReaderSettingsPage: View {
                 Toggle("宽屏时双栏阅读", isOn: $iPadDoubleCol)
             }
 
-            Section("页眉页脚") {
-                Toggle("显示章节标题", isOn: $showChapterTitle)
-                ReaderHeaderTypographyControls(fontSize: $headerFontSize, fontWeight: $headerFontWeight)
-                Toggle("显示章节页进度", isOn: $showChapterProgress)
-                Toggle("显示全书百分比进度", isOn: $showBookProgress)
-                Toggle("显示时间", isOn: $showTime)
-                Toggle("显示电池", isOn: $showBatteryView)
-                Toggle("显示电池电量", isOn: $showBatteryLabel)
-            }
-
             Section("交互") {
-                Toggle("长按选择文字", isOn: $longPressSelectText)
-                Button("点击区域设置") {
-                    showsTapZoneEditor = true
+                NavigationLink {
+                    ReaderInteractionSettingsPage()
+                } label: {
+                    HStack {
+                        Text("阅读交互")
+                        Spacer()
+                        Text("滑动、点击与选字")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                .accessibilityIdentifier("reader.settings.tapZones")
-                NavigationLink("手势操作") {
-                    ReaderSwipeGestureEditor()
-                }
-                .accessibilityIdentifier("reader.settings.swipeGestures")
-                Toggle("显示阅读提示按钮", isOn: Binding(
-                    get: { !hidesReaderTutorial },
-                    set: { hidesReaderTutorial = !$0 }
-                ))
-                .accessibilityIdentifier("reader.settings.tutorial.button")
+                .accessibilityIdentifier("reader.settings.interaction")
             }
         }
         .appReadableListWidth()
-        .sheet(isPresented: $showsAppearanceManager) {
-            ReaderAppearanceManager(fontName: $fontName, themeIndex: $themeIndex)
+        .sheet(item: $appearanceManagerMode) { mode in
+            ReaderAppearanceManager(fontName: fontNameBinding, themeIndex: $themeIndex, mode: mode)
         }
-        .sheet(isPresented: $showsTapZoneEditor) {
-            ReaderTapZoneEditor()
+        .sheet(item: $globalAppearanceDraft) { draft in
+            ReaderBookAppearanceEditor(draft: draft, preferences: appearancePreferences, appearance: appearance)
         }
+        .premiumPaywallSheet(feature: $paywallFeature)
+        .background(
+            Color.clear
+                .fullScreenCover(item: $typographyEditorPresentation) { presentation in
+                    ReaderUnifiedTypographyEditorView(
+                        preferences: appearancePreferences,
+                        presetStore: presetStore,
+                        appearance: appearance,
+                        previewContext: presentation.context,
+                        forceStandardScope: true,
+                        bookID: nil,
+                        allowsDialogueHighlight: false,
+                        showDialogueHighlight: false,
+                        onDidCommit: { _ in
+                            ReaderPreferencesStore.notifyStandardLayoutReloaded(in: .standard)
+                        },
+                        onDidCancel: {}
+                    )
+                }
+        )
+        .onAppear { appearancePreferences.syncStandardPreferencesFromDefaults() }
+        .onDisappear { themeSelectionTask?.cancel() }
         .inkScrollBackground()
         .navigationTitle("文本阅读")
         .pageLifecycleLog("ReaderSettingsPage") {
-            "fontSize=\(Int(fontSize)) lineSpacing=\(Int(lineSpacing)) headIndent=\(Int(headIndentCharacters))"
+            "fontSize=\(Int(appearancePreferences.fontSize)) lineSpacing=\(Int(appearancePreferences.lineSpacing)) headIndent=\(Int(appearancePreferences.headIndentCharacters))"
         }
     }
 }
@@ -1268,7 +1357,7 @@ struct CloudBackupPage: View {
     @AppStorage("webdav.autoSyncIntervalHours") private var webDAVAutoSyncIntervalHours = 24
     @AppStorage("bookshelf.batchExportFormat") private var batchExportFormatRaw = ReaderExportFormat.txt.rawValue
     @AppStorage("webdav.restoreStrategy") private var webDAVRestoreStrategyRaw = BackupRestoreMergeStrategy.keepNewer.rawValue
-    @State private var webDAVPassword = ""
+    @State private var webDAVCredentialState = WebDAVCredentialFormState()
     @State private var exportSelectionExpanded = false
     @State private var webDAVHistoryExpanded = false
     @State private var exportDocument: BackupFileDocument?
@@ -1323,22 +1412,38 @@ struct CloudBackupPage: View {
             .premiumPaywallSheet(feature: $exportPaywallFeature)
             .tint(XiangseStyle.accent)
             .onAppear {
-                webDAVPassword = WebDAVCredentialStore.password(for: webDAVEndpoint)
+                webDAVCredentialState.loadInitial(
+                    endpoint: webDAVEndpoint,
+                    username: webDAVUsername,
+                    allowLegacyFallback: WebDAVCredentialStore.canMigrateLegacyPassword(for: webDAVEndpoint, username: webDAVUsername)
+                )
+                let initialConfiguration = webDAVConfiguration
                 Task {
                     await viewModel.loadSummary()
                     await viewModel.loadBookshelfExportItems()
+                    let currentConfiguration = webDAVConfiguration
+                    guard currentConfiguration == initialConfiguration else { return }
                     await viewModel.performWebDAVAutoSyncIfNeeded(
-                        configuration: webDAVConfiguration,
+                        configuration: currentConfiguration,
                         enabled: webDAVAutoSync,
                         intervalHours: webDAVAutoSyncIntervalHours
                     )
                 }
             }
             .onChangeCompat(of: webDAVEndpoint) { endpoint in
-                webDAVPassword = WebDAVCredentialStore.password(for: endpoint)
+                if webDAVCredentialState.handleEndpointChange(endpoint, username: webDAVUsername) {
+                    viewModel.clearWebDAVRemoteState()
+                }
+                WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
+            }
+            .onChangeCompat(of: webDAVUsername) { username in
+                if webDAVCredentialState.handleUsernameChange(username, endpoint: webDAVEndpoint) {
+                    viewModel.clearWebDAVRemoteState()
+                }
                 WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
             }
             .onChangeCompat(of: webDAVAutoSync) { _ in
+                webDAVCredentialState.handleAutoSyncToggle()
                 WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
             }
             .onChangeCompat(of: webDAVAutoSyncIntervalHours) { _ in
@@ -1532,7 +1637,7 @@ struct CloudBackupPage: View {
             TextField("用户名", text: $webDAVUsername)
                 .textInputAutocapitalization(.never)
                 .disableAutocorrection(true)
-            SecureField("密码", text: $webDAVPassword)
+            SecureField("密码", text: webDAVPasswordBinding)
                 .textContentType(.password)
             Toggle("自动同步到 WebDAV", isOn: $webDAVAutoSync)
             if webDAVAutoSync {
@@ -1548,8 +1653,11 @@ struct CloudBackupPage: View {
                 Task {
                     do {
                         try await PremiumBackupAccess.requireExport(using: container.premiumGate)
-                        WebDAVCredentialStore.save(password: webDAVPassword, for: webDAVEndpoint)
-                        await viewModel.uploadBackupToWebDAV(configuration: webDAVConfiguration)
+                        let configuration = webDAVConfiguration
+                        let succeeded = await viewModel.uploadBackupToWebDAV(configuration: configuration)
+                        if succeeded {
+                            webDAVCredentialState.commitConfirmedPassword(for: configuration)
+                        }
                     } catch { handleExportError(error, prefix: String(localized: "WebDAV 备份未执行")) }
                 }
             } label: {
@@ -1558,9 +1666,12 @@ struct CloudBackupPage: View {
             .disabled(viewModel.isSyncingBackup || !webDAVConfigurationIsUsable)
 
             Button {
-                WebDAVCredentialStore.save(password: webDAVPassword, for: webDAVEndpoint)
                 Task {
-                    await viewModel.refreshWebDAVBackups(configuration: webDAVConfiguration)
+                    let configuration = webDAVConfiguration
+                    let succeeded = await viewModel.refreshWebDAVBackups(configuration: configuration)
+                    if succeeded {
+                        webDAVCredentialState.commitConfirmedPassword(for: configuration)
+                    }
                 }
             } label: {
                 if viewModel.isRefreshingWebDAV {
@@ -1576,7 +1687,7 @@ struct CloudBackupPage: View {
         } header: {
             Text("WebDAV")
         } footer: {
-            Text("地址填写到目录即可，上传时会自动使用当前备份文件名。密码存入系统钥匙串，不进入备份文件；自动同步会注册 iOS 后台刷新任务，进入本页时也会按间隔补触发一次。")
+            Text("地址填写到目录即可（坚果云直接填 https://dav.jianguoyun.com/dav/ 会自动使用 mtsk 子目录，请使用坚果云第三方应用密码），上传时会自动使用当前备份文件名。密码存入系统钥匙串，不进入备份文件；自动同步会注册 iOS 后台刷新任务，进入本页时也会按间隔补触发一次。")
         }
 
         Section("WebDAV 云端文件") {
@@ -1639,7 +1750,11 @@ struct CloudBackupPage: View {
                         Spacer()
                         Button("重试") {
                             Task {
-                                await viewModel.retryWebDAVOperation(item, configuration: webDAVConfiguration)
+                                let configuration = webDAVConfiguration
+                                let succeeded = await viewModel.retryWebDAVOperation(item, configuration: configuration)
+                                if succeeded {
+                                    webDAVCredentialState.commitConfirmedPassword(for: configuration)
+                                }
                             }
                         }
                         .buttonStyle(.borderless)
@@ -1869,11 +1984,28 @@ struct CloudBackupPage: View {
         )
     }
 
+    private var webDAVPasswordBinding: Binding<String> {
+        Binding(
+            get: {
+                webDAVCredentialState.displayedPassword(
+                    endpoint: webDAVEndpoint,
+                    username: webDAVUsername
+                )
+            },
+            set: { newValue in
+                webDAVCredentialState.updatePassword(
+                    newValue,
+                    endpoint: webDAVEndpoint,
+                    username: webDAVUsername
+                )
+            }
+        )
+    }
+
     private var webDAVConfiguration: WebDAVBackupConfiguration {
-        WebDAVBackupConfiguration(
+        webDAVCredentialState.configuration(
             endpoint: webDAVEndpoint,
-            username: webDAVUsername,
-            password: webDAVPassword
+            username: webDAVUsername
         )
     }
 
