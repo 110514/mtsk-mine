@@ -67,8 +67,18 @@ final class BookshelfNativeSwipeTests: XCTestCase {
         let row = NativeShelfRow(session: BookshelfSwipeSession(), rowHeight: 108, isPinned: true,
                                  onPin: {}, onDetail: {}, onDelete: {}, row: AnyView(content))
         let controller = NativeShelfRow.Controller(row)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let parent = UIViewController()
+        window.rootViewController = parent
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+
+        parent.addChild(controller)
         let table = try XCTUnwrap(controller.view as? UITableView)
         table.frame = CGRect(x: 0, y: 0, width: 390, height: 108)
+        parent.view.addSubview(table)
+        controller.didMove(toParent: parent)
         table.layoutIfNeeded()
         let index = IndexPath(row: 0, section: 0)
         let cell = try XCTUnwrap(table.cellForRow(at: index))
@@ -82,7 +92,11 @@ final class BookshelfNativeSwipeTests: XCTestCase {
         for y in [table.bounds.minY + 4, table.bounds.midY, table.bounds.maxY - 4] {
             let point = CGPoint(x: 32, y: y)
             XCTAssertEqual(table.indexPathForRow(at: point), index)
-            XCTAssertNotNil(cell.hitTest(cell.convert(point, from: table), with: nil))
+            let target = try XCTUnwrap(table.hitTest(point, with: nil))
+            if #available(iOS 26.0, *), !cell.frame.contains(point) {
+                let book = try XCTUnwrap(controller.children.first?.view)
+                XCTAssertTrue(target === book || target.isDescendant(of: book), "页边点击应交给书籍内容，y=\(y)")
+            }
         }
         let config = try XCTUnwrap(controller.tableView(table, trailingSwipeActionsConfigurationForRowAt: index))
         XCTAssertEqual(config.actions.last?.title, String(localized: "取消置顶"))

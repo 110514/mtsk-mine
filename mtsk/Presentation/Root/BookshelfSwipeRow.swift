@@ -101,6 +101,17 @@ struct NativeShelfRow: UIViewControllerRepresentable {
 
     /// 表格只有一本书，上下留白也属于同一行，允许从封面顶部或底部起滑。
     private final class BookTable: UITableView {
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            let target = super.hitTest(point, with: event)
+            guard target != nil, contentInset.top > 0,
+                  let cell = visibleCells.first as? BookCell else { return target }
+            let cellPoint = cell.convert(point, from: self)
+            guard !cell.bounds.contains(cellPoint) else { return target }
+            // The hosting view extends above and below the compact UIKit cell.
+            // Hit testing must cross the table boundary for that overflow to receive taps.
+            return cell.hitTest(cellPoint, with: event) ?? target
+        }
+
         override func indexPathForRow(at point: CGPoint) -> IndexPath? {
             guard bounds.contains(point), contentInset.top > 0 else {
                 return super.indexPathForRow(at: point)
