@@ -144,7 +144,9 @@ struct LocalBookshelfSection: View {
 
     private var displayedBooks: [LocalBook] {
         let validGroupIDs = Set(customGroups.map(\.id))
-        return library.books.filter { $0.matchesShelf(selectedShelf, validGroupIDs: validGroupIDs) }
+        let books = library.books.filter { $0.matchesShelf(selectedShelf, validGroupIDs: validGroupIDs) }
+        // 与在线书架一致：置顶书按置顶顺序排在前面，本地书用 "local:" 前缀避免 ID 冲突。
+        return BookshelfPinStore.ordered(books, pinned: pinnedBookIDs, id: { BookshelfPinStore.localKey($0.id) })
     }
 
     private var presentsOverlay: Bool {
