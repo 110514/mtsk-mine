@@ -405,6 +405,9 @@ final class ReaderStore: ObservableObject {
     @Published private(set) var bookTitle: String
     @Published private(set) var bookAuthor: String?
     @Published private(set) var bookCoverURL: String?
+    /// 书架页当前使用的本地封面文件（自定义封面或缓存文件），构造时由书架/详情侧传入。
+    /// 换源后它属于旧书，`bookCoverURL` 被新详情覆盖时一并清掉，改走远程地址。
+    private(set) var bookCoverLocalPath: String?
     @Published private(set) var bookExtra: BookExtraEntry?
     private var bookExtraRevision = UUID()
     private var bookDetailURL: String?
@@ -412,6 +415,8 @@ final class ReaderStore: ObservableObject {
     private(set) var chapterListURL: String?
     private var initialTocHTML: String?
     private(set) var sourceType: String
+    /// 根据实际拉取到的章节正文自动确认的阅读模式（nil 表示尚未确认或命中登录/验证页）。
+    @Published private(set) var detectedContentKind: BookSourceKind?
 
     private var chapterListLoader: ReaderChapterListLoader?
     private var initialCatalogNeedsRefresh: Bool
@@ -473,6 +478,7 @@ final class ReaderStore: ObservableObject {
         bookTitle: String,
         bookAuthor: String? = nil,
         bookCoverURL: String? = nil,
+        bookCoverLocalPath: String? = nil,
         bookDetailURL: String? = nil,
         chapterListURL: String? = nil,
         sourceType: String = "text",
@@ -507,6 +513,7 @@ final class ReaderStore: ObservableObject {
         self.bookTitle = bookTitle
         self.bookAuthor = bookAuthor
         self.bookCoverURL = bookCoverURL
+        self.bookCoverLocalPath = bookCoverLocalPath
         self.sourceType = sourceType
         self.bookDetailURL = Self.trimmedNonEmptyString(bookDetailURL) ?? ReadingDataHealth.detailURL(from: bookID)
         let seedURL = Self.trimmedNonEmptyString(chapterListURL) ?? ""
@@ -565,6 +572,49 @@ final class ReaderStore: ObservableObject {
         pageWindowRecenterTask?.cancel()
         priorityNextChapterTask?.cancel()
         chapterReviewsTask?.cancel()
+    }
+
+    /// 多级阅读模式解析：`用户手动指定 > 已确认的实际正文类型 > 书源脚本动态声明 > 书源默认类型 > 文本模式兜底`。
+    func resolvedContentMode(manualOverride: BookSourceKind? = nil) -> BookContentModeResolution {
+        BookRuntimeKindStore.shared.resolvedContentMode(
+            sourceID: currentChapter.sourceID,
+            bookID: bookID,
+            urls: [bookDetailURL, chapterListURL, currentChapter.bookUrl],
+            manualOverride: manualOverride,
+            sourceDefaultType: sourceType
+        )
+    }
+
+    private func refreshDetectedContentKind(from content: ChapterContentModel?, chapter: ChapterItem) {
+        let urls: [String?] = [bookDetailURL, chapterListURL, chapter.bookUrl]
+        if let content {
+            let existing = ConfirmedBookContentKindStore.shared.kind(
+                sourceID: chapter.sourceID,
+                bookID: bookID,
+                urls: urls
+            )
+            if let existing {
+                if detectedContentKind != existing {
+                    detectedContentKind = existing
+                }
+                return
+            }
+            if let detected = BookRuntimeKindStore.shared.confirmContentMode(
+                from: content,
+                chapterURL: chapter.url,
+                sourceID: chapter.sourceID,
+                bookID: bookID,
+                urls: urls
+            ) {
+                detectedContentKind = detected
+            }
+        } else if let confirmed = ConfirmedBookContentKindStore.shared.kind(
+            sourceID: chapter.sourceID,
+            bookID: bookID,
+            urls: urls
+        ) {
+            detectedContentKind = confirmed
+        }
     }
 
     private func applyContent(_ output: ChapterContentModel?) {
@@ -831,7 +881,7 @@ final class ReaderStore: ObservableObject {
             author: bookAuthor ?? "",
             coverURL: bookCoverURL ?? "",
             coverSourceID: currentChapter.sourceID,
-            coverLocalPath: nil
+            coverLocalPath: effectiveCoverLocalPath
         )
         // 每章单独调 nextChapterURL(after:) 会对整个目录做 firstIndex，目录几千章、id 又有很长的
         // 公共前缀时是 O(n²)，会把主线程冻住十几秒（听书点了没反应）。这里一次反向扫描算完。
@@ -972,6 +1022,20 @@ final class ReaderStore: ObservableObject {
             lastChapterLoadFailure?.diagnosticLines.joined(separator: "\n")
         ]
         return lines.compactMap { $0 }.joined(separator: "\n")
+    }
+
+    /// 与书架页同一优先级：自定义封面（bookExtra 异步加载到后即生效）> 构造时传入的本地封面文件。
+    /// 朗读封面只按远程地址取会拿到原书封面，与书架页换过的封面不一致。
+    var customCoverLocalPath: String? {
+        guard let name = bookExtra?.customCover,
+              let url = BookCustomCoverFiles.url(for: name),
+              FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url.path
+    }
+
+    var effectiveCoverLocalPath: String? {
+        customCoverLocalPath
+            ?? bookCoverLocalPath.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     func refreshBookExtra() async {
@@ -2071,6 +2135,8 @@ final class ReaderStore: ObservableObject {
         bookTitle = prepared.targetDetail.displayTitle
         bookAuthor = prepared.targetDetail.author ?? bookAuthor
         bookCoverURL = prepared.targetDetail.cover ?? bookCoverURL
+        // 旧书的本地封面文件不能带到新书上；自定义封面走 bookExtra，不受影响。
+        bookCoverLocalPath = nil
         bookDetailURL = effectiveBookDetailURL
         self.chapterListURL = effectiveChapterListURL
         chapterListLoader = switchedChapterListLoader
@@ -2174,6 +2240,8 @@ final class ReaderStore: ObservableObject {
         bookTitle = conflict.prepared.targetDetail.displayTitle
         bookAuthor = conflict.prepared.targetDetail.author ?? bookAuthor
         bookCoverURL = conflict.prepared.targetDetail.cover ?? bookCoverURL
+        // 旧书的本地封面文件不能带到新书上；自定义封面走 bookExtra，不受影响。
+        bookCoverLocalPath = nil
         let effectiveBookDetailURL = conflict.prepared.targetDetail.url ?? conflict.prepared.targetDetailURL
         bookDetailURL = effectiveBookDetailURL
         chapterListURL = conflict.prepared.targetChapterListURL
@@ -3124,11 +3192,17 @@ final class ReaderStore: ObservableObject {
                 } }
             } else { displayOutput = output }
             chapterFailureTracker.recordSuccess(key: failureKey)
+            if bookID == request.bookID {
+                refreshDetectedContentKind(from: displayOutput, chapter: request.chapter)
+            }
             pruneChapterTextCaches()
             return displayOutput
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            if bookID == request.bookID {
+                refreshDetectedContentKind(from: nil, chapter: request.chapter)
+            }
             if mode != .prefetch {
                 chapterFailureTracker.recordFailure(
                     key: failureKey,
