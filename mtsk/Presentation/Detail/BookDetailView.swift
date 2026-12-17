@@ -5,7 +5,9 @@
 //  Created by Codex on 2026/3/19.
 //
 
+import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct BookDetailView: View {
     private enum ActiveReader: Identifiable {
@@ -1941,6 +1943,74 @@ struct DetailSurface: ViewModifier {
                 .padding(padded ? 18 : 0)
                 .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(InkPaper.surface.opacity(0.92)))
                 .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(InkPaper.hairline, lineWidth: 0.6))
+        }
+    }
+}
+
+/// 详情页直接保存，编辑器先预览，两处共用图片选择和文件读取逻辑。
+struct BookCoverImporters: ViewModifier {
+    @Binding var pickingPhoto: Bool
+    @Binding var importingFile: Bool
+    @Binding var busy: Bool
+    let acceptImage: @MainActor (Result<Data, Error>) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $pickingPhoto) {
+                BookCoverPhotoPicker { result in
+                    pickingPhoto = false
+                    if let result { acceptImage(result) }
+                }
+            }
+            .fileImporter(isPresented: $importingFile, allowedContentTypes: [.image]) { result in
+                busy = true
+                Task { @MainActor in
+                    let image = await Task.detached(priority: .utility) {
+                        result.flatMap { url in Result { try BookCoverPhotoPicker.read(url) } }
+                    }.value
+                    busy = false
+                    acceptImage(image)
+                }
+            }
+    }
+}
+
+private struct BookCoverPhotoPicker: UIViewControllerRepresentable {
+    let onSelection: @MainActor (Result<Data, Error>?) -> Void
+
+    nonisolated static func read(_ url: URL) throws -> Data {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size > 0, size <= 20 * 1024 * 1024 else { throw LocalBookImportError.invalid(String(localized: "请选择 20 MB 以内的封面图片。")) }
+        return try Data(contentsOf: url)
+    }
+
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var config = PHPickerConfiguration()
+        config.filter = .images
+        config.selectionLimit = 1
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ controller: PHPickerViewController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(onSelection) }
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let onSelection: @MainActor (Result<Data, Error>?) -> Void
+        init(_ onSelection: @escaping @MainActor (Result<Data, Error>?) -> Void) { self.onSelection = onSelection }
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            guard let provider = results.first?.itemProvider else {
+                Task { @MainActor in onSelection(nil) }; return
+            }
+            provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, error in
+                let result = Result<Data, Error> {
+                    if let error { throw error }
+                    guard let url else { throw LocalBookImportError.invalid(String(localized: "无法读取封面图片。")) }
+                    return try BookCoverPhotoPicker.read(url)
+                }
+                Task { @MainActor in self.onSelection(result) }
+            }
         }
     }
 }
