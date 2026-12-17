@@ -122,7 +122,11 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
                   let books = try? await container.fetchBookshelfUseCase.execute(limit: 100),
                   let self, !Task.isCancelled else { return }
             self.audioShelf = books.filter { item in
-                let type = BookRuntimeKindStore.shared.sourceType(sourceID: item.sourceID, urls: [item.detailURL])
+                // 本分支未移植「正文模式自动识别/手动覆盖」存储，沿用书源运行时声明的类型解析。
+                let type = BookRuntimeKindStore.shared.sourceType(
+                    sourceID: item.sourceID,
+                    urls: [item.detailURL]
+                )
                 return ReaderDestinationKind(sourceType: type ?? item.sourceType).isAudio
             }
             self.updateHome()

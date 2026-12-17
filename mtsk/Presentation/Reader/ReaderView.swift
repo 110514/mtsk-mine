@@ -5412,14 +5412,12 @@ private struct ReaderScreen: View {
     private func chooseListeningMode(alwaysShowSetup: Bool = false, onStart: @escaping () -> Void) {
         autoReadSession.pause()
         let source = viewModel.makeReadAloudChapterSource(textTransform: ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original)
-        if !alwaysShowSetup, SpeechListeningQuickStart.startIfReady(
-            bookID: source.context.bookID,
-            selectProfile: { profile in
-                logReaderEvent("readAloud quickStart profile=\(profile.kind.rawValue)")
-                ttsProfileStore.selectProfile(profile)
-            },
-            onStart: onStart
-        ) { return }
+        if !alwaysShowSetup, let profile = SpeechListeningQuickStart.readyProfile(forBook: source.context.bookID) {
+            logReaderEvent("readAloud quickStart profile=\(profile.kind.rawValue)")
+            ttsProfileStore.selectQuickStartProfile(profile)
+            onStart()
+            return
+        }
         listeningRequest = SpeechListeningRequest(bookID: source.context.bookID, source: source, chapter: visibleChapterIndex, startPlayback: onStart)
     }
 

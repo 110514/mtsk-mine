@@ -43,10 +43,16 @@ final class DependencyContainer: ObservableObject {
             },
             syncReadingProgress: { [weak self] entry in
                 guard let self else { return }
-                try await self.syncReadingProgressFromReadAloudUseCase.execute(entry)
+                if LocalBookReadAloudSource.isLocalBookID(entry.bookID) {
+                    await self.syncLocalReadingProgressFromReadAloudUseCase.execute(entry)
+                } else {
+                    try await self.syncReadingProgressFromReadAloudUseCase.execute(entry)
+                }
             }
         )
     }
+
+    private lazy var syncLocalReadingProgressFromReadAloudUseCase = SyncLocalReadingProgressFromReadAloudUseCase(library: localBookLibrary)
 
     let comicManifestRepository: SQLiteComicManifestRepository
     let comicReadingProgressRepository: SQLiteComicReadingProgressRepository
