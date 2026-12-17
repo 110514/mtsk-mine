@@ -236,7 +236,7 @@ struct BookDetailView: View {
                             }
                             if viewModel.isInBookshelf, !isLocalBook {
                                 separator
-                                detailSection(title: "书架设置") {
+                                detailSection(title: "更新设置") {
                                     bookshelfSettingsSection
                                 }
                             }
@@ -414,7 +414,7 @@ struct BookDetailView: View {
                             }
                             if !isLocalBook { inkSourceRow(detail: detail) }
                             if viewModel.isInBookshelf, !isLocalBook {
-                                inkCard(title: "书架设置") { bookshelfSettingsSection }
+                                inkCard(title: "更新设置") { bookshelfSettingsSection }
                             }
                             inkCatalogBlock(detail: detail)
                             if viewModel.isLoading {
