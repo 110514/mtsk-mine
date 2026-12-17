@@ -2706,6 +2706,14 @@ private struct AppearanceSettingsSection: View {
 
     private func switchTheme(to themeID: String) {
         guard !isSwitching else { return }
+        // 权益已有结论（含启动时读到的本机快照）：同步切换，点击即生效。
+        do {
+            if try store.applyIfResolved(themeID: themeID, systemScheme: readerSystemColorScheme) { return }
+        } catch {
+            handleSwitchFailure(error, themeID: themeID)
+            return
+        }
+        // 仅首次安装且没有本机快照、StoreKit 尚未返回时才会走到这里；静默等待，不显示提示。
         isSwitching = true
         switchTask = Task {
             defer { isSwitching = false }
@@ -2714,13 +2722,17 @@ private struct AppearanceSettingsSection: View {
             } catch is CancellationError {
                 return
             } catch {
-                if let feature = error.premiumRequiredFeature {
-                    blockedThemeID = themeID
-                    paywallFeature = feature
-                } else {
-                    applyError = error.localizedDescription
-                }
+                handleSwitchFailure(error, themeID: themeID)
             }
+        }
+    }
+
+    private func handleSwitchFailure(_ error: Error, themeID: String) {
+        if let feature = error.premiumRequiredFeature {
+            blockedThemeID = themeID
+            paywallFeature = feature
+        } else {
+            applyError = error.localizedDescription
         }
     }
 
@@ -2755,8 +2767,6 @@ private struct AppearanceSettingsSection: View {
             } message: {
                 Text(applyError ?? "")
             }
-
-            if isSwitching { ProgressView("正在确认购买权益…") }
 
             if store.theme.id == AppTheme.blackHoleID {
                 BlackHoleAppearanceSettings()
