@@ -1,40 +1,6 @@
 import SwiftUI
 import ImageIO
 
-/// 书架里统一排序的一项：在线书与本地书共用同一套排序/置顶顺序。
-enum BookshelfShelfEntry: Identifiable {
-    case online(BookshelfItemViewData)
-    case local(LocalBook)
-
-    var id: String {
-        switch self {
-        case .online(let item): return "online:\(item.bookID)"
-        case .local(let book): return "local:\(book.id)"
-        }
-    }
-
-    var pinKey: String {
-        switch self {
-        case .online(let item): return item.bookID
-        case .local(let book): return BookshelfPinStore.localKey(book.id)
-        }
-    }
-
-    var createdAt: Date {
-        switch self {
-        case .online(let item): return item.createdAt
-        case .local(let book): return book.importedAt
-        }
-    }
-
-    var updatedAt: Date {
-        switch self {
-        case .online(let item): return item.updatedAt
-        case .local(let book): return book.lastReadAt ?? book.importedAt
-        }
-    }
-}
-
 struct LocalBookshelfSection: View {
     @ObservedObject var library: LocalBookLibrary
     /// 在线书 + 本地书按当前排序模式与置顶顺序合并后的完整列表。

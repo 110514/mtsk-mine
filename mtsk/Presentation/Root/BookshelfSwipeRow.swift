@@ -289,33 +289,3 @@ enum BookshelfSwipeGate {
         now - lastHorizontalDragEndedAt < 0.15
     }
 }
-
-/// 书架置顶记录：按置顶先后保存书籍 ID，最近置顶的排在最前。
-enum BookshelfPinStore {
-    static let key = "bs_pinnedBookIDs"
-
-    /// 本地书与在线书共用置顶表，本地书加前缀避免 ID 冲突。
-    static func localKey(_ bookID: String) -> String { "local:\(bookID)" }
-
-    static func load(_ defaults: UserDefaults = .standard) -> [String] {
-        defaults.stringArray(forKey: key) ?? []
-    }
-
-    static func toggle(_ bookID: String, in ids: [String]) -> [String] {
-        var next = ids.filter { $0 != bookID }
-        if next.count == ids.count { next.insert(bookID, at: 0) }
-        return next
-    }
-
-    /// 置顶的书按置顶顺序排在前面，其余保持原有排序。
-    static func ordered<T>(_ items: [T], pinned: [String], id: (T) -> String) -> [T] {
-        guard !pinned.isEmpty else { return items }
-        let rank = Dictionary(pinned.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
-        let top = items.filter { rank[id($0)] != nil }.sorted { rank[id($0)]! < rank[id($1)]! }
-        return top + items.filter { rank[id($0)] == nil }
-    }
-
-    static func applying(_ pinned: [String], to items: [BookshelfItemViewData]) -> [BookshelfItemViewData] {
-        ordered(items, pinned: pinned, id: \.bookID)
-    }
-}

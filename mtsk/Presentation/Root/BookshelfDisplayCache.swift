@@ -46,19 +46,7 @@ final class BookshelfDisplayCache {
                 return resolvedGroupID == id
             }
         }
-        // Date conversion happens once per item, not once per comparison.
-        let days = mode == .mixed ? Dictionary(uniqueKeysWithValues: base.map {
-            ($0.bookID, calendar.startOfDay(for: $0.updatedAt))
-        }) : [:]
-        let sorted = base.sorted { lhs, rhs in
-            switch mode {
-            case .readingTime, .updateTime: return lhs.updatedAt > rhs.updatedAt
-            case .addedTime: return lhs.createdAt > rhs.createdAt
-            case .mixed:
-                return days[lhs.bookID] == days[rhs.bookID]
-                    ? lhs.createdAt > rhs.createdAt : lhs.updatedAt > rhs.updatedAt
-            }
-        }
+        let sorted = BookshelfShelfOrdering.sortedOnline(base, mode: mode, calendar: calendar)
         result = BookshelfPinStore.applying(pinned, to: sorted)
         key = next
         computationCount += 1

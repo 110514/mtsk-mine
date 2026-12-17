@@ -283,7 +283,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
 
     /// 在线书与本地书按当前排序模式合并后的统一书架顺序，再整体应用置顶顺序。
     private var shelfEntries: [BookshelfShelfEntry] {
-        let calendar = Calendar.current
         let online = viewModel.displayCache.value(
             books: viewModel.books,
             revision: viewModel.booksRevision,
@@ -291,40 +290,13 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             mode: sortMode,
             pinned: [],
             validGroupIDs: validGroupIDs
-        ).map { BookshelfShelfEntry.online($0) }
-        let local = localBooksForCurrentShelf
-            .sorted { shelfEntryPrecedes(.local($0), .local($1), calendar: calendar) }
-            .map { BookshelfShelfEntry.local($0) }
-        // 两侧都已按同一比较器排好序，稳定归并避免同时间在线书被重新洗牌。
-        var merged: [BookshelfShelfEntry] = []
-        merged.reserveCapacity(online.count + local.count)
-        var onlineIndex = 0
-        var localIndex = 0
-        while onlineIndex < online.count, localIndex < local.count {
-            if shelfEntryPrecedes(local[localIndex], online[onlineIndex], calendar: calendar) {
-                merged.append(local[localIndex])
-                localIndex += 1
-            } else {
-                merged.append(online[onlineIndex])
-                onlineIndex += 1
-            }
-        }
-        if onlineIndex < online.count { merged.append(contentsOf: online[onlineIndex...]) }
-        if localIndex < local.count { merged.append(contentsOf: local[localIndex...]) }
-        return BookshelfPinStore.ordered(merged, pinned: pinnedBookIDs, id: \.pinKey)
-    }
-
-    private func shelfEntryPrecedes(_ lhs: BookshelfShelfEntry, _ rhs: BookshelfShelfEntry, calendar: Calendar) -> Bool {
-        switch sortMode {
-        case .readingTime, .updateTime:
-            return lhs.updatedAt > rhs.updatedAt
-        case .addedTime:
-            return lhs.createdAt > rhs.createdAt
-        case .mixed:
-            let lhsDay = calendar.startOfDay(for: lhs.updatedAt)
-            let rhsDay = calendar.startOfDay(for: rhs.updatedAt)
-            return lhsDay == rhsDay ? lhs.createdAt > rhs.createdAt : lhs.updatedAt > rhs.updatedAt
-        }
+        )
+        return BookshelfShelfOrdering.ordered(
+            onlineSorted: online,
+            local: localBooksForCurrentShelf,
+            mode: sortMode,
+            pinned: pinnedBookIDs
+        )
     }
 
     private var filteredLocalBooks: [LocalBook] {
