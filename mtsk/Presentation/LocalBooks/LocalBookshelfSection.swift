@@ -294,7 +294,7 @@ struct LocalBookshelfSection: View {
                     .accessibilityElement(children: coverAction == nil ? .combine : .contain)
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAddTraits(focusedBookID == book.id ? .isSelected : [])
-                    .accessibilityHint("轻点继续阅读，左滑置顶、查看详情或删除，长按移动分组或删除")
+                    .accessibilityHint("轻点继续阅读，左滑置顶、查看详情或删除，长按置顶、查看详情、移动分组或删除")
                     .accessibilityIdentifier(identifier)
             }
         }
@@ -307,9 +307,7 @@ struct LocalBookshelfSection: View {
         Button { onTogglePin(key) } label: {
             Label(isPinned ? "取消置顶" : "置顶", systemImage: isPinned ? "pin.slash" : "pin")
         }
-        if book.format == .txt {
-            Button { recognizingBook = book } label: { Label("重新识别目录", systemImage: "list.bullet.rectangle") }
-        }
+        Button { detailBook = book } label: { Label("书籍详情", systemImage: "info.circle") }
         BookshelfMoveGroupMenu(
             bookID: key,
             currentGroupID: book.groupID,
@@ -317,7 +315,9 @@ struct LocalBookshelfSection: View {
             onSelectGroup: { groupID in move(book, to: groupID) },
             onCreateAndMove: onCreateGroupAndMove.map { handler in { handler(book.id) } }
         )
-        Button { detailBook = book } label: { Label("书籍详情", systemImage: "info.circle") }
+        if book.format == .txt {
+            Button { recognizingBook = book } label: { Label("重新识别目录", systemImage: "list.bullet.rectangle") }
+        }
         Button(role: .destructive) { deletingBook = book } label: { Label("删除本地书籍", systemImage: "trash") }
     }
 

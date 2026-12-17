@@ -544,13 +544,6 @@ final class BookshelfViewModel: ObservableObject {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    func edit(bookID: String, title: String, coverData: Data?, removeCustomCover: Bool) async throws {
-        guard let bookExtraRepository else { throw LocalBookImportError.invalid(String(localized: "书籍资料存储不可用。")) }
-        try await EditBookshelfBookUseCase(repository: bookExtraRepository)
-            .execute(bookID: bookID, title: title, coverData: coverData, removeCustomCover: removeCustomCover)
-        await load()
-    }
-
     /// 仅更新自定义封面，不改动原有或用户自定义书名。
     func updateCustomCover(bookID: String, coverData: Data) async throws {
         guard let bookExtraRepository else { throw LocalBookImportError.invalid(String(localized: "书籍资料存储不可用。")) }
