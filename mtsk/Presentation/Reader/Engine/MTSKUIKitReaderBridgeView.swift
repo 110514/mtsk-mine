@@ -75,7 +75,9 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
     var onSwipeUpExit: () -> Void = {}
     var allowsCustomSwipeGestures: Bool = false
     var supportedCustomSwipeActions: Set<ReaderSwipeGestureAction> = Set(ReaderSwipeGestureAction.allCases)
+    var supportedSelectionMenuItems: Set<ReaderSelectionMenuItem> = Set(ReaderSelectionMenuItem.allCases)
     var onCustomSwipeGesture: (ReaderSwipeDirection, ReaderSwipeGestureAction) -> Void = { _, _ in }
+    var onSwipeHintChange: (ReaderSwipeGestureHintState?) -> Void = { _ in }
     var onReadFromSelection: ((ReaderRoleSelection, String) -> Void)? = nil
     var annotations: [BookAnnotationEntry] = []
     var onSelectionAction: ((ReaderSelectionActionContext, String) -> Void)? = nil
@@ -146,7 +148,9 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         onSwipeUpExit: @escaping () -> Void = {},
         allowsCustomSwipeGestures: Bool = false,
         supportedCustomSwipeActions: Set<ReaderSwipeGestureAction> = Set(ReaderSwipeGestureAction.allCases),
+        supportedSelectionMenuItems: Set<ReaderSelectionMenuItem> = Set(ReaderSelectionMenuItem.allCases),
         onCustomSwipeGesture: @escaping (ReaderSwipeDirection, ReaderSwipeGestureAction) -> Void = { _, _ in },
+        onSwipeHintChange: @escaping (ReaderSwipeGestureHintState?) -> Void = { _ in },
         onReadFromSelection: ((ReaderRoleSelection, String) -> Void)? = nil,
         annotations: [BookAnnotationEntry] = [],
         onSelectionAction: ((ReaderSelectionActionContext, String) -> Void)? = nil,
@@ -216,7 +220,9 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         self.onSwipeUpExit = onSwipeUpExit
         self.allowsCustomSwipeGestures = allowsCustomSwipeGestures
         self.supportedCustomSwipeActions = supportedCustomSwipeActions
+        self.supportedSelectionMenuItems = supportedSelectionMenuItems
         self.onCustomSwipeGesture = onCustomSwipeGesture
+        self.onSwipeHintChange = onSwipeHintChange
         self.onReadFromSelection = onReadFromSelection
         self.annotations = annotations
         self.onSelectionAction = onSelectionAction
@@ -282,13 +288,19 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         context.coordinator.parent = self
         host.defersAdjacentPagination = defersAdjacentPagination
 
-        // Widget and safe-area settings affect the viewport. Apply them
-        // before typography triggers a new current/adjacent chapter slice.
+        // Widget and safe-area settings affect the viewport and page chrome.
+        // Apply them before typography triggers a new current/adjacent chapter slice,
+        // and ensure chrome-only style changes (e.g. footer fontSize/fontWeight when
+        // footer height stays equal) immediately invalidate page chrome layout.
+        let pageInfoChanged = host.pageInfoVisibility != pageInfoVisibility || host.widgetInsets != widgetInsets
         host.pageInfoVisibility = pageInfoVisibility
         host.widgetInsets = widgetInsets
         host.viewportInsets = viewportInsets
         host.isViewportReady = isViewportReady
         host.requiresAttachedWindow = true
+        if pageInfoChanged {
+            host.viewIfLoaded?.setNeedsLayout()
+        }
 
         let requestedChapter = RequestedChapter(bookID: bookID, chapterID: chapterID, index: chapterIndex)
         let requestedChapterChanged = context.coordinator.requestedChapter != requestedChapter
@@ -396,6 +408,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
                     dialogueHighlight: dialogueHighlight
                 )
             } else if pageRequestChanged,
+                      context.coordinator.navigationRevision == navigationRevision,
                       !context.coordinator.awaitingInitialPageReport,
                       context.coordinator.pendingReportedPage == nil,
                       !host.isUserScrolling,
@@ -413,10 +426,24 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
 
         if context.coordinator.navigationRevision != navigationRevision {
             context.coordinator.navigationRevision = navigationRevision
-            if !contentChanged, !jumpToLastPage, let offset = initialTextOffset {
+            switch Self.sameChapterNavigationAction(
+                contentChanged: contentChanged,
+                jumpToLastPage: jumpToLastPage,
+                initialPage: initialPage,
+                initialTextOffset: initialTextOffset
+            ) {
+            case .none:
+                break
+            case .seekTextOffset(let offset):
                 context.coordinator.presentationGeneration &+= 1
                 context.coordinator.awaitingInitialPageReport = true
+                context.coordinator.pendingReportedPage = nil
                 host.seekToTextOffset(offset)
+            case .seekPageIndex(let pageIndex):
+                context.coordinator.presentationGeneration &+= 1
+                context.coordinator.awaitingInitialPageReport = true
+                context.coordinator.pendingReportedPage = nil
+                host.seekToPageIndex(pageIndex)
             }
         }
 
@@ -464,12 +491,32 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         host.allowsSwipeUpExit = allowsSwipeUpExit
         host.allowsCustomSwipeGestures = allowsCustomSwipeGestures
         host.supportedCustomSwipeActions = supportedCustomSwipeActions
+        host.supportedSelectionMenuItems = supportedSelectionMenuItems
         host.pageInfoVisibility = pageInfoVisibility
         host.widgetInsets = widgetInsets
         host.pageInfoSnapshot = pageInfoSnapshot
         host.totalChapterCount = totalChapterCount
         host.speakingColor = UIColor.systemOrange.withAlphaComponent(0.18)
         host.bookAnnotations = annotations
+    }
+
+    enum SameChapterNavigationAction: Equatable {
+        case none
+        case seekTextOffset(Int)
+        case seekPageIndex(Int)
+    }
+
+    static func sameChapterNavigationAction(
+        contentChanged: Bool,
+        jumpToLastPage: Bool,
+        initialPage: Int,
+        initialTextOffset: Int?
+    ) -> SameChapterNavigationAction {
+        guard !contentChanged, !jumpToLastPage else { return .none }
+        if let offset = initialTextOffset {
+            return .seekTextOffset(max(0, offset))
+        }
+        return .seekPageIndex(max(0, initialPage))
     }
 
     struct RequestedChapter: Equatable {
@@ -658,6 +705,19 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         ) {
             DispatchQueue.main.async {
                 self.parent.onCustomSwipeGesture(direction, action)
+            }
+        }
+
+        func readerHost(
+            _ host: MTSKReaderEngineHostViewController,
+            didUpdateSwipeHint state: ReaderSwipeGestureHintState?
+        ) {
+            if Thread.isMainThread {
+                self.parent.onSwipeHintChange(state)
+            } else {
+                DispatchQueue.main.async {
+                    self.parent.onSwipeHintChange(state)
+                }
             }
         }
 
