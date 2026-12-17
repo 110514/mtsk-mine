@@ -10,6 +10,7 @@ import SwiftUI
 
 struct MediaCatalogSheet: View {
     let title: String
+    let fanjianMode: Int
     let currentChapterURL: String?
     let currentChapterTitle: String?
     let load: () async -> Result<[ChapterItem], MediaCatalogError>
@@ -45,7 +46,8 @@ struct MediaCatalogSheet: View {
             onSelectBookmark: { _ in },
             onRefresh: { Task { await reload() } },
             onSwitchSource: nil,
-            accent: XiangseStyle.accent
+            accent: XiangseStyle.accent,
+            conversionMode: fanjianMode
         )
         .task { await reload() }
     }

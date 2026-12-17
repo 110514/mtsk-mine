@@ -51,6 +51,7 @@ struct InkDetailCatalogCard: View {
     @ObservedObject var list: ChapterListViewModel
     let progress: ReadingProgressEntry?
     let latestTitle: String?
+    let conversionMode: Int
     var showsPages = false
 
     var body: some View {
@@ -90,7 +91,7 @@ struct InkDetailCatalogCard: View {
                         } else {
                             let chapter = chapters[offset]
                             row(number: chapter.index + 1,
-                                title: ChapterCatalogSnapshot.displayTitle(chapter.title),
+                                title: ChineseConverter.convert(ChapterCatalogSnapshot.displayTitle(chapter.title), mode: conversionMode),
                                 isCurrent: currentOffset == offset, isCached: !chapter.isVolume && cachedIDs.contains(chapter.id))
                         }
                         if position < rows.count - 1 {

@@ -20,17 +20,14 @@ struct ChapterListView: View {
     @ObservedObject var viewModel: ChapterListViewModel
     @ObservedObject private var audioBookSession = AudioBookSessionStore.shared
     @AppStorage("fanjianZi") private var globalFanjianMode = 0
-    /// 非空时覆盖繁简转换（详情页入口传 0，保持原文）。
-    private let conversionModeOverride: Int?
     @State private var isReversed = false
     @State private var catalogSearchText = ""
     @State private var catalogSegmentSelection = 0
     @State private var activeDestination: ActiveDestination?
     @State private var isSourceSwitchPresented = false
 
-    init(viewModel: ChapterListViewModel, conversionModeOverride: Int? = nil) {
+    init(viewModel: ChapterListViewModel) {
         self.viewModel = viewModel
-        self.conversionModeOverride = conversionModeOverride
     }
 
     var body: some View {
@@ -91,8 +88,7 @@ struct ChapterListView: View {
             },
             catalogSnapshot: viewModel.catalogSnapshot,
             accent: XiangseStyle.accent,
-            conversionMode: conversionModeOverride
-                ?? viewModel.bookExtra?.effectiveFanjianMode(global: globalFanjianMode) ?? globalFanjianMode
+            conversionMode: globalFanjianMode
         )
         .task {
             await viewModel.loadIfNeeded()

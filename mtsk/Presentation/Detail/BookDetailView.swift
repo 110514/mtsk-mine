@@ -38,6 +38,7 @@ struct BookDetailView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var container: DependencyContainer
+    @AppStorage("fanjianZi") private var globalFanjianMode = 0
     @StateObject var viewModel: BookDetailViewModel
     @State private var showActionTips = false
     @State private var actionTipMessage = ""
@@ -77,6 +78,16 @@ struct BookDetailView: View {
 
     private var detailCoverAnchorID: String { "detail:\(viewModel.bookID)" }
     private var isLocalBook: Bool { viewModel.isLocalBook }
+
+    /// 在线书目录繁简跟随全局 `fanjianZi` 设置；本地书目录保持原文。
+    private var catalogConversionMode: Int {
+        isLocalBook ? 0 : globalFanjianMode
+    }
+
+    private func convertedCatalogText(_ text: String) -> String {
+        guard !isLocalBook else { return text }
+        return ChineseConverter.convert(text, mode: globalFanjianMode)
+    }
 
     private var coverMenu: DetailCoverMenu {
         DetailCoverMenu(viewModel: viewModel, notice: $bookshelfNotice)
@@ -126,6 +137,7 @@ struct BookDetailView: View {
             }) {
                 MediaCatalogSheet(
                     title: viewModel.detail?.displayTitle ?? viewModel.item.bookName,
+                    fanjianMode: catalogConversionMode,
                     currentChapterURL: viewModel.currentProgress?.chapterURL,
                     currentChapterTitle: viewModel.currentProgress?.chapterTitle,
                     load: { await viewModel.loadMediaCatalog() },
@@ -1087,7 +1099,7 @@ struct BookDetailView: View {
                 }
             )
         } else {
-            ChapterListView(viewModel: list, conversionModeOverride: 0)
+            ChapterListView(viewModel: list)
         }
     }
 
@@ -1114,6 +1126,7 @@ struct BookDetailView: View {
             } label: {
                 InkDetailCatalogCard(list: list, progress: viewModel.currentProgress,
                                      latestTitle: detail.lastChapterTitle,
+                                     conversionMode: catalogConversionMode,
                                      showsPages: viewModel.localBook?.format == .pdf)
             }
             .buttonStyle(.plain)
@@ -1370,7 +1383,7 @@ struct BookDetailView: View {
             } else if viewModel.localBook?.format == .pdf, let list = viewModel.chapterListViewModel {
                 Text("共 \(list.chapters.count) 页").appFont(size: 15).foregroundStyle(.secondary)
             } else if let lastChapter = detail.lastChapterTitle, !lastChapter.isEmpty {
-                Text(lastChapter)
+                Text(convertedCatalogText(lastChapter))
                     .appFont(size: 15)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -1380,7 +1393,7 @@ struct BookDetailView: View {
                     .foregroundStyle(.secondary)
             }
             if let progress = viewModel.currentProgress {
-                Text("\(viewModel.supportsAudioPlayer ? "收听至" : "阅读至")：\(progress.chapterTitle)")
+                Text("\(viewModel.supportsAudioPlayer ? "收听至" : "阅读至")：\(convertedCatalogText(progress.chapterTitle))")
                     .appFont(size: 15)
                     .foregroundStyle(.secondary)
             }
@@ -1391,7 +1404,7 @@ struct BookDetailView: View {
                     } label: {
                         detailNavigationRow(
                             title: "查看所有目录",
-                            subtitle: detail.lastChapterTitle.flatMap { $0.isEmpty ? nil : $0 }
+                            subtitle: detail.lastChapterTitle.flatMap { $0.isEmpty ? nil : convertedCatalogText($0) }
                         )
                     }
                     .buttonStyle(AppRowHighlightButtonStyle())
@@ -1407,7 +1420,7 @@ struct BookDetailView: View {
                 } label: {
                     detailNavigationRow(
                         title: "查看所有目录",
-                        subtitle: detail.lastChapterTitle.flatMap { $0.isEmpty ? nil : $0 }
+                        subtitle: detail.lastChapterTitle.flatMap { $0.isEmpty ? nil : convertedCatalogText($0) }
                     )
                 }
                 .buttonStyle(AppRowHighlightButtonStyle())
