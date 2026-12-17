@@ -230,6 +230,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var viewModel: BookshelfViewModel
     @ObservedObject var localLibrary: LocalBookLibrary
+    @ObservedObject private var readingModeOverrides = BookReadingModeOverrideStore.shared
     let viewportWidth: CGFloat
     let bottomSafeAreaInset: CGFloat
     let displayMode: BookshelfDisplayMode
@@ -273,7 +274,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     @AppStorage("bs_tapCoverOpensDetail") private var tapCoverOpensDetail = false
     @AppStorage("bs_showUpdateBadge") private var showsUpdateBadge = true
     @State private var pinnedBookIDs: [String] = BookshelfPinStore.load()
-    @State private var revealedSwipeID: String?
+    @StateObject private var swipeSession = BookshelfSwipeSession()
     @State private var selectedStarBookID: BlackHoleShelfBook.ID?
     @State private var requestedLocalBookID: String?
     @State private var showsLocalShelfOverlay = false
@@ -531,14 +532,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         }
         .onDisappear { resetRevealedRow() }
         .ignoresSafeArea(.keyboard)
-        // 抽屉手势的放行状态跟展开中的行走：没有展开的行就一定放开。
-        .onChangeCompat(of: revealedSwipeID) { revealed in
-            if revealed == nil { BookshelfSwipeGate.isBlockingDrawer = false }
-        }
-        .onChangeCompat(of: displayMode) { _ in collapseSwipeRows() }
-        .onChangeCompat(of: selectedShelf) { _ in collapseSwipeRows() }
-        .onChangeCompat(of: isEditing) { _ in collapseSwipeRows() }
-        .onDisappear { collapseSwipeRows() }
     }
 
     private var selectionToolbar: some View {
@@ -647,16 +640,8 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         return true
     }
 
-    private func collapseSwipeRows() {
-        revealedSwipeID = nil
-        BookshelfSwipeGate.isBlockingDrawer = false
-    }
-
     private func resetRevealedRow() {
-        if revealedSwipeID != nil {
-            revealedSwipeID = nil
-        }
-        BookshelfSwipeGate.isBlockingDrawer = false
+        swipeSession.close(animated: false)
     }
 
     private var showsBlackHoleBackdrop: Bool {
@@ -1027,10 +1012,11 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                 selectionCell(for: item) { bookshelfRow(item) }
             } else {
                 BookshelfSwipeRow(
-                    id: item.bookID,
+                    session: swipeSession,
+                    rowHeight: BookshelfRowMetrics.coverHeight + 2 * BookshelfRowMetrics.verticalInset,
                     isPinned: pinnedBookIDs.contains(item.bookID),
-                    revealedID: $revealedSwipeID,
                     onPin: { togglePin(item) },
+                    onDetail: { openBookDetail(item) },
                     onDelete: { onDelete(item) },
                     onTap: { openReader(item) },
                     onTapCover: tapCoverOpensDetail ? { openBookDetail(item) } : nil
@@ -1042,7 +1028,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                         .accessibilityElement(children: coverAction == nil ? .combine : .contain)
                         .accessibilityAddTraits(.isButton)
                         .accessibilityAddTraits(focused ? .isSelected : [])
-                        .accessibilityHint("轻点继续阅读，左滑置顶或删除，长按编辑书籍、查看详情、换源")
+                        .accessibilityHint("轻点继续阅读，左滑置顶、查看详情或删除，长按编辑书籍、查看详情、换源")
                         .accessibilityIdentifier("bookshelf.item.\(item.title)")
                 }
             }
@@ -1550,7 +1536,12 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     }
 
     private func resolvedSourceType(for item: BookshelfItemViewData) -> String? {
-        BookRuntimeKindStore.shared.sourceType(sourceID: item.sourceID, urls: [item.detailURL]) ?? item.sourceType
+        _ = readingModeOverrides.revision
+        return BookRuntimeKindStore.shared.sourceType(
+            sourceID: item.sourceID,
+            bookID: item.bookID,
+            urls: [item.detailURL]
+        ) ?? item.sourceType
     }
 
     private func isAudioBook(_ item: BookshelfItemViewData) -> Bool {
