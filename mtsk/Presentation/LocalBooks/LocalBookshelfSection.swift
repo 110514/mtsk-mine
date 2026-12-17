@@ -262,7 +262,11 @@ struct LocalBookshelfSection: View {
                 action: { onSelectBook(book.id) }, label: card)
                 .disabled(!canChangeSelection)
         } else {
-            Button { handleBookTap(book) } label: { card() }
+            Button {
+                guard !BookshelfSwipeGate.isDrawerDragging,
+                      !BookshelfSwipeGate.shouldSuppressTap() else { return }
+                handleBookTap(book)
+            } label: { card() }
             .buttonStyle(AppRowHighlightButtonStyle())
             .accessibilityAddTraits(focusedBookID == book.id ? .isSelected : [])
             .accessibilityIdentifier(identifier)
