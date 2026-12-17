@@ -201,9 +201,11 @@ struct ReaderThemePanel: View {
     let themeOptions: [ReaderThemeOption]
     /// 用户导入的壁纸主题（纸张面板「我的图片」栏）。
     let importedThemes: [ReaderThemeOption]
+    var scopeNotice: String? = nil
+    var isBookAppearanceEnabled: Bool = false
     let onSelectTheme: (ReaderThemeOption) -> Void
-    let onOpenAppearanceManager: () -> Void
-    let onImportWallpaper: () -> Void
+    let onOpenBackgroundManager: () -> Void
+    var onError: ((String) -> Void)? = nil
     let onToggleDayNight: () -> Void
     let onOpenTypography: () -> Void
     let onOpenMore: () -> Void
@@ -222,7 +224,8 @@ struct ReaderThemePanel: View {
                 },
                 imported: importedThemes,
                 onSelect: onSelectTheme,
-                onImport: onImportWallpaper
+                scopeNotice: scopeNotice,
+                onError: onError
             )
         } else {
             toolbarBody
@@ -233,9 +236,26 @@ struct ReaderThemePanel: View {
         ReaderThemeOption.presets.first(where: { $0.id == id }) ?? ReaderThemeOption.presets[0]
     }
 
+    private var backgroundManagementButton: some View {
+        Button("导入与管理自定义背景", systemImage: "square.and.arrow.down", action: onOpenBackgroundManager)
+            .appChromeFont(size: 14)
+            .foregroundStyle(ReaderSettingsStyle.accent)
+            .padding(AppSpacing.compact)
+            .frame(maxWidth: .infinity)
+            .accessibilityIdentifier("reader.appearance.manageBackgrounds")
+    }
+
     private var toolbarBody: some View {
         VStack(spacing: 0) {
-            ReaderAppearanceManagementButton(action: onOpenAppearanceManager)
+            if let scopeNotice, !scopeNotice.isEmpty {
+                Text(scopeNotice)
+                    .appChromeFont(size: 11.5)
+                    .foregroundStyle(isBookAppearanceEnabled ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.58))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 10)
+            }
+            backgroundManagementButton
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 17) {
                     ForEach(themeOptions) { theme in
@@ -335,6 +355,15 @@ struct ReaderFontPanel: View {
         }
     }
 
+    private var fontManagementButton: some View {
+        Button("导入与管理字体", systemImage: "square.and.arrow.down", action: onOpenAppearanceManager)
+            .appChromeFont(size: 14)
+            .foregroundStyle(ReaderSettingsStyle.accent)
+            .padding(AppSpacing.compact)
+            .frame(maxWidth: .infinity)
+            .accessibilityIdentifier("reader.appearance.manage")
+    }
+
     private func isSelected(_ option: ReaderFontOption) -> Bool {
         option.fontName == selectedFontName || (option.fontName.isEmpty && selectedFontName.isEmpty)
     }
@@ -342,7 +371,7 @@ struct ReaderFontPanel: View {
     /// 新版字体页：每种字体一张卡片，直接用该字体写一句样张；选中的卡片朱砂描边并带勾。
     private var inkBody: some View {
         VStack(spacing: 12) {
-            ReaderAppearanceManagementButton(action: onOpenAppearanceManager)
+            fontManagementButton
 
             ReaderSettingsFontWeightStepper(fontWeight: $fontWeight)
 
@@ -403,7 +432,7 @@ struct ReaderFontPanel: View {
 
     private var classicBody: some View {
         VStack(spacing: 0) {
-            ReaderAppearanceManagementButton(action: onOpenAppearanceManager)
+            fontManagementButton
 
             ReaderSettingsFontWeightStepper(fontWeight: $fontWeight)
                 .padding(.horizontal, AppSpacing.large)

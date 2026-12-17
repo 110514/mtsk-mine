@@ -10,6 +10,7 @@ struct ReaderPanelShell<Content: View>: View {
     var backTitle: String? = nil
     var onBack: (() -> Void)? = nil
     let onClose: () -> Void
+    var trailingAccessory: AnyView? = nil
     /// 内容区理想高度（不含 44pt 标题栏）。
     let idealContentHeight: CGFloat
     let isVisible: Bool
@@ -40,6 +41,7 @@ struct ReaderPanelShell<Content: View>: View {
                         title: title,
                         backTitle: backTitle,
                         onBack: onBack,
+                        trailingAccessory: trailingAccessory,
                         onClose: onClose
                     )
                     ScrollView(.vertical, showsIndicators: true) {
