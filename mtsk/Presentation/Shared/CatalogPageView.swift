@@ -52,8 +52,6 @@ struct CatalogPageView: View {
     /// 这一刻还有没有系统 tab bar 压在页面底部。导航到下一层时它正在收起，
     /// 布局用到的安全区却还是「带 tab bar」的旧值，这一帧补边就会短一截。
     @State private var hasBottomBar: Bool?
-    /// 顶部要补的带：状态栏 + iOS 26 那根「透明但仍占位」的导航栏高度。
-    @State private var topBand: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// 本页是不是 sheet 里呈现的（本地/漫画/有声书的目录）：那里没有推入，底部本来就没有 tab bar。
     @Environment(\.presentationMode) private var presentationMode
@@ -62,19 +60,6 @@ struct CatalogPageView: View {
 
     /// 底部要不要给 tab bar 让位。还没量到时先按「有」处理，量完第一次就定下来。
     private var bottomBarOccupiesSpace: Bool { hasBottomBar ?? true }
-
-    /// 顶部补边的上限：窗口高减去这段内容自己的高度。横向 iPhone（紧凑高度）状态栏本来就让开了，
-    /// 这里按上限收住，内容不会被推出去。
-    private var topBandClamped: CGFloat {
-        guard topBand > 0, let windowHeight = CatalogPageLayout.windowHeight else { return 0 }
-        return CatalogPageView.topBand(windowHeight: windowHeight, laidOutHeight: windowHeight - topBand)
-    }
-
-    /// 窗口被安全区缩到的最上面：被安全区切掉的那一块就是「状态栏 + 顶栏」要补的带，
-    /// 不管它是系统状态栏，还是 iOS 26 那根透明但仍占位的导航栏。
-    static func topBand(windowHeight: CGFloat, laidOutHeight: CGFloat) -> CGFloat {
-        max(0, windowHeight - laidOutHeight)
-    }
 
     var body: some View {
         let rows = displayRows
@@ -93,11 +78,13 @@ struct CatalogPageView: View {
                     .background(pageBackground.ignoresSafeArea())
             } else {
                 // 推入的目录页沿用侧滑阴影修复：整页共用纸色画布，底部铺到窗口底。
+                // 顶部固定按状态栏高度让位，而不是用几何探测出的负 padding 补偿：
+                // 侧滑返回的交互转场中导航栏的安全区会让位状态变化，负 padding 会把整页一起顶上去。
                 pageBackground
                     .overlay {
                         pageContent(rows: rows, currentIndex: currentIndex, resolvedCurrentID: resolvedCurrentID)
-                            .padding(.top, -topBandClamped)
-                            .ignoresSafeArea(edges: bottomBarOccupiesSpace ? [] : .bottom)
+                            .padding(.top, CatalogPageLayout.topSafeInset)
+                            .ignoresSafeArea(edges: bottomBarOccupiesSpace ? [.top] : [.top, .bottom])
                     }
                     .ignoresSafeArea()
             }
@@ -139,13 +126,10 @@ struct CatalogPageView: View {
             }
         }
         .onPreferenceChange(CatalogLayoutProbeKey.self) { layout in
-            // 只在第一次（这一页还没铺满窗口前）量：之后它已经铺满，再量就没有参照了。
-            // 读窗口高度放在异步里，不在布局途中改状态。
-            guard topBand <= 0 else { return }
+            // 底部安全区只量一次：之后这一页已经铺满，再量就会把转场中的瞬时值当成常态。
+            guard hasBottomBar == nil else { return }
             DispatchQueue.main.async {
-                guard topBand <= 0, let windowHeight = CatalogPageLayout.windowHeight,
-                      windowHeight - layout.height > 1 else { return }
-                topBand = CatalogPageView.topBand(windowHeight: windowHeight, laidOutHeight: layout.height)
+                guard hasBottomBar == nil else { return }
                 // 底部让出的空间比一整条 tab bar 还多，说明压在下面的是导航容器而不是 tab bar：
                 // tab bar 正在收起，这一帧布局用的还是「带 tab bar」的旧安全区，别再按它让开。
                 // 已经按「往下钻」的方式推入的页面（如详情页里的目录）底部本来就没有 tab bar。
@@ -1108,26 +1092,28 @@ enum CatalogReadingPosition {
     }
 }
 
-/// The window size a catalog page is laid out in. The page is the push destination of the
-/// app's main navigation container, so the first window on screen is the one it moves in.
+/// The window geometry a pushed catalog page is laid out in. The page is the push destination
+/// of the app's main navigation container, so the first window on screen is the one it moves in.
 enum CatalogPageLayout {
+    /// 顶部固定让位：状态栏高度。侧滑返回时导航栏的透明/占位状态会变，
+    /// 但状态栏高度不变，用它定位内容顶部能让目录页在交互转场中保持不动。
     @MainActor
-    static var windowHeight: CGFloat? {
+    static var topSafeInset: CGFloat {
         #if canImport(UIKit)
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let ranked = scenes.flatMap(\.windows).sorted { lhs, rhs in
-            if lhs.isKeyWindow != rhs.isKeyWindow { return lhs.isKeyWindow }
-            return lhs.windowLevel > rhs.windowLevel
-        }
-        if let height = ranked.first(where: { $0.windowLevel == .normal })?.bounds.height, height > 0 {
-            return height
-        }
-        let heights = scenes.flatMap { $0.coordinateSpace.bounds.height }
-        return heights.first { $0 > 0 }
+        let windows = scenes.flatMap(\.windows)
+            .filter { $0.windowLevel == .normal }
+            .sorted { lhs, rhs in
+                if lhs.isKeyWindow != rhs.isKeyWindow { return lhs.isKeyWindow }
+                return lhs.windowLevel > rhs.windowLevel
+            }
+        if let inset = windows.first?.safeAreaInsets.top, inset > 0 { return inset }
+        return scenes.compactMap { $0.statusBarManager?.statusBarFrame.height }.first { $0 > 0 } ?? 0
         #else
-        return nil
+        return 0
         #endif
     }
+
 }
 
 /// Height a catalog page occupies plus the bottom clearance it keeps for a system bar.
