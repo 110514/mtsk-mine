@@ -263,7 +263,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     @AppStorage("bs_tapCoverOpensDetail") private var tapCoverOpensDetail = false
     @AppStorage("bs_showUpdateBadge") private var showsUpdateBadge = true
     @State private var pinnedBookIDs: [String] = BookshelfPinStore.load()
-    @State private var revealedSwipeID: String?
+    @StateObject private var swipeSession = BookshelfSwipeSession()
     @State private var selectedStarBookID: BlackHoleShelfBook.ID?
     @State private var requestedLocalBookID: String?
     @State private var showsLocalShelfOverlay = false
@@ -354,7 +354,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                             canChangeSelection: !isApplyingBookSelection,
                             onSelectBook: { id in Self.toggleSelection(id, in: &selectedLocalBookIDs) },
                             onRemoveBook: removeLocalBook,
-                            revealedSwipeID: $revealedSwipeID,
+                            swipeSession: swipeSession,
                             pinnedBookIDs: pinnedBookIDs,
                             onTogglePin: { bookID in togglePin(bookID: bookID) }
                         )
@@ -481,12 +481,10 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         }
         .onChangeCompat(of: isEditing) { editing in
             resetRevealedRow()
-            collapseSwipeRows()
             if !editing { clearSelection() }
         }
         .onChangeCompat(of: displayMode) { _ in
             resetRevealedRow()
-            collapseSwipeRows()
         }
         .onChangeCompat(of: selectedShelf) { _ in
             clearSelection()
@@ -494,7 +492,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             requestedLocalBookID = nil
             showsLocalShelfOverlay = false
             resetRevealedRow()
-            collapseSwipeRows()
         }
         .onChangeCompat(of: viewModel.booksRevision) { _ in
             guard !viewModel.isShowingProvisionalBooks, !selectedOnlineBookIDs.isEmpty else { return }
@@ -512,13 +509,8 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         }
         .onDisappear {
             resetRevealedRow()
-            collapseSwipeRows()
         }
         .ignoresSafeArea(.keyboard)
-        // 抽屉手势的放行状态跟展开中的行走：没有展开的行就一定放开。
-        .onChangeCompat(of: revealedSwipeID) { revealed in
-            if revealed == nil { BookshelfSwipeGate.isBlockingDrawer = false }
-        }
     }
 
     private var selectionToolbar: some View {
@@ -628,16 +620,8 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         return true
     }
 
-    private func collapseSwipeRows() {
-        revealedSwipeID = nil
-        BookshelfSwipeGate.isBlockingDrawer = false
-    }
-
     private func resetRevealedRow() {
-        if revealedSwipeID != nil {
-            revealedSwipeID = nil
-        }
-        BookshelfSwipeGate.isBlockingDrawer = false
+        swipeSession.close(animated: false)
     }
 
     private var showsBlackHoleBackdrop: Bool {
@@ -1008,9 +992,9 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                 selectionCell(for: item) { bookshelfRow(item) }
             } else {
                 BookshelfSwipeRow(
-                    id: item.bookID,
+                    session: swipeSession,
+                    rowHeight: BookshelfRowMetrics.coverHeight + 2 * BookshelfRowMetrics.verticalInset,
                     isPinned: pinnedBookIDs.contains(item.bookID),
-                    revealedID: $revealedSwipeID,
                     onPin: { togglePin(item) },
                     onDetail: { openBookDetail(item) },
                     onDelete: { onDelete(item) },

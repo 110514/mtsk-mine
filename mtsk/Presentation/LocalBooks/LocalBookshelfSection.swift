@@ -19,7 +19,8 @@ struct LocalBookshelfSection: View {
     let canChangeSelection: Bool
     let onSelectBook: (String) -> Void
     let onRemoveBook: (LocalBook) async -> Bool
-    @Binding var revealedSwipeID: String?
+    /// 与在线书架共用同一个展开会话：同一时间整个书架只展开一行，也共用抽屉手势门禁。
+    let swipeSession: BookshelfSwipeSession
     let pinnedBookIDs: [String]
     let onTogglePin: (String) -> Void
     @State private var readingBook: LocalBook?
@@ -277,9 +278,9 @@ struct LocalBookshelfSection: View {
             localBookCell(book) { localListRow(book) }
         } else {
             BookshelfSwipeRow(
-                id: swipeID,
+                session: swipeSession,
+                rowHeight: 84 + 2 * 12,
                 isPinned: pinnedBookIDs.contains(swipeID),
-                revealedID: $revealedSwipeID,
                 onPin: { onTogglePin(swipeID) },
                 onDetail: { detailBook = book },
                 onDelete: { deletingBook = book },
