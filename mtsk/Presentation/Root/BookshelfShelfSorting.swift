@@ -58,10 +58,6 @@ enum BookshelfPinStore {
         let top = items.filter { rank[id($0)] != nil }.sorted { rank[id($0)]! < rank[id($1)]! }
         return top + items.filter { rank[id($0)] == nil }
     }
-
-    static func applying(_ pinned: [String], to items: [BookshelfItemViewData]) -> [BookshelfItemViewData] {
-        ordered(items, pinned: pinned, id: \.bookID)
-    }
 }
 
 /// 书架排序的唯一规则入口：在线书、本地书的排序字段映射、比较、稳定归并和置顶顺序都集中在这里。

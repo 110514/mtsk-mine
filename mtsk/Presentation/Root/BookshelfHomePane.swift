@@ -288,7 +288,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             revision: viewModel.booksRevision,
             selection: selectedShelf,
             mode: sortMode,
-            pinned: [],
             validGroupIDs: validGroupIDs
         )
         return BookshelfShelfOrdering.ordered(

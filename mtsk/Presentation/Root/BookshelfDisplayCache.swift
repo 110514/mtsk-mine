@@ -7,31 +7,26 @@ final class BookshelfDisplayCache {
         let revision: UInt64
         let selection: BookshelfShelfSelection
         let mode: BookshelfSortMode
-        let pinned: [String]
         let validGroupIDs: Set<String>?
         let calendar: Calendar
     }
 
     private var key: Key?
     private var result: [BookshelfItemViewData] = []
-    private(set) var computationCount = 0
 
+    /// 只做在线书过滤与基础排序；置顶和与本地书的合并由 `BookshelfShelfOrdering` 统一处理。
     func value(
         books: [BookshelfItemViewData],
         revision: UInt64,
         selection: BookshelfShelfSelection,
         mode: BookshelfSortMode,
-        pinned: [String],
         validGroupIDs: Set<String>? = nil,
-        now: Date = Date(),
         calendar: Calendar = .current
     ) -> [BookshelfItemViewData] {
-        _ = now
         let next = Key(
             revision: revision,
             selection: selection,
             mode: mode,
-            pinned: pinned,
             validGroupIDs: validGroupIDs,
             calendar: calendar
         )
@@ -46,10 +41,8 @@ final class BookshelfDisplayCache {
                 return resolvedGroupID == id
             }
         }
-        let sorted = BookshelfShelfOrdering.sortedOnline(base, mode: mode, calendar: calendar)
-        result = BookshelfPinStore.applying(pinned, to: sorted)
+        result = BookshelfShelfOrdering.sortedOnline(base, mode: mode, calendar: calendar)
         key = next
-        computationCount += 1
         return result
     }
 }
