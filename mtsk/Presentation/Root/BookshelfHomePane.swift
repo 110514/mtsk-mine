@@ -277,20 +277,68 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         Set(customGroups.map(\.id))
     }
 
-    private var filteredLocalBooks: [LocalBook] {
-        let books = localLibrary.books.filter { $0.matchesShelf(selectedShelf, validGroupIDs: validGroupIDs) }
-        return BookshelfPinStore.ordered(books, pinned: pinnedBookIDs, id: { BookshelfPinStore.localKey($0.id) })
+    private var localBooksForCurrentShelf: [LocalBook] {
+        localLibrary.books.filter { $0.matchesShelf(selectedShelf, validGroupIDs: validGroupIDs) }
     }
 
-    private var filteredBooks: [BookshelfItemViewData] {
-        viewModel.displayCache.value(
+    /// 在线书与本地书按当前排序模式合并后的统一书架顺序，再整体应用置顶顺序。
+    private var shelfEntries: [BookshelfShelfEntry] {
+        let calendar = Calendar.current
+        let online = viewModel.displayCache.value(
             books: viewModel.books,
             revision: viewModel.booksRevision,
             selection: selectedShelf,
             mode: sortMode,
-            pinned: pinnedBookIDs,
+            pinned: [],
             validGroupIDs: validGroupIDs
-        )
+        ).map { BookshelfShelfEntry.online($0) }
+        let local = localBooksForCurrentShelf
+            .sorted { shelfEntryPrecedes(.local($0), .local($1), calendar: calendar) }
+            .map { BookshelfShelfEntry.local($0) }
+        // 两侧都已按同一比较器排好序，稳定归并避免同时间在线书被重新洗牌。
+        var merged: [BookshelfShelfEntry] = []
+        merged.reserveCapacity(online.count + local.count)
+        var onlineIndex = 0
+        var localIndex = 0
+        while onlineIndex < online.count, localIndex < local.count {
+            if shelfEntryPrecedes(local[localIndex], online[onlineIndex], calendar: calendar) {
+                merged.append(local[localIndex])
+                localIndex += 1
+            } else {
+                merged.append(online[onlineIndex])
+                onlineIndex += 1
+            }
+        }
+        if onlineIndex < online.count { merged.append(contentsOf: online[onlineIndex...]) }
+        if localIndex < local.count { merged.append(contentsOf: local[localIndex...]) }
+        return BookshelfPinStore.ordered(merged, pinned: pinnedBookIDs, id: \.pinKey)
+    }
+
+    private func shelfEntryPrecedes(_ lhs: BookshelfShelfEntry, _ rhs: BookshelfShelfEntry, calendar: Calendar) -> Bool {
+        switch sortMode {
+        case .readingTime, .updateTime:
+            return lhs.updatedAt > rhs.updatedAt
+        case .addedTime:
+            return lhs.createdAt > rhs.createdAt
+        case .mixed:
+            let lhsDay = calendar.startOfDay(for: lhs.updatedAt)
+            let rhsDay = calendar.startOfDay(for: rhs.updatedAt)
+            return lhsDay == rhsDay ? lhs.createdAt > rhs.createdAt : lhs.updatedAt > rhs.updatedAt
+        }
+    }
+
+    private var filteredLocalBooks: [LocalBook] {
+        shelfEntries.compactMap { entry in
+            if case .local(let book) = entry { return book }
+            return nil
+        }
+    }
+
+    private var filteredBooks: [BookshelfItemViewData] {
+        shelfEntries.compactMap { entry in
+            if case .online(let item) = entry { return item }
+            return nil
+        }
     }
 
     private var selectedBookCount: Int { selectedOnlineBookIDs.count + selectedLocalBookIDs.count }
@@ -310,6 +358,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         let orbitBooks = showsBlackHoleBackdrop ? BlackHoleShelfBook.recent(online: filteredBooks, local: filteredLocalBooks) : []
         let focusedBook = orbitBooks.first { $0.id == selectedStarBookID } ?? orbitBooks.first
         let focusedLocalID: String? = if case .local(let book)? = focusedBook { book.id } else { nil }
+        let focusedOnlineID: String? = if case .online(let item)? = focusedBook { item.bookID } else { nil }
         let sceneHeight = blackHoleSceneHeight(hasBooks: !orbitBooks.isEmpty)
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
@@ -333,9 +382,22 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                     .padding(.trailing, AppSpacing.small)
                 }
                 Section {
-                    if !filteredLocalBooks.isEmpty || (selectedShelf == .primary && localLibrary.isImporting) {
+                    let unifiedEntries = shelfEntries
+                    if !unifiedEntries.isEmpty || (selectedShelf == .primary && localLibrary.isImporting) {
                         LocalBookshelfSection(
                             library: localLibrary,
+                            entries: unifiedEntries,
+                            focusedOnlineBookID: focusedOnlineID,
+                            staggerEnabled: AppSkinBehavior.active.staggeredShelfAppear && !hasRevealedRows,
+                            onlineListRow: { item, focused in
+                                AnyView(listItem(item, focused: focused))
+                            },
+                            onlineCoverRow: { item, focused, preset in
+                                if ShelfCoverAppearanceKind.active.usesFullColorCoverGrid {
+                                    return AnyView(dengxiaCoverItem(item, preset: preset, focused: focused))
+                                }
+                                return AnyView(coverItem(item, preset: preset))
+                            },
                             isEditing: isEditing,
                             displayMode: displayMode,
                             viewportWidth: viewportWidth,
@@ -357,18 +419,19 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                             pinnedBookIDs: pinnedBookIDs,
                             onTogglePin: { bookID in togglePin(bookID: bookID) }
                         )
-                    }
-                    if filteredBooks.isEmpty {
-                        if isAwaitingFirstLoad {
-                            BookshelfLoadingPlaceholder(displayMode: displayMode)
-                                .transition(.opacity)
-                        } else if filteredLocalBooks.isEmpty {
-                            bookshelfEmptyState
+                        .onAppear {
+                            guard !unifiedEntries.isEmpty,
+                                  AppSkinBehavior.active.staggeredShelfAppear, !hasRevealedRows else { return }
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                                hasRevealedRows = true
+                            }
                         }
-                    } else if displayMode == .list {
-                        listView(focused: focusedBook?.id)
+                    } else if isAwaitingFirstLoad {
+                        BookshelfLoadingPlaceholder(displayMode: displayMode)
+                            .transition(.opacity)
                     } else {
-                        coverView(focused: focusedBook?.id)
+                        bookshelfEmptyState
                     }
                 } header: {
                     if isEditing { selectionToolbar }
@@ -836,64 +899,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         .accessibilityIdentifier("bookshelf.activeGroup.banner")
     }
 
-    /// 列表模式：手机上单列；iPad 等宽屏按最小列宽自动分成多列，行样式不变，
-    /// 避免一行拉满 800pt 只在左边放一本书。
-    @ViewBuilder
-    private func listView(focused: BlackHoleShelfBook.ID?) -> some View {
-        if ShelfListAppearanceKind.active.usesInkLayout {
-            LazyVGrid(columns: listColumns, alignment: .leading, spacing: 0) {
-                ForEach(Array(filteredBooks.enumerated()), id: \.element.id) { index, item in
-                    listItem(item, focused: focused == .online(item.bookID))
-                        .inkStaggeredAppear(index: index, enabled: AppSkinBehavior.active.staggeredShelfAppear && !hasRevealedRows)
-                }
-            }
-            .background(ShelfListAppearanceKind.active.hasTransparentBackground ? Color.clear : InkPaper.canvas)
-            .padding(.top, AppSpacing.xSmall)
-            .padding(.bottom, AppSpacing.large)
-            .onAppear {
-                // 只有第一次进入书架播放浮入；之后切书架、回到首页都直接显示。
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 1_200_000_000)
-                    hasRevealedRows = true
-                }
-            }
-        } else {
-            LazyVGrid(columns: listColumns, alignment: .leading, spacing: 0) {
-                ForEach(filteredBooks) { item in
-                    listItem(item, focused: focused == .online(item.bookID))
-                }
-            }
-            .background(Color(.systemBackground))
-            .padding(.top, AppSpacing.xSmall)
-            .padding(.bottom, AppSpacing.large)
-        }
-    }
-
-    private func coverView(focused: BlackHoleShelfBook.ID?) -> some View {
-        let fullColor = ShelfCoverAppearanceKind.active.usesFullColorCoverGrid
-        return BookshelfCoverGrid(viewportWidth: viewportWidth) { preset in
-            if fullColor {
-                ForEach(filteredBooks) { item in
-                    dengxiaCoverItem(item, preset: preset, focused: focused == .online(item.bookID))
-                }
-            } else {
-                ForEach(Array(filteredBooks.enumerated()), id: \.element.id) { index, item in
-                    coverItem(item, preset: preset)
-                        .inkStaggeredAppear(index: index, enabled: AppSkinBehavior.active.staggeredShelfAppear && !hasRevealedRows)
-                }
-            }
-        }
-        .padding(.bottom, AppSpacing.extraLarge)
-        .onAppear {
-            // 和列表一样只在第一次出现时浮入；懒加载的格子滚回来不再重播。
-            guard !fullColor, AppSkinBehavior.active.staggeredShelfAppear, !hasRevealedRows else { return }
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                hasRevealedRows = true
-            }
-        }
-    }
-
     private func dengxiaCoverItem(_ item: BookshelfItemViewData, preset: AppBookCoverPreset, focused: Bool) -> some View {
         let appearance = ShelfCoverAppearanceKind.active
         let card = VStack(alignment: .leading, spacing: 7) {
@@ -958,11 +963,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                 .accessibilityHint("轻点继续阅读，长按置顶、查看详情、移动分组或删除")
             }
         }
-    }
-
-    private var listColumns: [GridItem] {
-        // 最宽的 iPhone（440pt）也放不下两列 360pt，所以只有宽屏会分列。
-        [GridItem(.adaptive(minimum: 360), spacing: 0, alignment: .top)]
     }
 
     private var sortMode: BookshelfSortMode {

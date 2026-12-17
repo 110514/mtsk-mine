@@ -1,8 +1,48 @@
 import SwiftUI
 import ImageIO
 
+/// 书架里统一排序的一项：在线书与本地书共用同一套排序/置顶顺序。
+enum BookshelfShelfEntry: Identifiable {
+    case online(BookshelfItemViewData)
+    case local(LocalBook)
+
+    var id: String {
+        switch self {
+        case .online(let item): return "online:\(item.bookID)"
+        case .local(let book): return "local:\(book.id)"
+        }
+    }
+
+    var pinKey: String {
+        switch self {
+        case .online(let item): return item.bookID
+        case .local(let book): return BookshelfPinStore.localKey(book.id)
+        }
+    }
+
+    var createdAt: Date {
+        switch self {
+        case .online(let item): return item.createdAt
+        case .local(let book): return book.importedAt
+        }
+    }
+
+    var updatedAt: Date {
+        switch self {
+        case .online(let item): return item.updatedAt
+        case .local(let book): return book.lastReadAt ?? book.importedAt
+        }
+    }
+}
+
 struct LocalBookshelfSection: View {
     @ObservedObject var library: LocalBookLibrary
+    /// 在线书 + 本地书按当前排序模式与置顶顺序合并后的完整列表。
+    let entries: [BookshelfShelfEntry]
+    let focusedOnlineBookID: String?
+    var staggerEnabled = false
+    let onlineListRow: (BookshelfItemViewData, Bool) -> AnyView
+    let onlineCoverRow: (BookshelfItemViewData, Bool, AppBookCoverPreset) -> AnyView
     let isEditing: Bool
     let displayMode: BookshelfDisplayMode
     let viewportWidth: CGFloat
@@ -143,10 +183,10 @@ struct LocalBookshelfSection: View {
     }
 
     private var displayedBooks: [LocalBook] {
-        let validGroupIDs = Set(customGroups.map(\.id))
-        let books = library.books.filter { $0.matchesShelf(selectedShelf, validGroupIDs: validGroupIDs) }
-        // 与在线书架一致：置顶书按置顶顺序排在前面，本地书用 "local:" 前缀避免 ID 冲突。
-        return BookshelfPinStore.ordered(books, pinned: pinnedBookIDs, id: { BookshelfPinStore.localKey($0.id) })
+        entries.compactMap { entry in
+            if case .local(let book) = entry { return book }
+            return nil
+        }
     }
 
     private var presentsOverlay: Bool {
@@ -166,34 +206,12 @@ struct LocalBookshelfSection: View {
                 }
                 .padding(AppSpacing.standard)
             }
-            if !displayedBooks.isEmpty {
-                if AppSkinLayout.active.localShelf.isInk {
-                    InkSectionHeader(title: "本地书籍", trailing: "\(displayedBooks.count) 本")
-                        .padding(.horizontal, AppSpacing.standard)
-                        .padding(.top, 10)
-                        .padding(.bottom, 4)
-                } else {
-                    Text("本地书籍")
-                        .appFont(size: 13, weight: .semibold)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, AppSpacing.standard)
-                        .padding(.top, 10)
-                        .padding(.bottom, 4)
-                }
-
+            if !entries.isEmpty {
                 if displayMode == .cover {
-                    BookshelfCoverGrid(viewportWidth: viewportWidth) { preset in
-                        ForEach(displayedBooks) { book in
-                            localBookCell(book) { localCoverCard(book, preset: preset) }
-                        }
-                    }
-                    .padding(.bottom, AppSpacing.standard)
+                    coverEntries
+                        .padding(.bottom, AppSpacing.standard)
                 } else {
-                    LazyVGrid(columns: listColumns, alignment: .leading, spacing: 0) {
-                        ForEach(displayedBooks) { book in
-                            localListCell(book)
-                        }
-                    }
+                    listEntries
                 }
             }
         }
@@ -301,6 +319,67 @@ struct LocalBookshelfSection: View {
                     .accessibilityHint("轻点继续阅读，左滑置顶、查看详情或删除，长按置顶、查看详情、移动分组或删除")
                     .accessibilityIdentifier(identifier)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var listEntries: some View {
+        if ShelfListAppearanceKind.active.usesInkLayout {
+            LazyVGrid(columns: listColumns, alignment: .leading, spacing: 0) {
+                ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                    listEntry(entry)
+                        .inkStaggeredAppear(index: index, enabled: staggerEnabled)
+                }
+            }
+            .background(ShelfListAppearanceKind.active.hasTransparentBackground ? Color.clear : InkPaper.canvas)
+            .padding(.top, AppSpacing.xSmall)
+            .padding(.bottom, AppSpacing.large)
+        } else {
+            LazyVGrid(columns: listColumns, alignment: .leading, spacing: 0) {
+                ForEach(entries) { entry in
+                    listEntry(entry)
+                }
+            }
+            .background(Color(.systemBackground))
+            .padding(.top, AppSpacing.xSmall)
+            .padding(.bottom, AppSpacing.large)
+        }
+    }
+
+    @ViewBuilder
+    private var coverEntries: some View {
+        let fullColor = ShelfCoverAppearanceKind.active.usesFullColorCoverGrid
+        BookshelfCoverGrid(viewportWidth: viewportWidth) { preset in
+            if fullColor {
+                ForEach(entries) { entry in
+                    coverEntry(entry, preset: preset)
+                }
+            } else {
+                ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                    coverEntry(entry, preset: preset)
+                        .inkStaggeredAppear(index: index, enabled: staggerEnabled)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func listEntry(_ entry: BookshelfShelfEntry) -> some View {
+        switch entry {
+        case .online(let item):
+            onlineListRow(item, focusedOnlineBookID == item.bookID)
+        case .local(let book):
+            localListCell(book)
+        }
+    }
+
+    @ViewBuilder
+    private func coverEntry(_ entry: BookshelfShelfEntry, preset: AppBookCoverPreset) -> some View {
+        switch entry {
+        case .online(let item):
+            onlineCoverRow(item, focusedOnlineBookID == item.bookID, preset)
+        case .local(let book):
+            localBookCell(book) { localCoverCard(book, preset: preset) }
         }
     }
 
