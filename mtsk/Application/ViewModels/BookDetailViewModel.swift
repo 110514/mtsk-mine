@@ -638,14 +638,16 @@ final class BookDetailViewModel: ObservableObject {
         let author = SearchBookCoversUseCase.isUnknownAuthor(detail?.author)
             ? firstNonEmpty([item.author])
             : firstNonEmpty([detail?.author, item.author])
+        let title = firstNonEmpty([detail?.displayTitle, item.bookName])
         guard let info = LocalBookMatchedInfo(
+            title: title,
             author: author,
             category: firstNonEmpty([detail?.category, item.category]),
             introduction: firstNonEmpty([detail?.desc, item.desc])
         ) else {
             throw LocalBookImportError.invalid("未获取到书籍信息，请选择其他封面或关闭「匹配信息」。")
         }
-        try await editLocalBook(title: nil, coverData: data, matchedInfo: info)
+        try await editLocalBook(title: info.title, coverData: data, matchedInfo: info)
     }
 
     private func editLocalBook(title: String?, coverData: Data?, removeCustomCover: Bool = false,

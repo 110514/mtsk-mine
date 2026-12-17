@@ -264,6 +264,7 @@ actor LocalBookLibraryWorker {
         var createdURL: URL?
         books[i].title = title
         if let matchedInfo {
+            if let matchedTitle = matchedInfo.title { books[i].title = matchedTitle }
             if let author = matchedInfo.author { books[i].author = author }
             if !matchedInfo.tags.isEmpty { books[i].tags = matchedInfo.tags }
             if let introduction = matchedInfo.introduction { books[i].introduction = introduction }
