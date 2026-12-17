@@ -450,6 +450,23 @@ struct LocalBookCover: View {
     var width: CGFloat = 60
     var height: CGFloat = 84
     @State private var image: UIImage?
+
+    init(book: LocalBook, width: CGFloat = 60, height: CGFloat = 84) {
+        self.book = book
+        self.width = width
+        self.height = height
+        if let path = book.effectiveCoverPath,
+           let cached = RecentCoverImages.cache.object(forKey: Self.cacheKey(path: path, width: width, height: height)) {
+            _image = State(initialValue: cached)
+        } else {
+            _image = State(initialValue: nil)
+        }
+    }
+
+    private static func cacheKey(path: String, width: CGFloat, height: CGFloat) -> NSString {
+        "local-book-cover|\(path)|\(width)x\(height)" as NSString
+    }
+
     var body: some View {
         ZStack {
             if AppSkinLayout.active.localShelf.isInk {
@@ -498,8 +515,18 @@ struct LocalBookCover: View {
             }
         }
         .task(id: book.effectiveCoverPath) {
+            guard let path = book.effectiveCoverPath else {
+                image = nil
+                return
+            }
+            let key = Self.cacheKey(path: path, width: width, height: height)
+            // 书架行在原生左滑/重排时会重建 SwiftUI 根视图：命中最近封面缓存时首帧直接复用，
+            // 不再先清空成占位图再异步读盘，避免整行（封面位）闪烁。
+            if let cached = RecentCoverImages.cache.object(forKey: key) {
+                image = cached
+                return
+            }
             image = nil
-            guard let path = book.effectiveCoverPath else { return }
             let bookID = book.id
             let maxPixelSize = Int(height * 3)
             let thumbnail = await Task.detached(priority: .utility) {
@@ -508,7 +535,11 @@ struct LocalBookCover: View {
                       let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: maxPixelSize, kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary) else { return nil as UIImage? }
                 return UIImage(cgImage: thumbnail)
             }.value
-            if !Task.isCancelled { image = thumbnail }
+            guard !Task.isCancelled else { return }
+            if let thumbnail {
+                RecentCoverImages.store(thumbnail, forKey: key as String)
+            }
+            image = thumbnail
         }
     }
 }
