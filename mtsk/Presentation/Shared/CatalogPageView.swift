@@ -49,9 +49,17 @@ struct CatalogPageView: View {
     #endif
     @StateObject private var displayProjection = CatalogDisplayProjection()
     @StateObject private var scrollController = CatalogScrollController()
+    /// 这一刻还有没有系统 tab bar 压在页面底部。导航到下一层时它正在收起，
+    /// 布局用到的安全区却还是「带 tab bar」的旧值，这一帧补边就会短一截。
+    @State private var hasBottomBar: Bool?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// 本页是不是 sheet 里呈现的（本地/漫画/有声书的目录）：那里没有推入，底部本来就没有 tab bar。
+    @Environment(\.presentationMode) private var presentationMode
 
     private var readingColor: Color { accent }
+
+    /// 底部要不要给 tab bar 让位。还没量到时先按「有」处理，量完第一次就定下来。
+    private var bottomBarOccupiesSpace: Bool { hasBottomBar ?? true }
 
     var body: some View {
         let rows = displayRows
@@ -61,6 +69,100 @@ struct CatalogPageView: View {
             chapters: chapters
         )
         let currentIndex = resolvedCurrentChapterIndex(for: resolvedCurrentID)
+        Group {
+            if presentationMode.wrappedValue.isPresented {
+                // 本地/漫画/有声书的目录是全屏覆层或 sheet，不是导航推入的页面。
+                // 这里沿用在线阅读器原来的安全区布局，避免把目录头部顶到状态栏外。
+                pageContent(rows: rows, currentIndex: currentIndex, resolvedCurrentID: resolvedCurrentID)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(pageBackground.ignoresSafeArea())
+            } else {
+                // 推入的目录页沿用侧滑阴影修复：整页共用纸色画布，底部铺到窗口底。
+                // 顶部固定按状态栏高度让位，而不是用几何探测出的负 padding 补偿：
+                // 侧滑返回的交互转场中导航栏的安全区会让位状态变化，负 padding 会把整页一起顶上去。
+                pageBackground
+                    .overlay {
+                        pageContent(rows: rows, currentIndex: currentIndex, resolvedCurrentID: resolvedCurrentID)
+                            .padding(.top, CatalogPageLayout.topSafeInset)
+                            .ignoresSafeArea(edges: bottomBarOccupiesSpace ? [.top] : [.top, .bottom])
+                    }
+                    .ignoresSafeArea()
+            }
+        }
+        #if DEBUG
+        .preference(key: CatalogCurrentRowFrameKey.self, value: debugCurrentRowFrame)
+        #endif
+        .onAppear {
+            let perfAppear = ProcessInfo.processInfo.systemUptime
+            let perfCount = chapters.count
+            perfAppearedAt = perfAppear
+            PerfTrace.mark("catalog.open", "chapters=\(perfCount)")
+            // 下一轮主线程循环时首帧大致已提交：大目录在这之间做的是整表布局。
+            // 目录还在加载时这一帧是「加载中」，真正可用以 catalog.ready 为准。
+            DispatchQueue.main.async {
+                PerfTrace.mark("catalog.firstFrame", "ms=\(PerfTrace.elapsedMs(since: perfAppear)) chapters=\(perfCount)")
+                if perfCount > 0 { markCatalogReadyIfNeeded(chapters: perfCount) }
+            }
+            if (!showsBookmarks && !showsAnnotations) || !showsCatalogList && selectedSegment != 1 && selectedSegment != 2 {
+                selectedSegment = 0
+            } else if selectedSegment == 1 && !showsBookmarks {
+                selectedSegment = 0
+            } else if selectedSegment == 2 && !showsAnnotations {
+                selectedSegment = 0
+            }
+            debouncedSearchText = searchText
+            inkSearchMode = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        // 推入的下一层把 tab bar 收起后，这层页面占到的安全区才会跟着变。先读到一次「窗口还是满高
+        // 的」就说明压在下面的是导航容器、不是 tab bar，底部可以直接铺到窗口底；
+        // 放在异步里读，避免在布局途中改状态。
+        .background {
+            GeometryReader { proxy in
+                let insets = proxy.safeAreaInsets
+                Color.clear.preference(key: CatalogLayoutProbeKey.self, value: CatalogLayoutProbe(
+                    height: proxy.size.height + insets.top + insets.bottom,
+                    bottomInset: insets.bottom
+                ))
+            }
+        }
+        .onPreferenceChange(CatalogLayoutProbeKey.self) { layout in
+            // 底部安全区只量一次：之后这一页已经铺满，再量就会把转场中的瞬时值当成常态。
+            guard hasBottomBar == nil else { return }
+            DispatchQueue.main.async {
+                guard hasBottomBar == nil else { return }
+                // 底部让出的空间比一整条 tab bar 还多，说明压在下面的是导航容器而不是 tab bar：
+                // tab bar 正在收起，这一帧布局用的还是「带 tab bar」的旧安全区，别再按它让开。
+                // 已经按「往下钻」的方式推入的页面（如详情页里的目录）底部本来就没有 tab bar。
+                let barClearsPage = layout.bottomInset > layout.height * 0.06
+                hasBottomBar = presentationMode.wrappedValue.isPresented ? false : !barClearsPage
+            }
+        }
+        .onDisappear {
+            searchDebounceTask?.cancel()
+            searchDebounceTask = nil
+            perfAppearedAt = nil
+        }
+        .onChangeCompat(of: chapters.count) { count in
+            // 目录异步加载完成：从目录页出现到章节真正显示出来。
+            guard count > 0 else { return }
+            DispatchQueue.main.async { markCatalogReadyIfNeeded(chapters: count) }
+        }
+        .onChangeCompat(of: searchText) { value in
+            searchDebounceTask?.cancel()
+            searchDebounceTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled else { return }
+                debouncedSearchText = value
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pageContent(
+        rows: [ChapterCatalogSnapshot.Row],
+        currentIndex: Int?,
+        resolvedCurrentID: String?
+    ) -> some View {
         VStack(spacing: 0) {
             // 三套头部：经典 header、纸墨 inkHeader、灯下 dengxiaHeader。
             switch CatalogAppearanceKind.active {
@@ -88,50 +190,6 @@ struct CatalogPageView: View {
                         inkFloatingControls(hasChapters: !rows.isEmpty)
                     }
                 }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(pageBackground.ignoresSafeArea())
-        #if DEBUG
-        .preference(key: CatalogCurrentRowFrameKey.self, value: debugCurrentRowFrame)
-        #endif
-        .onAppear {
-            let perfAppear = ProcessInfo.processInfo.systemUptime
-            let perfCount = chapters.count
-            perfAppearedAt = perfAppear
-            PerfTrace.mark("catalog.open", "chapters=\(perfCount)")
-            // 下一轮主线程循环时首帧大致已提交：大目录在这之间做的是整表布局。
-            // 目录还在加载时这一帧是「加载中」，真正可用以 catalog.ready 为准。
-            DispatchQueue.main.async {
-                PerfTrace.mark("catalog.firstFrame", "ms=\(PerfTrace.elapsedMs(since: perfAppear)) chapters=\(perfCount)")
-                if perfCount > 0 { markCatalogReadyIfNeeded(chapters: perfCount) }
-            }
-            if (!showsBookmarks && !showsAnnotations) || !showsCatalogList && selectedSegment != 1 && selectedSegment != 2 {
-                selectedSegment = 0
-            } else if selectedSegment == 1 && !showsBookmarks {
-                selectedSegment = 0
-            } else if selectedSegment == 2 && !showsAnnotations {
-                selectedSegment = 0
-            }
-            debouncedSearchText = searchText
-            inkSearchMode = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        .onDisappear {
-            searchDebounceTask?.cancel()
-            searchDebounceTask = nil
-            perfAppearedAt = nil
-        }
-        .onChangeCompat(of: chapters.count) { count in
-            // 目录异步加载完成：从目录页出现到章节真正显示出来。
-            guard count > 0 else { return }
-            DispatchQueue.main.async { markCatalogReadyIfNeeded(chapters: count) }
-        }
-        .onChangeCompat(of: searchText) { value in
-            searchDebounceTask?.cancel()
-            searchDebounceTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                guard !Task.isCancelled else { return }
-                debouncedSearchText = value
-            }
         }
     }
 
@@ -1031,6 +1089,44 @@ enum CatalogReadingPosition {
         return chapters.first(where: { !$0.isVolume && $0.id == speech.chapterID })?.id
             ?? chapters.first(where: { !$0.isVolume && $0.index == speech.chapterIndex })?.id
             ?? visibleChapterID
+    }
+}
+
+/// The window geometry a pushed catalog page is laid out in. The page is the push destination
+/// of the app's main navigation container, so the first window on screen is the one it moves in.
+enum CatalogPageLayout {
+    /// 顶部固定让位：状态栏高度。侧滑返回时导航栏的透明/占位状态会变，
+    /// 但状态栏高度不变，用它定位内容顶部能让目录页在交互转场中保持不动。
+    @MainActor
+    static var topSafeInset: CGFloat {
+        #if canImport(UIKit)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let windows = scenes.flatMap(\.windows)
+            .filter { $0.windowLevel == .normal }
+            .sorted { lhs, rhs in
+                if lhs.isKeyWindow != rhs.isKeyWindow { return lhs.isKeyWindow }
+                return lhs.windowLevel > rhs.windowLevel
+            }
+        if let inset = windows.first?.safeAreaInsets.top, inset > 0 { return inset }
+        return scenes.compactMap { $0.statusBarManager?.statusBarFrame.height }.first { $0 > 0 } ?? 0
+        #else
+        return 0
+        #endif
+    }
+
+}
+
+/// Height a catalog page occupies plus the bottom clearance it keeps for a system bar.
+struct CatalogLayoutProbe: Equatable {
+    var height: CGFloat
+    var bottomInset: CGFloat
+}
+
+struct CatalogLayoutProbeKey: PreferenceKey {
+    static var defaultValue: CatalogLayoutProbe { CatalogLayoutProbe(height: 0, bottomInset: 0) }
+    static func reduce(value: inout CatalogLayoutProbe, nextValue: () -> CatalogLayoutProbe) {
+        let next = nextValue()
+        if next.height > 0 { value = next }
     }
 }
 

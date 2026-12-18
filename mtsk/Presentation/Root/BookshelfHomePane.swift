@@ -131,7 +131,7 @@ struct BookshelfCoverGrid<Content: View>: View {
 }
 
 private struct DeferredShelfAction: Equatable {
-    enum Kind { case open, edit, coverPicker, detail, sourceSwitch }
+    enum Kind { case open, detail }
     let bookID: String
     let kind: Kind
 }
@@ -197,29 +197,19 @@ private struct BookshelfBackdrop: ViewModifier {
 
 private enum BookshelfSecondaryRoute: Hashable, Identifiable {
     case detail(BookshelfItemViewData)
-    case sourceSwitch(BookshelfItemViewData)
 
     var id: String {
         switch self {
         case .detail(let item):
             return "detail-\(item.bookID)"
-        case .sourceSwitch(let item):
-            return "switch-\(item.bookID)"
         }
     }
 
     var item: BookshelfItemViewData {
         switch self {
-        case .detail(let item), .sourceSwitch(let item):
+        case .detail(let item):
             return item
         }
-    }
-
-    var opensSourceSwitch: Bool {
-        if case .sourceSwitch = self {
-            return true
-        }
-        return false
     }
 }
 
@@ -257,8 +247,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     /// 书架不再推阅读页、也不播翻书动画；同样不在书架这里判断 sourceType。
     var opensOutsideNavigation: ((BookshelfItemViewData) -> Bool)? = nil
     let onDelete: (BookshelfItemViewData) -> Void
-    @State private var editingBook: BookshelfItemViewData?
-    @State private var coverPickerBook: BookshelfItemViewData?
     @State private var pendingRoute: BookshelfSecondaryRoute?
     /// 阅读器里点「换源」：带换源页的详情页挂在阅读器的导航目标里面，叠在阅读器上（书架 → 阅读器 → 详情 → 换源）。
     /// 以前是设 pendingRoute，它和 readingItem 是并列在书架上的两个 isPresented 目标，同时为真时
@@ -290,7 +278,8 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     }
 
     private var filteredLocalBooks: [LocalBook] {
-        localLibrary.books.filter { $0.matchesShelf(selectedShelf, validGroupIDs: validGroupIDs) }
+        let books = localLibrary.books.filter { $0.matchesShelf(selectedShelf, validGroupIDs: validGroupIDs) }
+        return BookshelfPinStore.ordered(books, pinned: pinnedBookIDs, id: { BookshelfPinStore.localKey($0.id) })
     }
 
     private var filteredBooks: [BookshelfItemViewData] {
@@ -306,11 +295,15 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
 
     private var selectedBookCount: Int { selectedOnlineBookIDs.count + selectedLocalBookIDs.count }
 
-    private func togglePin(_ item: BookshelfItemViewData) {
+    private func togglePin(bookID: String) {
         withAnimation(.easeInOut(duration: 0.25)) {
-            pinnedBookIDs = BookshelfPinStore.toggle(item.bookID, in: pinnedBookIDs)
+            pinnedBookIDs = BookshelfPinStore.toggle(bookID, in: pinnedBookIDs)
         }
         UserDefaults.standard.set(pinnedBookIDs, forKey: BookshelfPinStore.key)
+    }
+
+    private func togglePin(_ item: BookshelfItemViewData) {
+        togglePin(bookID: item.bookID)
     }
 
     var body: some View {
@@ -358,12 +351,11 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                             },
                             selectedBookIDs: selectedLocalBookIDs,
                             canChangeSelection: !isApplyingBookSelection,
-                            onBeginSelection: { id in
-                                selectedLocalBookIDs = [id]
-                                isEditing = true
-                            },
                             onSelectBook: { id in Self.toggleSelection(id, in: &selectedLocalBookIDs) },
-                            onRemoveBook: removeLocalBook
+                            onRemoveBook: removeLocalBook,
+                            swipeSession: swipeSession,
+                            pinnedBookIDs: pinnedBookIDs,
+                            onTogglePin: { bookID in togglePin(bookID: bookID) }
                         )
                     }
                     if filteredBooks.isEmpty {
@@ -404,7 +396,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         .modifier(BookshelfBackdrop(
             sceneHeight: showsBlackHoleBackdrop ? sceneHeight : nil,
             animationEnabled: themeAnimationEnabled && readingItem == nil && pendingRoute == nil
-                && editingBook == nil && coverPickerBook == nil && transitioningBookID == nil && !showsLocalShelfOverlay
+                && transitioningBookID == nil && !showsLocalShelfOverlay
         ))
         .bookshelfVerticalBounce()
         .accessibilityIdentifier("bookshelf.scroll")
@@ -449,10 +441,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             guard let item = viewModel.books.first(where: { $0.bookID == action.bookID }) else { return }
             switch action.kind {
             case .open: openReader(item)
-            case .edit: editingBook = item
-            case .coverPicker: coverPickerBook = item
             case .detail: pendingRoute = .detail(item)
-            case .sourceSwitch: pendingRoute = .sourceSwitch(item)
             }
         }
         .animation(.easeOut(duration: 0.2), value: isAwaitingFirstLoad)
@@ -464,51 +453,23 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             transitioningBookID = nil
         }
         .compatibleNavigationDestination(item: $pendingRoute) { route in
-            detailFactory(route.item, route.opensSourceSwitch, nil)
+            detailFactory(route.item, false, nil)
         }
         .onChangeCompat(of: navigationResetRevision) { _ in
             pendingRoute = nil
             readerSourceSwitchItem = nil
             readingItem = nil
-            editingBook = nil
-            coverPickerBook = nil
             deferredAction = nil
             requestedLocalBookID = nil
             isEditing = false
         }
-        .sheet(item: $editingBook) { item in
-            BookMetadataEditor(
-                title: item.title,
-                localCoverPath: item.localCoverPath,
-                coverURL: item.coverURL,
-                sourceID: item.sourceID,
-                author: item.author,
-                sourceType: item.sourceType,
-                searchBookCoversUseCase: container.searchBookCoversUseCase
-            ) { title, data, reset in
-                try await viewModel.edit(bookID: item.bookID, title: title, coverData: data, removeCustomCover: reset)
-            }
-        }
-#if canImport(UIKit)
-        .sheet(item: $coverPickerBook) { item in
-            SourceCoverPickerSheet(
-                initialTitle: item.title,
-                author: item.author,
-                currentSourceID: item.sourceID,
-                currentCoverURL: item.coverURL,
-                preferredSourceType: item.sourceType,
-                useCase: container.searchBookCoversUseCase
-            ) { data in
-                try await viewModel.updateCustomCover(bookID: item.bookID, coverData: data)
-                onToast?(String(localized: "已更新书籍封面"))
-            }
-        }
-#endif
         .onChangeCompat(of: isEditing) { editing in
             resetRevealedRow()
             if !editing { clearSelection() }
         }
-        .onChangeCompat(of: displayMode) { _ in resetRevealedRow() }
+        .onChangeCompat(of: displayMode) { _ in
+            resetRevealedRow()
+        }
         .onChangeCompat(of: selectedShelf) { _ in
             clearSelection()
             selectedStarBookID = nil
@@ -530,7 +491,9 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         } message: {
             Text("将永久删除选中的书籍及其应用内数据。")
         }
-        .onDisappear { resetRevealedRow() }
+        .onDisappear {
+            resetRevealedRow()
+        }
         .ignoresSafeArea(.keyboard)
     }
 
@@ -973,7 +936,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                 .foregroundStyle(InkPaper.ink)
                 .lineLimit(1)
             Text(ShelfCoverAppearanceKind.active.showsPlainProgressText ? item.progressText
-                 : Self.dengxiaProgress(item).map { $0 >= 1 ? String(localized: "已读完") : String(localized: "读到 \(Int(($0 * 100).rounded()))%") } ?? item.progressText)
+                 : Self.dengxiaProgress(item).map { $0 >= 1 ? String(localized: "已读完") : String(localized: "读到 \(String(format: "%.1f", $0 * 100))%") } ?? item.progressText)
                 .appFont(size: 11)
                 .foregroundStyle(InkPaper.inkSecondary)
                 .lineLimit(1)
@@ -992,7 +955,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                     .accessibilityAddTraits(focused ? .isSelected : [])
                 .accessibilityIdentifier("bookshelf.item.\(item.title)")
                 .contextMenu { bookshelfContextMenu(for: item) }
-                .accessibilityHint("轻点继续阅读，长按编辑书籍、查看详情、换源或删除")
+                .accessibilityHint("轻点继续阅读，长按置顶、查看详情、移动分组或删除")
             }
         }
     }
@@ -1029,7 +992,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                         .accessibilityElement(children: coverAction == nil ? .combine : .contain)
                         .accessibilityAddTraits(.isButton)
                         .accessibilityAddTraits(focused ? .isSelected : [])
-                        .accessibilityHint("轻点继续阅读，左滑置顶、查看详情或删除，长按编辑书籍、查看详情、换源")
+                        .accessibilityHint("轻点继续阅读，左滑置顶、查看详情或删除，长按置顶、查看详情、移动分组或删除")
                         .accessibilityIdentifier("bookshelf.item.\(item.title)")
                 }
             }
@@ -1055,7 +1018,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                 .contextMenu {
                     bookshelfContextMenu(for: item)
                 }
-                .accessibilityHint("轻点继续阅读，长按编辑书籍、查看详情、换源或删除")
+                .accessibilityHint("轻点继续阅读，长按置顶、查看详情、移动分组或删除")
             }
 
         }
@@ -1178,37 +1141,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
 
     @ViewBuilder
     private func bookshelfContextMenu(for item: BookshelfItemViewData) -> some View {
-        Button {
-            selectedOnlineBookIDs = [item.bookID]
-            isEditing = true
-        } label: {
-            Label("多选书籍", systemImage: "checkmark.circle")
-        }
-        .accessibilityIdentifier("bookshelf.selection.context")
-        if let onToggleDisplayMode {
-            Button(action: onToggleDisplayMode) {
-                if displayMode == .cover {
-                    Label("切换为列表", systemImage: "list.bullet")
-                } else {
-                    Label("切换为书封", systemImage: "square.grid.2x2")
-                }
-            }
-            .accessibilityIdentifier("bookshelf.display.context")
-        }
-        Button { whenEnriched(item, .edit) { editingBook = item } } label: { Label("编辑书籍", systemImage: "pencil") }
-            .accessibilityIdentifier("bookshelf.edit.\(item.bookID)")
-        Button { whenEnriched(item, .coverPicker) { coverPickerBook = item } } label: {
-            Label("从其他源获取封面", systemImage: "photo.on.rectangle.angled")
-        }
-        .accessibilityIdentifier("bookshelf.fetchCover.\(item.bookID)")
-        BookshelfMoveGroupMenu(
-            bookID: item.bookID,
-            currentGroupID: item.groupID,
-            customGroups: customGroups,
-            onSelectGroup: { groupID in move(item, to: groupID) },
-            onCreateAndMove: onCreateGroupAndMoveOnline.map { handler in { handler(item.bookID) } }
-        )
-        .disabled(viewModel.isShowingProvisionalBooks)
         Button { togglePin(item) } label: {
             pinnedBookIDs.contains(item.bookID)
                 ? Label("取消置顶", systemImage: "pin.slash")
@@ -1220,12 +1152,15 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             } label: {
                 Label("书籍详情", systemImage: "info.circle")
             }
-            Button {
-                whenEnriched(item, .sourceSwitch) { pendingRoute = .sourceSwitch(item) }
-            } label: {
-                Label("换源", systemImage: "arrow.left.arrow.right")
-            }
         }
+        BookshelfMoveGroupMenu(
+            bookID: item.bookID,
+            currentGroupID: item.groupID,
+            customGroups: customGroups,
+            onSelectGroup: { groupID in move(item, to: groupID) },
+            onCreateAndMove: onCreateGroupAndMoveOnline.map { handler in { handler(item.bookID) } }
+        )
+        .disabled(viewModel.isShowingProvisionalBooks)
         Button(role: .destructive) {
             onDelete(item)
         } label: {

@@ -254,6 +254,8 @@ struct SourceCoverPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.displayScale) private var displayScale
     @StateObject private var viewModel: SourceCoverPickerViewModel
+    @State private var matchInfo = true
+    private let onMatchCover: (@MainActor (Data, SearchBookItem) async throws -> Void)?
     let onSelectCover: @MainActor (Data) async throws -> Void
 
     private var gridColumns: [GridItem] {
@@ -267,6 +269,7 @@ struct SourceCoverPickerSheet: View {
         currentCoverURL: String?,
         preferredSourceType: String?,
         useCase: SearchBookCoversUseCase,
+        onMatchCover: (@MainActor (Data, SearchBookItem) async throws -> Void)? = nil,
         onSelectCover: @escaping @MainActor (Data) async throws -> Void
     ) {
         _viewModel = StateObject(
@@ -279,6 +282,7 @@ struct SourceCoverPickerSheet: View {
                 useCase: useCase
             )
         )
+        self.onMatchCover = onMatchCover
         self.onSelectCover = onSelectCover
     }
 
@@ -286,6 +290,7 @@ struct SourceCoverPickerSheet: View {
         CompatibleNavigationRoot {
             VStack(spacing: 0) {
                 headerControls
+                    .disabled(viewModel.isApplying)
                     .padding(.horizontal, AppSpacing.standard)
                     .padding(.top, 10)
                     .padding(.bottom, 8)
@@ -393,6 +398,13 @@ struct SourceCoverPickerSheet: View {
                 .font(.subheadline)
                 .accessibilityIdentifier("bookshelf.coverPicker.includeDifferentAuthor")
 
+            if onMatchCover != nil {
+                Toggle("匹配信息", isOn: $matchInfo)
+                    .font(.subheadline)
+                    .accessibilityHint("选择封面时同时更新作者、标签和简介")
+                    .accessibilityIdentifier("bookshelf.coverPicker.matchInfo")
+            }
+
             HStack(spacing: 6) {
                 if viewModel.isSearching {
                     ProgressView()
@@ -422,7 +434,13 @@ struct SourceCoverPickerSheet: View {
             guard loadedImage != nil else { return }
             viewModel.select(
                 candidate,
-                onSelectCover: onSelectCover,
+                onSelectCover: { [matchInfo] data in
+                    if matchInfo, let onMatchCover {
+                        try await onMatchCover(data, candidate.item)
+                    } else {
+                        try await onSelectCover(data)
+                    }
+                },
                 onComplete: { dismiss() }
             )
         } label: {

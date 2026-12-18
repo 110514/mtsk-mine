@@ -161,6 +161,14 @@ final class ChapterListViewModel: ObservableObject {
         }
     }
 
+    /// 本地书进度保存在 `LocalBookLibrary`，不经过在线进度仓库；由详情页直接同步过来。
+    func applyReadingProgress(_ entry: ReadingProgressEntry?) {
+        progress = entry
+        if let entry {
+            isPersistedBookshelfEntry = entry.isInBookshelf
+        }
+    }
+
     func hydrateBookExtraIfNeeded() async {
         guard let bookExtraRepository else { return }
         let expectedBookID = bookID

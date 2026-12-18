@@ -69,6 +69,34 @@ final class ReaderDialogueHighlighterTests: XCTestCase {
         XCTAssertEqual(texts("don't stop"), [])
     }
 
+    // MARK: - 词内撇号
+
+    /// PR #40 review：`I'm` 里的撇号曾与半角双引号同族配对，导致 `"I'm here."`
+    /// 在 `I'm` 处提前收尾，只高亮 `I`。词内撇号必须当普通正文。
+    func testApostropheInsideWordDoesNotCloseStraightDoubleQuote() {
+        XCTAssertEqual(texts("He said \"I'm here.\""), [["I'm here."]])
+    }
+
+    func testApostropheInsideWordKeptInSingleQuotedDialogue() {
+        XCTAssertEqual(texts("He said 'don't stop'"), [["don't stop"]])
+    }
+
+    func testCurlyApostropheInsideWordIsPreserved() {
+        XCTAssertEqual(texts("她说：“It’s fine.”"), [["It’s fine."]])
+    }
+
+    func testApostropheInsideWordDoesNotSplitHighlight() {
+        // 分段时撇号不是断点，整句中段不会被切成两截。
+        XCTAssertEqual(texts("don't stop and don't go"), [])
+        XCTAssertEqual(texts("\"don't stop\""), [["don't stop"]])
+    }
+
+    func testApostropheAtWordEdgeStillActsAsQuote() {
+        // 只有「前后都是字母」才算词内撇号；引号紧贴词边时仍正常闭合。
+        XCTAssertEqual(texts("'ask'"), [["ask"]])
+        XCTAssertEqual(texts("她说'走'"), [["走"]])
+    }
+
     func testContractionsAreNotDialogueBoundaries() {
         XCTAssertEqual(texts("John's friend won't go."), [])
         XCTAssertEqual(texts("John’s friend won’t go."), [])

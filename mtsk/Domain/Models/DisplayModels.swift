@@ -7,7 +7,7 @@
 
 import Foundation
 
-struct SearchBookItem: Codable, Hashable, Identifiable {
+struct SearchBookItem: Codable, Hashable, Identifiable, Sendable {
     var id: String { "\(sourceID)::\(detailUrl)" }
     var stableID: String { id }
     /// A merged result represents a title/author, independent of the source
@@ -306,7 +306,7 @@ struct SearchHistoryItem: Codable, Hashable, Identifiable, Sendable {
     var id: String { keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 }
 
-struct BookDetailModel: Codable, Hashable {
+struct BookDetailModel: Codable, Hashable, Sendable {
     let sourceID: String
     let sourceName: String
     let title: String
@@ -359,6 +359,29 @@ struct BookDetailModel: Codable, Hashable {
 
     var displayTitle: String {
         bookName ?? title
+    }
+
+    /// 书架详情缓存用的精简快照：去掉体积较大的原始 HTML，联网后会重新补全。
+    var displaySnapshot: BookDetailModel {
+        // 简介限制在 2 万字以内，避免个别书源的长简介把缓存和备份撑大。
+        let cachedDesc = desc.map { $0.count > 20_000 ? String($0.prefix(20_000)) : $0 }
+        return BookDetailModel(
+            sourceID: sourceID,
+            sourceName: sourceName,
+            title: title,
+            bookName: bookName,
+            author: author,
+            cover: cover,
+            desc: cachedDesc,
+            category: category,
+            status: status,
+            lastChapterTitle: lastChapterTitle,
+            updateTime: updateTime,
+            chapterListUrl: chapterListUrl,
+            url: url,
+            infoHtml: nil,
+            tocHtml: nil
+        )
     }
 
     /// 用发现/搜索页的条目补详情接口没给出的字段：空串、空白与 nil 一样视为缺失。

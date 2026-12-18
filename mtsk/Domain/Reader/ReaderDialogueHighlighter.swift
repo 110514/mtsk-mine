@@ -145,12 +145,15 @@ enum ReaderDialogueHighlighter {
     /// A completed outer quote is one dialogue, even when inner quotes split its text into runs.
     /// 每个元素是一条对话的可着色片段，按文本顺序排列。
     static func dialogues(in text: String, includesQuotationMarks: Bool = false) -> [[NSRange]] {
+        // 先标出词内撇号：`I'm`、`don't`、`It’s` 里的撇号是正文而不是引号。
+        // 半角单引号和半角双引号同族，若把词内撇号当闭引号，`He said "I'm here."`
+        // 会在 `I'm` 处提前收尾，只高亮 `I`。
+        let wordApostrophes = Self.wordApostropheLocations(in: text)
+
         var openings: [(location: Int, family: QuoteFamily)] = []
         var matched: [MatchedPair] = []
         var location = 0
-        let scalars = text.unicodeScalars
-        for index in scalars.indices {
-            let scalar = scalars[index]
+        for scalar in text.unicodeScalars {
             defer { location += scalar.utf16.count }
             // 引号都是 BMP 内的单码元字符；其它标量只推进位置。
             guard scalar.utf16.count == 1 else { continue }
@@ -164,15 +167,8 @@ enum ReaderDialogueHighlighter {
                 continue
             }
             guard let family = QuoteFamily(ambiguous: scalar) else { continue }
-            if scalar == "'" || scalar == "’",
-               index != scalars.startIndex {
-                let next = scalars.index(after: index)
-                if next != scalars.endIndex,
-                   isASCIIWordCharacter(scalars[scalars.index(before: index)]),
-                   isASCIIWordCharacter(scalars[next]) {
-                    continue
-                }
-            }
+            // 词内撇号按普通正文处理：既不关闭悬空的开引号，也不开启新的配对。
+            guard !wordApostrophes.contains(location) else { continue }
             // 同类已有悬空开引号时，这个码元当闭引号用；否则它就是开引号。
             if openings.contains(where: { $0.family == family }) {
                 match(family, closingAt: location, openings: &openings, matched: &matched)
@@ -183,7 +179,7 @@ enum ReaderDialogueHighlighter {
 
         let source = text as NSString
         return matched.compactMap { pair in
-            var ranges = Self.strip(pair.content, in: source)
+            var ranges = Self.strip(pair.content, in: source, wordApostrophes: wordApostrophes)
             guard !ranges.isEmpty else { return nil }
             if includesQuotationMarks {
                 // 只补这一对引号：内部引号已被剔出分块，整体扩两格会把别处的引号一起着色。
@@ -191,13 +187,6 @@ enum ReaderDialogueHighlighter {
                 ranges.append(NSRange(location: pair.closingLocation, length: 1))
             }
             return ranges
-        }
-    }
-
-    private static func isASCIIWordCharacter(_ scalar: UnicodeScalar) -> Bool {
-        switch scalar.value {
-        case 48...57, 65...90, 97...122: return true
-        default: return false
         }
     }
 
@@ -221,20 +210,75 @@ enum ReaderDialogueHighlighter {
         matched.append(pair)
     }
 
+    /// 词内撇号的位置（UTF-16 坐标）：前后都是字母的 `'` 或 `’`。
+    ///
+    /// 英文缩写 `I'm`、`don't`、`It’s` 里的撇号属于正文。半角单引号与半角双引号
+    /// 同族，若不排除，`"I'm here."` 会在 `I'm` 处提前闭合，只高亮 `I`。
+    /// 这些位置既不参与配对，也不当作分段点（分段会把它从高亮里切掉）。
+    private static func wordApostropheLocations(in text: String) -> Set<Int> {
+        // 先把每个字素簇连同它的 UTF-16 起点排好，再逐个检查撇号的左右邻居。
+        var units: [(character: Character, location: Int)] = []
+        var location = 0
+        for character in text {
+            units.append((character, location))
+            location += character.utf16.count
+        }
+
+        var locations: Set<Int> = []
+        for (index, unit) in units.enumerated() {
+            guard unit.character == "'" || unit.character == "’" else { continue }
+            guard index > 0, index + 1 < units.count else { continue }
+            // 只认拉丁字母：汉字也算 `isLetter`，用它会吞掉 `她说'走'` 这类引号。
+            guard units[index - 1].character.isLatinLetter,
+                  units[index + 1].character.isLatinLetter else { continue }
+            locations.insert(unit.location)
+        }
+        return locations
+    }
+
     /// 把一段内容按引号码元切开，并剔除空块（并排引号、开头就是引号等情况）。
-    private static func strip(_ content: NSRange, in source: NSString) -> [NSRange] {
+    /// 词内撇号不算分段点，否则 `I'm` 会被切成 `I` 和 `m`。
+    private static func strip(_ content: NSRange, in source: NSString, wordApostrophes: Set<Int>) -> [NSRange] {
+        // 先收集内容区间里的分段点，再按点切分——比在扫描中就地跳转更不容易漏段。
+        var breakpoints: [Int] = []
+        var cursor = content.location
+        let end = content.location + content.length
+        while cursor < end {
+            let found = source.rangeOfCharacter(
+                from: delimiters,
+                range: NSRange(location: cursor, length: end - cursor)
+            )
+            guard found.location != NSNotFound else { break }
+            if !wordApostrophes.contains(found.location) {
+                breakpoints.append(found.location)
+            }
+            cursor = found.location + 1
+        }
+
         var ranges: [NSRange] = []
         var start = content.location
-        let end = content.location + content.length
-        while start < end {
-            let remaining = NSRange(location: start, length: end - start)
-            let delimiter = source.rangeOfCharacter(from: delimiters, range: remaining)
-            let stop = delimiter.location == NSNotFound ? end : delimiter.location
-            if stop > start {
-                ranges.append(NSRange(location: start, length: stop - start))
+        for point in breakpoints {
+            if point > start {
+                ranges.append(NSRange(location: start, length: point - start))
             }
-            start = stop + 1
+            start = point + 1
+        }
+        if end > start {
+            ranges.append(NSRange(location: start, length: end - start))
         }
         return ranges
+    }
+}
+
+private extension Character {
+    /// 英文缩写里的撇号只夹在拉丁字母之间（`I'm`、`don't`、`It’s`）。
+    /// 汉字同样是 Unicode 字母，但 `她说'走'` 里的是引号而不是撇号。
+    var isLatinLetter: Bool {
+        guard isLetter else { return false }
+        return unicodeScalars.allSatisfy { scalar in
+            (0x41...0x5A).contains(scalar.value) || (0x61...0x7A).contains(scalar.value)
+                // 带变音符的拉丁字母（é、ü 等）也算词内。
+                || (0x00C0...0x024F).contains(scalar.value)
+        }
     }
 }

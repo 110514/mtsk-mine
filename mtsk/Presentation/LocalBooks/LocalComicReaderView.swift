@@ -130,6 +130,7 @@ enum LocalComicPages {
 struct LocalComicReaderView: View {
     let book: LocalBook
     @ObservedObject var library: LocalBookLibrary
+    var initialChapter: Int? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.bookCloseAction) private var bookCloseAction
     @Environment(\.scenePhase) private var scenePhase
@@ -194,9 +195,10 @@ struct LocalComicReaderView: View {
                         })
                         .task {
                             guard !restored else { return }
-                            let target = LocalComicPages.restoredPage(in: pages, chapter: book.chapterIndex, progression: book.progression)
+                            let target = LocalComicPages.restoredPage(in: pages, chapter: initialChapter ?? book.chapterIndex,
+                                                                      progression: initialChapter == nil ? book.progression : 0)
                             currentPage = target
-                            readingPosition.fraction = book.comicPageOffset ?? 0
+                            readingPosition.fraction = initialChapter == nil ? (book.comicPageOffset ?? 0) : 0
                             pendingRestorePage = target
                             guard !Task.isCancelled else { return }
                             if target > 0 { proxy.scrollTo(target, anchor: .top) }
@@ -253,7 +255,7 @@ struct LocalComicReaderView: View {
         if let target = pendingRestorePage {
             guard let frame = frames[target], frame.maxY > 0,
                   frame.minY < viewportHeight else { return }
-            let fraction = book.comicPageOffset.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil } ?? 0
+            let fraction = readingPosition.fraction.isFinite ? min(max(readingPosition.fraction, 0), 1) : 0
             if fraction > 0 {
                 if restoreAdjustment == nil { restoreAdjustment = frame.minY + CGFloat(fraction) * frame.height }
                 return

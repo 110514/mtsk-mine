@@ -88,7 +88,7 @@ struct ChapterListView: View {
             },
             catalogSnapshot: viewModel.catalogSnapshot,
             accent: XiangseStyle.accent,
-            conversionMode: viewModel.bookExtra?.effectiveFanjianMode(global: globalFanjianMode) ?? globalFanjianMode
+            conversionMode: globalFanjianMode
         )
         .task {
             await viewModel.loadIfNeeded()
