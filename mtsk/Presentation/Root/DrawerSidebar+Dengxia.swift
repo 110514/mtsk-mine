@@ -23,7 +23,7 @@ extension DrawerSidebar {
                 .padding(.bottom, 4)
                 dengxiaMenuGroup(String(localized: "藏书"), items: shelfMenuItems)
                 dengxiaMenuGroup(String(localized: "工具"), items: toolMenuItems)
-                dengxiaMenuGroup(String(localized: "更多"), items: [.settings, .about])
+                dengxiaMenuGroup(String(localized: "更多"), items: infoMenuItems)
             }
             .padding(.horizontal, 12)
             .padding(.top, topSpacerHeight)
@@ -41,18 +41,15 @@ extension DrawerSidebar {
                 .padding(.leading, 12).padding(.bottom, 4)
                 .accessibilityAddTraits(.isHeader)
             ForEach(items) { item in
-                Button {
-                    AppHaptics.light()
-                    onTapItem(item)
-                } label: {
+                Button { selectItem(item) } label: {
                     HStack(spacing: 12) {
-                        Image(systemName: dengxiaSymbol(for: item))
+                        Image(systemName: menuSymbol(for: item))
                             .font(.system(size: 16, weight: .light)).frame(width: 22)
-                        Text(dengxiaTitle(for: item))
+                        Text(menuTitle(for: item))
                             .appFont(size: 15, weight: isChecked(item) ? .medium : .regular)
                             .lineLimit(1)
                         Spacer(minLength: 4)
-                        if let count = dengxiaCount(for: item) {
+                        if let count = menuCount(for: item) {
                             Text("\(count)").appFont(size: 12)
                         } else if isChecked(item) {
                             Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold))

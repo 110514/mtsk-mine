@@ -37,14 +37,14 @@ struct EntitlementSnapshotCacheTests {
     }
 
     @Test("a refresh writes a snapshot, but a relaunch still waits for StoreKit")
-    func hydratesFromSnapshot() async {
+    func hydratesFromSnapshot() async throws {
         let client = SnapshotPurchaseClient()
         await client.configure(snapshots: [.init(productID: PremiumProduct.proLifetime.rawValue)])
         let memory = SnapshotMemoryStore()
         let first = EntitlementStore(client: client, snapshotCache: EntitlementSnapshotCache(store: memory))
         await first.refreshEntitlements()
         #expect(first.has(.pro))
-        #expect(memory.load() != nil)
+        #expect(try memory.load() != nil)
 
         // 新进程仍需验证当前 Apple 账号的交易。
         let relaunched = EntitlementStore(
@@ -64,12 +64,12 @@ struct EntitlementSnapshotCacheTests {
     }
 
     @Test("a negative snapshot does not rule out purchases on the current account")
-    func negativeSnapshotWaitsForStoreKit() async {
+    func negativeSnapshotWaitsForStoreKit() async throws {
         let memory = SnapshotMemoryStore()
         let seedClient = SnapshotPurchaseClient()
         let seed = EntitlementStore(client: seedClient, snapshotCache: EntitlementSnapshotCache(store: memory))
         await seed.refreshEntitlements()
-        #expect(memory.load() != nil)
+        #expect(try memory.load() != nil)
 
         let relaunched = EntitlementStore(
             client: SnapshotPurchaseClient(),

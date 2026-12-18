@@ -10,7 +10,6 @@ import SwiftUI
 struct DiscoverView<Detail: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @EnvironmentObject private var container: DependencyContainer
     @EnvironmentObject private var authCoordinator: SourceAuthenticationCoordinator
     @ObservedObject var viewModel: DiscoverViewModel
     @State private var activeLoadTask: Task<Void, Never>?
@@ -23,8 +22,9 @@ struct DiscoverView<Detail: View>: View {
     @State private var pendingExploreControl: ExploreControlSelection?
     @State private var sourceSheetAlias: String?
     @State private var settingsSourceAlias: String?
-    /// 灯下发现页的缓存代次：下拉刷新、登录面板关闭后加一，让精选 / 分类 / 榜单重新取数。
-    @State private var dengxiaReloadKey = 0
+    @AppStorage("discover.prefersCurated") private var prefersCurated = false
+    /// 精选缓存代次：下拉刷新、登录面板关闭后加一，让精选 / 分类 / 榜单重新取数。
+    @State private var reloadKey = 0
     let bottomSafeAreaInset: CGFloat
     let onManageSources: () -> Void
     let onOpenSourceSettings: (String) -> Void
@@ -53,36 +53,16 @@ struct DiscoverView<Detail: View>: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if appearance.showsSourceBar { blackHoleSourceBar }
             // 图书瀑布流列表与流式分类容器 (可完整原生滑动，绝不锁屏)
             ScrollView {
-                Group {
-                    if appearance.usesCuratedHome {
-                        DengxiaDiscoverHome(
-                            viewModel: viewModel,
-                            sourceName: currentSourceName,
-                            detailFactory: detailFactory,
-                            onSwitchSource: { viewModel.isSourceSheetPresented = true },
-                            onOpenSourceSettings: { alias in
-                                settingsSourceAlias = alias
-                                onOpenSourceSettings(alias)
-                            },
-                            onOpenControls: viewModel.selectedSource != nil && !viewModel.exploreControls.isEmpty
-                                ? { isControlsSheetPresented = true } : nil,
-                            notice: visibleExploreControlNotice,
-                            reloadKey: dengxiaReloadKey
-                        )
-                    } else {
-                        discoverContent
-                    }
-                }
-                .padding(.bottom, bottomSafeAreaInset)
+                discoverContent
+                    .padding(.bottom, bottomSafeAreaInset)
             }
             .ignoresSafeArea(.container, edges: .bottom)
             .accessibilityIdentifier("discover.scroll")
             .scrollViewRefreshable {
                 await viewModel.refreshCurrentSource()
-                dengxiaReloadKey += 1
+                reloadKey += 1
             }
         }
         .background(appearance.hasTransparentPageBackground ? Color.clear : InkPaper.pageCanvas)
@@ -100,7 +80,7 @@ struct DiscoverView<Detail: View>: View {
             if let settingsSourceAlias, settingsSourceAlias == viewModel.selectedSource?.alias {
                 self.settingsSourceAlias = nil
                 await viewModel.refreshCurrentSource()
-                dengxiaReloadKey += 1
+                reloadKey += 1
             } else {
                 settingsSourceAlias = nil
                 await viewModel.activateAndLoadIfNeeded()
@@ -123,7 +103,7 @@ struct DiscoverView<Detail: View>: View {
                 sourceSheetAlias = nil
                 guard closed == viewModel.selectedSource?.alias else { return }
                 startLoad { await viewModel.refreshCurrentSource() }
-                dengxiaReloadKey += 1
+                reloadKey += 1
             }
         }
         .sheet(isPresented: $isControlsSheetPresented, onDismiss: runPendingExploreControl) {
@@ -136,24 +116,13 @@ struct DiscoverView<Detail: View>: View {
 
     private var discoverContent: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if appearance.placesTabBarAboveSourceActions { topTabBar }
             sourceActionBar
             XBSCommunityEntryBar(alias: viewModel.selectedSource?.alias, detailFactory: detailFactory)
-            if !appearance.placesTabBarAboveSourceActions { topTabBar }
-
             if let notice = visibleExploreControlNotice {
                 DiscoverSourceNotice(text: notice)
                     .padding(.horizontal, AppSpacing.standard)
                     .padding(.top, AppSpacing.small)
                     .onTapGesture { viewModel.clearExploreControlNotice() }
-            }
-
-            if !viewModel.activeEntries.isEmpty,
-               !viewModel.sourceActionTabs.isEmpty || !appearance.canShowEntriesAsTabs || !showsEntriesAsTabs {
-                categoryFlowLayout
-                Divider()
-                    .overlay(Color(.separator).opacity(0.3))
-                    .inkHairlineIfRefined()
             }
 
             if let hintText = userFacingHintText {
@@ -162,14 +131,27 @@ struct DiscoverView<Detail: View>: View {
                     .padding(.top, 10)
             }
 
-            if appearance.showsNoSourcePrompt, viewModel.selectedSource == nil, !viewModel.isLoading, viewModel.items.isEmpty {
+            if viewModel.selectedSource == nil, !viewModel.isLoading, viewModel.items.isEmpty,
+               viewModel.errorMessage == nil {
                 AppPageStateView(kind: .empty, title: String(localized: "未选择书源"), systemImage: "books.vertical",
                                  actionTitle: String(localized: "管理书源"), action: onManageSources)
                     .padding(.top, 28)
+            } else if prefersCurated && canBrowseCollections {
+                DiscoverCollections(viewModel: viewModel, sourceName: currentSourceName,
+                                    detailFactory: detailFactory, reloadKey: reloadKey)
             } else {
+                topTabBar
+                if !viewModel.activeEntries.isEmpty {
+                    categoryFlowLayout
+                    Divider().overlay(Color(.separator).opacity(0.3)).inkHairlineIfRefined()
+                }
                 bookFeed
             }
         }
+    }
+
+    private var canBrowseCollections: Bool {
+        !viewModel.categoryEntries.isEmpty || !viewModel.rankingEntries.isEmpty
     }
 
     private var bookFeed: some View {
@@ -192,85 +174,43 @@ struct DiscoverView<Detail: View>: View {
         .padding(.bottom, AppSpacing.large)
     }
 
-    private var blackHoleSourceBar: some View {
-        let source = viewModel.selectedSource
-        return HStack(spacing: 12) {
-            Button {
-                viewModel.isSourceSheetPresented = true
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "books.vertical")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(InkPaper.accent)
-                        .frame(width: 36, height: 36)
-                        .background(InkPaper.accentSoft, in: RoundedRectangle(cornerRadius: 9))
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        if source != nil {
-                            Text("当前书源").appFont(size: 11).foregroundStyle(InkPaper.inkSecondary)
-                        }
-                        Text(source == nil ? String(localized: "选择书源") : currentSourceName)
-                            .appFont(size: 16, weight: .semibold)
-                            .foregroundStyle(InkPaper.ink)
-                            .lineLimit(1)
-                    }
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(InkPaper.accent)
-                }
-                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityHint("切换书源")
-            .accessibilityIdentifier("discover.source.\(source?.alias ?? "none")")
-
-            DiscoverSourceLoginButton(source: source, container: container,
-                                      viewModel: viewModel, authCoordinator: authCoordinator) { source in
-                HStack(spacing: 6) {
-                    Image(systemName: "person.crop.circle").accessibilityHidden(true)
-                    SourceLoginStatusLabel(source: source, compact: true)
-                }
-                .appFont(size: 13, weight: .medium)
-                .foregroundStyle(InkPaper.accent)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Capsule().fill(InkPaper.accentSoft))
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-                .layoutPriority(1)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
-        .background(RoundedRectangle(cornerRadius: 13).fill(InkPaper.surface))
-        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(InkPaper.hairline, lineWidth: 1).allowsHitTesting(false))
-        .padding(.horizontal, AppSpacing.standard)
-        .padding(.vertical, 8)
-    }
-
-    /// 登录入口在顶栏（替代原「切换」按钮，点书源名即可切换），书源详情移到书源管理；
-    /// 这里只剩书源自带的筛选控件，没有控件就整条不显示。
     @ViewBuilder
     private var sourceActionBar: some View {
-        if viewModel.selectedSource != nil, !viewModel.exploreControls.isEmpty {
-            HStack(spacing: AppSpacing.standard) {
-                Button {
-                    AppHaptics.selection()
-                    isControlsSheetPresented = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "slider.horizontal.3")
-                        Text(controlsSummary)
-                            .lineLimit(1)
+        if let source = viewModel.selectedSource {
+            HStack(spacing: AppSpacing.small) {
+                if canBrowseCollections {
+                    Picker("发现模式", selection: $prefersCurated) {
+                        Text("列表").tag(false)
+                        Text("精选").tag(true)
                     }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 160)
+                    .accessibilityIdentifier("discover.mode")
                 }
-                .accessibilityIdentifier("discover.source.controls")
                 Spacer(minLength: 0)
+                if !viewModel.exploreControls.isEmpty {
+                    Button {
+                        AppHaptics.selection()
+                        isControlsSheetPresented = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "slider.horizontal.3")
+                            Text(controlsSummary).lineLimit(1)
+                        }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("筛选")
+                    .accessibilityIdentifier("discover.source.controls")
+                }
+                Button {
+                    settingsSourceAlias = source.alias
+                    onOpenSourceSettings(source.alias)
+                } label: {
+                    Image(systemName: "gearshape").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("书源设置")
+                .accessibilityIdentifier("discover.source.settings")
             }
             .appFont(size: 14, weight: .medium)
             .foregroundStyle(accent)
@@ -356,9 +296,7 @@ struct DiscoverView<Detail: View>: View {
     @ViewBuilder
     private var topTabBar: some View {
         let tabs = resolveTopTabs()
-        if !tabs.isEmpty, appearance.tabBarStyle == .accentUnderline {
-            blackHoleTopTabBar(tabs)
-        } else if !tabs.isEmpty, appearance.tabBarStyle != .classicUnderline {
+        if !tabs.isEmpty, appearance.tabBarStyle != .classicUnderline {
             inkTopTabBar(tabs)
         } else if !tabs.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -669,44 +607,11 @@ struct DiscoverView<Detail: View>: View {
         .background(InkPaper.pageCanvas)
     }
 
-    /// 发现页外观（频道栏样式、强调色、是否用精选首页等），取值见 AppComponentAppearanceKinds.swift。
+    /// 发现页外观（频道栏样式、强调色等），取值见 AppComponentAppearanceKinds.swift。
     private var appearance: DiscoverAppearanceKind { DiscoverAppearanceKind.active }
     /// 灯下频道栏：纯文字，选中项墨色、其余淡灰。
     private var plainTextTabs: Bool { appearance.tabBarStyle == .plainText }
 
-    private func blackHoleTopTabBar(_ tabs: [DiscoverTopTabItem]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 12) {
-                ForEach(tabs) { tab in
-                    Button {
-                        AppHaptics.selection()
-                        tab.action()
-                    } label: {
-                        Text(tab.title)
-                            .appFont(size: 15, weight: tab.isSelected ? .semibold : .regular)
-                            .foregroundStyle(tab.isSelected ? InkPaper.accent : InkPaper.inkSecondary)
-                            .padding(.horizontal, 8)
-                            .frame(minHeight: 44)
-                            .overlay(alignment: .bottom) {
-                                if tab.isSelected {
-                                    Capsule().fill(InkPaper.accent).frame(width: 18, height: 2)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(tab.isSelected ? .isSelected : [])
-                    .accessibilityIdentifier("discover.\(tab.id)")
-                }
-            }
-            .padding(.horizontal, AppSpacing.standard)
-        }
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(InkPaper.hairline).frame(height: 0.5).allowsHitTesting(false)
-        }
-    }
-
-    /// 新版频道栏：横向胶囊，选中项墨色实底白字，切换时滑块弹簧移动。
     private func inkTopTabBar(_ tabs: [DiscoverTopTabItem]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: plainTextTabs ? 2 : 8) {

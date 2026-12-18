@@ -7,6 +7,13 @@ struct ReaderQuickThemeChoice: Identifiable, Equatable {
     let theme: ReaderThemeOption
     var opensThemePanel = false
 
+    static func shortcuts(current: ReaderThemeOption) -> [Self] {
+        [3, 0, 1, 9, 8].map { index in
+            let option = ReaderThemeOption.option(forStorageIndex: index)
+            return Self(title: option.title, theme: option)
+        } + [Self(title: "更多", theme: current, opensThemePanel: true)]
+    }
+
     var id: String {
         "\(theme.id)-\(title)"
     }

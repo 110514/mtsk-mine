@@ -69,22 +69,27 @@ struct DrawerSidebar: View {
         [
             toolMenuItems,
             shelfMenuItems,
-            [.about, .settings]
+            Array(infoMenuItems.reversed())
         ]
     }
 
     var body: some View {
-        // 经典、纸墨在本文件；灯下、黑洞在 DrawerSidebar+Dengxia.swift / DrawerSidebar+BlackHole.swift。
         switch DrawerSidebarAppearanceKind.active {
         case .classic: classicBody
         case .ink: inkBody
         case .dengxia: dengxiaBody
-        case .blackHole: blackHoleBody
+        case .yelan: yelanBody
         }
     }
 
-    // 以下三个灯下、黑洞抽屉共用（两个主题文件都会调用）。
-    func dengxiaCount(for item: DrawerMenuItem) -> Int? {
+    var infoMenuItems: [DrawerMenuItem] { [.settings, .about] }
+
+    func selectItem(_ item: DrawerMenuItem) {
+        AppHaptics.light()
+        onTapItem(item)
+    }
+
+    func menuCount(for item: DrawerMenuItem) -> Int? {
         switch item {
         case .defaultShelf: return defaultShelfCount
         case .customShelf(let group): return customShelfCounts[group.id, default: 0]
@@ -92,7 +97,7 @@ struct DrawerSidebar: View {
         }
     }
 
-    func dengxiaTitle(for item: DrawerMenuItem) -> String {
+    func menuTitle(for item: DrawerMenuItem) -> String {
         switch item {
         case .defaultShelf: return String(localized: "默认书架")
         case .customShelf(let group): return group.name
@@ -100,7 +105,7 @@ struct DrawerSidebar: View {
         }
     }
 
-    func dengxiaSymbol(for item: DrawerMenuItem) -> String {
+    func menuSymbol(for item: DrawerMenuItem) -> String {
         switch item {
         case .defaultShelf: return "books.vertical"
         case .customShelf: return "folder"
@@ -152,10 +157,7 @@ struct DrawerSidebar: View {
     }
 
     private func row(for item: DrawerMenuItem) -> some View {
-        Button {
-            AppHaptics.light()
-            onTapItem(item)
-        } label: {
+        Button { selectItem(item) } label: {
             HStack(spacing: AppSpacing.small) {
                 Text(title(for: item))
                     .appFont(size: 18)
@@ -248,10 +250,7 @@ struct DrawerSidebar: View {
         // 书封模式是开关：只打勾。书架是单选：用朱砂短条 + 浅色底片标出「当前所在」，不再重复打勾。
         let isToggle = item == .coverMode
         let marksCurrent = checked && !isToggle
-        return Button {
-            AppHaptics.light()
-            onTapItem(item)
-        } label: {
+        return Button { selectItem(item) } label: {
             HStack(spacing: AppSpacing.small) {
                 Text(title(for: item))
                     .appFont(size: 18, weight: checked ? .semibold : .regular)

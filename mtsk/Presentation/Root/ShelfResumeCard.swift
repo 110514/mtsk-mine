@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum BlackHoleShelfBook: Identifiable {
+enum ShelfResumeBook: Identifiable {
     enum ID: Hashable {
         case online(String)
         case local(String)
@@ -39,7 +39,7 @@ enum BlackHoleShelfBook: Identifiable {
 
     var hasPosition: Bool {
         switch self {
-        case .online(let book): return !book.chapterURL.isEmpty
+        case .online(let book): return !book.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .local(let book): return book.lastReadAt != nil
         }
     }
@@ -64,17 +64,32 @@ enum BlackHoleShelfBook: Identifiable {
             .first { !$0.isEmpty }
     }
 
-    static func recent(online: [BookshelfItemViewData], local: [LocalBook]) -> [Self] {
-        Array((online.map(Self.online) + local.map(Self.local)).sorted { first, second in
-            if first.hasPosition != second.hasPosition { return first.hasPosition }
-            if first.date != second.date { return first.date > second.date }
-            return first.id.key < second.id.key
-        }.prefix(4))
+    static func latest(online: [BookshelfItemViewData], local: [LocalBook],
+                       lastReading: LastActualReadingRecord?) -> Self? {
+        // 与冷启动共用实际阅读记录。更新书籍资料、刷新章节都可能改动 updatedAt。
+        if let record = lastReading {
+            if record.isLocal {
+                return local.first { $0.id == record.bookID }.map(Self.local)
+            }
+            return online.first {
+                $0.bookID == record.bookID && !$0.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }.map(Self.online)
+        }
+        // 旧版书库没有实际阅读记录时，仅从已保存进度的书里选择。
+        let books = online.lazy.map(Self.online)
+        let files = local.lazy.map(Self.local)
+        func newest(_ a: Self?, _ b: Self) -> Self? {
+            guard b.hasPosition else { return a }
+            guard let a else { return b }
+            if a.date == b.date { return a.id.key < b.id.key ? a : b }
+            return a.date > b.date ? a : b
+        }
+        return files.reduce(books.reduce(nil, newest), newest)
     }
 }
 
-struct BlackHoleReadingCard: View {
-    let book: BlackHoleShelfBook
+struct ShelfResumeCard: View {
+    let book: ShelfResumeBook
     let kind: ReaderDestinationKind
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -119,7 +134,7 @@ struct BlackHoleReadingCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: "arrow.right")
                 .appFont(size: 14, weight: .semibold)
-                .foregroundStyle(BlackHoleStyle.buttonText)
+                .foregroundStyle(InkPaper.surface)
                 .frame(width: 36, height: 36)
                 .background(RoundedRectangle(cornerRadius: 8).fill(InkPaper.accent))
                 .accessibilityHidden(true)

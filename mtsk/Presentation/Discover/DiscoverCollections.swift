@@ -1,6 +1,6 @@
 import SwiftUI
 
-// 灯下的发现页：精选 / 分类 / 榜单，内容全部来自当前书源自己定义的发现入口，不编造排名。
+// 各主题共用的精选模式：精选 / 分类 / 榜单，内容全部来自当前书源自己定义的发现入口，不编造排名。
 //
 // · 精选：第一个入口的前 5 本做成可左右滑的封面大卡，其余入口每个一行横滑（取第一页，滚到才加载）。
 //   点封面或书名进详情，点行标题进这个入口的完整列表（上滑自动翻页）。
@@ -10,7 +10,7 @@ import SwiftUI
 
 /// 精选 / 分类卡 / 榜单共用的入口首页缓存：同一书源、同一筛选条件下每个入口只请求一次。
 @MainActor
-final class DengxiaDiscoverStore: ObservableObject {
+final class DiscoverCollectionStore: ObservableObject {
     enum Row: Equatable {
         case loading
         case loaded([SearchBookItem])
@@ -70,7 +70,7 @@ final class DengxiaDiscoverStore: ObservableObject {
     }
 }
 
-struct DengxiaDiscoverHome<Detail: View>: View {
+struct DiscoverCollections<Detail: View>: View {
     enum Tab: String, CaseIterable, Identifiable {
         case featured = "精选", categories = "分类", rankings = "榜单"
         var id: String { rawValue }
@@ -87,17 +87,10 @@ struct DengxiaDiscoverHome<Detail: View>: View {
     @ObservedObject var viewModel: DiscoverViewModel
     let sourceName: String
     let detailFactory: (SearchBookItem) -> Detail
-    let onSwitchSource: () -> Void
-    let onOpenSourceSettings: (String) -> Void
-    let onOpenControls: (() -> Void)?
-    let notice: String?
     /// 外部要求重新取数（下拉刷新、登录完成）时变化。
     var reloadKey = 0
 
-    @EnvironmentObject private var container: DependencyContainer
-    @EnvironmentObject private var authCoordinator: SourceAuthenticationCoordinator
-
-    @StateObject private var store = DengxiaDiscoverStore()
+    @StateObject private var store = DiscoverCollectionStore()
     @State private var tab: Tab = .featured
     @State private var rankingEntryID: String?
     @State private var heroPage = 0
@@ -137,18 +130,10 @@ struct DengxiaDiscoverHome<Detail: View>: View {
     var body: some View {
         // Lazy：横排滚到才出现，出现才请求。
         LazyVStack(alignment: .leading, spacing: 0) {
-            if !usesSpreadHeroCard || tabs.count <= 1 { sourceRow }
             if allEntries.isEmpty {
                 emptyState
             } else {
                 if tabs.count > 1 { tabBar }
-                if let notice {
-                    Text(notice)
-                        .appFont(size: 12)
-                        .foregroundStyle(InkPaper.inkSecondary)
-                        .padding(.horizontal, 24)
-                        .padding(.top, 8)
-                }
                 switch tabs.contains(tab) ? tab : .featured {
                 case .featured: featured
                 case .categories: categories
@@ -159,89 +144,11 @@ struct DengxiaDiscoverHome<Detail: View>: View {
         .padding(.bottom, 32)
         .compatibleNavigationDestination(item: $pushedBook) { detailFactory($0) }
         .compatibleNavigationDestination(item: $pushedEntry) { entry in
-            DengxiaEntryListPage(entry: entry, sourceName: sourceName, viewModel: viewModel,
+            DiscoverCollectionListPage(entry: entry, sourceName: sourceName, viewModel: viewModel,
                                  detailFactory: detailFactory)
         }
         .onAppear { store.reset(scope: scope) }
         .onChangeCompat(of: scope) { store.reset(scope: $0) }
-    }
-
-    // MARK: 书源行与标签
-
-    private var sourceRow: some View {
-        HStack(spacing: 8) {
-            if !usesSpreadHeroCard {
-                Button(action: onSwitchSource) {
-                    HStack(spacing: 4) {
-                        Text(sourceName)
-                            .dengxiaSerif(size: 22, bold: true)
-                            .foregroundStyle(InkPaper.ink)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(InkPaper.inkTertiary)
-                    }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(AppPressableButtonStyle())
-                .accessibilityLabel("当前书源\(sourceName)，切换书源")
-                .accessibilityIdentifier("root.discover.source.button")
-                Spacer(minLength: 0)
-                // 需要登录的书源（大灰狼、书山等）：登录 / 注册入口，显示当前登录状态；登录完成后重新加载发现内容。
-                DiscoverSourceLoginButton(
-                    source: viewModel.selectedSource,
-                    container: container,
-                    viewModel: viewModel,
-                    authCoordinator: authCoordinator
-                ) { source in
-                    SourceLoginStatusLabel(source: source, compact: true)
-                        .appFont(size: 14, weight: .medium)
-                        .foregroundStyle(InkPaper.ink)
-                        .lineLimit(1)
-                        .padding(.horizontal, 14)
-                        .frame(height: 34)
-                        .background(Capsule().fill(InkPaper.surface.opacity(0.75)))
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-            } else {
-                Spacer(minLength: 0)
-            }
-            sourceActions
-        }
-        .padding(.leading, 24)
-        .padding(.trailing, 14)
-        .padding(.top, 2)
-    }
-
-    @ViewBuilder
-    private var sourceActions: some View {
-        if let source = viewModel.selectedSource {
-            Button { onOpenSourceSettings(source.alias) } label: {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 15))
-                    .foregroundStyle(InkPaper.ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("书源设置")
-            .accessibilityIdentifier("discover.source.settings")
-        }
-        if let onOpenControls {
-            Button(action: onOpenControls) {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 14))
-                    .foregroundStyle(InkPaper.ink)
-                    .frame(width: 34, height: 34)
-                    .background(Circle().fill(InkPaper.surface.opacity(0.6)))
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityLabel("筛选")
-            .accessibilityIdentifier("discover.source.controls")
-        }
     }
 
     private var tabBar: some View {
@@ -263,11 +170,7 @@ struct DengxiaDiscoverHome<Detail: View>: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("dengxia.discover.tab.\(item.rawValue)")
-            }
-            if usesSpreadHeroCard {
-                Spacer(minLength: 0)
-                HStack(spacing: 4) { sourceActions }
+                .accessibilityIdentifier("discover.collection.tab.\(item.rawValue)")
             }
         }
         .padding(.horizontal, 24)
@@ -384,7 +287,7 @@ struct DengxiaDiscoverHome<Detail: View>: View {
                     .accessibilityIdentifier("dengxia.discover.hero.\(index)")
                     .frame(width: pageWidth)
                     .background(GeometryReader { proxy in
-                        Color.clear.preference(key: DengxiaHeroOffsetKey.self,
+                        Color.clear.preference(key: CollectionHeroOffsetKey.self,
                                                value: [index: proxy.frame(in: .named("dengxia.hero")).minX])
                     })
                 }
@@ -392,8 +295,8 @@ struct DengxiaDiscoverHome<Detail: View>: View {
             .padding(.vertical, heroVerticalPadding)
         }
         .coordinateSpace(name: "dengxia.hero")
-        .modifier(DengxiaPagingIfAvailable())
-        .onPreferenceChange(DengxiaHeroOffsetKey.self) { offsets in
+        .modifier(CollectionPagingIfAvailable())
+        .onPreferenceChange(CollectionHeroOffsetKey.self) { offsets in
             if let nearest = offsets.min(by: { abs($0.value) < abs($1.value) })?.key, nearest != heroPage {
                 heroPage = nearest
             }
@@ -629,7 +532,7 @@ struct DengxiaDiscoverHome<Detail: View>: View {
     }
 }
 
-private struct DengxiaHeroOffsetKey: PreferenceKey {
+private struct CollectionHeroOffsetKey: PreferenceKey {
     static var defaultValue: [Int: CGFloat] = [:]
     static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
         value.merge(nextValue()) { $1 }
@@ -637,7 +540,7 @@ private struct DengxiaHeroOffsetKey: PreferenceKey {
 }
 
 /// iOS 17 起按页吸附；更早的系统自由滑动。
-private struct DengxiaPagingIfAvailable: ViewModifier {
+private struct CollectionPagingIfAvailable: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 17.0, *) {
             content.scrollTargetBehavior(.paging)
@@ -651,7 +554,7 @@ private struct DengxiaPagingIfAvailable: ViewModifier {
 
 /// 点行标题或分类卡进来的完整列表：封面 + 书名 + 作者 / 状态 / 字数 + 简介 + 最新章节，
 /// 上滑到底自动加载下一页；右上角可切成三列封面。
-struct DengxiaEntryListPage<Detail: View>: View {
+struct DiscoverCollectionListPage<Detail: View>: View {
     let entry: DiscoverFilterEntry
     let sourceName: String
     @ObservedObject var viewModel: DiscoverViewModel
@@ -727,7 +630,7 @@ struct DengxiaEntryListPage<Detail: View>: View {
                              author: item.author, width: 74, height: 104, cornerRadius: 7)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(item.bookName).dengxiaSerif(size: 18, bold: true).foregroundStyle(InkPaper.ink).lineLimit(1)
-                    if let meta = DengxiaDiscoverHome<Detail>.meta(item, includeWordCount: true) {
+                    if let meta = DiscoverCollections<Detail>.meta(item, includeWordCount: true) {
                         Text(meta).appFont(size: 12).foregroundStyle(InkPaper.inkSecondary).lineLimit(1)
                     }
                     if let desc = item.desc?.nonEmptySingleLine {
@@ -784,7 +687,7 @@ struct DengxiaEntryListPage<Detail: View>: View {
         do {
             let result = try await viewModel.page(of: entry, pageIndex: page + 1)
             let known = Set(items.map(\.id))
-            let fresh = DengxiaDiscoverStore.deduplicated(result.items).filter { !known.contains($0.id) }
+            let fresh = DiscoverCollectionStore.deduplicated(result.items).filter { !known.contains($0.id) }
             items.append(contentsOf: fresh)
             page += 1
             canLoadMore = result.canLoadMore && !fresh.isEmpty

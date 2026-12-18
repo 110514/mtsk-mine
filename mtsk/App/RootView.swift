@@ -371,7 +371,6 @@ struct RootView: View {
         #endif
     }()
     @AppStorage("bookshelf.display.mode") private var bookshelfDisplayModeRaw = BookshelfDisplayMode.list.rawValue
-    @AppStorage(BlackHoleAppearance.defaultsKey) private var blackHoleAppearanceRaw = BlackHoleAppearance.system.rawValue
     @AppStorage(YelanAppearance.defaultsKey) private var yelanAppearanceRaw = YelanAppearance.system.rawValue
     /// 书架顶部“快速检测中 N/M”进度条。默认隐藏，设置里可以打开；隐藏时只在检测完成后提示一下。
     @AppStorage("sourceCheck.showBanner") private var showSourceCheckBanner = false
@@ -537,8 +536,7 @@ struct RootView: View {
 
                     homeRootPage(screenSize: geo.size, menuWidth: menuWidth,
                                  bottomSafeAreaInset: geo.safeAreaInsets.bottom)
-                        .animation(!HomeHeaderAppearanceKind.active.animatesModeSwitch ? nil
-                                   : AppMotion.navigation(reduceMotion: reduceMotion), value: homeMode)
+                        .animation(AppMotion.navigation(reduceMotion: reduceMotion), value: homeMode)
                         .overlay(alignment: .leading) {
                             if (homeMode == .discover || homeMode == .stats),
                                !(homeMode == .discover && discoverViewModel.isSourceSheetPresented),
@@ -1011,7 +1009,6 @@ struct RootView: View {
         .readerSystemStatusBarHost(
             defaultColorScheme: {
                 switch skinStore.theme.id {
-                case AppTheme.blackHoleID: return BlackHoleAppearance.stored(blackHoleAppearanceRaw).colorScheme
                 case AppTheme.yelanID: return YelanAppearance.stored(yelanAppearanceRaw).colorScheme
                 default: return nil
                 }
@@ -1070,7 +1067,6 @@ struct RootView: View {
                         onToggleDisplayMode: {
                             bookshelfDisplayModeRaw = (bookshelfDisplayMode == .cover ? BookshelfDisplayMode.list : .cover).rawValue
                         },
-                        importActions: homeImportActions,
                         onCreateGroupAndMoveOnline: { bookID in
                             quickGroupMoveTarget = .online(bookID)
                         },
@@ -1111,10 +1107,6 @@ struct RootView: View {
                         Text("阅读进度、书签、自定义封面与简介会一起删除，且无法恢复。")
                     }
                     .opacity(homeMode == .bookshelf ? 1 : 0)
-                    .environment(\.blackHoleAnimationEnabled,
-                                 homeMode == .bookshelf && drawerOffset < 0.5 && navigationCoordinator.path.isEmpty
-                                 && !showsDocumentImport && !showsWiFiTransfer && pendingBookshelfDeletion == nil && quickGroupMoveTarget == nil
-                                 && !readAloudSession.isFullPlayerPresented && !audioBookSession.isFullPlayerPresented)
                     .accessibilityHidden(homeMode != .bookshelf)
                     .allowsHitTesting(homeMode == .bookshelf && drawerOffset < 0.5 && !isDrawerHorizontalDrag)
 
@@ -1206,22 +1198,24 @@ struct RootView: View {
     private func homeHeader(menuWidth: CGFloat, screenWidth: CGFloat) -> some View {
         let metrics = RootHomeHeaderMetrics(screenWidth: screenWidth)
 
-        if HomeHeaderAppearanceKind.active.headerStyle == .blackHole {
-            blackHoleHomeHeader(metrics: metrics, menuWidth: menuWidth)
-        } else if HomeHeaderAppearanceKind.active.headerStyle == .dengxia {
-            dengxiaHomeHeader(metrics: metrics, menuWidth: menuWidth)
-        } else if homeMode == .discover {
+        if homeMode == .discover {
             discoverHomeHeader(metrics: metrics)
         } else {
             ZStack {
-                AppSegmentedControl(
-                    options: visibleHomeModes.map { (value: $0, title: $0.title) },
-                    selection: $homeMode,
-                    style: .surface,
-                    height: 34,
-                    accessibilityIdentifier: "home.mode.picker",
-                    providesSelectionFeedback: false
-                )
+                Group {
+                    if HomeHeaderAppearanceKind.active.headerStyle == .dengxia {
+                        dengxiaModeSwitch
+                    } else {
+                        AppSegmentedControl(
+                            options: visibleHomeModes.map { (value: $0, title: $0.title) },
+                            selection: $homeMode,
+                            style: .surface,
+                            height: 34,
+                            accessibilityIdentifier: "home.mode.picker",
+                            providesSelectionFeedback: false
+                        )
+                    }
+                }
                 .frame(width: metrics.modePickerWidth(count: visibleHomeModes.count))
 
                 HStack(spacing: metrics.iconSpacing) {
@@ -1244,64 +1238,6 @@ struct RootView: View {
         } else {
             classicDiscoverHeader(metrics: metrics)
         }
-    }
-
-    private func blackHoleHomeHeader(metrics: RootHomeHeaderMetrics, menuWidth: CGFloat) -> some View {
-        let onShelf = homeMode == .bookshelf
-        return HStack(spacing: 6) {
-            Button {
-                if onShelf { toggleDrawer(menuWidth: menuWidth) }
-                else if !isDiscoverBackGuarded(trigger: "button") { homeMode = .bookshelf }
-            } label: {
-                Image(systemName: onShelf ? "line.3.horizontal" : "chevron.left")
-                    .font(.system(size: onShelf ? 18 : 16, weight: .regular))
-                    .foregroundStyle(InkPaper.ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(onShelf ? String(localized: "打开菜单") : String(localized: "返回书架"))
-            .accessibilityIdentifier(onShelf ? "root.drawer.button" : "home.mode.bookshelf")
-            Text(homeMode.title)
-                .dengxiaSerif(size: onShelf ? 29 : 23, bold: true)
-                .foregroundStyle(InkPaper.ink)
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
-            if onShelf {
-                Button { homeMode = .discover } label: {
-                    Text(HomeMode.discover.title)
-                        .appFont(size: 14, weight: .medium)
-                        .foregroundStyle(InkPaper.inkSecondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("home.mode.discover")
-
-                if showHomeReadingStats {
-                    Button { homeMode = .stats } label: {
-                        Text(HomeMode.stats.title)
-                            .appFont(size: 14, weight: .medium)
-                            .foregroundStyle(InkPaper.inkSecondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("home.mode.stats")
-                }
-            }
-            homeHeaderTrailing(metrics: metrics, tint: InkPaper.ink)
-        }
-        .padding(.leading, 12)
-        .padding(.trailing, 15)
-        .padding(.vertical, 4)
-        .background(InkPaper.canvas)
     }
 
     /// 新版发现页顶栏：圆形返回、居中书源名胶囊（点开切换书源）、右侧圆形搜索与登录。
@@ -1366,52 +1302,10 @@ struct RootView: View {
         HomeHeaderAppearanceKind.active.headerButtonFill
     }
 
-    /// 灯下顶栏：左菜单、中间「书架 / 发现」胶囊、右搜索；书架和发现两页共用，铺在山水底上。
-    private func dengxiaHomeHeader(metrics: RootHomeHeaderMetrics, menuWidth: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            Button {
-                if homeMode != .bookshelf {
-                    homeMode = .bookshelf
-                    Task { @MainActor in
-                        await Task.yield()
-                        toggleDrawer(menuWidth: menuWidth)
-                    }
-                } else {
-                    toggleDrawer(menuWidth: menuWidth)
-                }
-            } label: {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 19, weight: .regular))
-                    .foregroundStyle(InkPaper.ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityLabel("打开菜单")
-            .accessibilityIdentifier("root.drawer.button")
-            Spacer(minLength: 8)
-            dengxiaModeSwitch
-            Spacer(minLength: 8)
-            Button { presentSearch() } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 18, weight: .regular))
-                    .foregroundStyle(InkPaper.ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityLabel("搜索")
-            .accessibilityIdentifier("root.search.button")
-        }
-        .frame(minHeight: 50)
-        .padding(.horizontal, 10)
-        .padding(.top, 2)
-    }
-
     /// 「书架 / 发现 / 统计」胶囊：选中项白底轻投影。
     private var dengxiaModeSwitch: some View {
         let modes = visibleHomeModes
-        let horizontalPadding: CGFloat = modes.count > 2 ? 14 : 20
+        let horizontalPadding: CGFloat = modes.count > 2 ? 5 : 10
         return HStack(spacing: 0) {
             ForEach(modes) { mode in
                 let selected = homeMode == mode

@@ -41,7 +41,7 @@ struct CatalogPageView: View {
     @State private var searchDebounceTask: Task<Void, Never>?
     @State private var edgeTargetIsTop = false
     /// 新版：「搜本书」展开搜索框。
-    @State private var inkSearchMode = false
+    @State private var searchExpanded = false
     /// 目录页出现的时刻，等到章节真正出现时记 `catalog.ready` 后清空（只记一次）。
     @State private var perfAppearedAt: TimeInterval?
     #if DEBUG
@@ -111,7 +111,7 @@ struct CatalogPageView: View {
                 selectedSegment = 0
             }
             debouncedSearchText = searchText
-            inkSearchMode = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            searchExpanded = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         // 推入的下一层把 tab bar 收起后，这层页面占到的安全区才会跟着变。先读到一次「窗口还是满高
         // 的」就说明压在下面的是导航容器、不是 tab bar，底部可以直接铺到窗口底；
@@ -164,38 +164,56 @@ struct CatalogPageView: View {
         resolvedCurrentID: String?
     ) -> some View {
         VStack(spacing: 0) {
-            // 三套头部：经典 header、纸墨 inkHeader、灯下 dengxiaHeader。
             switch CatalogAppearanceKind.active {
-            case .dengxia:
-                dengxiaHeader
-                if inkSearchMode {
-                    searchField
-                }
-            case .ink:
-                inkHeader
-                if inkSearchMode {
-                    searchField
-                }
-            case .classic:
-                header
-                if showsCatalogList {
-                    classicSearchAndActionBar
-                }
+            case .dengxia: dengxiaHeader
+            case .ink: inkHeader
+            case .classic: header
+            }
+            if showsCatalogList && (searchExpanded || CatalogAppearanceKind.active == .classic) {
+                searchField
             }
             content(rows: rows, currentIndex: currentIndex, resolvedCurrentID: resolvedCurrentID)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .safeAreaInset(edge: .bottom) {
-                    if CatalogAppearanceKind.active.usesInkLayout, showsCatalogList,
-                       !rows.isEmpty || (showsRefreshButton && onRefresh != nil) {
-                        inkFloatingControls(hasChapters: !rows.isEmpty)
+                    if showsCatalogList && (!rows.isEmpty || refreshAction != nil || onSwitchSource != nil) {
+                        if #available(iOS 16, *) {
+                            ViewThatFits(in: .horizontal) {
+                                catalogControls(hasChapters: !rows.isEmpty).fixedSize(horizontal: true, vertical: false)
+                                scrollableControls(hasChapters: !rows.isEmpty)
+                            }
+                            .frame(maxWidth: .infinity)
+                        } else {
+                            scrollableControls(hasChapters: !rows.isEmpty)
+                        }
                     }
                 }
         }
     }
 
     // MARK: - Header
-    // 一行：「‹ 返回」 | 目录/书签/笔记分段（没有书签和笔记的页面只显示标题「目录」） | 到顶部/到底部。
-    // 刷新、换源和倒序收在下方搜索栏右侧，避免顶栏右侧过宽导致三段分段控件被挤压成「…」。
+    private var refreshAction: (() -> Void)? { showsRefreshButton ? onRefresh : nil }
+
+    private var segments: [(value: Int, title: String)] {
+        [(0, String(localized: "目录"))]
+            + (showsBookmarks ? [(1, String(localized: "书签"))] : [])
+            + (showsAnnotations ? [(2, String(localized: "笔记"))] : [])
+    }
+
+    private func selectSegment(_ index: Int) {
+        closeSearch()
+        selectedSegment = index
+    }
+
+    private func toggleSearch() {
+        withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) {
+            if searchExpanded { closeSearch() }
+            else {
+                selectedSegment = 0
+                searchExpanded = true
+            }
+        }
+    }
+
     private var header: some View {
         AppTopBar(
             showsBottomDivider: true,
@@ -205,14 +223,12 @@ struct CatalogPageView: View {
             },
             center: {
                 if showsBookmarks || showsAnnotations {
-                    let options: [(Int, String)] = [(0, String(localized: "目录"))]
-                        + (showsBookmarks ? [(1, String(localized: "书签"))] : [])
-                        + (showsAnnotations ? [(2, String(localized: "笔记"))] : [])
                     AppSegmentedControl(
-                        options: options,
-                        selection: $selectedSegment,
+                        options: segments,
+                        selection: Binding(get: { selectedSegment }, set: selectSegment),
                         style: .surface,
-                        height: 34
+                        height: 34,
+                        segmentAccessibilityIdentifier: segmentIdentifier
                     )
                     .frame(maxWidth: showsBookmarks && showsAnnotations ? 220 : 160)
                 } else {
@@ -222,74 +238,8 @@ struct CatalogPageView: View {
                         .foregroundStyle(Color.primary)
                 }
             },
-            trailing: {
-                if showsCatalogList {
-                    headerTextButton(
-                        edgeTargetIsTop ? "到顶部" : "到底部",
-                        identifier: "catalog.scroll.toggle.button"
-                    ) {
-                        if edgeTargetIsTop {
-                            scrollController.scrollToTop(animated: !reduceMotion)
-                        } else {
-                            scrollController.scrollToBottom(animated: !reduceMotion)
-                        }
-                    }
-                }
-            }
+            trailing: { EmptyView() }
         )
-    }
-
-    private var classicSearchAndActionBar: some View {
-        HStack(spacing: AppSpacing.xSmall) {
-            AppSearchBar(
-                text: $searchText,
-                placeholder: "搜索章节",
-                style: .compact,
-                clearAccessibilityLabel: "清除搜索"
-            )
-
-            if showsRefreshButton, let onRefresh {
-                AppTopBarIconButton(
-                    systemImage: "arrow.clockwise",
-                    accessibilityLabel: String(localized: "刷新目录"),
-                    accessibilityIdentifier: "catalog.refresh.button",
-                    iconSize: 15,
-                    action: onRefresh
-                )
-                .disabled(isLoading)
-            }
-
-            if let onSwitchSource {
-                headerTextButton("换源", identifier: "catalog.sourceSwitch.button", action: onSwitchSource)
-            }
-
-            Button {
-                isReversed.toggle()
-            } label: {
-                Image(systemName: "arrow.up.arrow.down")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(AppPalette.navigationTint)
-                    .frame(minWidth: 36, minHeight: AppControlMetrics.minimumTouchTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityLabel(isReversed ? "正序" : "倒序")
-            .accessibilityIdentifier("catalog.reverse.button")
-        }
-        .padding(.horizontal, AppSpacing.standard)
-        .padding(.top, AppSpacing.small)
-        .padding(.bottom, AppSpacing.small)
-        .background(headerBackground)
-    }
-
-    private func headerTextButton(_ title: String, identifier: String, action: @escaping () -> Void) -> some View {
-        Button(title, action: action)
-            .buttonStyle(AppPressableButtonStyle())
-            .appFont(size: 17, weight: .regular)
-            .foregroundStyle(AppPalette.navigationTint)
-            .frame(minWidth: 40, minHeight: AppControlMetrics.minimumTouchTarget)
-            .contentShape(Rectangle())
-            .accessibilityIdentifier(identifier)
     }
 
     // MARK: - Search Field
@@ -336,7 +286,7 @@ struct CatalogPageView: View {
     ) -> some View {
         let isInk = CatalogAppearanceKind.active.usesInkLayout
         let usesPaperRows = CatalogAppearanceKind.active.usesFlatPaper
-        let hasVolumes = isInk && inkHasVolumes
+        let hasVolumes = catalogHasVolumes
         let isSearchActive = !debouncedSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let generationToken = displayProjection.generationToken(
             snapshot: catalogSnapshot,
@@ -682,51 +632,23 @@ struct CatalogPageView: View {
     private var inkHeader: some View {
         HStack(spacing: 10) {
             HStack(spacing: 0) {
-                inkTrackButton(isSelected: inkSearchMode) {
+                inkTrackButton(isSelected: searchExpanded) {
                     HStack(spacing: 5) {
                         Image(systemName: "magnifyingglass").font(.system(size: 14, weight: .semibold))
                         Text("搜本书")
                     }
                 } action: {
-                    withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) {
-                        if inkSearchMode { closeInkSearch() } else {
-                            selectedSegment = 0
-                            inkSearchMode = true
-                        }
-                    }
+                    toggleSearch()
                 }
                 .accessibilityLabel("搜索章节")
                 .accessibilityIdentifier("catalog.search.button")
-                inkTrackButton(isSelected: !inkSearchMode && selectedSegment == 0) {
-                    Text("目录")
-                } action: {
-                    withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) {
-                        closeInkSearch()
-                        selectedSegment = 0
-                    }
-                }
-                .accessibilityIdentifier("catalog.segment.catalog")
-                if showsBookmarks {
-                    inkTrackButton(isSelected: !inkSearchMode && selectedSegment == 1) {
-                        Text("书签")
+                ForEach(segments, id: \.value) { segment in
+                    inkTrackButton(isSelected: !searchExpanded && selectedSegment == segment.value) {
+                        Text(segment.title)
                     } action: {
-                        withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) {
-                            closeInkSearch()
-                            selectedSegment = 1
-                        }
+                        withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) { selectSegment(segment.value) }
                     }
-                    .accessibilityIdentifier("catalog.segment.bookmarks")
-                }
-                if showsAnnotations {
-                    inkTrackButton(isSelected: !inkSearchMode && selectedSegment == 2) {
-                        Text("笔记")
-                    } action: {
-                        withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) {
-                            closeInkSearch()
-                            selectedSegment = 2
-                        }
-                    }
-                    .accessibilityIdentifier("catalog.segment.annotations")
+                    .accessibilityIdentifier(segmentIdentifier(segment.value))
                 }
             }
             .padding(4)
@@ -756,23 +678,10 @@ struct CatalogPageView: View {
     private var dengxiaHeader: some View {
         HStack(alignment: .center, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 18) {
-                dengxiaTab("目录", isSelected: !inkSearchMode && selectedSegment == 0,
-                          identifier: "catalog.segment.catalog") {
-                    closeInkSearch()
-                    selectedSegment = 0
-                }
-                if showsBookmarks {
-                    dengxiaTab("书签", isSelected: !inkSearchMode && selectedSegment == 1,
-                              identifier: "catalog.segment.bookmarks") {
-                        closeInkSearch()
-                        selectedSegment = 1
-                    }
-                }
-                if showsAnnotations {
-                    dengxiaTab("笔记", isSelected: !inkSearchMode && selectedSegment == 2,
-                              identifier: "catalog.segment.annotations") {
-                        closeInkSearch()
-                        selectedSegment = 2
+                ForEach(segments, id: \.value) { segment in
+                    dengxiaTab(segment.title, isSelected: !searchExpanded && selectedSegment == segment.value,
+                               identifier: segmentIdentifier(segment.value)) {
+                        selectSegment(segment.value)
                     }
                 }
                 if !chapters.isEmpty {
@@ -782,21 +691,16 @@ struct CatalogPageView: View {
             Spacer(minLength: 8)
             Button {
                 AppHaptics.selection()
-                withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) {
-                    if inkSearchMode { closeInkSearch() } else {
-                        selectedSegment = 0
-                        inkSearchMode = true
-                    }
-                }
+                toggleSearch()
             } label: {
-                Image(systemName: inkSearchMode ? "xmark" : "magnifyingglass")
+                Image(systemName: searchExpanded ? "xmark" : "magnifyingglass")
                     .font(.system(size: 16, weight: .light))
                     .foregroundStyle(InkPaper.ink)
                     .frame(width: 40, height: 40)
                     .contentShape(Rectangle())
             }
             .buttonStyle(AppPressableButtonStyle())
-            .accessibilityLabel(inkSearchMode ? "关闭搜索" : "搜索章节")
+            .accessibilityLabel(searchExpanded ? "关闭搜索" : "搜索章节")
             .accessibilityIdentifier("catalog.search.button")
             Button(action: onClose) {
                 Image(systemName: "chevron.down")
@@ -835,12 +739,20 @@ struct CatalogPageView: View {
         .accessibilityIdentifier(identifier)
     }
 
-    private func closeInkSearch() {
+    private func segmentIdentifier(_ index: Int) -> String {
+        switch index {
+        case 1: return "catalog.segment.bookmarks"
+        case 2: return "catalog.segment.annotations"
+        default: return "catalog.segment.catalog"
+        }
+    }
+
+    private func closeSearch() {
         searchDebounceTask?.cancel()
         searchDebounceTask = nil
         searchText = ""
         debouncedSearchText = ""
-        inkSearchMode = false
+        searchExpanded = false
     }
 
     private func inkTrackButton<Label: View>(isSelected: Bool, @ViewBuilder label: () -> Label,
@@ -867,7 +779,13 @@ struct CatalogPageView: View {
     }
 
     /// 列表底部浮着的小胶囊：去底部 / 去顶部、倒序。
-    private func inkFloatingControls(hasChapters: Bool) -> some View {
+    private func scrollableControls(hasChapters: Bool) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            catalogControls(hasChapters: hasChapters)
+        }
+    }
+
+    private func catalogControls(hasChapters: Bool) -> some View {
         HStack(spacing: 10) {
             if hasChapters {
                 inkFloatingPill(edgeTargetIsTop ? "arrow.up.to.line" : "arrow.down.to.line",
@@ -884,7 +802,7 @@ struct CatalogPageView: View {
                     isReversed.toggle()
                 }
             }
-            if showsRefreshButton, let onRefresh {
+            if let onRefresh = refreshAction {
                 inkFloatingPill("arrow.clockwise", isLoading ? "刷新中" : "刷新",
                                 identifier: "catalog.refresh.button", action: onRefresh)
                     .accessibilityLabel("刷新目录")
@@ -923,7 +841,7 @@ struct CatalogPageView: View {
     }
 
     /// 目录里有没有卷（有卷时章节缩进一级）。遇到第一个卷就停。
-    private var inkHasVolumes: Bool {
+    private var catalogHasVolumes: Bool {
         chapters.lazy.contains(where: \.isVolume)
     }
 }
