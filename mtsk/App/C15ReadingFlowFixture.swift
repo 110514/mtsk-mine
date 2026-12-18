@@ -154,7 +154,7 @@ enum C15ReadingFlowFixture {
             sources[alias]?["shupingList"] = action(actionID: "shupingList", requestInfo: page,
                                                    list: "//li", title: "//h3/text()")
         }
-        if ProcessInfo.processInfo.arguments.contains("-ui-test-discover-fixture") {
+        if ProcessInfo.processInfo.arguments.contains("-ui-test-collection-fixture") {
             let category = action(actionID: "category", requestInfo: searchURL,
                                   list: "//li", bookName: "//a/text()", detailUrl: "//a/@href", author: "//span/text()")
             var browseSource = source

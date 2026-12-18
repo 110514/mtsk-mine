@@ -9,8 +9,9 @@ final class DiscoverBookDetailSmokeTests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
-        app.launchArguments = ["-ui-testing", "-ui-test-discover-fixture"]
-        app.launchEnvironment["MTSK_UI_TEST_DATABASE"] = "mtsk-discover-\(UUID().uuidString).sqlite"
+        app.launchArguments = ["-ui-testing", "-ui-test-reading-fixture", "-ui-test-collection-fixture",
+                               "-discover.prefersCurated", "NO", "-app.skin", "refined", "-app.theme", "builtin.refined"]
+        app.launchEnvironment["MTSK_UI_TEST_DATABASE"] = "mtsk-reading-flow-\(UUID().uuidString).sqlite"
         app.launchInSimplifiedChinese()
     }
 
@@ -32,8 +33,13 @@ final class DiscoverBookDetailSmokeTests: XCTestCase {
         XCTAssertTrue(discoverButton.waitForExistence(timeout: 5), "首页模式切换里没有发现按钮")
         discoverButton.tap()
 
-        let sourceButton = app.buttons["discover.source.ui-test-discover"]
+        let sourceButton = app.buttons["discover.source.c15-reading-flow"]
         XCTAssertTrue(sourceButton.waitForExistence(timeout: 10), "发现页 fixture 书源未加载")
+
+        let modes = app.segmentedControls["discover.mode"]
+        XCTAssertTrue(modes.waitForExistence(timeout: 10))
+        XCTAssertTrue(modes.buttons["列表"].isSelected)
+        modes.buttons["精选"].tap()
 
         let hero = app.descendants(matching: .any)["dengxia.discover.hero.0"].firstMatch
         XCTAssertTrue(hero.waitForExistence(timeout: 10), "发现页没有可点击的书")
@@ -48,16 +54,12 @@ final class DiscoverBookDetailSmokeTests: XCTestCase {
 
         // 二次进入：闪退有时在第二次 push 时才触发，返回后重进一次。
         let back = app.descendants(matching: .any)["detail.back.button"].firstMatch
-        if back.waitForExistence(timeout: 5), back.isHittable {
-            back.tap()
-            XCTAssertTrue(hero.waitForExistence(timeout: 10), "返回发现页失败")
-            hero.tap()
-            _ = Self.waitForAnyDetailElement(in: app, timeout: 15)
-            XCTAssertEqual(
-                app.state, .runningForeground,
-                "第二次进入详情页时 App 已不在前台：疑似闪退"
-            )
-        }
+        XCTAssertTrue(back.waitForExistence(timeout: 5))
+        back.tap()
+        XCTAssertTrue(hero.waitForExistence(timeout: 10), "返回发现页失败")
+        hero.tap()
+        XCTAssertTrue(Self.waitForAnyDetailElement(in: app, timeout: 15), "第二次进入详情页失败")
+        XCTAssertEqual(app.state, .runningForeground)
     }
 
     /// 详情页标识随外观主题不同而不同，任一出现即视为进入成功。
