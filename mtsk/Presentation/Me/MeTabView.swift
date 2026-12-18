@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import Combine
 import UniformTypeIdentifiers
 import JavaScriptCore
 import UIKit
@@ -133,6 +134,14 @@ struct MeTabView: View {
         .task {
             await viewModel.loadSummary()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .appConfigurationDidImport)) { _ in
+            // 导入配置只改了 UserDefaults，后台任务不会自己重排——这里补一次。
+            rescheduleBackgroundTasksAfterConfigurationChange()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .appConfigurationDidReset)) { _ in
+            // 恢复默认配置后，后台任务同样需要按新的设置重新安排。
+            rescheduleBackgroundTasksAfterConfigurationChange()
+        }
         .onAppear {
             if selectedDestination == nil {
                 selectedDestination = initialDestination
@@ -163,6 +172,11 @@ struct MeTabView: View {
 
     private var currentUpdateTitle: String {
         BookshelfUpdatePolicy.fromPersistedValue(updateTypeRaw).title
+    }
+
+    private func rescheduleBackgroundTasksAfterConfigurationChange() {
+        WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
+        BookshelfBackgroundRefreshScheduler.shared.scheduleFromCurrentSettings()
     }
 
     private func settingsRow(title: String, value: String? = nil, destination: MeDestination) -> some View {
@@ -1547,6 +1561,18 @@ struct CloudBackupPage: View {
     private var cloudSyncGroup: some View {
         CloudReadingSyncSection()
             .disabled(viewModel.isSyncingBackup)
+        Section {
+            NavigationLink {
+                ConfigTransferView()
+            } label: {
+                Label("配置管理", systemImage: "arrow.up.arrow.down.circle")
+            }
+            .accessibilityIdentifier("settings.configTransfer")
+        } header: {
+            Text("配置")
+        } footer: {
+            Text("把各项功能开关与界面偏好导出为配置文件，或从配置文件恢复。不包含书籍、书源、阅读进度、书签、RSS 订阅与登录凭据。")
+        }
         ICloudBackupSection(controller: container.iCloudBackupController)
             .disabled(viewModel.isSyncingBackup)
     }
