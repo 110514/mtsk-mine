@@ -166,14 +166,33 @@ final class AppSkinStore: ObservableObject {
         }
     }
 
-    /// 界面操作先等待首次权益结果，避免冷启动时把已购买用户误拦下。
-    func applyResolved(themeID: String, systemScheme: ColorScheme? = nil) async throws {
-        if let builtin = AppTheme.builtin(id: themeID) {
-            if let feature = builtin.requiredFeature {
-                try await premiumGate?.requireResolved(feature)
+    /// 切到某个主题需要哪项权益：内置付费主题用主题自己的，导入主题用 `.themeImport`，
+    /// 免费内置主题与当前主题相同都为 nil。
+    func requiredFeature(forThemeID themeID: String) -> PremiumFeature? {
+        if let builtin = AppTheme.builtin(id: themeID) { return builtin.requiredFeature }
+        return .themeImport
+    }
+
+    /// 权益已有结论时同步切换：成功返回 true；未解锁抛 `PremiumRequiredError`（界面弹付费页）；
+    /// 返回 false 表示权益尚未确认（首次安装且无本机快照、StoreKit 还没返回），由调用方转异步等待。
+    @discardableResult
+    func applyIfResolved(themeID: String, systemScheme: ColorScheme? = nil) throws -> Bool {
+        if let feature = requiredFeature(forThemeID: themeID), let premiumGate {
+            guard let allowed = premiumGate.resolvedAccess(to: feature) else { return false }
+            guard allowed else {
+                log("apply blocked id=\(themeID) reason=premiumRequired", .info)
+                throw PremiumRequiredError(feature: feature)
             }
-        } else {
-            try await premiumGate?.requireResolved(.themeImport)
+        }
+        try apply(themeID: themeID, systemScheme: systemScheme)
+        return true
+    }
+
+    /// 权益已有结论时同步完成切换；只有尚未确认时才挂起等待 StoreKit 首次结果。
+    func applyResolved(themeID: String, systemScheme: ColorScheme? = nil) async throws {
+        if try applyIfResolved(themeID: themeID, systemScheme: systemScheme) { return }
+        if let feature = requiredFeature(forThemeID: themeID) {
+            try await premiumGate?.requireResolved(feature)
         }
         try Task.checkCancellation()
         try apply(themeID: themeID, systemScheme: systemScheme)
@@ -320,11 +339,24 @@ final class AppSkinStore: ObservableObject {
         }
     }
 
-    func installResolved(_ candidate: ThemePackage.Candidate, activate: Bool) async throws {
-        if activate || candidate.summary.id == theme.id {
+    /// 权益已有结论时同步安装：语义同 `applyIfResolved`，返回 false 表示需要异步等待。
+    @discardableResult
+    func installIfResolved(_ candidate: ThemePackage.Candidate, activate: Bool) throws -> Bool {
+        if activate || candidate.summary.id == theme.id, let premiumGate {
             // 在替换磁盘文件之前确认权益，避免被拦截后只安装了一半。
-            try await premiumGate?.requireResolved(.themeImport)
+            guard let allowed = premiumGate.resolvedAccess(to: .themeImport) else { return false }
+            guard allowed else {
+                log("install blocked id=\(candidate.summary.id) reason=premiumRequired", .info)
+                throw PremiumRequiredError(feature: .themeImport)
+            }
         }
+        try install(candidate, activate: activate)
+        return true
+    }
+
+    func installResolved(_ candidate: ThemePackage.Candidate, activate: Bool) async throws {
+        if try installIfResolved(candidate, activate: activate) { return }
+        try await premiumGate?.requireResolved(.themeImport)
         try Task.checkCancellation()
         try install(candidate, activate: activate)
     }

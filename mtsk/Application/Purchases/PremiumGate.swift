@@ -68,6 +68,14 @@ final class PremiumGate {
         guard allows(feature) else { throw PremiumRequiredError(feature: feature) }
     }
 
+    /// 同步的权益结论：`true` 放行，`false` 已确认未解锁（界面直接弹付费页），
+    /// `nil` 尚无结论（仅首次安装且没有本机快照、StoreKit 还没返回时出现）。
+    func resolvedAccess(to feature: PremiumFeature) -> Bool? {
+        guard isEnforced else { return true }
+        if entitlements.isUnlocked(feature) { return true }
+        return entitlements.hasResolvedAccess(to: feature) ? false : nil
+    }
+
     /// 「已确认」的判断：StoreKit 还没给出第一次结果时最多等 `timeout` 秒再判断，
     /// 避免老用户冷启动时（例如从别的 App 打开文件）因为权益还没读出来而被误拒。
     func requireResolved(_ feature: PremiumFeature, timeout: TimeInterval = 5) async throws {
@@ -94,23 +102,24 @@ final class PremiumGate {
         downgradeHandlers.append(handler)
     }
 
-    /// 首次 StoreKit 查询和本机终身记录都已读取后才允许回退。
+    /// 拿到过一次权威结果（StoreKit 已返回且本机撤销记录已读）后才允许触发回退；
+    /// 冷启动时仅凭本机快照不降级，等 StoreKit 刷新确认后续订仍然有效。
     func start() {
         guard cancellable == nil else { return }
         cancellable = entitlements.$entitlements
-            .combineLatest(entitlements.$hasResolvedEntitlements)
+            .combineLatest(entitlements.$hasResolvedEntitlements, entitlements.$hasResolvedStoreKit)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _, resolved in
+            .sink { [weak self] _, _, _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     for handler in self.changeHandlers { handler() }
-                    if resolved { self.applyDowngradeIfNeeded() }
+                    self.applyDowngradeIfNeeded()
                 }
             }
     }
 
     func applyDowngradeIfNeeded() {
-        guard isEnforced, entitlements.hasResolvedEntitlements else { return }
+        guard isEnforced, entitlements.hasResolvedEntitlements, entitlements.hasAuthoritativeEntitlements else { return }
         let locked = Set(PremiumFeature.allCases.filter { !entitlements.isUnlocked($0) })
         guard !locked.isEmpty else { return }
         for handler in downgradeHandlers { handler(locked) }

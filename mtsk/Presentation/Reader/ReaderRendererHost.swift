@@ -67,6 +67,7 @@ struct ReaderRendererHost: View {
     let onCenterTap: () -> Void
     let onReachLeadingEdge: () -> Void
     let onReachTrailingEdge: () -> Void
+    let slideLoad: ReaderPageTurnPolicy.SlideChapterLoad
     var speechPosition: ReadAloudSpeechPosition? = nil
     var speechFollowMode: ReaderSpeechFollowMode = .following
     var onUserPageNavigation: () -> Void = {}
@@ -151,6 +152,7 @@ struct ReaderRendererHost: View {
             onCenterTap: onCenterTap,
             onReachLeadingEdge: onReachLeadingEdge,
             onReachTrailingEdge: onReachTrailingEdge,
+            slideLoad: slideLoad,
             onUserPageNavigation: onUserPageNavigation,
             mediaHTML: mediaHTML,
             contentTitle: contentTitle,
