@@ -39,7 +39,7 @@ enum ShelfResumeBook: Identifiable {
 
     var hasPosition: Bool {
         switch self {
-        case .online(let book): return !book.chapterURL.isEmpty
+        case .online(let book): return !book.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .local(let book): return book.lastReadAt != nil
         }
     }
@@ -64,7 +64,18 @@ enum ShelfResumeBook: Identifiable {
             .first { !$0.isEmpty }
     }
 
-    static func latest(online: [BookshelfItemViewData], local: [LocalBook]) -> Self? {
+    static func latest(online: [BookshelfItemViewData], local: [LocalBook],
+                       lastReading: LastActualReadingRecord?) -> Self? {
+        // 与冷启动共用实际阅读记录。更新书籍资料、刷新章节都可能改动 updatedAt。
+        if let record = lastReading {
+            if record.isLocal {
+                return local.first { $0.id == record.bookID }.map(Self.local)
+            }
+            return online.first {
+                $0.bookID == record.bookID && !$0.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }.map(Self.online)
+        }
+        // 旧版书库没有实际阅读记录时，仅从已保存进度的书里选择。
         let books = online.lazy.map(Self.online)
         let files = local.lazy.map(Self.local)
         func newest(_ a: Self?, _ b: Self) -> Self? {

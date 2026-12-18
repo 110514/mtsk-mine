@@ -245,7 +245,8 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                 if selectedShelf == .primary, !isEditing,
-                   let book = ShelfResumeBook.latest(online: filteredBooks, local: filteredLocalBooks) {
+                   let book = ShelfResumeBook.latest(online: filteredBooks, local: filteredLocalBooks,
+                                                     lastReading: LastActualReadingStore.shared.latest) {
                     resumeButton(book)
                 }
                 shelfHeader
@@ -599,7 +600,9 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         let formatter = RelativeDateTimeFormatter()
         formatter.locale = .autoupdatingCurrent
         formatter.unitsStyle = .full
-        let interval = item.updatedAt.timeIntervalSinceNow
+        let record = LastActualReadingStore.shared.latest
+        let date = record.flatMap { !$0.isLocal && $0.bookID == item.bookID ? $0.lastReadAt : nil }
+        let interval = (date ?? item.updatedAt).timeIntervalSinceNow
         guard interval < -60 else { return String(localized: "继续阅读 · 刚刚") }
         return String(localized: "继续阅读 · \(formatter.localizedString(fromTimeInterval: interval))")
     }

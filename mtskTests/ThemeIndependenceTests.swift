@@ -76,8 +76,40 @@ final class ThemeIndependenceTests: XCTestCase {
             chapterTitle: "第一章", chapterIndex: 0, cachedChapters: nil, isUpdatePaused: false,
             createdAt: .distantPast, updatedAt: Date(timeIntervalSince1970: 2)
         )
-        XCTAssertNil(ShelfResumeBook.latest(online: [], local: [unread]))
-        XCTAssertEqual(ShelfResumeBook.latest(online: [online], local: [pinned, unread])?.id, .online("online"))
-        XCTAssertEqual(ShelfResumeBook.latest(online: [online], local: [pinned, latest, unread])?.id, .local("latest"))
+        XCTAssertNil(ShelfResumeBook.latest(online: [], local: [unread], lastReading: nil))
+        XCTAssertEqual(ShelfResumeBook.latest(online: [online], local: [pinned, unread], lastReading: nil)?.id, .online("online"))
+        XCTAssertEqual(ShelfResumeBook.latest(online: [online], local: [pinned, latest, unread], lastReading: nil)?.id, .local("latest"))
+        let last = LastActualReadingRecord(bookID: pinned.id, sourceID: "", mediaKind: "text", isLocal: true)
+        XCTAssertEqual(ShelfResumeBook.latest(online: [online], local: [latest, pinned], lastReading: last)?.id,
+                       .local(pinned.id))
+        XCTAssertNil(ShelfResumeBook.latest(online: [online], local: [latest], lastReading: last))
+        let remote = LastActualReadingRecord(bookID: online.bookID, sourceID: online.sourceID,
+                                             mediaKind: "text", isLocal: false)
+        XCTAssertEqual(ShelfResumeBook.latest(online: [online], local: [latest], lastReading: remote)?.id,
+                       .online(online.bookID))
+    }
+
+    func testManualNightToggleRestoresSavedPaperAcrossSkins() throws {
+        let suite = "ThemeNight.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let previous = AppTheme.current
+        defer {
+            AppTheme.current = previous
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let preferences = ReaderPreferencesStore(defaults: defaults, premiumGate: nil)
+        preferences.autoDarkMode = false
+        preferences.themeIndex = 20
+        preferences.preferredNightThemeIndex = 21
+        let library = ReaderAppearanceLibrary.shared
+        for theme in AppTheme.builtins {
+            AppTheme.current = theme
+            let day = library.readingTheme(for: preferences, systemScheme: .light)
+            library.toggleNight(for: preferences, current: day, followsSystem: true)
+            let night = library.readingTheme(for: preferences, systemScheme: .light)
+            XCTAssertEqual(night.storageIndex, 21)
+            library.toggleNight(for: preferences, current: night, followsSystem: true)
+            XCTAssertEqual(preferences.themeIndex, 20)
+        }
     }
 }
