@@ -189,6 +189,7 @@ struct LocalBookReaderView: View {
     @State private var progression: Double
     @StateObject private var preferences = ReaderPreferencesStore()
     @StateObject private var autoReadSession = ReaderAutoReadSession()
+    @StateObject private var brightnessController = ReaderBrightnessController()
     @ObservedObject private var appearance = ReaderAppearanceLibrary.shared
     @State private var allowsDialogueHighlight = PremiumGate.current?.allows(.dialogueHighlight) ?? true
     @State private var appearanceManagerMode: ReaderAppearanceManagerMode?
@@ -222,7 +223,6 @@ struct LocalBookReaderView: View {
         let pattern: String
     }
     @State private var selectionFilterDraft: LocalSelectionFilterDraft?
-    @State private var brightness = Double(UIScreen.main.brightness)
     @State private var navigationRevision = 0
     @State private var visiblePage = 0
     @State private var visiblePageCount = 1
@@ -391,7 +391,7 @@ struct LocalBookReaderView: View {
     @State private var viewportSafeAreaInsets = EdgeInsets()
     @State private var hasMeasuredViewport = false
 
-    var body: some View {
+    private var readerViewport: some View {
         GeometryReader { geometry in
             let safeTop = geometry.safeAreaInsets.top
             let safeBottom = geometry.safeAreaInsets.bottom
@@ -439,13 +439,11 @@ struct LocalBookReaderView: View {
                 }
                 if barsVisible && panel == nil {
                     TextReaderChromeSurface(
-                        supportedActions: supportedLocalCustomSwipeActions,
+                        allowsRightSwipeExit: !isClosingEPUB,
                         onHideChrome: { setBars(false) },
-                        onSwipeHintChange: updateSwipeGestureHint
-                    ) { direction, action in
-                        guard barsVisible, panel == nil, !isClosingEPUB else { return }
-                        handleCustomSwipeGesture(direction, action: action)
-                    }
+                        onSwipeHintChange: updateSwipeGestureHint,
+                        onExitReader: handleChromeRightSwipeExit
+                    )
                 }
                 if !usesOriginalEPUB && !barsVisible && panel == nil {
                     ReaderAutoReadControls(session: autoReadSession, onStart: startAutoRead)
@@ -567,8 +565,12 @@ struct LocalBookReaderView: View {
                 )
             }
         }
-        .environment(\.colorScheme, AppSkinBehavior.active.readerFollowsThemeColorScheme ? (theme.isDark ? .dark : .light) : inheritedColorScheme)
-        .overlay { listeningOverlay }
+    }
+
+    private var readerWithLifecycle: some View {
+        readerViewport
+            .environment(\.colorScheme, AppSkinBehavior.active.readerFollowsThemeColorScheme ? (theme.isDark ? .dark : .light) : inheritedColorScheme)
+            .overlay { listeningOverlay }
         .readerSystemStatusBar(
             followsSystemAppearance: preferences.autoDarkMode && !usesPDFImageLayout,
             isFullPlayerPresented: speech.isPlayerPresented,
@@ -594,6 +596,7 @@ struct LocalBookReaderView: View {
             }
             UIApplication.shared.isIdleTimerDisabled = preferences.keepScreenOn || autoReadSession.phase.isAdvancing
             isReaderVisible = true
+            brightnessController.activate(scenePhase: scenePhase)
             syncLocalReadingSession()
         }
         .onChangeCompat(of: book.id) { _ in
@@ -668,7 +671,11 @@ struct LocalBookReaderView: View {
                   (0..<chapterCount).contains(position.chapterIndex), position.chapterIndex != chapter else { return }
             goToChapter(position.chapterIndex, offset: usesPDFImageLayout ? 0 : position.range.location)
         }
-        .alert("字体与背景", isPresented: Binding(get: { appearanceMessage != nil }, set: { if !$0 { appearanceMessage = nil } })) {
+    }
+
+    private var readerWithContentSheets: some View {
+        readerWithLifecycle
+            .alert("字体与背景", isPresented: Binding(get: { appearanceMessage != nil }, set: { if !$0 { appearanceMessage = nil } })) {
             Button("确定", role: .cancel) { appearanceMessage = nil }
         } message: { Text(appearanceMessage ?? "") }
         .premiumPaywallSheet(feature: $wallpaperPaywallFeature)
@@ -859,6 +866,10 @@ struct LocalBookReaderView: View {
                 )
             }
         }
+    }
+
+    var body: some View {
+        readerWithContentSheets
         .onDisappear {
             // 全屏排版编辑器弹出时会触发底层阅读页的 onDisappear，此时暂停计时但不终止阅读态或取消任务（自动阅读已在 openTypographyEditor 中暂停）。
             guard typographyEditorSession == nil else {
@@ -871,6 +882,9 @@ struct LocalBookReaderView: View {
             wallpaperActionTask?.cancel()
             if !isClosingEPUB { save() }
             speech.cancelPendingStart()
+            if originalImagePreview == nil && !speech.isPlayerPresented {
+                brightnessController.deactivate()
+            }
             if let previousIdleTimer {
                 UIApplication.shared.isIdleTimerDisabled = previousIdleTimer
                 self.previousIdleTimer = nil
@@ -881,6 +895,7 @@ struct LocalBookReaderView: View {
             pauseLocalReadingSession()
         }
         .onChangeCompat(of: scenePhase) { phase in
+            brightnessController.handleScenePhaseChange(phase)
             if phase != .active {
                 autoReadSession.pause()
                 save()
@@ -1294,13 +1309,17 @@ struct LocalBookReaderView: View {
     }
 
     private func setBars(_ visible: Bool) {
-        if visible { autoReadSession.pause() }
-        else { originalImageInToolbar = nil }
+        if visible {
+            autoReadSession.pause()
+            updateSwipeGestureHint(nil)
+        } else {
+            originalImageInToolbar = nil
+        }
         withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) { barsVisible = visible }
     }
     private func open(_ target: Panel, returningToParent: Bool = false) {
         autoReadSession.pause()
-        brightness = Double(UIScreen.main.brightness)
+        updateSwipeGestureHint(nil)
         if target == .contents {
             // 与在线一致：每次打开目录都从头开始，不保留上次的搜索词和分段。
             catalogSegment = 0
@@ -1902,14 +1921,16 @@ struct LocalBookReaderView: View {
         ReaderQuickSettingsPanel(fontSize: $preferences.fontSize, fontWeight: $preferences.fontWeight,
             horizontalPadding: Binding(get: { preferences.horizontalPadding }, set: { preferences.horizontalPadding = $0 }),
             lineSpacing: Binding(get: { preferences.lineSpacing }, set: { preferences.lineSpacing = $0 }),
-            brightness: $brightness,
+            brightness: brightnessController.displayedBrightness,
+            followsSystemBrightness: brightnessController.followsSystemBrightness,
             selectedTheme: theme, themeChoices: quickThemes,
             onThemeSelect: { choice in
                 if choice.opensThemePanel { open(.theme) }
                 else { selectTheme(choice.theme) }
             }, onOpenPageSettings: { open(.paging) }, onOpenLayoutSettings: { openTypographyEditor() },
             onOpenFontSettings: { open(.fonts) }, onOpenMoreSettings: { open(.interaction) },
-            onBrightnessChange: { UIScreen.main.brightness = CGFloat($0) },
+            onBrightnessChange: { brightnessController.setManualBrightness($0) },
+            onFollowsSystemBrightnessChange: { brightnessController.setFollowsSystemBrightness($0) },
             isBookAppearanceEnabled: preferences.isBookAppearanceEnabled,
             bookAppearanceStatus: preferences.appearanceSchemeSummary,
             editingScopeNotice: preferences.activeEditingScopeNotice,
@@ -1944,14 +1965,21 @@ struct LocalBookReaderView: View {
                             .appChromeFont(size: 13)
                             .foregroundStyle(ReadingChromeStyle.iconTint)
                             .padding()
+                        ReaderSettingsDivider()
+                        localBrightnessControl
+                        ReaderSettingsDivider()
                         themePanel
                         settingsAction("翻页方式") { open(.paging) }
                         settingsAction("交互") { open(.interaction) }
                     }
                 }
             } else if usesOriginalEPUB {
-                settingsAction("主题") { open(.theme) }
-                settingsAction("交互") { open(.interaction) }
+                VStack(spacing: 0) {
+                    localBrightnessControl
+                    ReaderSettingsDivider()
+                    settingsAction("主题") { open(.theme) }
+                    settingsAction("交互") { open(.interaction) }
+                }
             } else {
                 quickSettingsPanel
             }
@@ -1976,11 +2004,21 @@ struct LocalBookReaderView: View {
         case .more: moreTools
         }
     }
+    private var localBrightnessControl: some View {
+        ReaderSettingsBrightnessControl(
+            brightness: brightnessController.displayedBrightness,
+            followsSystemBrightness: brightnessController.followsSystemBrightness,
+            onChange: { brightnessController.setManualBrightness($0) },
+            onFollowsSystemBrightnessChange: { brightnessController.setFollowsSystemBrightness($0) }
+        )
+        .padding(.horizontal, AppSpacing.large)
+        .padding(.vertical, 10)
+    }
     private var interactionPanel: some View {
         ReaderInteractionPanelView(
             style: .readerChrome,
             allowsSourceSwitch: false,
-            allowsBookmark: false,
+            allowsBookmark: book.format != .pdf,
             supportedSelectionItems: supportedLocalSelectionMenuItems,
             isOriginalEPUB: usesOriginalEPUB,
             onOpenTapZoneEditor: {
@@ -2670,6 +2708,16 @@ struct LocalBookReaderView: View {
         if swipeGestureHint != state {
             swipeGestureHint = state
         }
+    }
+
+    private func handleChromeRightSwipeExit() {
+        guard barsVisible, panel == nil, !isClosingEPUB else { return }
+        let alreadyBuzzed = didFireSwipeThresholdHaptic
+        didFireSwipeThresholdHaptic = false
+        if !alreadyBuzzed {
+            AppHaptics.light()
+        }
+        finish()
     }
 
     private func handleCustomSwipeGesture(_ direction: ReaderSwipeDirection, action: ReaderSwipeGestureAction) {
