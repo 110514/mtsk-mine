@@ -80,13 +80,15 @@ final class DependencyContainer: ObservableObject {
     /// 启动时由 `mtskApp` 开始监听已验证交易。
     lazy var entitlementStore: EntitlementStore = {
         let config = LifetimeEntitlementCacheConfiguration.resolve()
+        let installationID = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first.flatMap { LifetimeEntitlementCache.installationIdentifier(in: $0) }
         let recordStore = KeychainLifetimeEntitlementRecordStore(service: config.keychainService)
         let snapshotStore = KeychainLifetimeEntitlementRecordStore(
             service: config.keychainService, account: EntitlementSnapshotCache.keychainAccount
         )
         return EntitlementStore(
             client: StoreKitPremiumClient(), logger: logger,
-            lifetimeCache: LifetimeEntitlementCache(store: recordStore, environment: config.environment, logger: logger),
+            lifetimeCache: LifetimeEntitlementCache(store: recordStore, environment: config.environment, installationID: installationID, logger: logger),
             snapshotCache: EntitlementSnapshotCache(store: snapshotStore, environment: config.environment, logger: logger)
         )
     }()
