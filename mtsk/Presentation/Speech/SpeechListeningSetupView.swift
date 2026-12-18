@@ -869,7 +869,7 @@ struct SpeechListeningSetupView: View {
                     }
                 } label: {
                     HStack(spacing: AppSpacing.small) {
-                        Text("非 Pro 版本仅支持 iOS 系统语音及官方模型试听")
+                        Text("免费使用 iOS 系统语音")
                             .appFont(size: 13)
                             .foregroundStyle(InkPaper.secondaryText)
                             .multilineTextAlignment(.leading)

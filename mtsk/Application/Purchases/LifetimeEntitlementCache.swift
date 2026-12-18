@@ -55,19 +55,55 @@ final class LifetimeEntitlementCache {
     private struct Payload: Codable {
         var version = 1
         let records: [LifetimePurchaseRecord]
+        var installationID: UUID?
+        var verifiedIDs: Set<UInt64>?
+
     }
 
     private let store: any LifetimeEntitlementRecordStore
     private let environment: String
     private let logger: AppLogger?
     private var records: [UInt64: LifetimePurchaseRecord] = [:]
+    private let installationID: UUID?
+    private var verifiedIDs = Set<UInt64>()
     private var needsSave = false
     private(set) var hasLoaded = false
 
-    init(store: any LifetimeEntitlementRecordStore, environment: String = "production", logger: AppLogger? = nil) {
+    init(store: any LifetimeEntitlementRecordStore, environment: String = "production", installationID: UUID? = nil, logger: AppLogger? = nil) {
+        self.installationID = installationID
         self.store = store
         self.environment = environment
         self.logger = logger
+    }
+
+    // Keep the identifier in the app container, outside preferences and backups.
+    // A stale Keychain payload alone must never unlock a new installation.
+    static func installationIdentifier(in directory: URL) -> UUID? {
+        let file = directory.appendingPathComponent("storekit-installation-id")
+        do {
+            let id: UUID
+            if FileManager.default.fileExists(atPath: file.path) {
+                id = try JSONDecoder().decode(UUID.self, from: Data(contentsOf: file))
+            } else {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                id = UUID()
+                try JSONEncoder().encode(id).write(to: file, options: .atomic)
+            }
+            var url = file
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try url.setResourceValues(values)
+            return id
+        } catch {
+            return nil
+        }
+    }
+
+    var hasInstallationPurchase: Bool {
+        verifiedIDs.contains { id in
+            guard let record = records[id] else { return false }
+            return record.revocationDate == nil
+        }
     }
 
     func loadIfNeeded() {
@@ -83,6 +119,9 @@ final class LifetimeEntitlementCache {
                 return
             }
             for record in payload.records { merge(record) }
+            if let installationID, installationID == payload.installationID {
+                verifiedIDs.formUnion(payload.verifiedIDs ?? [])
+            }
         } catch {
             logger?.log("[purchase] lifetime cache temporarily unreadable", category: "purchase")
         }
@@ -91,6 +130,12 @@ final class LifetimeEntitlementCache {
     func record(_ record: LifetimePurchaseRecord) {
         guard record.isValid(in: environment) else { return }
         if merge(record) { needsSave = true }
+        let id = record.originalTransactionID
+        if records[id]?.revocationDate != nil {
+            if verifiedIDs.remove(id) != nil { needsSave = true }
+        } else if installationID != nil, record.revocationDate == nil, verifiedIDs.insert(id).inserted {
+            needsSave = true
+        }
     }
 
     func permits(_ record: LifetimePurchaseRecord) -> Bool {
@@ -105,7 +150,8 @@ final class LifetimeEntitlementCache {
         guard needsSave else { return true }
         guard hasLoaded else { return false }
         do {
-            let data = try JSONEncoder().encode(Payload(records: Array(records.values)))
+            let payload = Payload(records: Array(records.values), installationID: installationID, verifiedIDs: verifiedIDs)
+            let data = try JSONEncoder().encode(payload)
             try store.save(data)
             needsSave = false
             return true

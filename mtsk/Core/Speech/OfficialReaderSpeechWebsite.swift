@@ -3,9 +3,7 @@ import DeviceCheck
 import Foundation
 
 actor OfficialReaderSpeechWebsite {
-    static let shared = OfficialReaderSpeechWebsite(
-        configurationURL: Bundle.main.object(forInfoDictionaryKey: "MTSKOfficialSpeechConfigurationURL") as? String
-    )
+    static let shared = OfficialReaderSpeechWebsite(configurationURL: nil)
     private static let keyIDDefaultsKey = "com.mtsk.speech.app-attest-key-id"
     private static let session = OfficialReaderSpeechGateway.makePrivateSession()
 
@@ -44,13 +42,10 @@ actor OfficialReaderSpeechWebsite {
         self.transport = transport
     }
 
-    static func isConfigured(in bundle: Bundle = .main) -> Bool {
-        let value = bundle.object(forInfoDictionaryKey: "MTSKOfficialSpeechConfigurationURL") as? String
-        return parseConfigurationURL(value) != nil
-    }
+    static func isConfigured() -> Bool { false }
 
     static let unavailableInSelfBuiltMessage = String(
-        localized: "当前开源/自签版本未包含官方听书服务配置，官方模型仅在 App Store 官方版本中可用。请改用「自定义小米 MiMo」、系统语音或其他自定义模型。"
+        localized: "官方听书服务已移除。请使用系统语音或已配置的自定义语音。"
     )
 
     private static func parseConfigurationURL(_ value: String?) -> URL? {

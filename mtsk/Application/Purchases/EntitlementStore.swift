@@ -68,10 +68,14 @@ final class EntitlementStore: ObservableObject {
         self.snapshotCache = buildPolicy == .storeKit ? snapshotCache : nil
         if buildPolicy == .selfSigned {
             self.entitlements = Set(PremiumEntitlement.allCases)
-        } else if snapshotCache?.load() != nil {
-            // The previous summary may belong to another Apple account or a revoked transaction.
-            // Only the StoreKit result from this process is allowed to grant access.
-            log("loaded previous StoreKit summary, awaiting current transactions")
+        } else {
+            lifetimeCache?.loadIfNeeded()
+            if lifetimeCache?.hasInstallationPurchase == true {
+                entitlements = [.pro]
+            }
+            if snapshotCache?.load() != nil {
+                log("loaded previous StoreKit summary, awaiting current transactions")
+            }
         }
     }
 
@@ -99,7 +103,7 @@ final class EntitlementStore: ObservableObject {
 
     var proAccessSource: ProAccessSource {
         if isSelfSignedBuild { return .selfSigned }
-        if purchasedEntitlements.contains(.pro) { return .purchase }
+        if entitlements.contains(.pro) { return .purchase }
         return .none
     }
 
@@ -191,9 +195,11 @@ final class EntitlementStore: ObservableObject {
     private func publishEntitlements() {
         let purchased = Self.resolveEntitlements(from: permittedSnapshots, now: now())
         if purchased != purchasedEntitlements { purchasedEntitlements = purchased }
-        if purchased != entitlements {
-            log("entitlements changed \(Self.describe(entitlements)) -> \(Self.describe(purchased))")
-            entitlements = purchased
+        var effective = purchased
+        if lifetimeCache?.hasInstallationPurchase == true { effective.insert(.pro) }
+        if effective != entitlements {
+            log("entitlements changed \(Self.describe(entitlements)) -> \(Self.describe(effective))")
+            entitlements = effective
         }
         if hasResolvedStoreKit, lifetimeCache?.hasLoaded != false, !hasResolvedEntitlements {
             hasResolvedEntitlements = true
@@ -312,6 +318,8 @@ final class EntitlementStore: ObservableObject {
             await refreshEntitlements()
             if purchasedEntitlements.isEmpty, !hasResolvedEntitlements {
                 message = "暂时无法确认购买权益，请稍后重试。"
+            } else if !purchasedEntitlements.contains(.pro), has(.pro) {
+                message = "当前 Apple 账号未找到 Pro 购买记录，本次安装已保留此前验证的 Pro。"
             } else if purchasedEntitlements.isEmpty {
                 message = String(localized: "没有找到这个 Apple ID 下的购买记录。请使用购买时的 Apple ID 登录 App Store，再点「恢复购买」。")
             } else {
