@@ -490,7 +490,7 @@ struct LocalBookReaderView: View {
                 }
                 VStack(spacing: 0) {
                     topBar.padding(.leading, geometry.safeAreaInsets.leading)
-                        .padding(.trailing, geometry.safeAreaInsets.trailing).padding(.top, safeTop).background(barBackground)
+                        .padding(.trailing, geometry.safeAreaInsets.trailing).padding(.top, safeTop).background(ReadingChromeStyle.background)
                         .offset(y: chromeVisible || reduceMotion ? 0 : -topBarHeight)
                         .opacity(chromeVisible ? 1 : 0)
                         .animation(AppMotion.panel(reduceMotion: reduceMotion), value: chromeVisible)

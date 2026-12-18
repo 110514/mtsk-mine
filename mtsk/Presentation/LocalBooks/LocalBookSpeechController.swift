@@ -36,7 +36,7 @@ final class LocalBookSpeechController: ObservableObject {
                onBeginFollowing: (@MainActor () -> Void)? = nil) {
         cancelPendingStart()
         activeConsentGate = consentGate
-        errorMessage = nil
+        noticeMessage = nil
         let profile = activeProfile()
         guard consentGate.requireConsent(for: profile, retry: { [weak self] in
             self?.start(book: book, currentChapter: currentChapter, pdfPageCount: pdfPageCount,
