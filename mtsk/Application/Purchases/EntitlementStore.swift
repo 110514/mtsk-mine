@@ -28,7 +28,7 @@ final class EntitlementStore: ObservableObject {
 
     @Published private(set) var entitlements: Set<PremiumEntitlement> = []
     @Published private(set) var purchasedEntitlements: Set<PremiumEntitlement> = []
-    /// 已有可用结论：StoreKit 首次查询返回，或启动时读到了本机权益快照。门禁据此不再等待。
+    /// 首次 StoreKit 查询和本机撤销记录已读取，门禁可以给出本次启动的结论。
     @Published private(set) var hasResolvedEntitlements = false
     /// 这次进程里真正拿到了 StoreKit 的当前交易结果。降级（回退 Pro 主题 / 字体）只认它，
     /// 免得续订用户因旧快照的到期时间在冷启动时被误降级。
@@ -68,24 +68,11 @@ final class EntitlementStore: ObservableObject {
         self.snapshotCache = buildPolicy == .storeKit ? snapshotCache : nil
         if buildPolicy == .selfSigned {
             self.entitlements = Set(PremiumEntitlement.allCases)
-        } else {
-            hydrateFromSnapshot()
+        } else if snapshotCache?.load() != nil {
+            // The previous summary may belong to another Apple account or a revoked transaction.
+            // Only the StoreKit result from this process is allowed to grant access.
+            log("loaded previous StoreKit summary, awaiting current transactions")
         }
-    }
-
-    /// 启动时用上次 StoreKit 已验证的结果先给出结论，首帧就能放行或弹付费页。
-    /// 只填内存状态；`hasResolvedStoreKit` 保持 false，后台刷新返回后照常覆盖和降级。
-    private func hydrateFromSnapshot() {
-        guard let snapshotCache, let snapshot = snapshotCache.load() else { return }
-        let current = now()
-        let cached = snapshot.entitlements(now: current)
-        if !cached.isEmpty {
-            purchasedEntitlements = cached
-            entitlements = cached
-        }
-        hasResolvedEntitlements = true
-        log("hydrated from snapshot \(Self.describe(cached))")
-        scheduleExpirationCheck(at: snapshot.nextExpiration(now: current), now: current)
     }
 
     /// 停止监听（测试用；App 内这个 store 与进程同寿）。

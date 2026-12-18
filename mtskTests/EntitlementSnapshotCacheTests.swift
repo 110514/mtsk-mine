@@ -36,7 +36,7 @@ struct EntitlementSnapshotCacheTests {
         return (defaults, suite)
     }
 
-    @Test("a refresh writes a snapshot and the next launch unlocks Pro before StoreKit returns")
+    @Test("a refresh writes a snapshot, but a relaunch still waits for StoreKit")
     func hydratesFromSnapshot() async {
         let client = SnapshotPurchaseClient()
         await client.configure(snapshots: [.init(productID: PremiumProduct.proLifetime.rawValue)])
@@ -46,25 +46,25 @@ struct EntitlementSnapshotCacheTests {
         #expect(first.has(.pro))
         #expect(memory.load() != nil)
 
-        // 新进程：StoreKit 还没返回，权益从快照立即恢复。
+        // 新进程仍需验证当前 Apple 账号的交易。
         let relaunched = EntitlementStore(
             client: SnapshotPurchaseClient(),
             snapshotCache: EntitlementSnapshotCache(store: memory)
         )
-        #expect(relaunched.has(.pro))
-        #expect(relaunched.purchasedEntitlements == [.pro])
-        #expect(relaunched.hasResolvedEntitlements)
+        #expect(!relaunched.has(.pro))
+        #expect(relaunched.purchasedEntitlements.isEmpty)
+        #expect(!relaunched.hasResolvedEntitlements)
         #expect(!relaunched.hasAuthoritativeEntitlements)
 
         let (defaults, suite) = entryVisibleDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let gate = PremiumGate(entitlements: relaunched, defaults: defaults)
-        #expect(gate.resolvedAccess(to: .themeImport) == true)
-        #expect(gate.resolvedAccess(to: .premiumThemes) == true)
+        #expect(gate.resolvedAccess(to: .themeImport) == nil)
+        #expect(gate.resolvedAccess(to: .premiumThemes) == nil)
     }
 
-    @Test("a negative snapshot makes the gate decide immediately instead of waiting")
-    func negativeSnapshotResolvesGate() async {
+    @Test("a negative snapshot does not rule out purchases on the current account")
+    func negativeSnapshotWaitsForStoreKit() async {
         let memory = SnapshotMemoryStore()
         let seedClient = SnapshotPurchaseClient()
         let seed = EntitlementStore(client: seedClient, snapshotCache: EntitlementSnapshotCache(store: memory))
@@ -76,11 +76,11 @@ struct EntitlementSnapshotCacheTests {
             snapshotCache: EntitlementSnapshotCache(store: memory)
         )
         #expect(!relaunched.has(.pro))
-        #expect(relaunched.hasResolvedEntitlements)
+        #expect(!relaunched.hasResolvedEntitlements)
         let (defaults, suite) = entryVisibleDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let gate = PremiumGate(entitlements: relaunched, defaults: defaults)
-        #expect(gate.resolvedAccess(to: .themeImport) == false)
+        #expect(gate.resolvedAccess(to: .themeImport) == nil)
     }
 
     @Test("without a snapshot the gate has no decision until StoreKit returns")
@@ -109,7 +109,7 @@ struct EntitlementSnapshotCacheTests {
         let store = EntitlementStore(client: SnapshotPurchaseClient(), now: { now }, snapshotCache: cache)
         #expect(!store.has(.aiListening))
         #expect(store.purchasedEntitlements.isEmpty)
-        #expect(store.hasResolvedEntitlements)
+        #expect(!store.hasResolvedEntitlements)
 
         cache.save(
             grants: [
@@ -120,8 +120,9 @@ struct EntitlementSnapshotCacheTests {
             resolvedAt: now
         )
         let active = EntitlementStore(client: SnapshotPurchaseClient(), now: { now }, snapshotCache: cache)
-        #expect(active.has(.pro))
-        #expect(active.has(.aiListening))
+        #expect(cache.load()?.entitlements(now: now) == [.pro, .aiListening])
+        #expect(!active.has(.pro))
+        #expect(!active.has(.aiListening))
     }
 
     @Test("a snapshot from another environment is ignored")
@@ -154,7 +155,7 @@ struct EntitlementSnapshotCacheTests {
             snapshotCache: EntitlementSnapshotCache(store: memory)
         )
         #expect(!relaunched.has(.pro))
-        #expect(relaunched.hasResolvedEntitlements)
+        #expect(!relaunched.hasResolvedEntitlements)
     }
 
     @Test("a cached snapshot does not trigger a downgrade before StoreKit resolves")

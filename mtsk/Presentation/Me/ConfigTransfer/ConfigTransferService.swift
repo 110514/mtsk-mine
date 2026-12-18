@@ -452,6 +452,9 @@ enum ConfigTransferService {
         let (entries, _) = try validate(package)
         let targets = selectedKeys.map { keys in entries.filter { keys.contains($0.item.key) } } ?? entries
         guard !targets.isEmpty else { throw ConfigTransferError.nothingToImport }
+        if targets.contains(where: { Self.isWebDAVAccountSetting($0.item.key) }) {
+            WebDAVCredentialStore.rememberLegacyScope(in: defaults)
+        }
 
         var undo: [String: ConfigTransferValue?] = [:]
         var written = 0
@@ -476,6 +479,9 @@ enum ConfigTransferService {
 
     /// 撤销一次导入：把每个键还原成导入前的值；原本不存在的键则移除。
     static func revert(undoSnapshot: [String: ConfigTransferValue?], in defaults: UserDefaults) {
+        if undoSnapshot.keys.contains(where: Self.isWebDAVAccountSetting) {
+            WebDAVCredentialStore.rememberLegacyScope(in: defaults)
+        }
         for (key, value) in undoSnapshot {
             if let value {
                 value.write(to: defaults, forKey: key)
@@ -495,6 +501,7 @@ enum ConfigTransferService {
     /// 数据不受影响。返回实际被清除的键数量。
     @discardableResult
     static func resetToDefaults(in defaults: UserDefaults) -> Int {
+        WebDAVCredentialStore.rememberLegacyScope(in: defaults)
         var removed = 0
         for item in ConfigTransferCatalog.switches {
             guard defaults.object(forKey: item.key) != nil else { continue }
@@ -507,6 +514,9 @@ enum ConfigTransferService {
             NotificationCenter.default.post(name: .appConfigurationDidReset, object: nil)
         }
         return removed
+    }
+    private static func isWebDAVAccountSetting(_ key: String) -> Bool {
+        key == "webdav.endpoint" || key == "webdav.username"
     }
 }
 
