@@ -619,7 +619,7 @@ struct SpeechRoleEditor: View {
         return edited.profile(in: profiles.profiles, fallback: fallback ?? profiles.activeProfile)
     }
     private var availableProfiles: [TTSProviderProfile] {
-        let enabled = profiles.profiles.filter(\.isEnabled)
+        let enabled = profiles.profiles.filter { $0.isEnabled && !$0.isOfficial }
         return enabled.contains { $0.id == TTSProviderProfile.defaultSystem.id } ? enabled : [.defaultSystem] + enabled
     }
 

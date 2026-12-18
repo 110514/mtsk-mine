@@ -15,7 +15,6 @@ struct TTSConfigSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var store = TTSProfileStore.shared
     @ObservedObject private var session = ReadAloudSessionStore.shared
-    @ObservedObject private var officialQuota = OfficialListeningQuotaStore.shared
     @AppStorage(ReadAloudPositionPreference.defaultsKey) private var positionPreference = ReadAloudPositionPreference.ask
     @AppStorage(SpeechListeningQuickStart.defaultsKey) private var defaultsForNewBooks: Data?
 
