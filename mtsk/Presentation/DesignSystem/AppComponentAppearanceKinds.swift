@@ -451,26 +451,7 @@ enum ReaderChromeAppearanceKind: Equatable {
 
     // MARK: 正文背景
 
-    /// 背景面板换成「纸张 / 纯色 / 我的图片」三栏，快捷主题换成几种纸（灯下、夜阑）。
-    var offersPaperBackgrounds: Bool { self == .dengxia || self == .yelan }
-    /// 背景面板高度。
-    var themePanelHeight: CGFloat { (self == .dengxia || self == .yelan) ? 420 : 170 }
-
-    /// 日间 / 夜间默认正文背景的阅读主题 id。
-    var defaultDayThemeID: String {
-        switch self {
-        case .dengxia: return ReaderThemeOption.dengxiaPaperID
-        case .yelan: return ReaderThemeOption.yelanPaperID
-        case .classic, .ink: return "theme_baitian"
-        }
-    }
-    var defaultNightThemeID: String {
-        switch self {
-        case .dengxia: return ReaderThemeOption.dengxiaNightID
-        case .yelan: return ReaderThemeOption.yelanNightID
-        case .classic, .ink: return "theme_yejian"
-        }
-    }
+    var themePanelHeight: CGFloat { 420 }
 
     /// 正文用系统字体时，章首标题换成宋体（灯下，已下载才用）。
     var usesSerifChapterTitle: Bool { self == .dengxia }

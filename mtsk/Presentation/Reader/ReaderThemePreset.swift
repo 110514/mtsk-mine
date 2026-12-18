@@ -28,8 +28,6 @@ struct ReaderThemeOption: Identifiable, Equatable {
         customImageFileName != nil || customBundledImageName != nil || Self.decorativeTextureIDs.contains(id)
     }
 
-    var isYelanPaper: Bool { Self.yelanPaperIDs.contains(id) }
-
     private static let decorativeTextureIDs: Set<String> = ["theme_bg5", "theme_bg7", "theme_bg8"]
 
     /// 深色主题下背景图的默认浓度：图案被底色吃掉一半，正文不会被高对比纹理干扰。

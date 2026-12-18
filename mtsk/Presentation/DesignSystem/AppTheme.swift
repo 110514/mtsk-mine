@@ -58,11 +58,13 @@ final class AppTheme: @unchecked Sendable {
         builtins.first { $0.id == canonicalID(id) }
     }
 
+    static let retiredBlackHoleID = "builtin.blackhole"
+
     /// 旧版本存下的主题 id → 现在的 id（「清白」已并入灯下）。
     static func canonicalID(_ id: String) -> String {
         switch id {
         case retiredClearID: return dengxiaID
-        case "builtin.blackhole": return refined.id
+        case retiredBlackHoleID: return refined.id
         default: return id
         }
     }

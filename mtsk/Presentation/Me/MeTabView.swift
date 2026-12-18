@@ -2705,7 +2705,6 @@ private struct DisclaimerSheet: View {
 
 /// 「外观与反馈」分区：内置主题（灯下需要 Pro）、已安装的导入主题、应用图标与全局振动反馈。
 private struct AppearanceSettingsSection: View {
-    @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
     @ObservedObject var store: AppSkinStore
     let premiumGate: PremiumGate
     @AppStorage(AppHaptics.userDefaultsKey) private var hapticsEnabled = true
@@ -2734,7 +2733,7 @@ private struct AppearanceSettingsSection: View {
         guard !isSwitching else { return }
         // 权益已有结论（含启动时读到的本机快照）：同步切换，点击即生效。
         do {
-            if try store.applyIfResolved(themeID: themeID, systemScheme: readerSystemColorScheme) { return }
+            if try store.applyIfResolved(themeID: themeID) { return }
         } catch {
             handleSwitchFailure(error, themeID: themeID)
             return
@@ -2744,7 +2743,7 @@ private struct AppearanceSettingsSection: View {
         switchTask = Task {
             defer { isSwitching = false }
             do {
-                try await store.applyResolved(themeID: themeID, systemScheme: readerSystemColorScheme)
+                try await store.applyResolved(themeID: themeID)
             } catch is CancellationError {
                 return
             } catch {

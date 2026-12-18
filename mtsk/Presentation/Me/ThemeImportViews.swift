@@ -369,7 +369,6 @@ struct ThemeImportPreviewView: View {
 
 /// 「界面主题」页：内置和导入的主题都在这里，带色卡；点一下切换，左滑删除导入的，右上角 ＋ 导入。
 struct ThemeManagerView: View {
-    @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
     @ObservedObject var store: AppSkinStore
     @State private var isSwitching = false
     @State private var switchTask: Task<Void, Never>?
@@ -385,7 +384,7 @@ struct ThemeManagerView: View {
         guard !isSwitching else { return }
         // 权益已有结论（含启动时读到的本机快照）：同步切换，点击即生效。
         do {
-            if try store.applyIfResolved(themeID: themeID, systemScheme: readerSystemColorScheme) { return }
+            if try store.applyIfResolved(themeID: themeID) { return }
         } catch {
             handleSwitchFailure(error, themeID: themeID)
             return
@@ -395,7 +394,7 @@ struct ThemeManagerView: View {
         switchTask = Task {
             defer { isSwitching = false }
             do {
-                try await store.applyResolved(themeID: themeID, systemScheme: readerSystemColorScheme)
+                try await store.applyResolved(themeID: themeID)
             } catch is CancellationError {
                 return
             } catch {
@@ -535,7 +534,8 @@ struct ThemeManagerView: View {
     static func builtinSubtitle(_ theme: AppTheme) -> String {
         switch theme.id {
         case AppTheme.classic.id: return "香色风格"
-        case AppTheme.dengxiaID: return "书房 · 杂志式发现 · 灯下夜读"
+        case AppTheme.dengxiaID: return "书房 · 宋体刊头 · 山水底色"
+        case AppTheme.yelanID: return "水墨 · 展开式书封"
         default: return "纸墨"
         }
     }

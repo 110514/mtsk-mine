@@ -2124,12 +2124,9 @@ private struct ReaderScreen: View {
             readerFontDrawer
         case .theme:
             ReaderThemePanel(
-                kind: ReaderChromeAppearanceKind.active,
                 selectedTheme: readerTheme,
                 themeOptions: appearance.themeOptions,
-                importedThemes: appearance.themeOptions.filter { $0.isCustom },
                 scopeNotice: readerPreferences.activeEditingScopeNotice,
-                isBookAppearanceEnabled: readerPreferences.isBookAppearanceEnabled,
                 onSelectTheme: selectReaderTheme,
                 onOpenBackgroundManager: { appearanceManagerMode = .backgrounds },
                 onError: { message in
@@ -3332,47 +3329,11 @@ private struct ReaderScreen: View {
 
     private func toggleReaderNightTheme() {
         wallpaperActionTask?.cancel()
-        if readerPreferences.toggleSessionAppearanceIfFollowingSystem(isDark: readerTheme.isDark) { return }
-        if readerPreferences.toggleBookAppearance() { return }
-        let wasDark = readerTheme.isDark
-        if wasDark { readerPreferences.preferredNightThemeIndex = readerTheme.storageIndex }
-        guard appearance.theme(for: themeIndex).isDark == wasDark else { return }
-        if wasDark {
-            // Leaving night mode restores the previously used non-dark theme
-            // (day theme when nothing was recorded), never a fixed default.
-            let fallback = readerThemeOption(id: ReaderChromeAppearanceKind.active.defaultDayThemeID).storageIndex
-            let restored = appearance.theme(for: readerPreferences.previousThemeIndex)
-            themeIndex = !restored.isDark && appearance.canRestoreTheme(restored) ? restored.storageIndex : fallback
-        } else {
-            readerPreferences.previousThemeIndex = themeIndex
-            themeIndex = appearance.preferredNightPaper(for: readerPreferences)?.storageIndex ?? readerThemeOption(
-                id: ReaderChromeAppearanceKind.active.defaultNightThemeID
-            ).storageIndex
-        }
+        appearance.toggleNight(for: readerPreferences, current: readerTheme, followsSystem: true)
     }
 
     private var readerQuickThemeChoices: [ReaderQuickThemeChoice] {
-        if ReaderChromeAppearanceKind.active.offersPaperBackgrounds {
-            return [
-                ReaderQuickThemeChoice(title: "宣纸", theme: readerThemeOption(id: ReaderThemeOption.dengxiaPaperID)),
-                ReaderQuickThemeChoice(title: "竹纸", theme: readerThemeOption(id: "theme_dengxia_bamboo")),
-                ReaderQuickThemeChoice(title: "青瓷", theme: readerThemeOption(id: "theme_dengxia_celadon")),
-                ReaderQuickThemeChoice(title: "灯下", theme: readerThemeOption(id: ReaderThemeOption.dengxiaNightID)),
-                ReaderQuickThemeChoice(title: "更多", theme: readerThemeOption(id: "theme_dengxia_letter"), opensThemePanel: true)
-            ]
-        }
-        return [
-            // 香色快捷主题：推荐 / 默认 / 护眼 / 舒适 / 更多；夜间走右侧悬浮钮，烟灰等在「更多」里。
-            ReaderQuickThemeChoice(title: "推荐", theme: readerThemeOption(id: "theme_yangpizhi")),
-            ReaderQuickThemeChoice(title: "默认", theme: readerThemeOption(id: "theme_bg1")),
-            ReaderQuickThemeChoice(title: "护眼", theme: readerThemeOption(id: "theme_huyanlv")),
-            ReaderQuickThemeChoice(title: "舒适", theme: readerThemeOption(id: "theme_shushi")),
-            ReaderQuickThemeChoice(title: "更多", theme: readerThemeOption(id: "theme_bg8"), opensThemePanel: true)
-        ]
-    }
-
-    private func readerThemeOption(id: String) -> ReaderThemeOption {
-        ReaderThemeOption.presets.first(where: { $0.id == id }) ?? ReaderThemeOption.presets[0]
+        ReaderQuickThemeChoice.shortcuts(current: readerTheme)
     }
 
     private var readerChromeTitle: String {

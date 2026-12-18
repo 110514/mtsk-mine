@@ -1200,18 +1200,22 @@ struct RootView: View {
 
         if homeMode == .discover {
             discoverHomeHeader(metrics: metrics)
-        } else if HomeHeaderAppearanceKind.active.headerStyle == .dengxia {
-            dengxiaHomeHeader(metrics: metrics, menuWidth: menuWidth)
         } else {
             ZStack {
-                AppSegmentedControl(
-                    options: visibleHomeModes.map { (value: $0, title: $0.title) },
-                    selection: $homeMode,
-                    style: .surface,
-                    height: 34,
-                    accessibilityIdentifier: "home.mode.picker",
-                    providesSelectionFeedback: false
-                )
+                Group {
+                    if HomeHeaderAppearanceKind.active.headerStyle == .dengxia {
+                        dengxiaModeSwitch
+                    } else {
+                        AppSegmentedControl(
+                            options: visibleHomeModes.map { (value: $0, title: $0.title) },
+                            selection: $homeMode,
+                            style: .surface,
+                            height: 34,
+                            accessibilityIdentifier: "home.mode.picker",
+                            providesSelectionFeedback: false
+                        )
+                    }
+                }
                 .frame(width: metrics.modePickerWidth(count: visibleHomeModes.count))
 
                 HStack(spacing: metrics.iconSpacing) {
@@ -1298,43 +1302,10 @@ struct RootView: View {
         HomeHeaderAppearanceKind.active.headerButtonFill
     }
 
-    /// 灯下顶栏：左菜单、中间「书架 / 发现」胶囊、右搜索；书架和发现两页共用，铺在山水底上。
-    private func dengxiaHomeHeader(metrics: RootHomeHeaderMetrics, menuWidth: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            Button {
-                if homeMode != .bookshelf {
-                    homeMode = .bookshelf
-                    Task { @MainActor in
-                        await Task.yield()
-                        toggleDrawer(menuWidth: menuWidth)
-                    }
-                } else {
-                    toggleDrawer(menuWidth: menuWidth)
-                }
-            } label: {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 19, weight: .regular))
-                    .foregroundStyle(InkPaper.ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityLabel("打开菜单")
-            .accessibilityIdentifier("root.drawer.button")
-            Spacer(minLength: 8)
-            dengxiaModeSwitch
-            Spacer(minLength: 8)
-            homeHeaderTrailing(metrics: metrics, tint: InkPaper.ink)
-        }
-        .frame(minHeight: 50)
-        .padding(.horizontal, 10)
-        .padding(.top, 2)
-    }
-
     /// 「书架 / 发现 / 统计」胶囊：选中项白底轻投影。
     private var dengxiaModeSwitch: some View {
         let modes = visibleHomeModes
-        let horizontalPadding: CGFloat = modes.count > 2 ? 14 : 20
+        let horizontalPadding: CGFloat = modes.count > 2 ? 5 : 10
         return HStack(spacing: 0) {
             ForEach(modes) { mode in
                 let selected = homeMode == mode

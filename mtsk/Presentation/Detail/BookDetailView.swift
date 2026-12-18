@@ -418,7 +418,7 @@ struct BookDetailView: View {
                     VStack(alignment: .leading, spacing: 16) {
                         if !appearance.usesCenteredCoverHero && !appearance.usesSpreadCoverHero {
                             inkHero(detail: detail)
-                            inkActionRow(detail: detail)
+                            detailActions
                         }
                         if viewModel.detail != nil {
                             if let list = viewModel.chapterListViewModel {
@@ -523,7 +523,7 @@ struct BookDetailView: View {
                 .padding(.horizontal, 22)
                 .padding(.top, 262)
             }
-            yelanActionRow
+            detailActions
                 .padding(.horizontal, 20)
         }
     }
@@ -660,88 +660,6 @@ struct BookDetailView: View {
         .accessibilityIdentifier("detail.yelan.metadata")
     }
 
-    /// 白底墨字（夜间）/ 墨底纸字（日间）的胶囊主按钮 + 两枚圆片。
-    private var yelanActionRow: some View {
-        let side = appearance.mediaCatalogButtonSize
-        let radius = appearance.actionButtonRadius
-        let catalogIcon = Image(systemName: "list.bullet.indent")
-            .font(.system(size: 19, weight: .semibold))
-            .foregroundStyle(InkPaper.ink)
-            .frame(width: side, height: side)
-            .background(Circle().fill(InkPaper.surface))
-            .overlay(Circle().strokeBorder(InkPaper.outline, lineWidth: 0.6))
-            .contentShape(Circle())
-        return HStack(spacing: 10) {
-            Button { startReading() } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: viewModel.supportsAudioPlayer ? "headphones" : "book.pages")
-                        .font(.system(size: 17, weight: .semibold))
-                    Text(readTitle)
-                        .appFont(size: 16, weight: .bold)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-                .foregroundStyle(appearance.primaryActionTextColor)
-                .frame(maxWidth: .infinity)
-                .frame(height: appearance.actionButtonHeight)
-                .background(
-                    RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .fill(canRead ? appearance.primaryActionColor : Color(.systemGray4))
-                )
-                .shadow(color: .black.opacity(0.3), radius: 12, x: 0, y: 6)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .disabled(isOpeningReader || viewModel.detail == nil)
-            .accessibilityIdentifier("detail.startReading.button")
-
-            if !isLocalBook {
-                Button(action: toggleBookshelf) {
-                    Image(systemName: viewModel.isInBookshelf ? "checkmark" : "plus")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(viewModel.isInBookshelf ? YelanStyle.accent : InkPaper.ink)
-                        .frame(width: side, height: side)
-                        .background(Circle().fill(InkPaper.surface))
-                        .overlay(Circle().strokeBorder(InkPaper.outline, lineWidth: 0.6))
-                        .contentShape(Circle())
-                }
-                .buttonStyle(AppPressableButtonStyle())
-                .disabled(viewModel.isBookshelfActionRunning || viewModel.detail == nil)
-                .contextMenu { bookshelfDestinationActions }
-                .accessibilityLabel(bookshelfActionTitle)
-                .accessibilityIdentifier(
-                    viewModel.isInBookshelf
-                        ? "detail.removeFromBookshelf.button"
-                        : "detail.addToBookshelf.button"
-                )
-            }
-
-            if let chapterListViewModel = viewModel.chapterListViewModel,
-               viewModel.supportsTextReader || viewModel.supportsAudioPlayer {
-                NavigationLink {
-                    catalogDestination(chapterListViewModel)
-                } label: {
-                    catalogIcon
-                }
-                .buttonStyle(AppPressableButtonStyle())
-                .disabled(waitingForPDFCatalog)
-                .accessibilityLabel("目录")
-                .accessibilityIdentifier("detail.hero.catalog.button")
-            } else if viewModel.detail != nil, viewModel.supportsComicReader || viewModel.supportsVideoReader {
-                Button {
-                    isMediaCatalogPresented = true
-                } label: {
-                    catalogIcon
-                }
-                .buttonStyle(AppPressableButtonStyle())
-                .accessibilityLabel("目录")
-                .accessibilityIdentifier("detail.hero.catalog.button")
-            }
-        }
-    }
-
-    // MARK: 灯下详情顶部
-
     private var canRead: Bool {
         viewModel.supportsTextReader || viewModel.supportsAudioPlayer || viewModel.supportsComicReader || viewModel.supportsVideoReader
     }
@@ -796,38 +714,8 @@ struct BookDetailView: View {
                     .lineLimit(1)
                     .padding(.top, 8)
             }
-            HStack(spacing: 10) {
-                Button { startReading() } label: {
-                    Text(readTitle)
-                        .appFont(size: 16, weight: .medium)
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .background(Capsule().fill(canRead ? InkPaper.accent : Color(.systemGray3)))
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(AppPressableButtonStyle())
-                .disabled(isOpeningReader || viewModel.detail == nil)
-                .accessibilityIdentifier("detail.startReading.button")
-                if !isLocalBook {
-                    Button(action: toggleBookshelf) {
-                        Text(viewModel.isInBookshelf ? "已在书架" : "加入书架")
-                            .appFont(size: 15)
-                            .foregroundStyle(InkPaper.ink)
-                            .padding(.horizontal, 20)
-                            .frame(height: 48)
-                            .background(Capsule().fill(InkPaper.surface.opacity(0.8)))
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(AppPressableButtonStyle())
-                    .disabled(viewModel.isBookshelfActionRunning || viewModel.detail == nil)
-                    .contextMenu { bookshelfDestinationActions }
-                    .accessibilityLabel(bookshelfActionTitle)
-                    .accessibilityIdentifier(viewModel.isInBookshelf
-                                             ? "detail.removeFromBookshelf.button" : "detail.addToBookshelf.button")
-                }
-            }
-            .padding(.top, 22)
+            detailActions
+                .padding(.top, 22)
             .padding(.horizontal, 24)
         }
         .frame(maxWidth: .infinity)
@@ -984,8 +872,8 @@ struct BookDetailView: View {
         return status
     }
 
-    /// 墨绿主按钮 + 加入书架方钮 + 目录方钮。
-    private func inkActionRow(detail: BookDetailModel) -> some View {
+    /// 所有详情布局共用同一组操作，外观只决定位置、颜色与尺寸。
+    private var detailActions: some View {
         let buttonHeight: CGFloat = appearance.actionButtonHeight
         let radius: CGFloat = appearance.actionButtonRadius
         return HStack(spacing: 12) {
@@ -1048,6 +936,7 @@ struct BookDetailView: View {
                 .buttonStyle(AppPressableButtonStyle())
                 .disabled(waitingForPDFCatalog)
                 .accessibilityLabel("目录")
+                .accessibilityIdentifier("detail.hero.catalog.button")
             } else if viewModel.detail != nil, viewModel.supportsComicReader || viewModel.supportsVideoReader {
                 Button {
                     isMediaCatalogPresented = true
@@ -1061,6 +950,7 @@ struct BookDetailView: View {
                 }
                 .buttonStyle(AppPressableButtonStyle())
                 .accessibilityLabel("目录")
+                .accessibilityIdentifier("detail.hero.catalog.button")
             }
         }
     }
@@ -1541,55 +1431,9 @@ struct BookDetailView: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// 底部操作条：悬浮胶囊按钮（iOS 26 为玻璃，开始阅读带主色），不再整宽贴底。
     private var bottomActionBar: some View {
-        let canRead = viewModel.supportsTextReader || viewModel.supportsAudioPlayer || viewModel.supportsComicReader || viewModel.supportsVideoReader
-        return AppGlassGroup(spacing: 12) {
-            HStack(spacing: 12) {
-                if !isLocalBook {
-                    Button {
-                        toggleBookshelf()
-                    } label: {
-                        Text(bookshelfActionTitle)
-                            .appFont(size: 16, weight: .medium)
-                            .foregroundStyle(Color.primary)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 48)
-                            .appGlass(in: Capsule(), fallback: Color(.secondarySystemFill), interactive: true)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(viewModel.isBookshelfActionRunning || viewModel.detail == nil)
-                    .contextMenu { bookshelfDestinationActions }
-                    .accessibilityIdentifier(
-                        viewModel.isInBookshelf
-                            ? "detail.removeFromBookshelf.button"
-                            : "detail.addToBookshelf.button"
-                    )
-                }
-
-                Button {
-                    startReading()
-                } label: {
-                    Text(isOpeningReader ? "正在打开…" : (viewModel.supportsVideoReader ? "播放视频" : (viewModel.supportsAudioPlayer ? "开始收听" : (viewModel.supportsComicReader ? "开始看漫画" : "开始阅读"))))
-                        .appFont(size: 16, weight: .semibold)
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .appGlass(
-                            in: Capsule(),
-                            tint: canRead ? XiangseStyle.readerAccent : nil,
-                            fallback: canRead ? XiangseStyle.readerAccent : Color(.systemGray4),
-                            interactive: true
-                        )
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(isOpeningReader || viewModel.detail == nil)
-                .accessibilityIdentifier("detail.startReading.button")
-            }
-        }
-        .padding(.horizontal, 16)
+        detailActions
+            .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 6)
     }

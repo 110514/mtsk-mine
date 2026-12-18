@@ -537,13 +537,13 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         let masthead = ShelfCoverAppearanceKind.active.headerStyle == .masthead
         let count = filteredBooks.count + filteredLocalBooks.count
         return VStack(alignment: .leading, spacing: 0) {
-            if !masthead, case .custom(let id) = selectedShelf,
+            if case .custom(let id) = selectedShelf,
                let group = customGroups.first(where: { $0.id == id }) {
                 activeCustomShelfBanner(groupName: group.name, count: count)
             }
             HStack(spacing: 0) {
-                if masthead {
-                    DengxiaHeading(title: dengxiaShelfTitle, count: String(localized: "\(count) 本"))
+                if masthead, selectedShelf == .primary {
+                    DengxiaHeading(title: String(localized: "默认书架"), count: String(localized: "\(count) 本"))
                 }
                 Spacer(minLength: 0)
                 Menu {
@@ -609,13 +609,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         if let fraction = item.comicReadFraction { return fraction }
         guard let total = item.cachedChapterCount, total > 0, item.chapterIndex >= 0 else { return nil }
         return min(Double(item.chapterIndex + 1) / Double(total), 1)
-    }
-
-    private var dengxiaShelfTitle: String {
-        switch selectedShelf {
-        case .primary: return String(localized: "默认书架")
-        case .custom(let id): return customGroups.first { $0.id == id }?.name ?? String(localized: "藏书")
-        }
     }
 
     private func activeCustomShelfBanner(groupName: String, count: Int) -> some View {

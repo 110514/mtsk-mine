@@ -314,8 +314,23 @@ final class ReaderAppearanceLibrary: ObservableObject {
         return option.storageIndex == index && option.isDark && canRestoreTheme(option) ? option : nil
     }
 
-    func readingTheme(for preferences: ReaderPreferencesStore, systemScheme: ColorScheme?,
-                      appTheme: AppTheme = .current) -> ReaderThemeOption {
+    /// PDF 图片版面不跟随系统；手动切换、单书方案及恢复权限共用同一条路径。
+    func toggleNight(for preferences: ReaderPreferencesStore, current: ReaderThemeOption,
+                     followsSystem: Bool) {
+        if followsSystem, preferences.toggleSessionAppearanceIfFollowingSystem(isDark: current.isDark) { return }
+        if preferences.toggleBookAppearance() { return }
+        if current.isDark { preferences.preferredNightThemeIndex = current.storageIndex }
+        guard theme(for: preferences.themeIndex).isDark == current.isDark else { return }
+        if current.isDark {
+            let previous = theme(for: preferences.previousThemeIndex)
+            preferences.themeIndex = !previous.isDark && canRestoreTheme(previous) ? previous.storageIndex : 12
+        } else {
+            preferences.previousThemeIndex = preferences.themeIndex
+            preferences.themeIndex = preferredNightPaper(for: preferences)?.storageIndex ?? 11
+        }
+    }
+
+    func readingTheme(for preferences: ReaderPreferencesStore, systemScheme: ColorScheme?) -> ReaderThemeOption {
         if let isDark = preferences.bookAppearanceIsDark {
             return bookAppearanceTheme(for: preferences.themeIndex, isDark: isDark)
         }
@@ -327,20 +342,14 @@ final class ReaderAppearanceLibrary: ObservableObject {
         guard let dark = targetDark else { return selected }
         guard selected.isDark != dark else { return selected }
 
-        let usesYelanPaper = appTheme.id == AppTheme.yelanID && selected.isYelanPaper
-        if dark, let night = preferredNightPaper(for: preferences),
-           !usesYelanPaper || night.isYelanPaper { return night }
+        if dark, let night = preferredNightPaper(for: preferences) { return night }
         let previous = theme(for: preferences.previousThemeIndex)
-        if previous.isDark == dark, canRestoreTheme(previous),
-           !usesYelanPaper || previous.isYelanPaper { return previous }
-        let chrome = ReaderChromeAppearanceKind(appTheme.layout.readerChrome)
-        let id = dark ? chrome.defaultNightThemeID : chrome.defaultDayThemeID
-        let fallback = ReaderThemeOption.presets.first { $0.id == id } ?? selected
-        return canDisplayTheme(fallback) ? fallback : .option(forStorageIndex: dark ? 11 : 12)
+        if previous.isDark == dark, canRestoreTheme(previous) { return previous }
+        return .option(forStorageIndex: dark ? 11 : 12)
     }
 
     private func canDisplayTheme(_ option: ReaderThemeOption) -> Bool {
-        guard option.isYelanPaper, let gate = wallpaperGate,
+        guard option.requiresProWallpaper, let gate = wallpaperGate,
               gate.entitlements.hasResolvedAccess(to: .readerWallpaper) else { return true }
         return gate.allows(.readerWallpaper)
     }

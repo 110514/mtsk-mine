@@ -1545,19 +1545,7 @@ struct LocalBookReaderView: View {
     }
     private func toggleNight() {
         wallpaperActionTask?.cancel()
-        if !usesPDFImageLayout, preferences.toggleSessionAppearanceIfFollowingSystem(isDark: theme.isDark) { return }
-        if preferences.toggleBookAppearance() { return }
-        let wasDark = theme.isDark
-        if wasDark { preferences.preferredNightThemeIndex = theme.storageIndex }
-        guard appearance.theme(for: preferences.themeIndex).isDark == wasDark else { return }
-        if wasDark {
-            let previous = appearance.theme(for: preferences.previousThemeIndex)
-            preferences.themeIndex = !previous.isDark && appearance.canRestoreTheme(previous) ? previous.storageIndex : 0
-        }
-        else {
-            preferences.previousThemeIndex = preferences.themeIndex
-            preferences.themeIndex = appearance.preferredNightPaper(for: preferences)?.storageIndex ?? 11
-        }
+        appearance.toggleNight(for: preferences, current: theme, followsSystem: !usesPDFImageLayout)
     }
 
     private func selectTheme(_ selected: ReaderThemeOption) {
@@ -2310,22 +2298,16 @@ struct LocalBookReaderView: View {
         }.background(ReaderSettingsStyle.panelBackground)
     }
     private var quickThemes: [ReaderQuickThemeChoice] {
-        [3, 0, 1, 9, 8].map { index in
-            let option = ReaderThemeOption.option(forStorageIndex: index)
-            return ReaderQuickThemeChoice(title: option.title, theme: option)
-        } + [ReaderQuickThemeChoice(title: "更多", theme: theme, opensThemePanel: true)]
+        ReaderQuickThemeChoice.shortcuts(current: theme)
     }
-    /// 与在线阅读器共用的主题面板：灯下/夜阑显示纸张面板，其余显示主题条加白天夜间切换。
+
     private var themePanel: some View {
         ReaderThemePanel(
-            kind: ReaderChromeAppearanceKind.active,
             selectedTheme: theme,
             themeOptions: appearance.themeOptions,
-            importedThemes: appearance.themeOptions.filter { $0.isCustom },
             scopeNotice: usesIsolatedOriginalLayout
                 ? "原版版面背景与小说阅读方案独立，调整不会影响小说全局方案。"
                 : preferences.activeEditingScopeNotice,
-            isBookAppearanceEnabled: preferences.isBookAppearanceEnabled && !usesIsolatedOriginalLayout,
             onSelectTheme: selectTheme,
             onOpenBackgroundManager: { appearanceManagerMode = .backgrounds },
             onError: { message in appearanceMessage = message },

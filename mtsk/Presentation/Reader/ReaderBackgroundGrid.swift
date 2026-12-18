@@ -1,10 +1,10 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 灯下阅读器的「背景」面板：纸张 / 纯色 / 我的图片三栏，每格是一张 3:4 小纸样，
+/// 阅读器的「背景」面板：纸张 / 纯色 / 我的图片三栏，每格是一张 3:4 小纸样，
 /// 中间一个「文」字用这张纸配套的正文颜色写，选中的描一圈陶土色。
 /// 「我的图片」支持直接点「添加」导入（相册 / 文件 / XMS 主题）及长按缩略图导出或删除。
-struct DengxiaPaperPanel: View {
+struct ReaderBackgroundGrid: View {
     let selected: ReaderThemeOption
     let papers: [ReaderThemeOption]
     let plain: [ReaderThemeOption]
@@ -69,7 +69,7 @@ struct DengxiaPaperPanel: View {
                     .appChromeFont(size: 11.5)
                     .foregroundStyle(ReadingChromeStyle.onChrome(0.62))
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityIdentifier("reader.dengxia.paperPanel.scopeNotice")
+                    .accessibilityIdentifier("reader.backgroundGrid.scopeNotice")
             }
 
             ScrollView(showsIndicators: false) {
@@ -97,7 +97,7 @@ struct DengxiaPaperPanel: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
         .disabled(busy)
-        .accessibilityIdentifier("reader.dengxia.paperPanel")
+        .accessibilityIdentifier("reader.backgroundGrid")
         .confirmationDialog("添加自定义背景或主题", isPresented: $showsImportChoices, titleVisibility: .visible) {
             Button("从相册选择图片") { beginPhotoImport() }
             Button("从文件选择图片") { beginFileImport(.image) }
@@ -213,6 +213,7 @@ struct DengxiaPaperPanel: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("reader.wallpaper.option.\(option.storageIndex)")
         .accessibilityLabel("\(option.title)背景")
         .accessibilityAddTraits(on ? .isSelected : [])
         .contextMenu {

@@ -607,7 +607,7 @@ struct DiscoverView<Detail: View>: View {
         .background(InkPaper.pageCanvas)
     }
 
-    /// 发现页外观（频道栏样式、强调色、是否用精选首页等），取值见 AppComponentAppearanceKinds.swift。
+    /// 发现页外观（频道栏样式、强调色等），取值见 AppComponentAppearanceKinds.swift。
     private var appearance: DiscoverAppearanceKind { DiscoverAppearanceKind.active }
     /// 灯下频道栏：纯文字，选中项墨色、其余淡灰。
     private var plainTextTabs: Bool { appearance.tabBarStyle == .plainText }
