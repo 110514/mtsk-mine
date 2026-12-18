@@ -6,7 +6,7 @@ struct SpeechRoleAISettingsView: View {
     init(customOnly: Bool = false) {
         self.customOnly = customOnly
         var value = SpeechRoleAISettings.load()
-        if customOnly { value.useOfficialGateway = false }
+        value.useOfficialGateway = false
         _settings = State(initialValue: value)
     }
 
@@ -15,26 +15,7 @@ struct SpeechRoleAISettingsView: View {
     @State private var message: String?
 
     var body: some View {
-        let isOfficialConfigured = OfficialReaderSpeechWebsite.isConfigured()
         Form {
-            if !customOnly && isOfficialConfigured {
-                Section("角色识别来源") {
-                    Picker("识别模型", selection: Binding(
-                        get: { settings.usesOfficialGateway },
-                        set: { settings.useOfficialGateway = $0 }
-                    )) {
-                        Text("官方模型").tag(true)
-                        Text("自定义").tag(false)
-                    }
-                    .accessibilityIdentifier("speech.roles.ai.source")
-                }
-            } else if !customOnly && !isOfficialConfigured {
-                Section("角色识别来源") {
-                    Text(OfficialReaderSpeechWebsite.unavailableInSelfBuiltMessage)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
             if !settings.usesOfficialGateway {
                 Section {
                     TextField("完整 HTTPS chat/completions 地址", text: $settings.endpoint)
