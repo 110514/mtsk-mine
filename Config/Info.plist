@@ -6,8 +6,6 @@
 	<string>$(MTSK_BUILD_CHANNEL)</string>
 	<key>MTSKTestFlightPro</key>
 	<string>$(MTSK_TESTFLIGHT_PRO)</string>
-	<key>MTSKOfficialSpeechConfigurationURL</key>
-	<string>$(MTSK_OFFICIAL_SPEECH_CONFIG_URL)</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
@@ -200,6 +198,18 @@
 				<string>com.mantou.mtsk.backup</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>红笺墨语配置文件</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.mtsk.config-transfer</string>
+			</array>
+		</dict>
 	</array>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
@@ -329,6 +339,28 @@
 				<array>
 					<string>application/json</string>
 					<string>application/octet-stream</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.json</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>红笺墨语配置文件</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.mtsk.config-transfer</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>mtskconfig</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/json</string>
 				</array>
 			</dict>
 		</dict>

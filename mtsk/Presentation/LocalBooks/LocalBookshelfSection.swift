@@ -13,13 +13,10 @@ struct LocalBookshelfSection: View {
     let displayMode: BookshelfDisplayMode
     let viewportWidth: CGFloat
     @Binding var requestedOpenBookID: String?
-    @Binding var isShowingOverlay: Bool
-    var focusedBookID: String? = nil
     var selectedShelf: BookshelfShelfSelection = .primary
     var customGroups: [BookshelfCustomGroup] = []
     var onToast: ((String) -> Void)? = nil
     var onCreateGroupAndMove: ((String) -> Void)? = nil
-    var onPresentBook: ((String) -> Void)? = nil
     @AppStorage("bs_tapCoverOpensDetail") private var tapCoverOpensDetail = false
     let selectedBookIDs: Set<String>
     let canChangeSelection: Bool
@@ -65,7 +62,6 @@ struct LocalBookshelfSection: View {
 
     /// 与在线书架一样翻开封面，铺满屏幕时无动画弹出阅读器；不能播放时照常弹出。
     private func present(_ book: LocalBook, epubSpineLayout: EPUBPublicationParser.SpineLayout = .unknown) {
-        onPresentBook?(book.id)
         LastActualReadingStore.shared.record(
             bookID: book.id,
             sourceID: "",
@@ -155,11 +151,6 @@ struct LocalBookshelfSection: View {
         }
     }
 
-    private var presentsOverlay: Bool {
-        readingBook != nil || openingBookID != nil
-            || recognizingBook != nil || deletingBook != nil || detailBook != nil
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if library.isImporting, selectedShelf == .primary {
@@ -224,11 +215,6 @@ struct LocalBookshelfSection: View {
             requestedOpenBookID = nil
             if !isEditing, let book = displayedBooks.first(where: { $0.id == id }) { open(book) }
         }
-        .onChangeCompat(of: presentsOverlay) { isShowingOverlay = $0 }
-        .onAppear { isShowingOverlay = presentsOverlay }
-        .onDisappear {
-            if readingBook == nil, detailBook == nil { isShowingOverlay = false }
-        }
         .alert("删除本地书籍？", isPresented: Binding(get: { deletingBook != nil }, set: { if !$0 { deletingBook = nil } }), presenting: deletingBook) { book in
             Button("取消", role: .cancel) { deletingBook = nil }
             Button("删除", role: .destructive) {
@@ -252,7 +238,6 @@ struct LocalBookshelfSection: View {
                 handleBookTap(book)
             } label: { card() }
             .buttonStyle(AppRowHighlightButtonStyle())
-            .accessibilityAddTraits(focusedBookID == book.id ? .isSelected : [])
             .accessibilityIdentifier(identifier)
             .contextMenu { localBookshelfContextMenu(book) }
 
@@ -281,7 +266,6 @@ struct LocalBookshelfSection: View {
                     .contextMenu { localBookshelfContextMenu(book) }
                     .accessibilityElement(children: coverAction == nil ? .combine : .contain)
                     .accessibilityAddTraits(.isButton)
-                    .accessibilityAddTraits(focusedBookID == book.id ? .isSelected : [])
                     .accessibilityHint("轻点继续阅读，左滑置顶、查看详情或删除，长按置顶、查看详情、移动分组或删除")
                     .accessibilityIdentifier(identifier)
             }
@@ -443,11 +427,6 @@ struct LocalBookshelfSection: View {
             }
         }
         .bookCoverAnchor(Self.anchorID(book))
-        .overlay {
-            if focusedBookID == book.id {
-                BlackHoleFocusRing(visible: true, cornerRadius: cornerRadius)
-            }
-        }
     }
 
     /// 新版：未读的书用一枚朱砂「离线」小标，读过的显示进度；经典保持原来的一行灰字。

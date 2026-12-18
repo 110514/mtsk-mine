@@ -132,9 +132,6 @@ struct AppBookCoverView: View {
                 // 夜阑：没有封面时用内置的水墨封面，同一本书永远挑到同一张。
                 YelanDefaultCoverView(seed: sourceID + (title ?? ""), width: preset.width,
                                       height: preset.height, cornerRadius: radius)
-            } else if appearance.drawsHorizontalClothForTextBooks, placeholderKind == .text {
-                DengxiaClothCover(title: title, width: preset.width, height: preset.height,
-                                  cornerRadius: radius, horizontalTitle: true)
             } else {
                 InkPlaceholderCover(title: title, kind: placeholderKind, width: preset.width,
                                     height: preset.height, cornerRadius: radius)

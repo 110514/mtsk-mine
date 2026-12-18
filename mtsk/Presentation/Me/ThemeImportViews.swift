@@ -145,9 +145,6 @@ struct ThemeImportPreviewView: View {
                 }
             }
             .disabled(isInstalling)
-            .overlay {
-                if isInstalling { ProgressView("正在确认购买权益…") }
-            }
             .navigationTitle("导入主题")
             .navigationBarTitleDisplayMode(.inline)
             .alert("安装失败", isPresented: Binding(get: { installError != nil }, set: { if !$0 { installError = nil } })) {
@@ -329,6 +326,19 @@ struct ThemeImportPreviewView: View {
 
     private func install(_ candidate: ThemePackage.Candidate, activate: Bool) {
         guard !isInstalling else { return }
+        // 权益已有结论（含启动时读到的本机快照）：同步安装，不显示等待提示。
+        do {
+            if try store.installIfResolved(candidate, activate: activate) {
+                didInstall = true
+                AppHaptics.success()
+                dismiss()
+                return
+            }
+        } catch {
+            handleInstallFailure(error, candidate: candidate, activate: activate)
+            return
+        }
+        // 仅首次安装且没有本机快照、StoreKit 尚未返回时才会走到这里；静默等待。
         isInstalling = true
         installTask = Task {
             defer { isInstalling = false }
@@ -340,13 +350,17 @@ struct ThemeImportPreviewView: View {
             } catch is CancellationError {
                 return
             } catch {
-                if let feature = error.premiumRequiredFeature {
-                    blockedInstall = (candidate, activate)
-                    paywallFeature = feature
-                } else {
-                    installError = error.localizedDescription
-                }
+                handleInstallFailure(error, candidate: candidate, activate: activate)
             }
+        }
+    }
+
+    private func handleInstallFailure(_ error: Error, candidate: ThemePackage.Candidate, activate: Bool) {
+        if let feature = error.premiumRequiredFeature {
+            blockedInstall = (candidate, activate)
+            paywallFeature = feature
+        } else {
+            installError = error.localizedDescription
         }
     }
 }
@@ -355,7 +369,6 @@ struct ThemeImportPreviewView: View {
 
 /// 「界面主题」页：内置和导入的主题都在这里，带色卡；点一下切换，左滑删除导入的，右上角 ＋ 导入。
 struct ThemeManagerView: View {
-    @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
     @ObservedObject var store: AppSkinStore
     @State private var isSwitching = false
     @State private var switchTask: Task<Void, Never>?
@@ -369,21 +382,33 @@ struct ThemeManagerView: View {
 
     private func switchTheme(to themeID: String) {
         guard !isSwitching else { return }
+        // 权益已有结论（含启动时读到的本机快照）：同步切换，点击即生效。
+        do {
+            if try store.applyIfResolved(themeID: themeID) { return }
+        } catch {
+            handleSwitchFailure(error, themeID: themeID)
+            return
+        }
+        // 仅首次安装且没有本机快照、StoreKit 尚未返回时才会走到这里；静默等待，不显示提示。
         isSwitching = true
         switchTask = Task {
             defer { isSwitching = false }
             do {
-                try await store.applyResolved(themeID: themeID, systemScheme: readerSystemColorScheme)
+                try await store.applyResolved(themeID: themeID)
             } catch is CancellationError {
                 return
             } catch {
-                if let feature = error.premiumRequiredFeature {
-                    blockedThemeID = themeID
-                    paywallFeature = feature
-                } else {
-                    errorMessage = error.localizedDescription
-                }
+                handleSwitchFailure(error, themeID: themeID)
             }
+        }
+    }
+
+    private func handleSwitchFailure(_ error: Error, themeID: String) {
+        if let feature = error.premiumRequiredFeature {
+            blockedThemeID = themeID
+            paywallFeature = feature
+        } else {
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -419,9 +444,6 @@ struct ThemeManagerView: View {
         }
         .listStyle(.insetGrouped)
         .disabled(isSwitching)
-        .overlay {
-            if isSwitching { ProgressView("正在确认购买权益…") }
-        }
         .navigationTitle("界面主题")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -512,7 +534,8 @@ struct ThemeManagerView: View {
     static func builtinSubtitle(_ theme: AppTheme) -> String {
         switch theme.id {
         case AppTheme.classic.id: return "香色风格"
-        case AppTheme.dengxiaID: return "书房 · 杂志式发现 · 灯下夜读"
+        case AppTheme.dengxiaID: return "书房 · 宋体刊头 · 山水底色"
+        case AppTheme.yelanID: return "水墨 · 展开式书封"
         default: return "纸墨"
         }
     }

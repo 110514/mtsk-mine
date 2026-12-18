@@ -231,9 +231,6 @@ struct SpeechRoleSettingsView: View {
                     .accessibilityIdentifier("speech.roles.automatic")
                     Button("待确认对白") { openAIReview() }
                         .accessibilityIdentifier("speech.roles.ai.review")
-                    NavigationLink("AI 推荐角色音色") {
-                        OfficialRoleCastingView(text: chapterText, roles: chapterRoles, onConfirm: confirmCasting)
-                    }
                     NavigationLink("角色分析设置") { SpeechRoleAISettingsView() }
                 } header: { Text("自动分配") } footer: {
                     Text("默认离线识别说话人，无法确定的对白由旁白朗读。授权后可以获取 AI 建议。手动标注始终优先。")
@@ -622,7 +619,7 @@ struct SpeechRoleEditor: View {
         return edited.profile(in: profiles.profiles, fallback: fallback ?? profiles.activeProfile)
     }
     private var availableProfiles: [TTSProviderProfile] {
-        let enabled = profiles.profiles.filter(\.isEnabled)
+        let enabled = profiles.profiles.filter { $0.isEnabled && !$0.isOfficial }
         return enabled.contains { $0.id == TTSProviderProfile.defaultSystem.id } ? enabled : [.defaultSystem] + enabled
     }
 

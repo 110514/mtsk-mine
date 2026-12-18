@@ -72,6 +72,11 @@ final class AppSkinStore: ObservableObject {
         self.defaults = defaults
         self.notifications = notifications
         self.library = library
+        if defaults.string(forKey: Self.themeDefaultsKey) == AppTheme.retiredBlackHoleID {
+            defaults.set(AppSkin.refined.rawValue, forKey: AppSkin.defaultsKey)
+            defaults.set(AppTheme.refined.id, forKey: Self.themeDefaultsKey)
+        }
+        defaults.removeObject(forKey: "blackHole.appearance")
         let fallback = AppTheme.builtin(AppSkin.persisted(in: defaults))
         var reason: String?
         var resolved = fallback
@@ -81,7 +86,7 @@ final class AppSkinStore: ObservableObject {
                 // 旧版本只写 app.skin；两个键不一致时以 app.skin 为准（可能被降级后的旧版本改过）。
                 resolved = builtin.base == fallback.base ? builtin : fallback
                 if resolved.id != id, resolved.id == AppTheme.canonicalID(id) {
-                    // 已移除的内置主题（清白）改记成接替它的主题。
+                    // 已移除的内置主题改记成接替它的主题。
                     defaults.set(resolved.id, forKey: Self.themeDefaultsKey)
                 }
                 startupLog = ("startup theme=\(resolved.id) base=\(resolved.base.rawValue) source=builtin"
@@ -138,7 +143,7 @@ final class AppSkinStore: ObservableObject {
 
     /// 切到内置或已安装的主题；导入主题解析失败时抛出校验问题，当前主题不变。
     /// 启用导入的主题需要 Pro，未解锁时抛 `PremiumRequiredError`，当前主题不变。
-    func apply(themeID: String, systemScheme: ColorScheme? = nil) throws {
+    func apply(themeID: String) throws {
         if let builtin = AppTheme.builtin(id: themeID) {
             if let feature = builtin.requiredFeature {
                 do {
@@ -148,7 +153,7 @@ final class AppSkinStore: ObservableObject {
                     throw error
                 }
             }
-            apply(theme: builtin, systemScheme: systemScheme)
+            apply(theme: builtin)
         } else {
             do {
                 try premiumGate?.require(.themeImport)
@@ -166,17 +171,36 @@ final class AppSkinStore: ObservableObject {
         }
     }
 
-    /// 界面操作先等待首次权益结果，避免冷启动时把已购买用户误拦下。
-    func applyResolved(themeID: String, systemScheme: ColorScheme? = nil) async throws {
-        if let builtin = AppTheme.builtin(id: themeID) {
-            if let feature = builtin.requiredFeature {
-                try await premiumGate?.requireResolved(feature)
+    /// 切到某个主题需要哪项权益：内置付费主题用主题自己的，导入主题用 `.themeImport`，
+    /// 免费内置主题与当前主题相同都为 nil。
+    func requiredFeature(forThemeID themeID: String) -> PremiumFeature? {
+        if let builtin = AppTheme.builtin(id: themeID) { return builtin.requiredFeature }
+        return .themeImport
+    }
+
+    /// 权益已有结论时同步切换：成功返回 true；未解锁抛 `PremiumRequiredError`（界面弹付费页）；
+    /// 返回 false 表示权益尚未确认（首次安装且无本机快照、StoreKit 还没返回），由调用方转异步等待。
+    @discardableResult
+    func applyIfResolved(themeID: String) throws -> Bool {
+        if let feature = requiredFeature(forThemeID: themeID), let premiumGate {
+            guard let allowed = premiumGate.resolvedAccess(to: feature) else { return false }
+            guard allowed else {
+                log("apply blocked id=\(themeID) reason=premiumRequired", .info)
+                throw PremiumRequiredError(feature: feature)
             }
-        } else {
-            try await premiumGate?.requireResolved(.themeImport)
+        }
+        try apply(themeID: themeID)
+        return true
+    }
+
+    /// 权益已有结论时同步完成切换；只有尚未确认时才挂起等待 StoreKit 首次结果。
+    func applyResolved(themeID: String) async throws {
+        if try applyIfResolved(themeID: themeID) { return }
+        if let feature = requiredFeature(forThemeID: themeID) {
+            try await premiumGate?.requireResolved(feature)
         }
         try Task.checkCancellation()
-        try apply(themeID: themeID, systemScheme: systemScheme)
+        try apply(themeID: themeID)
     }
 
     func reloadInstalled() {
@@ -320,11 +344,24 @@ final class AppSkinStore: ObservableObject {
         }
     }
 
-    func installResolved(_ candidate: ThemePackage.Candidate, activate: Bool) async throws {
-        if activate || candidate.summary.id == theme.id {
+    /// 权益已有结论时同步安装：语义同 `applyIfResolved`，返回 false 表示需要异步等待。
+    @discardableResult
+    func installIfResolved(_ candidate: ThemePackage.Candidate, activate: Bool) throws -> Bool {
+        if activate || candidate.summary.id == theme.id, let premiumGate {
             // 在替换磁盘文件之前确认权益，避免被拦截后只安装了一半。
-            try await premiumGate?.requireResolved(.themeImport)
+            guard let allowed = premiumGate.resolvedAccess(to: .themeImport) else { return false }
+            guard allowed else {
+                log("install blocked id=\(candidate.summary.id) reason=premiumRequired", .info)
+                throw PremiumRequiredError(feature: .themeImport)
+            }
         }
+        try install(candidate, activate: activate)
+        return true
+    }
+
+    func installResolved(_ candidate: ThemePackage.Candidate, activate: Bool) async throws {
+        if try installIfResolved(candidate, activate: activate) { return }
+        try await premiumGate?.requireResolved(.themeImport)
         try Task.checkCancellation()
         try install(candidate, activate: activate)
     }
@@ -366,58 +403,8 @@ final class AppSkinStore: ObservableObject {
         publishLibrary(.init(entries: installed.filter { $0.id != id }, themes: themes))
     }
 
-    /// 换进 / 换出灯下时顺带切换阅读主题：灯下的「正文」就是灯下纸。
-    /// 换出时，如果还停在灯下纸 / 灯下（夜），就还原换进之前的阅读主题；用户导入的阅读主题（负索引）不动。
-    private func syncDengxiaReaderTheme(from old: AppTheme, to new: AppTheme) {
-        let key = "reader.theme.index"
-        let savedKey = "dengxia.previousReaderThemeIndex"
-        let wasDengxia = old.layout.readerChrome.isDengxia
-        let isDengxia = new.layout.readerChrome.isDengxia
-        guard wasDengxia != isDengxia else { return }
-        let paper = ReaderThemeOption.presets.first { $0.id == ReaderThemeOption.dengxiaPaperID }?.storageIndex
-        let night = ReaderThemeOption.presets.first { $0.id == ReaderThemeOption.dengxiaNightID }?.storageIndex
-        guard let paper, let night else { return }
-        let current = defaults.integer(forKey: key)
-        if isDengxia {
-            guard current >= 0, current != paper, current != night else { return }
-            defaults.set(current, forKey: savedKey)
-            defaults.set(paper, forKey: key)
-        } else {
-            if current == paper || current == night, defaults.object(forKey: savedKey) != nil {
-                defaults.set(defaults.integer(forKey: savedKey), forKey: key)
-            }
-            defaults.removeObject(forKey: savedKey)
-        }
-    }
-
-    private func syncYelanReaderTheme(entering: Bool, systemScheme: ColorScheme?) {
-        let key = "reader.theme.index"
-        let savedKey = "yelan.previousReaderThemeIndex"
-        let current = defaults.integer(forKey: key)
-        let paper = ReaderThemeOption.option(forStorageIndex: current)
-        if entering {
-            guard current >= 0, !paper.isYelanPaper else { return }
-            defaults.set(current, forKey: savedKey)
-            let appearance = YelanAppearance.stored(defaults.string(forKey: YelanAppearance.defaultsKey) ?? "")
-            let isDark = (appearance.colorScheme ?? systemScheme).map { $0 == .dark } ?? paper.isDark
-            defaults.set(isDark ? ReaderThemeOption.yelanNightIndex : ReaderThemeOption.yelanPaperIndex, forKey: key)
-        } else {
-            if paper.isYelanPaper {
-                let previous = defaults.object(forKey: savedKey) as? Int ?? (paper.isDark ? 11 : 12)
-                defaults.set(previous, forKey: key)
-            }
-            defaults.removeObject(forKey: savedKey)
-        }
-    }
-
-    private func apply(theme: AppTheme, systemScheme: ColorScheme? = nil) {
-        if self.theme.id == AppTheme.yelanID, theme.id != AppTheme.yelanID {
-            syncYelanReaderTheme(entering: false, systemScheme: nil)
-        }
-        syncDengxiaReaderTheme(from: self.theme, to: theme)
-        if theme.id == AppTheme.yelanID, self.theme.id != AppTheme.yelanID {
-            syncYelanReaderTheme(entering: true, systemScheme: systemScheme)
-        }
+    /// 应用皮肤只写界面偏好。正文、单书方案和自动日夜均由阅读器管理。
+    private func apply(theme: AppTheme) {
         log("apply id=\(theme.id) name=\(theme.title) base=\(theme.base.rawValue) previous=\(self.theme.id) revision=\(revision + 1)")
         defaults.set(theme.id, forKey: Self.themeDefaultsKey)
         // 也写基础皮肤：降级到只认 app.skin 的旧版本时还能保持相近的外观。

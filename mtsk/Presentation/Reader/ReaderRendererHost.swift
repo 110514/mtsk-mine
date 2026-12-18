@@ -67,6 +67,7 @@ struct ReaderRendererHost: View {
     let onCenterTap: () -> Void
     let onReachLeadingEdge: () -> Void
     let onReachTrailingEdge: () -> Void
+    let slideLoad: ReaderPageTurnPolicy.SlideChapterLoad
     var speechPosition: ReadAloudSpeechPosition? = nil
     var speechFollowMode: ReaderSpeechFollowMode = .following
     var onUserPageNavigation: () -> Void = {}
@@ -122,7 +123,8 @@ struct ReaderRendererHost: View {
                 weight: typography.titleFontWeight,
                 wordSpacing: typography.titleWordSpacing,
                 lineSpacing: typography.titleLineSpacing,
-                paragraphSpacing: typography.titleParagraphSpacing,
+                topSpacing: typography.titleTopSpacing,
+                bottomSpacing: typography.titleBottomSpacing,
                 alignment: typography.titleAlignmentRaw == 1 ? .center : (typography.titleAlignmentRaw == 2 ? .right : .left)
             ),
             alignment: alignment,
@@ -150,6 +152,7 @@ struct ReaderRendererHost: View {
             onCenterTap: onCenterTap,
             onReachLeadingEdge: onReachLeadingEdge,
             onReachTrailingEdge: onReachTrailingEdge,
+            slideLoad: slideLoad,
             onUserPageNavigation: onUserPageNavigation,
             mediaHTML: mediaHTML,
             contentTitle: contentTitle,

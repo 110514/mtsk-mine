@@ -104,18 +104,13 @@ struct ReaderLivePreviewContext: Equatable {
 // MARK: - 3-Tier Invalidation Planner (Overlay-Only / Geometry Re-Slice / Full Text Rebuild)
 
 enum ReaderPreviewFocusMode: Equatable, Hashable, Sendable {
-    /// Focuses page 0 (chapter start) for title & header sections so long chapters never paginate past page 0.
+    /// Editor preview keeps chapter page 0 fixed across all tabs.
     case chapterStart
-    /// Focuses the page covering `context.textOffset` for body & footer sections.
+    /// Fullscreen preview focuses the page covering `context.textOffset`.
     case readingAnchor
 
-    init(section: ReaderTypographySection) {
-        switch section {
-        case .title, .header:
-            self = .chapterStart
-        case .body, .footer:
-            self = .readingAnchor
-        }
+    init(isFullscreen: Bool) {
+        self = isFullscreen ? .readingAnchor : .chapterStart
     }
 
     var prioritizesChapterStart: Bool {
@@ -174,7 +169,8 @@ struct ReaderPreviewTypographyTextKey: Equatable, Hashable, Sendable {
     let titleFontSizeOffset: Double
     let titleFontWeight: Double
     let titleLineSpacing: Double
-    let titleParagraphSpacing: Double
+    let titleTopSpacing: Double
+    let titleBottomSpacing: Double
     let titleWordSpacing: Double
     let dialogueHighlight: ReaderDialogueHighlightSettings
     let textColor: ReaderPreviewColorSignature
@@ -197,7 +193,8 @@ struct ReaderPreviewTypographyTextKey: Equatable, Hashable, Sendable {
         self.titleFontSizeOffset = draft.titleFontSizeOffset
         self.titleFontWeight = draft.titleFontWeight
         self.titleLineSpacing = draft.titleLineSpacing
-        self.titleParagraphSpacing = draft.titleParagraphSpacing
+        self.titleTopSpacing = draft.titleTopSpacing
+        self.titleBottomSpacing = draft.titleBottomSpacing
         self.titleWordSpacing = draft.titleWordSpacing
         self.dialogueHighlight = context.dialogueHighlight
         self.textColor = ReaderPreviewColorSignature(
@@ -247,7 +244,7 @@ struct ReaderPreviewViewportGeometryKey: Equatable, Hashable, Sendable {
         draft: ReaderLayoutPreferences,
         context: ReaderLivePreviewContext,
         referenceSize: CGSize,
-        activeSection: ReaderTypographySection
+        focusMode: ReaderPreviewFocusMode
     ) {
         self.viewportWidthHalfPt = Int((referenceSize.width * 2).rounded())
         self.viewportHeightHalfPt = Int((referenceSize.height * 2).rounded())
@@ -273,7 +270,7 @@ struct ReaderPreviewViewportGeometryKey: Equatable, Hashable, Sendable {
         self.footerFontSize = draft.footerFontSize
         self.allowsDoubleColumn = context.allowsDoubleColumn
         self.turnPageType = context.turnPageType
-        self.focusMode = ReaderPreviewFocusMode(section: activeSection)
+        self.focusMode = focusMode
     }
 }
 
@@ -323,14 +320,14 @@ struct ReaderLivePreviewInvalidationPlanner {
         draft: ReaderLayoutPreferences,
         context: ReaderLivePreviewContext,
         referenceSize: CGSize,
-        activeSection: ReaderTypographySection
+        focusMode: ReaderPreviewFocusMode = .chapterStart
     ) -> (action: ReaderLivePreviewInvalidationAction, nextState: ReaderLivePreviewRenderState) {
         let nextTextKey = ReaderPreviewTypographyTextKey(draft: draft, context: context)
         let nextGeometryKey = ReaderPreviewViewportGeometryKey(
             draft: draft,
             context: context,
             referenceSize: referenceSize,
-            activeSection: activeSection
+            focusMode: focusMode
         )
         let nextLayout = ReaderViewportLayout.make(
             for: draft,
@@ -367,6 +364,27 @@ struct ReaderLivePreviewInvalidationPlanner {
         let nextCol = nextLayout.columnSize
         let columnWidthChanged = abs(prevCol.width - nextCol.width) > 0.01
         let columnHeightChanged = abs(prevCol.height - nextCol.height) > 0.01
+        let prevSafe = ReaderTypographyLimits.safeTitleSpacings(
+            top: draft.titleTopSpacing,
+            bottom: draft.titleBottomSpacing,
+            availableHeight: previous.viewportLayout.titleSpacingReferenceHeight,
+            maxNegativeTopSpacing: previous.geometryKey.isScrollMode ? 0 : previous.viewportLayout.maxTitleUpwardShift
+        )
+        let nextSafe = ReaderTypographyLimits.safeTitleSpacings(
+            top: draft.titleTopSpacing,
+            bottom: draft.titleBottomSpacing,
+            availableHeight: nextLayout.titleSpacingReferenceHeight,
+            maxNegativeTopSpacing: nextGeometryKey.isScrollMode ? 0 : nextLayout.maxTitleUpwardShift
+        )
+        let effectiveTitleSpacingsChanged = abs(prevSafe.top - nextSafe.top) > 0.01
+            || abs(prevSafe.bottom - nextSafe.bottom) > 0.01
+        let hasChapterTitle = !ReaderInlineMedia.displayTitle(
+            contentTitle: context.contentTitle ?? "",
+            chapterTitle: context.chapterTitle
+        ).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let headingAnchorOffsetChanged = hasChapterTitle
+            && !nextGeometryKey.isScrollMode
+            && abs(previous.viewportLayout.chapterHeadingAnchorOffset - nextLayout.chapterHeadingAnchorOffset) > 0.01
         let doubleColumnChanged = previous.viewportLayout.isDoubleColumn != nextLayout.isDoubleColumn
         let scrollModeChanged = previous.geometryKey.isScrollMode != nextGeometryKey.isScrollMode
         let totalUTF16 = context.bodyText.utf16.count
@@ -378,6 +396,8 @@ struct ReaderLivePreviewInvalidationPlanner {
 
         let needsReslice = columnWidthChanged
             || columnHeightChanged
+            || effectiveTitleSpacingsChanged
+            || headingAnchorOffsetChanged
             || doubleColumnChanged
             || scrollModeChanged
             || needsFurtherSlicing
@@ -423,6 +443,7 @@ struct ReaderLivePreviewView: View {
     let mode: ReaderLivePreviewMode
     let activeGuide: ReaderPreviewGuideKind?
     let appearanceLibrary: ReaderAppearanceLibrary
+    var isFullscreen: Bool = false
 
     @Environment(\.windowMetrics) private var windowMetrics
 
@@ -436,6 +457,118 @@ struct ReaderLivePreviewView: View {
     @GestureState private var activeDragTranslation: CGSize = .zero
 
     private static let coalesceDebounceNs: UInt64 = 50_000_000
+
+    private var focusMode: ReaderPreviewFocusMode {
+        ReaderPreviewFocusMode(isFullscreen: isFullscreen)
+    }
+
+    static func effectiveTopElementVisibility(
+        for pageModel: MTSKPageViewModel?,
+        visibility: ReaderPageInfoVisibility,
+        viewportLayout: ReaderViewportLayout,
+        isScrollMode: Bool,
+        isFullscreen: Bool = false,
+        activeSection: ReaderTypographySection = .body
+    ) -> (pageInfoVisibility: ReaderPageInfoVisibility, showsChapterHeading: Bool) {
+        guard let pageModel else { return (visibility, false) }
+        let headingMetrics: (topSpacing: CGFloat, textHeight: CGFloat, bottomSpacing: CGFloat, totalHeight: CGFloat)?
+        if let block = pageModel.titleBlock, pageModel.pageIndex == 0 {
+            if isScrollMode {
+                headingMetrics = block.textHeight > 0
+                    ? (block.topSpacing, block.textHeight, block.bottomSpacing, block.height)
+                    : nil
+            } else {
+                let resolved = block.resolvedMetrics(maxHeight: max(viewportLayout.columnSize.height, 0))
+                headingMetrics = resolved.textHeight > 0 ? resolved : nil
+            }
+        } else {
+            headingMetrics = nil
+        }
+        let hasHeading = headingMetrics != nil
+
+        if isFullscreen {
+            guard !isScrollMode else { return (visibility, hasHeading) }
+            var effective = visibility
+            effective.showChapterTitle = pageModel.shouldShowHeaderChapterTitle(
+                visibility: visibility,
+                maxHeadingHeight: max(viewportLayout.columnSize.height, 0)
+            )
+            return (effective, hasHeading)
+        }
+
+        let headerText = pageModel.chapterTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasValidHeader = visibility.showChapterTitle
+            && !headerText.isEmpty
+            && viewportLayout.title.width > 0
+            && viewportLayout.title.height > 0
+        guard hasValidHeader, let headingMetrics else {
+            return (visibility, hasHeading)
+        }
+
+        let headingRect = CGRect(
+            x: viewportLayout.body.minX,
+            y: viewportLayout.chapterHeadingBaselineY + headingMetrics.topSpacing,
+            width: viewportLayout.columnSize.width,
+            height: headingMetrics.textHeight
+        )
+        guard viewportLayout.title.intersects(headingRect) else {
+            return (visibility, true)
+        }
+
+        if activeSection == .header {
+            return (visibility, false)
+        }
+        var effective = visibility
+        effective.showChapterTitle = false
+        return (effective, true)
+    }
+
+    static func actualSizeTitleDefaultTopY(layout: ReaderViewportLayout, topSpacing: CGFloat?) -> CGFloat {
+        let headingTopY = layout.chapterHeadingBaselineY + min(0, topSpacing ?? 0)
+        return max(0, headingTopY - 14)
+    }
+
+    static func effectiveTitleGuideMetrics(
+        titleBlock: MTSKChapterTitleBlock?,
+        draft: ReaderLayoutPreferences,
+        layout: ReaderViewportLayout,
+        isScrollMode: Bool
+    ) -> (topSpacing: CGFloat, textHeight: CGFloat, bottomSpacing: CGFloat, totalHeight: CGFloat) {
+        if let titleBlock {
+            if isScrollMode {
+                return (titleBlock.topSpacing, titleBlock.textHeight, titleBlock.bottomSpacing, titleBlock.height)
+            }
+            return titleBlock.resolvedMetrics(maxHeight: max(layout.columnSize.height, 0))
+        }
+        let spacings = ReaderTypographyLimits.safeTitleSpacings(
+            top: draft.titleTopSpacing,
+            bottom: draft.titleBottomSpacing,
+            availableHeight: layout.titleSpacingReferenceHeight,
+            maxNegativeTopSpacing: isScrollMode ? 0 : layout.maxTitleUpwardShift
+        )
+        return (spacings.top, 0, spacings.bottom, 0)
+    }
+
+    static func canvasPresentation(
+        isFullscreen: Bool,
+        mode: ReaderLivePreviewMode,
+        containerSize: CGSize,
+        referenceSize: CGSize
+    ) -> (scale: CGFloat, padding: CGFloat, cornerRadius: CGFloat, usesAutoFocusPan: Bool) {
+        if isFullscreen {
+            return (scale: 1, padding: 0, cornerRadius: 0, usesAutoFocusPan: false)
+        }
+        switch mode {
+        case .fitPage:
+            let pad: CGFloat = 12
+            let availW = max(1, containerSize.width - pad * 2)
+            let availH = max(1, containerSize.height - pad * 2)
+            let scale = min(availW / max(1, referenceSize.width), availH / max(1, referenceSize.height))
+            return (scale: scale, padding: pad, cornerRadius: 10, usesAutoFocusPan: false)
+        case .actualSize:
+            return (scale: 1, padding: 0, cornerRadius: 0, usesAutoFocusPan: true)
+        }
+    }
 
     private var referenceSize: CGSize {
         ReaderLivePreviewContext.resolvedReferenceSize(
@@ -451,7 +584,7 @@ struct ReaderLivePreviewView: View {
                 draft: draft,
                 context: context,
                 referenceSize: referenceSize,
-                activeSection: activeSection
+                focusMode: focusMode
             ),
             headerFontWeight: draft.headerFontWeight,
             footerFontWeight: draft.footerFontWeight,
@@ -477,25 +610,33 @@ struct ReaderLivePreviewView: View {
                         displayPageIndex: resolvedPage.pageIndex,
                         displayTotalPages: resolvedPage.totalPages,
                         bookProgress: context.bookProgress,
+                        isScrollMode: context.turnPageType == 3,
+                        isFullscreen: isFullscreen,
+                        activeSection: activeSection,
                         activeGuide: activeGuide,
                         appearanceLibrary: appearanceLibrary
                     )
                     .frame(width: referenceSize.width, height: referenceSize.height)
 
-                    if mode == .fitPage {
-                        let pad: CGFloat = 12
-                        let availW = max(1, containerSize.width - pad * 2)
-                        let availH = max(1, containerSize.height - pad * 2)
-                        let scale = min(availW / referenceSize.width, availH / referenceSize.height)
+                    let presentation = Self.canvasPresentation(
+                        isFullscreen: isFullscreen,
+                        mode: mode,
+                        containerSize: containerSize,
+                        referenceSize: referenceSize
+                    )
+                    if isFullscreen {
                         canvas
-                            .scaleEffect(scale, anchor: .center)
+                            .frame(width: containerSize.width, height: containerSize.height, alignment: .topLeading)
+                    } else if mode == .fitPage {
+                        canvas
+                            .scaleEffect(presentation.scale, anchor: .center)
                             .frame(
-                                width: referenceSize.width * scale,
-                                height: referenceSize.height * scale
+                                width: referenceSize.width * presentation.scale,
+                                height: referenceSize.height * presentation.scale
                             )
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: presentation.cornerRadius, style: .continuous))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                RoundedRectangle(cornerRadius: presentation.cornerRadius, style: .continuous)
                                     .stroke(Color.primary.opacity(0.14), lineWidth: 1)
                             )
                             .shadow(color: Color.black.opacity(0.18), radius: 8, y: 3)
@@ -539,7 +680,7 @@ struct ReaderLivePreviewView: View {
                     context.theme.fallbackBackgroundColor
                 }
 
-                if context.isSampleContent {
+                if !isFullscreen && context.isSampleContent {
                     VStack {
                         HStack {
                             Spacer()
@@ -594,7 +735,7 @@ struct ReaderLivePreviewView: View {
 
     private var previewBackdrop: some View {
         Group {
-            if mode == .fitPage {
+            if !isFullscreen && mode == .fitPage {
                 Color.black.opacity(context.theme.isDark ? 0.35 : 0.10)
             } else {
                 context.theme.fallbackBackgroundColor
@@ -611,7 +752,7 @@ struct ReaderLivePreviewView: View {
                 draft: draft,
                 context: context,
                 referenceSize: referenceSize,
-                activeSection: activeSection
+                focusMode: focusMode
             )
             if case .overlayOnly(let nextLayout) = probe.action {
                 latestOverlayLayout = nextLayout
@@ -619,6 +760,7 @@ struct ReaderLivePreviewView: View {
                 if let current = renderedOutput,
                    abs(current.viewportLayout.columnSize.width - nextLayout.columnSize.width) <= 0.01,
                    abs(current.viewportLayout.columnSize.height - nextLayout.columnSize.height) <= 0.01,
+                   abs(current.viewportLayout.chapterHeadingAnchorOffset - nextLayout.chapterHeadingAnchorOffset) <= 0.01,
                    current.viewportLayout.isDoubleColumn == nextLayout.isDoubleColumn {
                     renderedOutput = current.updatingViewportLayout(nextLayout)
                 }
@@ -631,7 +773,7 @@ struct ReaderLivePreviewView: View {
             draft: draft,
             context: context,
             referenceSize: referenceSize,
-            activeSection: activeSection
+            focusMode: focusMode
         )
 
         switch planned.action {
@@ -719,8 +861,7 @@ struct ReaderLivePreviewView: View {
                 self.inFlightRenderState = nil
                 self.renderTask = nil
 
-                let currentFocusMode = ReaderPreviewFocusMode(section: self.activeSection)
-                if !currentFocusMode.prioritizesChapterStart,
+                if !self.focusMode.prioritizesChapterStart,
                    !finalOutput.coversUTF16Offset(self.context.textOffset) {
                     self.handleInputChange()
                 }
@@ -757,7 +898,7 @@ struct ReaderLivePreviewView: View {
     }
 
     private func selectPage(from output: MTSKReaderTypesettingOutput) -> ResolvedPreviewPage {
-        let prioritizeStart = ReaderPreviewFocusMode(section: activeSection).prioritizesChapterStart
+        let prioritizeStart = focusMode.prioritizesChapterStart
         if !output.pageModels.isEmpty {
             let targetIndex: Int
             if prioritizeStart {
@@ -839,13 +980,20 @@ struct ReaderLivePreviewView: View {
         } else if activeGuide == .bottomMargin || activeGuide == .footerMargins || activeSection == .footer {
             targetTopY = maxScrollY
         } else if activeSection == .title {
-            let headingHeight = pageModel?.titleBlock?.height ?? 0
-            if activeGuide == .titleParagraphSpacing, headingHeight > 0 {
+            let metrics = pageModel?.titleBlock.map { block in
+                context.turnPageType == 3
+                    ? (topSpacing: block.topSpacing, textHeight: block.textHeight, bottomSpacing: block.bottomSpacing, totalHeight: block.height)
+                    : block.resolvedMetrics(maxHeight: max(layout.columnSize.height, 0))
+            }
+            if activeGuide == .titleTopSpacing, let metrics, metrics.textHeight > 0 {
+                let junctionY = layout.chapterHeadingBaselineY + metrics.topSpacing
+                targetTopY = junctionY - containerSize.height * 0.35
+            } else if activeGuide == .titleBottomSpacing, let metrics, metrics.textHeight > 0 {
                 // Keep heading last line + first paragraph start centered in the preview viewport.
-                let junctionY = layout.body.minY + headingHeight
+                let junctionY = layout.body.minY + metrics.totalHeight
                 targetTopY = junctionY - containerSize.height * 0.48
             } else {
-                targetTopY = max(0, layout.body.minY - 14)
+                targetTopY = Self.actualSizeTitleDefaultTopY(layout: layout, topSpacing: metrics?.topSpacing)
             }
         } else {
             // Body tab: focus around the current reading anchor within the page.
@@ -861,7 +1009,9 @@ struct ReaderLivePreviewView: View {
     private func anchorFractionInPage(pageModel: MTSKPageViewModel?) -> CGFloat {
         guard let pageModel else { return 0 }
         let range = pageModel.sourceUTF16Range
-        guard range.length > 0 else { return 0 }
+        let inLeft = range.length > 0 && NSLocationInRange(context.textOffset, range)
+        let inRight = pageModel.secondarySourceUTF16Range.map { $0.length > 0 && NSLocationInRange(context.textOffset, $0) } ?? false
+        guard inLeft || inRight, range.length > 0 else { return 0 }
         let localOffset = max(0, min(context.textOffset - range.location, range.length))
         return CGFloat(localOffset) / CGFloat(range.length)
     }
@@ -915,22 +1065,22 @@ struct ReaderFullscreenPreviewOverlay: View {
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            context.theme.fallbackBackgroundColor
-                .ignoresSafeArea()
-
             ReaderLivePreviewView(
                 context: context,
                 draft: draft,
                 activeSection: activeSection,
-                mode: .fitPage,
+                mode: .actualSize,
                 activeGuide: nil,
-                appearanceLibrary: appearanceLibrary
+                appearanceLibrary: appearanceLibrary,
+                isFullscreen: true
             )
-            .ignoresSafeArea()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(context.theme.fallbackBackgroundColor)
             .contentShape(Rectangle())
             .onTapGesture {
                 onDismiss()
             }
+            .ignoresSafeArea(.all)
 
             Button {
                 AppHaptics.light()
@@ -976,6 +1126,9 @@ private struct MTSKPreviewPageCanvasView: View {
     let displayPageIndex: Int
     let displayTotalPages: Int
     let bookProgress: Double
+    let isScrollMode: Bool
+    let isFullscreen: Bool
+    let activeSection: ReaderTypographySection
     let activeGuide: ReaderPreviewGuideKind?
     let appearanceLibrary: ReaderAppearanceLibrary
 
@@ -993,6 +1146,14 @@ private struct MTSKPreviewPageCanvasView: View {
     }
 
     var body: some View {
+        let topVisibility = ReaderLivePreviewView.effectiveTopElementVisibility(
+            for: pageModel,
+            visibility: draft.pageInfoVisibility,
+            viewportLayout: output.viewportLayout,
+            isScrollMode: isScrollMode,
+            isFullscreen: isFullscreen,
+            activeSection: activeSection
+        )
         ZStack(alignment: .topLeading) {
             // 1. Theme solid fallback + paper texture
             theme.fallbackBackgroundColor
@@ -1009,6 +1170,8 @@ private struct MTSKPreviewPageCanvasView: View {
                 MTSKPreviewTextLayerView(
                     layout: output.viewportLayout,
                     pageModel: pageModel,
+                    isScrollMode: isScrollMode,
+                    showsChapterHeading: topVisibility.showsChapterHeading,
                     textColor: UIColor(theme.textColor),
                     subTextColor: UIColor(theme.subTextColor)
                 )
@@ -1020,7 +1183,7 @@ private struct MTSKPreviewPageCanvasView: View {
                 chapterTitle: pageModel?.chapterTitle ?? "",
                 chapterPageText: chapterPageText,
                 bookProgressText: bookProgressText,
-                visibility: draft.pageInfoVisibility,
+                visibility: topVisibility.pageInfoVisibility,
                 widgetInsets: draft.widgetInsets,
                 snapshot: previewSnapshot,
                 safeAreaInsets: safeAreaInsets,
@@ -1040,7 +1203,8 @@ private struct MTSKPreviewPageCanvasView: View {
                     safeAreaInsets: safeAreaInsets,
                     layout: output.viewportLayout,
                     draft: draft,
-                    titleBlock: pageModel?.titleBlock
+                    titleBlock: pageModel?.titleBlock,
+                    isScrollMode: isScrollMode
                 )
                 .frame(width: referenceSize.width, height: referenceSize.height)
                 .allowsHitTesting(false)
@@ -1056,6 +1220,8 @@ private struct MTSKPreviewPageCanvasView: View {
 private struct MTSKPreviewTextLayerView: UIViewRepresentable {
     let layout: ReaderViewportLayout
     let pageModel: MTSKPageViewModel
+    let isScrollMode: Bool
+    let showsChapterHeading: Bool
     let textColor: UIColor
     let subTextColor: UIColor
 
@@ -1067,6 +1233,8 @@ private struct MTSKPreviewTextLayerView: UIViewRepresentable {
         view.configure(
             layout: layout,
             pageModel: pageModel,
+            isScrollMode: isScrollMode,
+            showsChapterHeading: showsChapterHeading,
             textColor: textColor,
             subTextColor: subTextColor
         )
@@ -1102,21 +1270,41 @@ private struct MTSKPreviewTextLayerView: UIViewRepresentable {
         func configure(
             layout: ReaderViewportLayout,
             pageModel: MTSKPageViewModel,
+            isScrollMode: Bool,
+            showsChapterHeading: Bool,
             textColor: UIColor,
             subTextColor: UIColor
         ) {
             let columnSize = layout.columnSize
-            let headingHeight = min(pageModel.titleBlock?.height ?? 0, max(columnSize.height - 40, 0))
+            let headingMetrics: (topSpacing: CGFloat, textHeight: CGFloat, bottomSpacing: CGFloat, totalHeight: CGFloat)?
+            let truncatesTail: Bool
+            if let block = pageModel.titleBlock, pageModel.pageIndex == 0 {
+                if isScrollMode {
+                    headingMetrics = block.textHeight > 0
+                        ? (block.topSpacing, block.textHeight, block.bottomSpacing, block.height)
+                        : nil
+                    truncatesTail = false
+                } else {
+                    let maxHeadingHeight = max(columnSize.height, 0)
+                    let resolved = block.resolvedMetrics(maxHeight: maxHeadingHeight)
+                    headingMetrics = resolved.textHeight > 0 ? resolved : nil
+                    truncatesTail = block.truncatesTail || resolved.textHeight < block.textHeight
+                }
+            } else {
+                headingMetrics = nil
+                truncatesTail = false
+            }
+            let headingHeight = headingMetrics?.totalHeight ?? 0
 
-            if let block = pageModel.titleBlock, headingHeight > 0 {
-                headingLabel.attributedText = block.attributedText
+            if showsChapterHeading, let block = pageModel.titleBlock, let headingMetrics {
+                headingLabel.attributedText = block.attributedText(truncatingTail: truncatesTail)
                 headingLabel.textColor = textColor
                 headingLabel.isHidden = false
                 headingLabel.frame = CGRect(
                     x: layout.body.minX,
-                    y: layout.body.minY,
+                    y: layout.chapterHeadingBaselineY + headingMetrics.topSpacing,
                     width: columnSize.width,
-                    height: headingHeight
+                    height: headingMetrics.textHeight
                 )
             } else {
                 headingLabel.isHidden = true
@@ -1158,6 +1346,7 @@ private struct ReaderPreviewGuideOverlay: View {
     let layout: ReaderViewportLayout
     let draft: ReaderLayoutPreferences
     let titleBlock: MTSKChapterTitleBlock?
+    let isScrollMode: Bool
 
     private let guideColor = Color(red: 0.90, green: 0.34, blue: 0.24)
     private let baselineGuideColor = Color(red: 0.16, green: 0.54, blue: 0.88)
@@ -1241,28 +1430,61 @@ private struct ReaderPreviewGuideOverlay: View {
                 guidePill("左右边距 \(Int(draft.horizontalPadding.rounded()))")
                     .position(x: referenceSize.width / 2, y: layout.body.minY + 24)
 
-            case .titleParagraphSpacing:
-                let headingHeight = min(titleBlock?.height ?? 0, max(layout.columnSize.height - 40, 0))
-                let bodyStartY = layout.body.minY + headingHeight
-                let textHeight: CGFloat = {
-                    guard let block = titleBlock else { return 0 }
-                    let rect = block.attributedText.boundingRect(
-                        with: CGSize(width: layout.columnSize.width, height: .greatestFiniteMagnitude),
-                        options: [.usesLineFragmentOrigin, .usesFontLeading],
-                        context: nil
+            case .titleTopSpacing:
+                let metrics = ReaderLivePreviewView.effectiveTitleGuideMetrics(
+                    titleBlock: titleBlock,
+                    draft: draft,
+                    layout: layout,
+                    isScrollMode: isScrollMode
+                )
+                let baselineY = layout.chapterHeadingBaselineY
+                let headingTopY = baselineY + metrics.topSpacing
+                let bandTop = min(baselineY, headingTopY)
+                let bandHeight = abs(metrics.topSpacing)
+                if bandHeight > 0.5 {
+                    Rectangle()
+                        .fill((metrics.topSpacing < 0 ? baselineGuideColor : guideColor).opacity(0.16))
+                        .frame(width: layout.columnSize.width, height: bandHeight)
+                        .offset(x: layout.body.minX, y: bandTop)
+                }
+                baselineHorizontalLine(y: baselineY)
+                baselineTag(isScrollMode ? "默认 0" : "标题基准 0")
+                    .position(
+                        x: max(54, referenceSize.width - 48),
+                        y: baselineY <= 16 ? baselineY + 11 : max(12, baselineY - 11)
                     )
-                    return min(ceil(rect.height), headingHeight)
-                }()
-                let gapTop = layout.body.minY + textHeight
+                dashedHorizontalLine(y: headingTopY)
+                guidePill("标题上间距 \(signedOffsetText(Double(metrics.topSpacing)))")
+                    .position(
+                        x: referenceSize.width / 2,
+                        y: max(20, min(referenceSize.height - 20, max(baselineY, headingTopY) + 16))
+                    )
+
+            case .titleBottomSpacing:
+                let metrics = ReaderLivePreviewView.effectiveTitleGuideMetrics(
+                    titleBlock: titleBlock,
+                    draft: draft,
+                    layout: layout,
+                    isScrollMode: isScrollMode
+                )
+                let gapTop = layout.chapterHeadingBaselineY + metrics.topSpacing + metrics.textHeight
+                let bodyStartY = layout.body.minY + metrics.totalHeight
                 let gapHeight = max(0, bodyStartY - gapTop)
-                Rectangle()
-                    .fill(guideColor.opacity(0.16))
-                    .frame(width: layout.columnSize.width, height: gapHeight)
-                    .offset(x: layout.body.minX, y: gapTop)
+                if gapHeight > 0.5 {
+                    Rectangle()
+                        .fill(guideColor.opacity(0.16))
+                        .frame(width: layout.columnSize.width, height: gapHeight)
+                        .offset(x: layout.body.minX, y: gapTop)
+                }
                 dashedHorizontalLine(y: gapTop)
                 dashedHorizontalLine(y: bodyStartY)
-                guidePill("标题段距 \(Int(draft.titleParagraphSpacing.rounded()))")
-                    .position(x: referenceSize.width / 2, y: gapTop + max(gapHeight / 2, 14))
+                let minGapText = "\(Int(metrics.bottomSpacing.rounded()))"
+                let actualGapText = "\(Int(gapHeight.rounded()))"
+                let bottomGuideLabel = !isScrollMode && metrics.textHeight > 0 && gapHeight > metrics.bottomSpacing + 0.5
+                    ? "标题下间距 ≥\(minGapText)（实际 \(actualGapText)）"
+                    : "标题下间距 \(minGapText)"
+                guidePill(bottomGuideLabel)
+                    .position(x: referenceSize.width / 2, y: max(20, min(referenceSize.height - 20, gapTop + max(gapHeight / 2, 14))))
 
             case .headerMargins:
                 let baselineY = ReaderViewportLayout.titleTopBaseline(safeAreaTop: safeAreaInsets.top)

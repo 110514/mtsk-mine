@@ -90,6 +90,20 @@ enum SpeechListeningQuickStart {
         }
         return profile
     }
+
+    /// 听书入口共用判断：这本书选过模式和服务且仍可用时先启用上次服务并直接开播。
+    /// 返回 true 表示已处理启动，调用方不用再弹听书设置页。在线与本地阅读器共用。
+    @MainActor
+    static func startIfReady(
+        bookID: String,
+        selectProfile: (TTSProviderProfile) -> Void,
+        onStart: () -> Void
+    ) -> Bool {
+        guard let profile = readyProfile(forBook: bookID) else { return false }
+        selectProfile(profile)
+        onStart()
+        return true
+    }
 }
 
 extension View {
@@ -855,7 +869,7 @@ struct SpeechListeningSetupView: View {
                     }
                 } label: {
                     HStack(spacing: AppSpacing.small) {
-                        Text("非 Pro 版本仅支持 iOS 系统语音及官方模型试听")
+                        Text("免费使用 iOS 系统语音")
                             .appFont(size: 13)
                             .foregroundStyle(InkPaper.secondaryText)
                             .multilineTextAlignment(.leading)

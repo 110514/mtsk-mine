@@ -73,6 +73,15 @@ enum SearchResultFilterMode: String, CaseIterable, Identifiable, Codable {
         let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines)
         return SearchResultFilterMode(rawValue: trimmed ?? "") ?? .noFilter
     }
+
+    var usesXBSKeywordPrefilter: Bool {
+        switch self {
+        case .noFilter, .authorContains:
+            return false
+        case .containsKeyword, .exactMatch:
+            return true
+        }
+    }
 }
 
 struct SearchBooksResponse {
@@ -303,20 +312,37 @@ struct SearchBooksUseCase {
         } else {
             throw ReaderError.invalidSource("未找到指定书源：\(sourceID)")
         }
-        let perSourceTimeout = max(environment.requestTimeout, 30)
+        let perSourceTimeout = SearchSchedulingPolicy.perSourceTimeout(
+            requestTimeout: environment.requestTimeout,
+            isSingleSource: true,
+            usesWebView: false
+        )
         do {
             let (items, report) = try await withSearchSourceTimeout(seconds: perSourceTimeout) {
-                // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission.withPermit 注释）。
-                // 老系统跳过：搜索结果不做关键字过滤（isEnabled 默认 true），功能降级不崩。
+                let usesPrefilter = resultFilter.usesXBSKeywordPrefilter
+                // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission.withPermit 注释），
+                // 旧系统通过普通参数传递过滤策略，避免触发 TaskLocal 写操作。
                 if #available(iOS 17.0, *) {
-                    return try await XBSSearchKeywordFilter.$isEnabled.withValue(resultFilter != .noFilter) {
-                        try await runner.runSearch(source: storedSource.normalized, keyword: trimmed, page: max(page, 1))
+                    return try await XBSSearchKeywordFilter.$isEnabled.withValue(usesPrefilter) {
+                        try await runner.runSearch(
+                            source: storedSource.normalized,
+                            keyword: trimmed,
+                            page: max(page, 1),
+                            usesXBSKeywordPrefilter: usesPrefilter
+                        )
                     }
                 } else {
-                    return try await runner.runSearch(source: storedSource.normalized, keyword: trimmed, page: max(page, 1))
+                    return try await runner.runSearch(
+                        source: storedSource.normalized,
+                        keyword: trimmed,
+                        page: max(page, 1),
+                        usesXBSKeywordPrefilter: usesPrefilter
+                    )
                 }
             }
             return (items, report)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             let outcome = SourceExecutionOutcomeClassifier.classify(error)
             let taggedMessage = SearchSchedulingPolicy.taggedFailureMessage(for: error, outcome: outcome)
@@ -478,13 +504,25 @@ struct SearchBooksUseCase {
                         }
                         try Task.checkCancellation()
                         let success = try await withSearchSourceTimeout(seconds: timeout) {
-                            // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission 注释）。
+                            let usesPrefilter = resultFilter.usesXBSKeywordPrefilter
+                            // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission 注释），
+                            // 旧系统通过普通参数传递过滤策略，避免触发 TaskLocal 写操作。
                             if #available(iOS 17.0, *) {
-                                return try await XBSSearchKeywordFilter.$isEnabled.withValue(resultFilter != .noFilter) {
-                                    try await runner.runSearch(source: stored.normalized, keyword: trimmed, page: searchPage)
+                                return try await XBSSearchKeywordFilter.$isEnabled.withValue(usesPrefilter) {
+                                    try await runner.runSearch(
+                                        source: stored.normalized,
+                                        keyword: trimmed,
+                                        page: searchPage,
+                                        usesXBSKeywordPrefilter: usesPrefilter
+                                    )
                                 }
                             } else {
-                                return try await runner.runSearch(source: stored.normalized, keyword: trimmed, page: searchPage)
+                                return try await runner.runSearch(
+                                    source: stored.normalized,
+                                    keyword: trimmed,
+                                    page: searchPage,
+                                    usesXBSKeywordPrefilter: usesPrefilter
+                                )
                             }
                         }
                         try Task.checkCancellation()
@@ -735,6 +773,21 @@ struct SearchBooksUseCase {
         bookAuthorMatchText(text).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
     }
 
+    static func searchableAuthorQuery(_ rawAuthor: String?) -> String? {
+        guard let rawAuthor else { return nil }
+        let trimmed = rawAuthor.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let withoutPrefix = trimmed.replacingOccurrences(
+            of: #"^\s*作\s*者\s*[:：]\s*"#,
+            with: "",
+            options: .regularExpression
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !withoutPrefix.isEmpty, !SearchBookCoversUseCase.isUnknownAuthor(withoutPrefix) else {
+            return nil
+        }
+        return withoutPrefix
+    }
+
     static func normalizeForCompare(_ text: String) -> String {
         text
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -814,7 +867,18 @@ struct SearchLane {
     }
 }
 
-struct SearchSourceTimeoutError: Error {}
+struct SearchSourceTimeoutError: LocalizedError, Sendable {
+    let seconds: TimeInterval
+
+    init(seconds: TimeInterval = 30) {
+        self.seconds = seconds
+    }
+
+    var errorDescription: String? {
+        let rounded = max(1, Int(seconds.rounded()))
+        return "搜索超时，未在 \(rounded) 秒内返回结果"
+    }
+}
 
 /// 超时后立刻放行并取消、抛下仍在跑的操作，不再等它返回。
 /// 结构化任务组会等所有子任务结束才返回；某个书源卡在不响应取消的同步调用里时，
@@ -836,7 +900,7 @@ func withSearchSourceTimeout<T: Sendable>(
             // 才能恢复——池子不被占满这件事由 SourcePipelineAdmission 保证，两者缺一不可。
             // 回归：SourcePipelineAdmissionTests 的两条超时用例。
             let timer = DispatchWorkItem {
-                race.finish(.failure(SearchSourceTimeoutError()))
+                race.finish(.failure(SearchSourceTimeoutError(seconds: seconds)))
             }
             DispatchQueue.global(qos: .userInitiated)
                 .asyncAfter(deadline: .now() + max(0.1, seconds), execute: timer)

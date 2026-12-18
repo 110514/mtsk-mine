@@ -136,65 +136,6 @@ private struct DeferredShelfAction: Equatable {
     let kind: Kind
 }
 
-private struct BookshelfBackdropOffset: PreferenceKey {
-    static let coordinateSpace = "bookshelf.backdrop.viewport"
-    static let defaultValue: CGFloat = 0
-
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-
-    static func bounded(_ offset: CGFloat) -> CGFloat {
-        min(max(offset.rounded(), -60), 320)
-    }
-}
-
-private struct BookshelfBackdrop: ViewModifier {
-    let sceneHeight: CGFloat?
-    let animationEnabled: Bool
-    @State private var scrollOffset: CGFloat = 0
-    @State private var isScrolling = false
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 18.0, *) {
-            content
-                .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                    sceneHeight == nil ? 0 : BookshelfBackdropOffset.bounded(geometry.contentOffset.y + geometry.contentInsets.top)
-                } action: { _, offset in
-                    scrollOffset = offset
-                }
-                .onScrollPhaseChange { _, phase in
-                    isScrolling = sceneHeight != nil && phase.isScrolling
-                }
-                .background(alignment: .top) { backdrop }
-        } else {
-            content
-                .coordinateSpace(name: BookshelfBackdropOffset.coordinateSpace)
-                .onPreferenceChange(BookshelfBackdropOffset.self) { offset in
-                    guard scrollOffset != offset else { return }
-                    isScrolling = sceneHeight != nil
-                    scrollOffset = offset
-                }
-                .task(id: scrollOffset) {
-                    // Earlier systems report positions but no scroll phases.
-                    guard isScrolling else { return }
-                    do { try await Task.sleep(nanoseconds: 140_000_000) } catch { return }
-                    isScrolling = false
-                }
-                .background(alignment: .top) { backdrop }
-        }
-    }
-
-    @ViewBuilder
-    private var backdrop: some View {
-        if let sceneHeight {
-            BlackHoleShelfBackdrop(scrollOffset: scrollOffset, sceneHeight: sceneHeight)
-                .environment(\.blackHoleAnimationEnabled, animationEnabled && !isScrolling)
-        }
-    }
-}
-
 private enum BookshelfSecondaryRoute: Hashable, Identifiable {
     case detail(BookshelfItemViewData)
 
@@ -215,9 +156,6 @@ private enum BookshelfSecondaryRoute: Hashable, Identifiable {
 
 struct BookshelfHomePane<Detail: View, Reader: View>: View {
     @EnvironmentObject private var container: DependencyContainer
-    @Environment(\.blackHoleAnimationEnabled) private var themeAnimationEnabled
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var viewModel: BookshelfViewModel
     @ObservedObject var localLibrary: LocalBookLibrary
     @ObservedObject private var readingModeOverrides = BookReadingModeOverrideStore.shared
@@ -233,7 +171,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     /// 下拉更新的结果提示（装配层转给全局 toast）。
     var onToast: ((String) -> Void)? = nil
     var onToggleDisplayMode: (() -> Void)? = nil
-    var importActions: HomeImportActions? = nil
     var onCreateGroupAndMoveOnline: ((String) -> Void)? = nil
     var onCreateGroupAndMoveLocal: ((String) -> Void)? = nil
     /// 第三个参数非空时：详情页是从书架阅读器里的「换源」推进来的，换源成功把结果交回这里，
@@ -263,9 +200,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     @AppStorage("bs_showUpdateBadge") private var showsUpdateBadge = true
     @State private var pinnedBookIDs: [String] = BookshelfPinStore.load()
     @StateObject private var swipeSession = BookshelfSwipeSession()
-    @State private var selectedStarBookID: BlackHoleShelfBook.ID?
     @State private var requestedLocalBookID: String?
-    @State private var showsLocalShelfOverlay = false
     @State private var selectedOnlineBookIDs: Set<String> = []
     @State private var selectedLocalBookIDs: Set<String> = []
     @State private var isApplyingBookSelection = false
@@ -326,62 +261,36 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     }
 
     var body: some View {
-        let orbitBooks = showsBlackHoleBackdrop ? BlackHoleShelfBook.recent(online: filteredBooks, local: filteredLocalBooks) : []
-        let focusedBook = orbitBooks.first { $0.id == selectedStarBookID } ?? orbitBooks.first
-        let focusedLocalID: String? = if case .local(let book)? = focusedBook { book.id } else { nil }
-        let focusedOnlineID: String? = if case .online(let item)? = focusedBook { item.bookID } else { nil }
-        let sceneHeight = blackHoleSceneHeight(hasBooks: !orbitBooks.isEmpty)
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                if ShelfCoverAppearanceKind.active.headerStyle == .orbitScene {
-                    blackHoleShelfHeader(orbitBooks: orbitBooks, focused: focusedBook, sceneHeight: sceneHeight)
-                } else if ShelfCoverAppearanceKind.active.headerStyle == .masthead {
-                    dengxiaShelfHeader
-                } else {
-                    if case .custom(let groupID) = selectedShelf,
-                       let group = customGroups.first(where: { $0.id == groupID }) {
-                        activeCustomShelfBanner(
-                            groupName: group.name,
-                            count: filteredBooks.count + filteredLocalBooks.count
-                        )
-                    }
-                    HStack(spacing: 0) {
-                        shelfSelectionButton
-                        shelfDisplayButton
-                    }
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.trailing, AppSpacing.small)
+                if selectedShelf == .primary, !isEditing,
+                   let book = ShelfResumeBook.latest(online: filteredBooks, local: filteredLocalBooks,
+                                                     lastReading: LastActualReadingStore.shared.latest) {
+                    resumeButton(book)
                 }
+                shelfHeader
                 Section {
                     let unifiedEntries = shelfEntries
                     if !unifiedEntries.isEmpty || (selectedShelf == .primary && localLibrary.isImporting) {
                         LocalBookshelfSection(
                             library: localLibrary,
                             entries: unifiedEntries,
-                            focusedOnlineBookID: focusedOnlineID,
+                            focusedOnlineBookID: nil,
                             staggerEnabled: AppSkinBehavior.active.staggeredShelfAppear && !hasRevealedRows,
-                            onlineListRow: { item, focused in
-                                AnyView(listItem(item, focused: focused))
+                            onlineListRow: { item, _ in
+                                AnyView(listItem(item))
                             },
-                            onlineCoverRow: { item, focused, preset in
-                                if ShelfCoverAppearanceKind.active.usesFullColorCoverGrid {
-                                    return AnyView(dengxiaCoverItem(item, preset: preset, focused: focused))
-                                }
-                                return AnyView(coverItem(item, preset: preset))
+                            onlineCoverRow: { item, _, preset in
+                                AnyView(coverItem(item, preset: preset))
                             },
                             isEditing: isEditing,
                             displayMode: displayMode,
                             viewportWidth: viewportWidth,
                             requestedOpenBookID: $requestedLocalBookID,
-                            isShowingOverlay: $showsLocalShelfOverlay,
-                            focusedBookID: focusedLocalID,
                             selectedShelf: selectedShelf,
                             customGroups: customGroups,
                             onToast: onToast,
                             onCreateGroupAndMove: onCreateGroupAndMoveLocal,
-                            onPresentBook: { id in
-                                if showsBlackHoleBackdrop { selectedStarBookID = .local(id) }
-                            },
                             selectedBookIDs: selectedLocalBookIDs,
                             canChangeSelection: !isApplyingBookSelection,
                             onSelectBook: { id in Self.toggleSelection(id, in: &selectedLocalBookIDs) },
@@ -413,25 +322,9 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             .background {
                 if #unavailable(iOS 16.4) { BookshelfVerticalBounceProbe().allowsHitTesting(false) }
             }
-            .background(alignment: .top) {
-                if #unavailable(iOS 18.0), showsBlackHoleBackdrop {
-                    GeometryReader { geometry in
-                        let y = geometry.frame(in: .named(BookshelfBackdropOffset.coordinateSpace)).minY
-                        Color.clear.preference(key: BookshelfBackdropOffset.self,
-                                               value: BookshelfBackdropOffset.bounded(-y))
-                    }
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                }
-            }
         }
         .ignoresSafeArea(.container, edges: .bottom)
         .frame(width: viewportWidth)
-        .modifier(BookshelfBackdrop(
-            sceneHeight: showsBlackHoleBackdrop ? sceneHeight : nil,
-            animationEnabled: themeAnimationEnabled && readingItem == nil && pendingRoute == nil
-                && transitioningBookID == nil && !showsLocalShelfOverlay
-        ))
         .bookshelfVerticalBounce()
         .accessibilityIdentifier("bookshelf.scroll")
         .overlay(alignment: .topTrailing) {
@@ -506,9 +399,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         }
         .onChangeCompat(of: selectedShelf) { _ in
             clearSelection()
-            selectedStarBookID = nil
             requestedLocalBookID = nil
-            showsLocalShelfOverlay = false
             resetRevealedRow()
         }
         .onChangeCompat(of: viewModel.booksRevision) { _ in
@@ -642,76 +533,68 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         swipeSession.close(animated: false)
     }
 
-    private var showsBlackHoleBackdrop: Bool {
-        ShelfCoverAppearanceKind.active.showsOrbitScene && selectedShelf == .primary && !isEditing
+    private func resumeButton(_ book: ShelfResumeBook) -> some View {
+        let kind: ReaderDestinationKind
+        switch book {
+        case .online(let item): kind = ReaderDestinationKind(sourceType: resolvedSourceType(for: item))
+        case .local: kind = .text
+        }
+        let card = ShelfResumeCard(book: book, kind: kind)
+        return Button {
+            guard !BookshelfSwipeGate.isDrawerDragging, !BookshelfSwipeGate.shouldSuppressTap() else { return }
+            switch book {
+            case .online(let item): openReader(item)
+            case .local(let item): requestedLocalBookID = item.id
+            }
+        } label: {
+            if ShelfCoverAppearanceKind.active.headerStyle == .masthead, case .online(let item) = book {
+                DengxiaHeroCard(
+                    sourceID: item.sourceID, coverURL: item.coverURL, localPath: item.localCoverPath,
+                    title: item.title, author: item.author, kicker: Self.dengxiaKicker(item),
+                    subtitle: book.subtitle, progress: Self.dengxiaProgress(item), buttonTitle: card.actionTitle
+                )
+                .contentShape(Rectangle())
+            } else {
+                card.padding(.horizontal, 16)
+            }
+        }
+        .buttonStyle(AppPressableButtonStyle())
+        .accessibilityIdentifier("bookshelf.continue")
+        .accessibilityLabel("\(card.actionTitle)，\(book.title)，\(book.subtitle)")
+        .padding(.top, 4)
     }
 
-    private func blackHoleSceneHeight(hasBooks: Bool) -> CGFloat {
-        if verticalSizeClass == .compact { return hasBooks ? 94 : 72 }
-        if !hasBooks { return 96 }
-        return min(max(viewportWidth * 0.36, 118), dynamicTypeSize.isAccessibilitySize ? 132 : 150)
-    }
-
-    private func blackHoleShelfHeader(orbitBooks: [BlackHoleShelfBook], focused: BlackHoleShelfBook?, sceneHeight: CGFloat) -> some View {
-        let resumeBook = showsBlackHoleBackdrop ? focused : filteredBooks.max(by: { $0.updatedAt < $1.updatedAt }).map(BlackHoleShelfBook.online)
-        return VStack(spacing: 0) {
-            if showsBlackHoleBackdrop {
-                BlackHoleOrbitPicker(books: orbitBooks, selectedID: focused?.id, height: sceneHeight) { id in
-                    guard !BookshelfSwipeGate.isDrawerDragging, !BookshelfSwipeGate.shouldSuppressTap() else { return }
-                    selectedStarBookID = id
-                }
+    private var shelfHeader: some View {
+        let masthead = ShelfCoverAppearanceKind.active.headerStyle == .masthead
+        let count = filteredBooks.count + filteredLocalBooks.count
+        return VStack(alignment: .leading, spacing: 0) {
+            if case .custom(let id) = selectedShelf,
+               let group = customGroups.first(where: { $0.id == id }) {
+                activeCustomShelfBanner(groupName: group.name, count: count)
             }
-            if !isEditing, let book = resumeBook {
-                let kind = if case .online(let item) = book {
-                    ReaderDestinationKind(sourceType: resolvedSourceType(for: item))
-                } else {
-                    ReaderDestinationKind.text
+            HStack(spacing: 0) {
+                if masthead, selectedShelf == .primary {
+                    DengxiaHeading(title: String(localized: "默认书架"), count: String(localized: "\(count) 本"))
                 }
-                let card = BlackHoleReadingCard(book: book, kind: kind)
-                Button {
-                    guard !BookshelfSwipeGate.isDrawerDragging,
-                          !BookshelfSwipeGate.shouldSuppressTap() else { return }
-                    switch book {
-                    case .online(let item): openReader(item)
-                    case .local(let item): requestedLocalBookID = item.id
-                    }
-                } label: { card }
-                .buttonStyle(AppPressableButtonStyle())
-                .accessibilityIdentifier("bookshelf.continue")
-                .accessibilityLabel("\(card.actionTitle)，\(book.title)，\(book.subtitle)")
-                .padding(.horizontal, 20)
-                .padding(.top, showsBlackHoleBackdrop ? 0 : 8)
-                .padding(.bottom, 14)
-            }
-            HStack(spacing: 12) {
-                Text(selectedShelf == .primary ? String(localized: "我的书架") : dengxiaShelfTitle)
-                    .appFont(size: 17, weight: .semibold).lineLimit(1)
-                    .foregroundStyle(InkPaper.ink)
-                    .accessibilityAddTraits(.isHeader)
-                Text("\(filteredBooks.count + filteredLocalBooks.count)")
-                    .appFont(size: 12).foregroundStyle(InkPaper.inkSecondary)
                 Spacer(minLength: 0)
                 Menu {
                     ForEach(BookshelfSortMode.allCases) { mode in
-                        Button {
-                            bookshelfSortTypeRaw = mode.rawValue
-                        } label: {
+                        Button { bookshelfSortTypeRaw = mode.rawValue } label: {
                             if mode == sortMode { Label(mode.title, systemImage: "checkmark") }
                             else { Text(mode.title) }
                         }
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        Text(sortMode.title).appFont(size: 11)
-                        Image(systemName: "chevron.down").font(.system(size: 8))
-                    }.foregroundStyle(InkPaper.inkSecondary).frame(minHeight: 44)
+                    Image(systemName: "arrow.up.arrow.down").frame(width: 44, height: 44)
                 }
+                .accessibilityLabel("书架排序")
+                .accessibilityValue(Text(sortMode.title))
                 .accessibilityIdentifier("bookshelf.sort")
                 shelfSelectionButton
                 shelfDisplayButton
             }
-            .padding(.leading, 20).padding(.trailing, 10)
-            Rectangle().fill(InkPaper.hairline).frame(height: 0.5).padding(.horizontal, 20)
+            .foregroundStyle(InkPaper.inkSecondary)
+            .padding(.horizontal, masthead ? 16 : AppSpacing.small)
         }
     }
 
@@ -742,88 +625,14 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         }
     }
 
-    /// 灯下书架页头：最近一本书的封面铺满做「继续阅读」大卡，下面是书架名 + 本数 + 切换。
-    private var dengxiaShelfHeader: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if selectedShelf == .primary, !isEditing, let item = filteredBooks.first {
-                Button { openReader(item) } label: {
-                    DengxiaHeroCard(
-                        sourceID: item.sourceID, coverURL: item.coverURL, localPath: item.localCoverPath,
-                        title: item.title, author: item.author,
-                        kicker: Self.dengxiaKicker(item),
-                        subtitle: item.chapterTitle.isEmpty ? item.progressText : item.chapterTitle,
-                        progress: Self.dengxiaProgress(item),
-                        buttonTitle: isAudioBook(item) ? String(localized: "接着听") : String(localized: "接着读")
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(AppPressableButtonStyle())
-                .accessibilityIdentifier("bookshelf.continue")
-                .accessibilityLabel("接着读，\(item.title)，\(item.chapterTitle)")
-                .padding(.top, 4)
-            }
-            HStack(spacing: 4) {
-                DengxiaHeading(
-                    title: dengxiaShelfTitle,
-                    count: String(localized: "\(filteredBooks.count + filteredLocalBooks.count) 本")
-                )
-                Spacer(minLength: 8)
-                if let importActions {
-                    Menu {
-                        HomeImportMenuItems(actions: importActions)
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 15, weight: .regular))
-                            .foregroundStyle(InkPaper.ink)
-                            .frame(width: 34, height: 34)
-                            .background(Circle().fill(InkPaper.surface.opacity(0.6)))
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("导入与书源管理")
-                    .accessibilityIdentifier("root.siteManager.button")
-                }
-                if !isEditing, !filteredBooks.isEmpty || !filteredLocalBooks.isEmpty {
-                    Button { isEditing = true } label: {
-                        Image(systemName: "checkmark.circle")
-                            .font(.system(size: 15))
-                            .frame(width: 34, height: 34)
-                            .background(Circle().fill(InkPaper.surface.opacity(0.6)))
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(AppPressableButtonStyle())
-                    .accessibilityLabel("多选书籍")
-                    .accessibilityIdentifier("bookshelf.selection.start")
-                }
-                if let onToggleDisplayMode {
-                    Button(action: onToggleDisplayMode) {
-                        Image(systemName: displayMode == .cover ? "list.bullet" : "square.grid.2x2")
-                            .font(.system(size: 14, weight: .regular))
-                            .frame(width: 34, height: 34)
-                            .background(Circle().fill(InkPaper.surface.opacity(0.6)))
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(AppPressableButtonStyle())
-                    .accessibilityLabel(displayMode == .cover ? String(localized: "切换为列表") : String(localized: "切换为书封"))
-                    .accessibilityIdentifier("bookshelf.display.toggle")
-                }
-            }
-            .foregroundStyle(InkPaper.ink)
-            .padding(.leading, 24)
-            .padding(.trailing, 14)
-            .padding(.top, 6)
-            .padding(.bottom, 4)
-        }
-    }
-
     /// 大卡小标题：「继续阅读 · 2 小时前」。
     static func dengxiaKicker(_ item: BookshelfItemViewData) -> String {
         let formatter = RelativeDateTimeFormatter()
         formatter.locale = .autoupdatingCurrent
         formatter.unitsStyle = .full
-        let interval = item.updatedAt.timeIntervalSinceNow
+        let record = LastActualReadingStore.shared.latest
+        let date = record.flatMap { !$0.isLocal && $0.bookID == item.bookID ? $0.lastReadAt : nil }
+        let interval = (date ?? item.updatedAt).timeIntervalSinceNow
         guard interval < -60 else { return String(localized: "继续阅读 · 刚刚") }
         return String(localized: "继续阅读 · \(formatter.localizedString(fromTimeInterval: interval))")
     }
@@ -833,13 +642,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         if let fraction = item.comicReadFraction { return fraction }
         guard let total = item.cachedChapterCount, total > 0, item.chapterIndex >= 0 else { return nil }
         return min(Double(item.chapterIndex + 1) / Double(total), 1)
-    }
-
-    private var dengxiaShelfTitle: String {
-        switch selectedShelf {
-        case .primary: return String(localized: "默认书架")
-        case .custom(let id): return customGroups.first { $0.id == id }?.name ?? String(localized: "藏书")
-        }
     }
 
     private func activeCustomShelfBanner(groupName: String, count: Int) -> some View {
@@ -870,7 +672,59 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         .accessibilityIdentifier("bookshelf.activeGroup.banner")
     }
 
-    private func dengxiaCoverItem(_ item: BookshelfItemViewData, preset: AppBookCoverPreset, focused: Bool) -> some View {
+    /// 列表模式：手机上单列；iPad 等宽屏按最小列宽自动分成多列，行样式不变，
+    /// 避免一行拉满 800pt 只在左边放一本书。
+    @ViewBuilder
+    private func listView() -> some View {
+        if ShelfListAppearanceKind.active.usesInkLayout {
+            LazyVGrid(columns: listColumns, alignment: .leading, spacing: 0) {
+                ForEach(Array(filteredBooks.enumerated()), id: \.element.id) { index, item in
+                    listItem(item)
+                        .inkStaggeredAppear(index: index, enabled: AppSkinBehavior.active.staggeredShelfAppear && !hasRevealedRows)
+                }
+            }
+            .background(ShelfListAppearanceKind.active.hasTransparentBackground ? Color.clear : InkPaper.canvas)
+            .padding(.top, AppSpacing.xSmall)
+            .padding(.bottom, AppSpacing.large)
+            .onAppear {
+                // 只有第一次进入书架播放浮入；之后切书架、回到首页都直接显示。
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    hasRevealedRows = true
+                }
+            }
+        } else {
+            LazyVGrid(columns: listColumns, alignment: .leading, spacing: 0) {
+                ForEach(filteredBooks) { item in
+                    listItem(item)
+                }
+            }
+            .background(Color(.systemBackground))
+            .padding(.top, AppSpacing.xSmall)
+            .padding(.bottom, AppSpacing.large)
+        }
+    }
+
+    private func coverView() -> some View {
+        let fullColor = ShelfCoverAppearanceKind.active.usesFullColorCoverGrid
+        return BookshelfCoverGrid(viewportWidth: viewportWidth) { preset in
+            ForEach(Array(filteredBooks.enumerated()), id: \.element.id) { index, item in
+                coverItem(item, preset: preset)
+                    .inkStaggeredAppear(index: index, enabled: !fullColor && AppSkinBehavior.active.staggeredShelfAppear && !hasRevealedRows)
+            }
+        }
+        .padding(.bottom, AppSpacing.extraLarge)
+        .onAppear {
+            // 和列表一样只在第一次出现时浮入；懒加载的格子滚回来不再重播。
+            guard !fullColor, AppSkinBehavior.active.staggeredShelfAppear, !hasRevealedRows else { return }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                hasRevealedRows = true
+            }
+        }
+    }
+
+    private func fullColorCard(_ item: BookshelfItemViewData, preset: AppBookCoverPreset) -> some View {
         let appearance = ShelfCoverAppearanceKind.active
         let card = VStack(alignment: .leading, spacing: 7) {
             Group {
@@ -881,11 +735,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                     AppBookCoverView(sourceID: item.sourceID, coverURL: item.coverURL,
                                      localPath: item.localCoverPath, title: item.title, sourceType: item.sourceType,
                                      preset: preset)
-                        .overlay {
-                            if appearance.usesFocusRingCovers {
-                                BlackHoleFocusRing(visible: focused && transitioningBookID != item.bookID, cornerRadius: 9)
-                            }
-                        }
                 }
             }
                 .bookCoverAnchor(item.bookID)
@@ -918,22 +767,12 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                 .lineLimit(1)
         }
         .frame(width: preset.width, alignment: .leading)
-        return Group {
-            if isEditing {
-                selectionCell(for: item) { card }
-            } else {
-                Button {
-                    guard !BookshelfSwipeGate.isDrawerDragging,
-                          !BookshelfSwipeGate.shouldSuppressTap() else { return }
-                    handleBookTap(item)
-                } label: { card }
-                .buttonStyle(AppPressableButtonStyle())
-                    .accessibilityAddTraits(focused ? .isSelected : [])
-                .accessibilityIdentifier("bookshelf.item.\(item.title)")
-                .contextMenu { bookshelfContextMenu(for: item) }
-                .accessibilityHint("轻点继续阅读，长按置顶、查看详情、移动分组或删除")
-            }
-        }
+        return card
+    }
+
+    private var listColumns: [GridItem] {
+        // 最宽的 iPhone（440pt）也放不下两列 360pt，所以只有宽屏会分列。
+        [GridItem(.adaptive(minimum: 360), spacing: 0, alignment: .top)]
     }
 
     private var sortMode: BookshelfSortMode {
@@ -941,7 +780,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     }
 
     @ViewBuilder
-    private func listItem(_ item: BookshelfItemViewData, focused: Bool) -> some View {
+    private func listItem(_ item: BookshelfItemViewData) -> some View {
         Group {
             if isEditing {
                 selectionCell(for: item) { bookshelfRow(item) }
@@ -956,13 +795,12 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                     onTap: { openReader(item) },
                     onTapCover: tapCoverOpensDetail ? { openBookDetail(item) } : nil
                 ) { coverAction in
-                    bookshelfRow(item, focused: focused, coverAction: coverAction)
+                    bookshelfRow(item, coverAction: coverAction)
                         .contextMenu {
                             bookshelfContextMenu(for: item)
                         }
                         .accessibilityElement(children: coverAction == nil ? .combine : .contain)
                         .accessibilityAddTraits(.isButton)
-                        .accessibilityAddTraits(focused ? .isSelected : [])
                         .accessibilityHint("轻点继续阅读，左滑置顶、查看详情或删除，长按置顶、查看详情、移动分组或删除")
                         .accessibilityIdentifier("bookshelf.item.\(item.title)")
                 }
@@ -972,17 +810,26 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     }
 
     @ViewBuilder
+    private func styledCard(_ item: BookshelfItemViewData, preset: AppBookCoverPreset) -> some View {
+        if ShelfCoverAppearanceKind.active.usesFullColorCoverGrid {
+            fullColorCard(item, preset: preset)
+        } else {
+            coverCard(item, preset: preset)
+        }
+    }
+
+    @ViewBuilder
     private func coverItem(_ item: BookshelfItemViewData, preset: AppBookCoverPreset) -> some View {
         Group {
             if isEditing {
-                selectionCell(for: item) { coverCard(item, preset: preset) }
+                selectionCell(for: item) { styledCard(item, preset: preset) }
             } else {
                 Button {
                     guard !BookshelfSwipeGate.isDrawerDragging,
                           !BookshelfSwipeGate.shouldSuppressTap() else { return }
                     handleBookTap(item)
                 } label: {
-                    coverCard(item, preset: preset)
+                    styledCard(item, preset: preset)
                 }
                 .buttonStyle(AppPressableButtonStyle())
                 .accessibilityIdentifier("bookshelf.item.\(item.title)")
@@ -1037,7 +884,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     private func openReader(_ item: BookshelfItemViewData) {
         guard readingItem == nil, transitioningBookID == nil,
               !BookOpenAnimator.shared.isAnimating else { return }
-        if showsBlackHoleBackdrop { selectedStarBookID = .online(item.bookID) }
         if viewModel.isShowingProvisionalBooks {
             deferredAction = DeferredShelfAction(bookID: item.bookID, kind: .open)
             return
@@ -1256,10 +1102,10 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
 
     @ViewBuilder
     private func bookshelfRow(
-        _ item: BookshelfItemViewData, focused: Bool = false, coverAction: (() -> Void)? = nil
+        _ item: BookshelfItemViewData, coverAction: (() -> Void)? = nil
     ) -> some View {
         if ShelfListAppearanceKind.active.usesInkLayout {
-            inkBookshelfRow(item, focused: focused, coverAction: coverAction)
+            inkBookshelfRow(item, coverAction: coverAction)
         } else {
             classicBookshelfRow(item, coverAction: coverAction)
         }
@@ -1280,7 +1126,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     }
 
     /// 新版书架行沿用经典的尺寸和字号，使用当前皮肤的墨色与未读标签。
-    private func inkBookshelfRow(_ item: BookshelfItemViewData, focused: Bool, coverAction: (() -> Void)?) -> some View {
+    private func inkBookshelfRow(_ item: BookshelfItemViewData, coverAction: (() -> Void)?) -> some View {
         HStack(alignment: .top, spacing: BookshelfRowMetrics.coverTextSpacing) {
             listCover(for: item, action: coverAction) {
                 AppBookCoverView(
@@ -1292,11 +1138,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                     preset: .shelfRow
                 )
                 .bookCoverAnchor(item.bookID)
-                .overlay {
-                    if ShelfCoverAppearanceKind.active.usesFocusRingCovers {
-                        BlackHoleFocusRing(visible: focused && transitioningBookID != item.bookID, cornerRadius: 6)
-                    }
-                }
                 .overlay(alignment: .topTrailing) {
                     if shouldShowUpdate(item), item.bookID != transitioningBookID {
                         inkUpdateDot

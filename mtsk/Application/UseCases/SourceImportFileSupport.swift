@@ -20,6 +20,8 @@ enum ExternalFileImportKind: Equatable, Sendable {
     case appTheme
     /// 朗读语音包 JSON（Legado HttpTTS 或 `mtsk-voicepack`）。
     case voicePack
+    /// `.mtskconfig`：配置管理导出的功能开关配置文件。
+    case configuration
     /// `.mtskbackup` 或包含备份结构的 `.json` 备份文件。
     case backup
     /// `.hjmy-layout.json` 或包含 `format: "hjmy.reader-layout"` 的排版方案 JSON。
@@ -32,7 +34,7 @@ enum ExternalFileImportKind: Equatable, Sendable {
             return true
         }
         switch fileURL.pathExtension.lowercased() {
-        case "mtskbackup", "json", "js", "xbs",
+        case "mtskbackup", ConfigTransferPackage.fileExtension, "json", "js", "xbs",
              "pdf", "epub", "txt",
              "ttf", "otf", "ttc", "xms",
              ThemePackage.fileExtension,
@@ -78,6 +80,7 @@ enum ExternalFileImportKind: Equatable, Sendable {
         case "ttf", "otf", "ttc", "xms": self = .appearance
         case ThemePackage.fileExtension: self = .appTheme
         case VoicePackArchiveInstaller.fileExtension: self = .voicePack
+        case ConfigTransferPackage.fileExtension: self = .configuration
         case "zip", "tar", "tbz", "tbz2", "tgz", "txz", "bz2", "gz", "xz":
             guard VoicePackArchiveInstaller.looksLikeOfflineVoicePackArchive(at: fileURL) else {
                 return nil

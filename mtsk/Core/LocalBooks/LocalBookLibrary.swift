@@ -318,6 +318,18 @@ actor LocalBookLibraryWorker {
         return books
     }
 
+    func setFanjianMode(id: String, mode: Int?) throws -> [LocalBook] {
+        var books = try load()
+        guard let index = books.firstIndex(where: { $0.id == id }) else {
+            throw LocalBookImportError.invalid("书籍已不存在。")
+        }
+        let normalized = mode.flatMap { (0...2).contains($0) ? $0 : nil }
+        guard books[index].fanjianMode != normalized else { return books }
+        books[index].fanjianMode = normalized
+        try save(books)
+        return books
+    }
+
     func remove(id: String) throws -> [LocalBook] {
         var books = try load()
         guard books.contains(where: { $0.id == id }) else { return books }
@@ -515,6 +527,9 @@ final class LocalBookLibrary: ObservableObject {
     }
     func clearGroupID(_ groupID: String) async throws {
         books = try await worker.clearGroupID(groupID)
+    }
+    func setFanjianMode(id: String, mode: Int?) async throws {
+        books = try await worker.setFanjianMode(id: id, mode: mode)
     }
     func previewTXTChapters(id: String, pattern: String, replacement: String = "") async throws -> [LocalBook.Chapter] {
         try await worker.previewTXTChapters(id: id, pattern: pattern, replacement: replacement)

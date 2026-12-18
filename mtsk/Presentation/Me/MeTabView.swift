@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import Combine
 import UniformTypeIdentifiers
 import JavaScriptCore
 import UIKit
@@ -133,6 +134,14 @@ struct MeTabView: View {
         .task {
             await viewModel.loadSummary()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .appConfigurationDidImport)) { _ in
+            // 导入配置只改了 UserDefaults，后台任务不会自己重排——这里补一次。
+            rescheduleBackgroundTasksAfterConfigurationChange()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .appConfigurationDidReset)) { _ in
+            // 恢复默认配置后，后台任务同样需要按新的设置重新安排。
+            rescheduleBackgroundTasksAfterConfigurationChange()
+        }
         .onAppear {
             if selectedDestination == nil {
                 selectedDestination = initialDestination
@@ -163,6 +172,11 @@ struct MeTabView: View {
 
     private var currentUpdateTitle: String {
         BookshelfUpdatePolicy.fromPersistedValue(updateTypeRaw).title
+    }
+
+    private func rescheduleBackgroundTasksAfterConfigurationChange() {
+        WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings()
+        BookshelfBackgroundRefreshScheduler.shared.scheduleFromCurrentSettings()
     }
 
     private func settingsRow(title: String, value: String? = nil, destination: MeDestination) -> some View {
@@ -1547,6 +1561,18 @@ struct CloudBackupPage: View {
     private var cloudSyncGroup: some View {
         CloudReadingSyncSection()
             .disabled(viewModel.isSyncingBackup)
+        Section {
+            NavigationLink {
+                ConfigTransferView()
+            } label: {
+                Label("配置管理", systemImage: "arrow.up.arrow.down.circle")
+            }
+            .accessibilityIdentifier("settings.configTransfer")
+        } header: {
+            Text("配置")
+        } footer: {
+            Text("把各项功能开关与界面偏好导出为配置文件，或从配置文件恢复。不包含书籍、书源、阅读进度、书签、RSS 订阅与登录凭据。")
+        }
         ICloudBackupSection(controller: container.iCloudBackupController)
             .disabled(viewModel.isSyncingBackup)
     }
@@ -2679,7 +2705,6 @@ private struct DisclaimerSheet: View {
 
 /// 「外观与反馈」分区：内置主题（灯下需要 Pro）、已安装的导入主题、应用图标与全局振动反馈。
 private struct AppearanceSettingsSection: View {
-    @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
     @ObservedObject var store: AppSkinStore
     let premiumGate: PremiumGate
     @AppStorage(AppHaptics.userDefaultsKey) private var hapticsEnabled = true
@@ -2706,21 +2731,33 @@ private struct AppearanceSettingsSection: View {
 
     private func switchTheme(to themeID: String) {
         guard !isSwitching else { return }
+        // 权益已有结论（含启动时读到的本机快照）：同步切换，点击即生效。
+        do {
+            if try store.applyIfResolved(themeID: themeID) { return }
+        } catch {
+            handleSwitchFailure(error, themeID: themeID)
+            return
+        }
+        // 仅首次安装且没有本机快照、StoreKit 尚未返回时才会走到这里；静默等待，不显示提示。
         isSwitching = true
         switchTask = Task {
             defer { isSwitching = false }
             do {
-                try await store.applyResolved(themeID: themeID, systemScheme: readerSystemColorScheme)
+                try await store.applyResolved(themeID: themeID)
             } catch is CancellationError {
                 return
             } catch {
-                if let feature = error.premiumRequiredFeature {
-                    blockedThemeID = themeID
-                    paywallFeature = feature
-                } else {
-                    applyError = error.localizedDescription
-                }
+                handleSwitchFailure(error, themeID: themeID)
             }
+        }
+    }
+
+    private func handleSwitchFailure(_ error: Error, themeID: String) {
+        if let feature = error.premiumRequiredFeature {
+            blockedThemeID = themeID
+            paywallFeature = feature
+        } else {
+            applyError = error.localizedDescription
         }
     }
 
@@ -2754,12 +2791,6 @@ private struct AppearanceSettingsSection: View {
                 Button("好", role: .cancel) { applyError = nil }
             } message: {
                 Text(applyError ?? "")
-            }
-
-            if isSwitching { ProgressView("正在确认购买权益…") }
-
-            if store.theme.id == AppTheme.blackHoleID {
-                BlackHoleAppearanceSettings()
             }
 
             if store.theme.id == AppTheme.yelanID {

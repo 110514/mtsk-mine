@@ -43,6 +43,8 @@ struct LocalBook: Codable, Identifiable, Equatable, Sendable {
     var pendingArchiveRestore: Bool? = nil
     /// Custom bookshelf group ID; nil or missing in legacy libraries means the default shelf.
     var groupID: String? = nil
+    /// 单书繁简转换：nil 跟随全局，0 保持原文，1 强制简体，2 强制繁体（与在线阅读器同一规则）。
+    var fanjianMode: Int? = nil
 
     /// 全书进度（0…1）：所在章 + 章内进度，按总章数折算。
     ///

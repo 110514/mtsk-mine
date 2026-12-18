@@ -57,16 +57,10 @@ private struct ReaderBookmarkAnchor: Equatable {
 @MainActor
 private final class ReaderUIStore: ObservableObject {
     @Published var barsHidden = true
-    @Published var activePanel: ReaderPanel?
     @Published var cacheToast: String?
-    @Published var readerBrightness: Double
     @Published var tutorialStep = 0
     @Published var showTutorialNudge = false
     @Published var didOfferTutorialHint = false
-
-    init(readerBrightness: Double) {
-        self.readerBrightness = readerBrightness
-    }
 }
 
 struct ReaderPageID: Hashable, Identifiable {
@@ -203,7 +197,8 @@ private struct ReaderScreen: View {
     @EnvironmentObject private var container: DependencyContainer
     @EnvironmentObject private var authCoordinator: SourceAuthenticationCoordinator
     @StateObject var viewModel: ReaderViewModel
-    @StateObject private var uiStore: ReaderUIStore
+    @StateObject private var uiStore = ReaderUIStore()
+    @StateObject private var brightnessController = ReaderBrightnessController()
     @StateObject private var readerPreferences = ReaderPreferencesStore()
     @StateObject private var autoReadSession = ReaderAutoReadSession()
     @ObservedObject private var appearance = ReaderAppearanceLibrary.shared
@@ -240,12 +235,9 @@ private struct ReaderScreen: View {
     }
     @StateObject private var readAloudSession = ReadAloudSessionStore.shared
     @ObservedObject private var ttsProfileStore = TTSProfileStore.shared
-    @State private var pendingCloudConsent: TTSProviderProfile?
-    @State private var afterCloudConsent: (() -> Void)?
-    @State private var cloudConsentApproved = false
+    @StateObject private var consentGate = ReaderCloudConsentGate()
     @State private var isShowingTTSConfigSheet = false
     @State private var listeningRequest: SpeechListeningRequest?
-    @State private var paibanSection: ReaderTypographySection = .body
     @State private var didRequestReaderExit = false
     @State private var bookshelfSaveError: String?
     @State private var currentPage = 0
@@ -278,6 +270,7 @@ private struct ReaderScreen: View {
     /// 新版：底栏「进度」是否展开章节进度行。
     @State private var cachedChapterIDs: Set<String> = []
     @State private var isHandlingChapterTurn = false
+    @State private var slideLoad = ReaderPageTurnPolicy.SlideChapterLoad()
     @AppStorage(SourceSwitchPreferences.relaxAuthorMatchKey) private var relaxSourceAuthorMatch = false
     @State private var sourceSwitchTask: Task<Void, Never>?
     @State private var sourceSwitchingSourceID: String?
@@ -295,9 +288,6 @@ private struct ReaderScreen: View {
     @State private var convertedPageWindowCandidates: [ReaderAdjacentChapterPageCandidate] = []
     @State private var readerDisplayText = ""
     @State private var readerDisplayAttributedText: ReaderAttributedText?
-    @State private var originalScreenBrightness: Double?
-    @State private var isAppChangingBrightness = false
-    @State private var appBrightnessWriteDeadline = Date.distantPast
     @State private var pendingPaymentPayload: ReaderPaymentActionPayload?
     @State private var deferredPaymentAction: DeferredPaymentAction?
     @State private var isExecutingPaymentAction = false
@@ -341,21 +331,17 @@ private struct ReaderScreen: View {
     @State private var pendingBookmarkJump: BookmarkEntry?
     @State private var pendingEdgeRecenter: ReaderEdgeRecenterRequest?
     @State private var lastVisiblePageSelectionKey = ""
-    @State private var panelNavigation = ReaderPanelNavigation()
-    @State private var panelContentDirection = ReaderPanelNavigation.Direction.replace
-    @State private var renderedPanel: ReaderPanel?
-    @State private var isRenderedPanelVisible = false
+    @State private var panelNavigation = ReaderPanelNavigation<ReaderPanel>()
+    @State private var panelContentDirection = ReaderPanelNavigation<ReaderPanel>.Direction.replace
+    /// 面板三段状态走共用状态机（`ReaderPanelTransitionState`，与本地阅读器同一份）：
+    /// 逻辑打开的面板、实际渲染的面板、是否展示，及退场清理代次都在里面。
+    @State private var panelState = ReaderPanelTransitionState<ReaderPanel>()
     /// speech-resume：本书上次听到的位置（有则主入口显示“继续听”）。
     @State private var readAloudResumeProgress: ReadAloudProgressEntry?
     /// 换源会换掉 bookID；记住上一个 bookID，才能把听书进度和正在播的会话一起迁到新书上。
     @State private var readAloudTrackedBookID: String?
     /// speech-resume 启动请求代次：双击/换源/播放状态变化时，旧异步结果直接丢弃（P1 stale-result）。
     @State private var readAloudStartGeneration: UInt64 = 0
-    /// Panel transition generation: every open/close bumps it, and deferred
-    /// cleanup only retires the panel when its own generation is still
-    /// current. A rapid close A → open B → close B can no longer let A's
-    /// cleanup task touch B's lifecycle.
-    @State private var panelTransitionID = 0
 
     private var thermalStateChanges: NotificationCenter.Publisher {
         _ = ProcessInfo.processInfo.thermalState
@@ -367,17 +353,8 @@ private struct ReaderScreen: View {
     private static let isPageEventLoggingEnabled = false
     #endif
 
-    private static var initialScreenBrightness: Double {
-        #if canImport(UIKit)
-        return Double(currentWindowScreen?.brightness ?? 0.5)
-        #else
-        return 0.5
-        #endif
-    }
-
     init(viewModel: ReaderViewModel) {
         _viewModel = StateObject(wrappedValue: viewModel)
-        _uiStore = StateObject(wrappedValue: ReaderUIStore(readerBrightness: Self.initialScreenBrightness))
     }
 
     private var barsHidden: Bool {
@@ -385,10 +362,9 @@ private struct ReaderScreen: View {
         nonmutating set { uiStore.barsHidden = newValue }
     }
 
-    private var activePanel: ReaderPanel? {
-        get { uiStore.activePanel }
-        nonmutating set { uiStore.activePanel = newValue }
-    }
+    private var activePanel: ReaderPanel? { panelState.active }
+    private var renderedPanel: ReaderPanel? { panelState.rendered }
+    private var isRenderedPanelVisible: Bool { panelState.isVisible }
 
     private var tutorialStep: Int {
         get { uiStore.tutorialStep }
@@ -433,7 +409,8 @@ private struct ReaderScreen: View {
             paragraphSpacing: readerPreferences.paragraphSpacing,
             titleWordSpacing: readerPreferences.titleWordSpacing,
             titleLineSpacing: readerPreferences.titleLineSpacing,
-            titleParagraphSpacing: readerPreferences.titleParagraphSpacing,
+            titleTopSpacing: readerPreferences.titleTopSpacing,
+            titleBottomSpacing: readerPreferences.titleBottomSpacing,
             titleFontWeight: readerPreferences.titleFontWeight,
             titleFontSizeOffset: readerPreferences.titleFontSizeOffset,
             titleAlignmentRaw: readerPreferences.titleAlignmentRaw
@@ -631,14 +608,11 @@ private struct ReaderScreen: View {
 
             if !barsHidden && activePanel == nil && blockingIssue == nil {
                 TextReaderChromeSurface(
-                    supportedActions: chromeSwipeSupportedActions,
+                    allowsRightSwipeExit: canHandleChromeExitSwipe,
                     onHideChrome: closeChrome,
-                    onSwipeHintChange: updateSwipeGestureHint
-                ) { direction, action in
-                    let allowed = action == .exitReader ? canHandleChromeExitSwipe : canHandleReaderSwipe
-                    guard !barsHidden, allowed else { return }
-                    handleCustomSwipeGesture(direction, action: action)
-                }
+                    onSwipeHintChange: updateSwipeGestureHint,
+                    onExitReader: handleChromeRightSwipeExit
+                )
                 .transition(.opacity)
                 .zIndex(1)
             }
@@ -879,16 +853,10 @@ private struct ReaderScreen: View {
             }
             .preferredColorScheme(readerPreferredColorScheme)
         }
-        .sheet(item: $pendingCloudConsent, onDismiss: {
-            let action = afterCloudConsent
-            afterCloudConsent = nil
-            let approved = cloudConsentApproved
-            cloudConsentApproved = false
-            if approved { action?() }
-        }) { profile in
+        .sheet(item: $consentGate.pendingProfile, onDismiss: { consentGate.presentationDidDismiss() }) { profile in
             CloudTTSConsentView(profile: profile) {
+                consentGate.approve()
                 ttsProfileStore.selectProfile(profile)
-                cloudConsentApproved = true
             }
             .preferredColorScheme(readerPreferredColorScheme)
         }
@@ -1004,8 +972,8 @@ private struct ReaderScreen: View {
             // PR-D：全局听书不再随页面消失停止；终止权只属于用户主动关闭/播完/数据失效
             flushVisibleProgressInBackground(reason: "disappear", notifyBookshelf: true)
             viewModel.stopAutoSave()
+            brightnessController.deactivate()
             #if canImport(UIKit)
-            restoreOriginalBrightness()
             UIApplication.shared.isIdleTimerDisabled = false
             UIDevice.current.isBatteryMonitoringEnabled = false
             #endif
@@ -1077,6 +1045,7 @@ private struct ReaderScreen: View {
             scheduleProgressCommit(pageIndex: currentPage, totalPages: totalPages)
         }
         .readerOnChange(of: scenePhase) { phase in
+            brightnessController.handleScenePhaseChange(phase)
             if phase != .active { autoReadSession.pause() }
             if phase == .active {
                 viewModel.resumeAutomaticChapterWork()
@@ -1134,7 +1103,7 @@ private struct ReaderScreen: View {
             UIDevice.current.isBatteryMonitoringEnabled = true
             #endif
             refreshBatteryInfo()
-            syncReaderBrightness()
+            brightnessController.activate(scenePhase: scenePhase)
             syncBookmarkState()
             viewModel.startAutoSave(intervalSeconds: 30)
             if readingSessionHandle == nil {
@@ -1378,12 +1347,9 @@ private struct ReaderScreen: View {
                         onCenterTap: {
                             toggleChrome()
                         },
-                        onReachLeadingEdge: {
-                            Task { await handleReachLeadingEdge() }
-                        },
-                        onReachTrailingEdge: {
-                            Task { await handleReachTrailingEdge() }
-                        },
+                        onReachLeadingEdge: { handleChapterEdge(previous: true) },
+                        onReachTrailingEdge: { handleChapterEdge(previous: false) },
+                        slideLoad: slideLoad,
                         speechPosition: readerSpeechPosition,
                         speechFollowMode: speechFollowMode,
                         onUserPageNavigation: handleUserPageNavigation,
@@ -1459,8 +1425,9 @@ private struct ReaderScreen: View {
         let barsYield = barsHidden || activePanel == .catalog || renderedPanel == .catalog
         // Before the renderer is ready there is no center-tap handler to reveal
         // chrome. Offer a quiet exit on the reading background while it loads.
+        let isRendererReady = viewModel.content.map { isDisplayedContentReady(for: $0) } ?? false
         let showsLoadingExit = barsHidden && activePanel == nil && renderedPanel == nil && blockingIssue == nil
-            && (viewModel.isLoading || (viewModel.content.map { !isDisplayedContentReady(for: $0) } ?? true))
+            && !isRendererReady
 
         return ZStack {
             topOverlay
@@ -1568,124 +1535,36 @@ private struct ReaderScreen: View {
 
     @ViewBuilder
     private var topOverlay: some View {
-        if AppSkinLayout.active.readerBars.isInk {
-            inkTopOverlay
+        let isInk = AppSkinLayout.active.readerBars.isInk
+        let bar = ReaderTopBar(
+            style: isInk ? .ink : .classic,
+            bookTitle: ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode),
+            chapterTitle: ChineseConverter.convert(visibleChapterTitle, mode: effectiveFanjianMode),
+            isBookmarked: isCurrentPageBookmarked,
+            showsBookmark: ReaderCapabilities.online.showsBookmarks,
+            chapterAccessibilityValue: visibleChapterTitle,
+            horizontalInsets: viewportSafeAreaInsets,
+            onBack: { exitReader(reason: "backButton") },
+            onBookmark: toggleBookmark,
+            onMore: { openPanel(.tools) }
+        )
+        .padding(.top, readerSafeAreaTopInset)
+        .frame(height: readerSafeAreaTopInset + ReadingChromeStyle.topBarHeight, alignment: .bottom)
+
+        if isInk {
+            bar
+                .background(InkChrome.paperBar.ignoresSafeArea(edges: .top))
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(InkReader.hairline).frame(height: 0.5)
+                }
         } else {
-            classicTopOverlay
-        }
-    }
-
-    private static let inkTopIconSize: CGFloat = 44
-
-    private var inkTopOverlay: some View {
-        let spacing: CGFloat = 2
-        // Keep the title centered within the window while reserving equal space on both sides.
-        let titleInset = 2 * (Self.inkTopIconSize + spacing)
-            + max(viewportSafeAreaInsets.leading, viewportSafeAreaInsets.trailing)
-        return ZStack {
-            VStack(spacing: 1) {
-                Text(ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode))
-                    .appChromeFont(size: 15.5, weight: .semibold)
-                    .foregroundStyle(InkReader.text)
-                    .lineLimit(1)
-                if !visibleChapterTitle.isEmpty {
-                    Text(ChineseConverter.convert(visibleChapterTitle, mode: effectiveFanjianMode))
-                        .appChromeFont(size: 11)
-                        .foregroundStyle(InkReader.secondary)
-                        .lineLimit(1)
+            bar
+                .background(readerChromeBackground.ignoresSafeArea(edges: .top))
+                .overlay(alignment: .bottom) {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.55))
+                        .frame(height: 1)
                 }
-            }
-            .frame(maxWidth: .infinity)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(viewModel.bookTitle)
-            .accessibilityIdentifier("reader.chapter.title")
-            .accessibilityValue(visibleChapterTitle)
-            .padding(.horizontal, titleInset)
-
-            HStack(spacing: spacing) {
-                inkTopIconButton(systemImage: "chevron.left", accessibilityLabel: "返回") {
-                    exitReader(reason: "backButton")
-                }
-                .accessibilityIdentifier("reader.back.button")
-                Spacer(minLength: 0)
-                inkTopIconButton(
-                    systemImage: isCurrentPageBookmarked ? "bookmark.fill" : "bookmark",
-                    tint: isCurrentPageBookmarked ? InkReader.accent : InkReader.text.opacity(0.88),
-                    accessibilityLabel: bookmarkToggleAccessibilityLabel,
-                    action: toggleBookmark
-                )
-                inkTopIconButton(systemImage: "ellipsis", accessibilityLabel: "更多") {
-                    openPanel(.tools)
-                }
-                .accessibilityIdentifier("reader.toolbar.more")
-            }
-            .padding(.leading, viewportSafeAreaInsets.leading)
-            .padding(.trailing, viewportSafeAreaInsets.trailing)
-        }
-        .padding(.horizontal, 6)
-        .padding(.top, readerSafeAreaTopInset)
-        .frame(height: readerSafeAreaTopInset + ReadingChromeStyle.topBarHeight, alignment: .bottom)
-        .background(InkChrome.paperBar.ignoresSafeArea(edges: .top))
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(InkReader.hairline).frame(height: 0.5)
-        }
-    }
-
-    private func inkTopIconButton(systemImage: String, tint: Color = InkReader.text.opacity(0.88),
-                                  accessibilityLabel: String, action: @escaping () -> Void) -> some View {
-        Button {
-            AppHaptics.light()
-            action()
-        } label: {
-            Image(systemName: systemImage)
-                .appChromeFont(size: 17, weight: .medium)
-                .foregroundStyle(tint)
-                .frame(width: Self.inkTopIconSize, height: Self.inkTopIconSize)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(InkReaderPressStyle())
-        .accessibilityLabel(accessibilityLabel)
-    }
-
-    private var classicTopOverlay: some View {
-        HStack(spacing: 0) {
-            readerChromeIconButton(assetName: "target_back", highlightedAssetName: "target_back_hl", accessibilityLabel: "返回") {
-                exitReader(reason: "backButton")
-            }
-            .accessibilityIdentifier("reader.back.button")
-
-            // 香色顶栏只放书名；章节名在正文页眉里。标识沿用 reader.chapter.title，
-            // value 仍是当前章节（UI 测试按 value 断言章节）。
-            Text(ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode))
-                .appChromeFont(size: 17)
-                .foregroundStyle(ReadingChromeStyle.iconTint)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier("reader.chapter.title")
-                .accessibilityValue(visibleChapterTitle)
-
-            readerChromeIconButton(
-                assetName: isCurrentPageBookmarked ? "target_shoucang_hl" : "target_shoucang",
-                highlightedAssetName: "target_shoucang_hl",
-                accessibilityLabel: bookmarkToggleAccessibilityLabel,
-                action: toggleBookmark
-            )
-
-            readerChromeIconButton(assetName: "target_more", highlightedAssetName: "target_more_hl", accessibilityLabel: "更多") {
-                openPanel(.tools)
-            }
-            .accessibilityIdentifier("reader.toolbar.more")
-        }
-        .padding(.horizontal, 6)
-        .padding(.leading, viewportSafeAreaInsets.leading)
-        .padding(.trailing, viewportSafeAreaInsets.trailing)
-        .padding(.top, readerSafeAreaTopInset)
-        .frame(height: readerSafeAreaTopInset + ReadingChromeStyle.topBarHeight, alignment: .bottom)
-        .background(readerChromeBackground.ignoresSafeArea(edges: .top))
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(Color.black.opacity(0.55))
-                .frame(height: 1)
         }
     }
 
@@ -1707,10 +1586,12 @@ private struct ReaderScreen: View {
         }
     }
 
-    private func exitReader(reason: String) {
+    private func exitReader(reason: String, emitHaptic: Bool = true) {
         guard !didRequestReaderExit, !viewModel.isAddingToBookshelf else { return }
         autoReadSession.end()
-        AppHaptics.light()
+        if emitHaptic {
+            AppHaptics.light()
+        }
         didRequestReaderExit = true
         logReaderEvent("exitRequest reason=\(reason)")
         viewModel.cancelReaderLoads()
@@ -1745,14 +1626,11 @@ private struct ReaderScreen: View {
             && !didRequestReaderExit
     }
 
-    private var chromeSwipeSupportedActions: Set<ReaderSwipeGestureAction> {
-        if canHandleReaderSwipe {
-            return Set(ReaderSwipeGestureAction.allCases)
-        }
-        if canHandleChromeExitSwipe {
-            return [.exitReader]
-        }
-        return []
+    private func handleChromeRightSwipeExit() {
+        guard !barsHidden, canHandleChromeExitSwipe else { return }
+        let alreadyBuzzed = didFireSwipeThresholdHaptic
+        didFireSwipeThresholdHaptic = false
+        exitReader(reason: "chromeRightSwipe", emitHaptic: !alreadyBuzzed)
     }
 
     private var currentSwipeActionContext: ReaderSwipeActionContext {
@@ -1785,7 +1663,7 @@ private struct ReaderScreen: View {
         case .none:
             break
         case .exitReader:
-            exitReader(reason: "customSwipe_\(direction.rawValue)")
+            exitReader(reason: "customSwipe_\(direction.rawValue)", emitHaptic: false)
         case .toggleBookmark:
             toggleBookmark()
         case .openCatalog:
@@ -1830,31 +1708,39 @@ private struct ReaderScreen: View {
         .appBlurBackground(in: RoundedRectangle(cornerRadius: AppRadius.large, style: .continuous))
     }
 
-    @ViewBuilder
     private var bottomOverlay: some View {
-        if AppSkinLayout.active.readerBars.isInk {
-            inkBottomOverlay
-        } else {
-            classicBottomOverlay
-        }
+        ReaderBottomControls(layout: panelState.bottomBarLayout, stepper: readerChapterStepper,
+                             items: bottomBarItems, animation: readerChromeAnimation)
+            .padding(.leading, viewportSafeAreaInsets.leading)
+            .padding(.trailing, viewportSafeAreaInsets.trailing)
+            .padding(.bottom, readerSafeAreaBottomInset)
+            .background(panelState.bottomBarLayout.background.ignoresSafeArea(edges: .bottom))
     }
 
-    private var readerToolbarItems: [ReaderBottomToolbar.Item] {
-        [
-            .init(id: "catalog", title: "目录", assetName: "target_mulu", selectedAssetName: "target_mulu_hl", isSelected: activePanel == .catalog) {
-                togglePanel(.catalog)
+    private var bottomBarItems: [ReaderBottomBar.Item] {
+        ReaderBottomBar.makeItems(
+            capabilities: ReaderCapabilities.online,
+            isSelected: { id in
+                switch id {
+                case "catalog": return activePanel == .catalog
+                case "cache": return activePanel == .cache
+                case "settings":
+                    return activePanel == .settings || activePanel == .theme
+                        || activePanel == .paging || activePanel == .fonts || activePanel == .interaction
+                case "sourceSwitch": return activePanel == .sourceSwitch
+                default: return false
+                }
             },
-            // target_yudu 是「预读」图标，即香色底栏的「缓存」。
-            .init(id: "cache", title: "缓存", assetName: "target_yudu", selectedAssetName: "target_yudu_hl", isSelected: activePanel == .cache) {
-                togglePanel(.cache)
-            },
-            .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl", isSelected: activePanel == .settings || activePanel == .theme || activePanel == .paging || activePanel == .fonts || activePanel == .interaction) {
-                togglePanel(.settings)
-            },
-            .init(id: "sourceSwitch", title: "换源", assetName: "target_shuaxin", selectedAssetName: "target_shuaxin_hl", isSelected: activePanel == .sourceSwitch) {
-                togglePanel(.sourceSwitch)
-            },
-        ]
+            action: { id in
+                switch id {
+                case "catalog": togglePanel(.catalog)
+                case "cache": togglePanel(.cache)
+                case "settings": togglePanel(.settings)
+                case "sourceSwitch": togglePanel(.sourceSwitch)
+                default: break
+                }
+            }
+        )
     }
 
     private var readerChapterStepper: ReaderBottomChapterStepper {
@@ -1882,125 +1768,6 @@ private struct ReaderScreen: View {
         )
     }
 
-    /// 进度控制随底栏出现，二级面板打开时为面板内容让出空间。
-    private var inkBottomOverlay: some View {
-        VStack(spacing: 0) {
-            if inkShowsProgressStrip {
-                readerChapterStepper
-                    .frame(height: Self.inkProgressHeight)
-                    .padding(.horizontal, 8)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-            HStack(spacing: 0) {
-                InkReaderBarIcon(systemImage: "list.bullet", accessibilityLabel: "目录",
-                                 isSelected: activePanel == .catalog) {
-                    togglePanel(.catalog)
-                }
-                InkReaderBarIcon(systemImage: "arrow.down.circle", accessibilityLabel: "缓存",
-                                 isSelected: activePanel == .cache) {
-                    togglePanel(.cache)
-                }
-                InkReaderBarIcon(systemImage: nil, text: "A", accessibilityLabel: "设置",
-                                 isSelected: activePanel == .settings || activePanel == .theme || activePanel == .paging || activePanel == .fonts || activePanel == .interaction) {
-                    togglePanel(.settings)
-                }
-                InkReaderBarIcon(systemImage: "arrow.triangle.2.circlepath", accessibilityLabel: "换源",
-                                 isSelected: activePanel == .sourceSwitch) {
-                    togglePanel(.sourceSwitch)
-                }
-            }
-            .frame(height: Self.inkBarHeight)
-        }
-        .padding(.horizontal, 6)
-        .padding(.leading, viewportSafeAreaInsets.leading)
-        .padding(.trailing, viewportSafeAreaInsets.trailing)
-        .padding(.bottom, readerSafeAreaBottomInset)
-        .background(InkChrome.paperBar.ignoresSafeArea(edges: .bottom))
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(ReadingChromeStyle.onChrome(0.07))
-                .frame(height: 0.5)
-                .opacity(activePanel == nil ? 1 : 0)
-        }
-        .animation(readerChromeAnimation, value: inkShowsProgressStrip)
-    }
-
-    private var classicBottomOverlay: some View {
-        VStack(spacing: 0) {
-            ReaderBottomChapterStepper(
-                canGoPrevious: viewModel.canGoPrevious && !viewModel.isLoading,
-                canGoNext: viewModel.canGoNext && !viewModel.isLoading,
-                progress: currentToolbarProgress,
-                currentPage: currentPage,
-                totalPages: totalPages,
-                onPrevious: {
-                    Task { await switchChapter(previous: true, jumpToLastInTarget: false) }
-                },
-                onNext: {
-                    Task { await switchChapter(previous: false, jumpToLastInTarget: false) }
-                },
-                onScrub: { value in
-                    guard let clamped = ReaderPaginationController.pageIndex(
-                        forProgress: value,
-                        totalPages: totalPages
-                    ) else { return }
-                    if clamped != currentPage {
-                        currentPage = clamped
-                    }
-                }
-            )
-            .frame(height: ReadingChromeStyle.stepperHeight)
-            .background(readerChromeControlBackground)
-            .overlay(alignment: .top) {
-                Rectangle()
-                    .fill(ReadingChromeStyle.subtleFill)
-                    .frame(height: 1)
-            }
-            .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(ReadingChromeStyle.wellFill)
-                    .frame(height: 1)
-            }
-
-            ReaderBottomToolbar(
-                items: [
-                    .init(id: "catalog", title: "目录", assetName: "target_mulu", selectedAssetName: "target_mulu_hl", isSelected: activePanel == .catalog) {
-                        togglePanel(.catalog)
-                    },
-                    // target_yudu 是「预读」图标，即香色底栏的「缓存」。
-                    .init(id: "cache", title: "缓存", assetName: "target_yudu", selectedAssetName: "target_yudu_hl", isSelected: activePanel == .cache) {
-                        togglePanel(.cache)
-                    },
-                    .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl", isSelected: activePanel == .settings || activePanel == .theme || activePanel == .paging || activePanel == .fonts || activePanel == .interaction) {
-                        togglePanel(.settings)
-                    },
-                    .init(id: "sourceSwitch", title: "换源", assetName: "target_shuaxin", selectedAssetName: "target_shuaxin_hl", isSelected: activePanel == .sourceSwitch) {
-                        togglePanel(.sourceSwitch)
-                    },
-                ],
-                accent: readerChromeAccent,
-                animation: readerChromeAnimation
-            )
-            .padding(.horizontal, AppSpacing.xSmall)
-            .frame(height: readerMainToolbarHeight)
-            .background(readerChromeBackground)
-            .overlay(alignment: .top) {
-                Rectangle()
-                    .fill(ReadingChromeStyle.hairline)
-                    .frame(height: 1)
-            }
-        }
-        .padding(.leading, viewportSafeAreaInsets.leading)
-        .padding(.trailing, viewportSafeAreaInsets.trailing)
-        .padding(.bottom, readerSafeAreaBottomInset)
-        .background(readerChromeBackground.ignoresSafeArea(edges: .bottom))
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(Color.black.opacity(0.50))
-                .frame(height: 1)
-        }
-    }
-
     private var currentToolbarProgress: Double {
         ReaderPaginationController.progress(currentPage: currentPage, totalPages: totalPages)
     }
@@ -2021,14 +1788,6 @@ private struct ReaderScreen: View {
         ReadingChromeStyle.background
     }
 
-    private var readerChromeControlBackground: Color {
-        ReadingChromeStyle.controlBackground
-    }
-
-    private var readerChromeAccent: Color {
-        ReadingChromeStyle.accent
-    }
-
     private func readerBackdropOpacity(for panel: ReaderPanel) -> Double {
         switch panel {
         case .settings, .paging, .fonts, .theme, .interaction, .tools, .sourceSwitch, .speech, .cache, .reviews:
@@ -2038,24 +1797,6 @@ private struct ReaderScreen: View {
         case .tutorial:
             return AppSkinLayout.active.readerTutorial.isInk ? 0.42 : 0.28
         }
-    }
-
-    private func readerChromeIconButton(
-        assetName: String,
-        highlightedAssetName: String,
-        accessibilityLabel: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(assetName)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 34, height: 34)
-                .frame(width: 44, height: ReadingChromeStyle.topBarHeight)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(ReaderAssetButtonStyle(highlightedAssetName: highlightedAssetName, imageSize: 34))
-        .accessibilityLabel(accessibilityLabel)
     }
 
     private var compactStatusOverlay: some View {
@@ -2321,45 +2062,27 @@ private struct ReaderScreen: View {
     /// One shell for every secondary route. Only the content region scrolls;
     /// the complete foreground chrome and home indicator are reserved once.
     private func toolbarExtensionOverlay(for panel: ReaderPanel) -> some View {
-        GeometryReader { proxy in
-            let allocation = ReaderPanelLayoutPolicy.allocate(
-                idealContentHeight: toolbarExtensionIdealHeight(for: panel),
-                containerHeight: proxy.size.height,
-                safeBottom: readerSafeAreaBottomInset,
-                toolbarHeight: readerBottomChromeHeight,
-                chromeReserve: 44
-            )
-            bottomMovingPanel(height: allocation.outerHeight) {
-                VStack(spacing: 0) {
-                    ReaderToolbarPanelHeader(
-                        title: panel.title,
-                        backTitle: panelNavigation.parent?.title,
-                        onBack: panelNavigation.parent.map { parent in { openPanel(parent, returningToParent: true) } },
-                        trailingAccessory: panel == .interaction
-                            ? AnyView(ReaderInteractionHelpMenu(chromeStyle: .readerChrome) { openTutorialPanel() })
-                            : nil,
-                        onClose: closeActivePanel
-                    )
-                    ScrollView(.vertical, showsIndicators: true) {
-                        toolbarExtensionPanelContent(for: panel)
-                            .frame(maxWidth: .infinity, alignment: .top)
-                            .id(panel.id)
-                            .transition(panelContentTransition)
-                    }
-                    .frame(height: allocation.contentHeight, alignment: .top)
-                    .clipped()
-                    .accessibilityIdentifier("reader.panel.content")
-                }
-                .modifier(InkPanelCardShell())
-                .padding(.leading, viewportSafeAreaInsets.leading)
-                .padding(.trailing, viewportSafeAreaInsets.trailing)
-                .padding(.bottom, readerToolbarPanelBottomOffset)
-            }
-            .animation(readerChromeAnimation, value: allocation.outerHeight)
-            .clipped()
+        ReaderPanelShell(
+            title: panel.title,
+            backTitle: panelNavigation.parent?.title,
+            onBack: panelNavigation.parent.map { parent in { openPanel(parent, returningToParent: true) } },
+            onClose: closeActivePanel,
+            trailingAccessory: panel == .interaction
+                ? AnyView(ReaderInteractionHelpMenu(chromeStyle: .readerChrome) { openTutorialPanel() })
+                : nil,
+            idealContentHeight: toolbarExtensionIdealHeight(for: panel),
+            isVisible: isRenderedPanelVisible,
+            reduceMotion: reduceMotion,
+            horizontalInsets: viewportSafeAreaInsets,
+            safeBottomInset: readerSafeAreaBottomInset,
+            toolbarHeight: readerBottomChromeHeight,
+            bottomOffset: readerToolbarPanelBottomOffset,
+            animation: readerChromeAnimation
+        ) {
+            toolbarExtensionPanelContent(for: panel)
+                .id(panel.id)
+                .transition(panelContentTransition)
         }
-        .ignoresSafeArea(edges: .bottom)
-        .transition(reduceMotion ? .opacity : .offset(y: toolbarExtensionIdealHeight(for: panel) + 44))
     }
 
     private var panelContentTransition: AnyTransition {
@@ -2375,18 +2098,8 @@ private struct ReaderScreen: View {
         }
     }
 
-    private var readerMainToolbarHeight: CGFloat { ReadingChromeStyle.toolbarHeight }
     private var readerBottomChromeHeight: CGFloat {
-        guard AppSkinLayout.active.readerBars.isInk else { return readerMainToolbarHeight + ReadingChromeStyle.stepperHeight }
-        // 面板打开时收起进度行，保持面板的可用高度。
-        return Self.inkBarHeight + (inkShowsProgressStrip ? Self.inkProgressHeight : 0)
-    }
-
-    private static let inkBarHeight: CGFloat = 56
-    private static let inkProgressHeight: CGFloat = 56
-
-    private var inkShowsProgressStrip: Bool {
-        activePanel == nil && renderedPanel == nil
+        panelState.bottomBarLayout.height
     }
 
     private func bottomMovingPanel<Content: View>(height: CGFloat, @ViewBuilder content: () -> Content) -> some View {
@@ -2410,27 +2123,19 @@ private struct ReaderScreen: View {
         case .fonts:
             readerFontDrawer
         case .theme:
-            if ReaderChromeAppearanceKind.active.offersPaperBackgrounds {
-                // 灯下和夜阑各自展示配套纸张，纯色栏不混入另一套主题的纸。
-                let paperIDs = ReaderChromeAppearanceKind.active == .yelan
-                    ? ReaderThemeOption.yelanPaperIDs
-                    : ReaderThemeOption.dengxiaPaperIDs
-                DengxiaPaperPanel(
-                    selected: readerTheme,
-                    papers: paperIDs.map { readerThemeOption(id: $0) },
-                    plain: ReaderThemeOption.presets.filter {
-                        !$0.isYelanPaper && !ReaderThemeOption.dengxiaPaperIDs.contains($0.id)
-                    },
-                    imported: appearance.themeOptions.filter { $0.isCustom },
-                    onSelect: selectReaderTheme,
-                    scopeNotice: readerPreferences.activeEditingScopeNotice,
-                    onError: { message in
-                        Task { await showToast(message) }
-                    }
-                )
-            } else {
-                readerThemeToolbarPanel
-            }
+            ReaderThemePanel(
+                selectedTheme: readerTheme,
+                themeOptions: appearance.themeOptions,
+                scopeNotice: readerPreferences.activeEditingScopeNotice,
+                onSelectTheme: selectReaderTheme,
+                onOpenBackgroundManager: { appearanceManagerMode = .backgrounds },
+                onError: { message in
+                    Task { await showToast(message) }
+                },
+                onToggleDayNight: toggleReaderNightTheme,
+                onOpenTypography: { openTypographyEditor() },
+                onOpenMore: { openPanel(.tools) }
+            )
         case .interaction:
             readerInteractionToolbarPanel
         case .tools:
@@ -2454,7 +2159,7 @@ private struct ReaderScreen: View {
     private func toolbarExtensionIdealHeight(for panel: ReaderPanel) -> CGFloat {
         switch panel {
         case .settings:
-            return 368
+            return ReaderSettingsPanelMetrics.settingsIdealHeight
         case .paging:
             return 278
         case .fonts:
@@ -2484,7 +2189,8 @@ private struct ReaderScreen: View {
             fontWeight: preferenceBinding(\.fontWeight),
             horizontalPadding: preferenceBinding(\.horizontalPadding),
             lineSpacing: preferenceBinding(\.lineSpacing),
-            brightness: $uiStore.readerBrightness,
+            brightness: brightnessController.displayedBrightness,
+            followsSystemBrightness: brightnessController.followsSystemBrightness,
             selectedTheme: readerTheme,
             themeChoices: readerQuickThemeChoices,
             onThemeSelect: { choice in
@@ -2506,7 +2212,8 @@ private struct ReaderScreen: View {
             onOpenMoreSettings: {
                 openPanel(.interaction)
             },
-            onBrightnessChange: applyReaderBrightness(_:),
+            onBrightnessChange: { brightnessController.setManualBrightness($0) },
+            onFollowsSystemBrightnessChange: { brightnessController.setFollowsSystemBrightness($0) },
             isBookAppearanceEnabled: readerPreferences.isBookAppearanceEnabled,
             bookAppearanceStatus: readerPreferences.appearanceSchemeSummary,
             editingScopeNotice: readerPreferences.activeEditingScopeNotice,
@@ -2544,127 +2251,10 @@ private struct ReaderScreen: View {
         )
     }
 
-    @ViewBuilder
     private var readerFontDrawer: some View {
-        if AppSkinLayout.active.readerFontDrawer.isInk {
-            inkFontDrawer
-        } else {
-            classicFontDrawer
-        }
-    }
-
-    /// 新版字体页：每种字体一张卡片，直接用该字体写一句样张；选中的卡片朱砂描边并带勾。
-    private var inkFontDrawer: some View {
-        VStack(spacing: 12) {
-            fontManagementButton
-
-            ReaderSettingsFontWeightStepper(fontWeight: preferenceBinding(\.fontWeight))
-
-            VStack(spacing: 8) {
-                ForEach(appearance.fontOptions) { option in
-                    let isSelected = (option.fontName == readerFontName) || (option.fontName.isEmpty && readerFontName.isEmpty)
-                    Button {
-                        AppHaptics.selection()
-                        selectReaderFont(option)
-                    } label: {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("读书之乐乐何如 Aa")
-                                    .font(option.fontName.isEmpty ? .system(size: 19) : .custom(option.fontName, size: 19))
-                                    .foregroundStyle(InkReader.text)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
-                                HStack(spacing: 6) {
-                                    Text(option.title)
-                                        .appChromeFont(size: 12, weight: .semibold)
-                                        .foregroundStyle(isSelected ? InkReader.accent : InkReader.secondary)
-                                    if !option.detail.isEmpty {
-                                        Text(option.detail)
-                                            .appChromeFont(size: 11.5)
-                                            .foregroundStyle(InkReader.tertiary)
-                                    }
-                                }
-                            }
-                            Spacer(minLength: 8)
-                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                .appChromeFont(size: 20, weight: .medium)
-                                .foregroundStyle(isSelected ? InkReader.accent : InkReader.tertiary)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(isSelected ? InkReader.accentSoft.opacity(0.55) : InkReader.fill)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(InkReader.accent.opacity(isSelected ? 0.8 : 0), lineWidth: 1.2)
-                        )
-                        .animation(reduceMotion ? nil : InkReader.selectSpring, value: isSelected)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(InkReaderPressStyle())
-                    .accessibilityIdentifier("reader.font.\(option.id)")
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity)
-    }
-
-    private var classicFontDrawer: some View {
-        VStack(spacing: 0) {
-            fontManagementButton
-
-            ReaderSettingsFontWeightStepper(fontWeight: preferenceBinding(\.fontWeight))
-                .padding(.horizontal, AppSpacing.large)
-                .padding(.vertical, AppSpacing.compact)
-
-            ReaderSettingsDivider()
-
-            VStack(spacing: 0) {
-                ForEach(appearance.fontOptions) { option in
-                    let isSelected = (option.fontName == readerFontName) || (option.fontName.isEmpty && readerFontName.isEmpty)
-                    Button {
-                        selectReaderFont(option)
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(option.title)
-                                    .font(option.fontName.isEmpty ? .system(size: 16) : .custom(option.fontName, size: 16))
-                                    .foregroundStyle(isSelected ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.88))
-                                if !option.detail.isEmpty {
-                                    Text(option.detail)
-                                        .appChromeFont(size: 12)
-                                        .foregroundStyle(ReadingChromeStyle.onChrome(0.44))
-                                }
-                            }
-                            Spacer()
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .appChromeFont(size: 15, weight: .bold)
-                                    .foregroundStyle(ReaderSettingsStyle.accent)
-                            }
-                        }
-                        .padding(.horizontal, AppSpacing.large)
-                        .padding(.vertical, AppSpacing.compact)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(isSelected ? ReaderSettingsStyle.accent.opacity(0.08) : Color.clear)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("reader.font.\(option.id)")
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-
-                    ReaderSettingsDivider()
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .background(ReaderSettingsStyle.panelBackground)
+        ReaderFontPanel(fontOptions: appearance.fontOptions, selectedFontName: readerFontName,
+                        fontWeight: preferenceBinding(\.fontWeight), onSelectFont: selectReaderFont,
+                        onOpenAppearanceManager: { appearanceManagerMode = .fonts })
     }
 
     private var themePanelContent: some View {
@@ -2692,59 +2282,6 @@ private struct ReaderScreen: View {
         .frame(maxHeight: 180)
     }
 
-    private var readerThemeToolbarPanel: some View {
-        VStack(spacing: 0) {
-            Text(readerPreferences.activeEditingScopeNotice)
-                .appChromeFont(size: 11.5)
-                .foregroundStyle(readerPreferences.isBookAppearanceEnabled ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.58))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 18)
-                .padding(.top, 10)
-            backgroundManagementButton
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 17) {
-                    ForEach(appearance.themeOptions) { theme in
-                        themeToolbarButton(for: theme)
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, AppSpacing.standard)
-            }
-
-            ReaderSettingsDivider()
-
-            HStack(spacing: 0) {
-                toolbarTextButton("白天", isSelected: !readerTheme.isDark) {
-                    if readerTheme.isDark {
-                        toggleReaderNightTheme()
-                    }
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("夜间", isSelected: readerTheme.isDark) {
-                    if !readerTheme.isDark {
-                        toggleReaderNightTheme()
-                    }
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("排版", isSelected: false) {
-                    openTypographyEditor()
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("更多", isSelected: false) {
-                    openPanel(.tools)
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-        }
-        .frame(maxWidth: .infinity)
-        .background(ReaderSettingsStyle.panelBackground)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(ReadingChromeStyle.wellFill)
-                .frame(height: 1)
-        }
-    }
 
     private var readerToolsToolbarPanel: some View {
         // Outer overlay owns the only scroller; this content lays out flat.
@@ -2770,32 +2307,32 @@ private struct ReaderScreen: View {
             }
             ReaderSettingsDivider()
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 4), spacing: 0) {
-                toolbarActionButton(title: String(localized: "自动阅读"), systemImage: "play.circle", action: startAutoRead)
+                ReaderToolbarActionButton(title: String(localized: "自动阅读"), systemImage: "play.circle", action: startAutoRead)
                     .accessibilityIdentifier("reader.autoRead.start")
                     .disabled(!canStartAutoRead)
-                toolbarActionButton(title: "刷新", systemImage: "arrow.clockwise") {
+                ReaderToolbarActionButton(title: "刷新", systemImage: "arrow.clockwise") {
                     closeActivePanel()
                     Task { _ = await viewModel.reload() }
                 }
-                toolbarActionButton(title: "全文搜索", systemImage: "text.magnifyingglass") {
+                ReaderToolbarActionButton(title: "全文搜索", systemImage: "text.magnifyingglass") {
                     closeActivePanel()
                     showsBookSearch = true
                 }
-                toolbarActionButton(title: "过滤", systemImage: "line.3.horizontal.decrease") {
+                ReaderToolbarActionButton(title: "过滤", systemImage: "line.3.horizontal.decrease") {
                     closeActivePanel()
                     contentFilterRevisionAtOpen = ReaderContentFilterSnapshot.shared.currentRevision
                     showsContentFilter = true
                 }
-                toolbarActionButton(title: "繁简", systemImage: "character.book.closed") {
+                ReaderToolbarActionButton(title: "繁简", systemImage: "character.book.closed") {
                     showsBookFanjianDialog = true
                 }
-                toolbarActionButton(title: "TXT", systemImage: "doc.text") {
+                ReaderToolbarActionButton(title: "TXT", systemImage: "doc.text") {
                     exportBook(format: .txt)
                 }
-                toolbarActionButton(title: "EPUB", systemImage: "book") {
+                ReaderToolbarActionButton(title: "EPUB", systemImage: "book") {
                     exportBook(format: .epub)
                 }
-                toolbarActionButton(title: "诊断", systemImage: "doc.on.clipboard") {
+                ReaderToolbarActionButton(title: "诊断", systemImage: "doc.on.clipboard") {
                     copyDiagnosticsToPasteboard()
                 }
             }
@@ -2860,145 +2397,55 @@ private struct ReaderScreen: View {
         }
     }
 
+
     private var readerSpeechToolbarPanel: some View {
-        VStack(spacing: 0) {
-            // 1. Play / Pause & Speed Control
-            HStack(spacing: 18) {
-                Button {
-                    if isReadAloudPlayingCurrentBook {
-                        readAloudSession.pause()
-                    } else {
-                        chooseListeningMode { startReadAloudDefault() }
-                    }
-                } label: {
-                    VStack(spacing: 6) {
-                        Image(readAloudSession.isPlaying ? "target_yudu_hl" : "target_yudu")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 38, height: 38)
-                        Text(isReadAloudPlayingCurrentBook ? "暂停听书" : readAloudResumeTitle)
-                            .appChromeFont(size: 13, weight: .medium)
-                    }
-                    // 跨书播放时不高亮：橙色只属于“正在播本书”（P2）。
-                    .foregroundStyle(isReadAloudPlayingCurrentBook ? ReaderSettingsStyle.accent : ReadingChromeStyle.onChrome(0.68))
-                    .frame(width: 86, height: 76)
+        ReaderSpeechPanel(
+            isPlayingCurrentBook: isReadAloudPlayingCurrentBook,
+            isPlaying: readAloudSession.isPlaying,
+            resumeTitle: readAloudResumeTitle,
+            playbackRate: Double(readAloudSession.playbackRate),
+            showsResumeRow: readAloudResumeProgress != nil
+                && (readAloudSession.readAloudBookID != viewModel.bookID || readAloudSession.segments.isEmpty),
+            resumeSubtitle: readAloudResumeSubtitle,
+            showsSavedPositionJump: readAloudResumeProgress != nil,
+            onTogglePlayPause: {
+                if isReadAloudPlayingCurrentBook {
+                    readAloudSession.pause()
+                } else {
+                    chooseListeningMode { startReadAloudDefault() }
                 }
-                .buttonStyle(ReaderToolbarButtonStyle())
-
-                VStack(spacing: 10) {
-                    HStack(spacing: 14) {
-                        Image("target_voice_slow")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 28, height: 28)
-                            .opacity(0.55)
-
-                        // 与播放器同一套 7 档（ListeningSpeed）：滑杆按档位停靠，不再是 0.5–2.0 连续值。
-                        ReaderSettingsValueSlider(
-                            value: ListeningSpeed.sliderFraction(for: Double(readAloudSession.playbackRate)),
-                            onChange: { val in
-                                let newRate = Float(ListeningSpeed.rate(forSliderFraction: val))
-                                if readAloudSession.playbackRate != newRate {
-                                    readAloudSession.playbackRate = newRate
-                                }
-                            },
-                            accessibilityLabelText: "语速",
-                            accessibilityValueText: "语速 \(ListeningSpeed.title(Double(readAloudSession.playbackRate)))"
-                        )
-                        .frame(height: 38)
-
-                        Image("target_voice_fast")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 28, height: 28)
-                            .opacity(0.55)
-                    }
-
-                    Text("语速 \(ListeningSpeed.title(Double(readAloudSession.playbackRate)))")
-                        .appChromeFont(size: 12, weight: .regular)
-                        .foregroundStyle(ReadingChromeStyle.onChrome(0.45))
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            },
+            onSpeedChange: { rate in
+                let newRate = Float(rate)
+                if readAloudSession.playbackRate != newRate {
+                    readAloudSession.playbackRate = newRate
                 }
-            }
-            .padding(.horizontal, AppSpacing.large)
-            .padding(.top, 14)
-            .padding(.bottom, 10)
-
-            ReaderSettingsDivider()
-
-            HStack {
-                toolbarTextButton("朗读模式与配音", isSelected: false) {
-                    chooseListeningMode(alwaysShowSetup: true) { startReadAloudDefault() }
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("语音服务设置", isSelected: false) { isShowingTTSConfigSheet = true }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, AppSpacing.small)
-            ReaderSettingsDivider()
-
-            // speech-resume：有历史时主入口为“继续听”，此处保留显式“从当前位置听”。
-            if readAloudResumeProgress != nil,
-               readAloudSession.readAloudBookID != viewModel.bookID || readAloudSession.segments.isEmpty {
-                HStack(spacing: 0) {
-                    toolbarTextButton(readAloudResumeSubtitle, isSelected: false) {
-                        // 标签只是展示缓存；明确点了“继续听”就按数据库最新记录续听，不再弹选择。
-                        resumeReadAloudFromLatestRecord()
-                    }
-                    ReaderSettingsVerticalDivider()
-                    toolbarTextButton("从当前位置听", isSelected: false) {
+            },
+            onOpenListeningSetup: { chooseListeningMode(alwaysShowSetup: true) { startReadAloudDefault() } },
+            onOpenTTSConfig: { isShowingTTSConfigSheet = true },
+            onResumeLatest: resumeReadAloudFromLatestRecord,
+            onListenFromCurrent: startReadAloudFromCurrentLocation,
+            onJumpToSavedPosition: jumpToSavedListeningPosition,
+            onPreviousChapter: {
+                Task {
+                    await switchChapter(previous: true, jumpToLastInTarget: false)
+                    if readAloudSession.isPlaying {
                         startReadAloudFromCurrentLocation()
                     }
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, AppSpacing.small)
-                ReaderSettingsDivider()
-            }
-
-            if readAloudResumeProgress != nil {
-                toolbarTextButton("跳到听书进度", isSelected: false) {
-                    jumpToSavedListeningPosition()
-                }
-                .accessibilityIdentifier("reader.speech.openSavedPosition")
-                .padding(.vertical, AppSpacing.small)
-                ReaderSettingsDivider()
-            }
-
-            // 4. Navigation & Action Buttons
-            HStack(spacing: 0) {
-                toolbarTextButton("上一章", isSelected: false) {
-                    Task {
-                        await switchChapter(previous: true, jumpToLastInTarget: false)
-                        if readAloudSession.isPlaying {
-                            startReadAloudFromCurrentLocation()
-                        }
+            },
+            onNextChapter: {
+                Task {
+                    await switchChapter(previous: false, jumpToLastInTarget: false)
+                    if readAloudSession.isPlaying {
+                        startReadAloudFromCurrentLocation()
                     }
                 }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("全屏播放器", isSelected: false) {
-                    readAloudSession.isFullPlayerPresented = true
-                }
-                ReaderSettingsVerticalDivider()
-                toolbarTextButton("下一章", isSelected: false) {
-                    Task {
-                        await switchChapter(previous: false, jumpToLastInTarget: false)
-                        if readAloudSession.isPlaying {
-                            startReadAloudFromCurrentLocation()
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-        }
-        .frame(maxWidth: .infinity)
-        .background(ReaderSettingsStyle.panelBackground)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(ReadingChromeStyle.wellFill)
-                .frame(height: 1)
-        }
+            },
+            onOpenFullPlayer: { readAloudSession.isFullPlayerPresented = true }
+        )
     }
+
 
     private var readerCacheToolbarPanel: some View {
         VStack(spacing: 0) {
@@ -3206,53 +2653,6 @@ private struct ReaderScreen: View {
         .accessibilityIdentifier(identifier)
     }
 
-    private func themeToolbarButton(for theme: ReaderThemeOption) -> some View {
-        let selected = readerTheme.id == theme.id
-        return Button {
-            selectReaderTheme(theme)
-        } label: {
-            VStack(spacing: 7) {
-                ZStack(alignment: .bottomTrailing) {
-                    ReaderThemeTextureView(theme: theme, isThumbnail: true)
-                        .frame(width: 52, height: 52)
-                        .background(theme.fallbackBackgroundColor)
-                        .clipShape(Circle())
-                        .overlay(
-                            Image("theme_circle")
-                                .resizable()
-                                .scaledToFit()
-                                .opacity(selected ? 1 : 0.30)
-                        )
-
-                    if selected, let selectedAssetName = theme.selectedAssetName {
-                        Image(selectedAssetName)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 19, height: 19)
-                            .offset(x: 1, y: 1)
-                    }
-                }
-                .overlay(alignment: .topTrailing) { ReaderWallpaperBadge(isRequired: theme.requiresProWallpaper) }
-
-                Text(theme.title)
-                    .appChromeFont(size: 12, weight: selected ? .medium : .regular)
-                    .foregroundStyle(selected ? ReadingChromeStyle.onChrome(0.86) : ReadingChromeStyle.onChrome(0.52))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.78)
-            }
-            .frame(width: 58)
-        }
-        .buttonStyle(ReaderToolbarButtonStyle())
-        .accessibilityIdentifier("reader.wallpaper.option.\(theme.storageIndex)")
-    }
-
-    private func toolbarActionButton(title: String, assetName: String, action: @escaping () -> Void) -> some View {
-        ReaderToolbarActionButton(title: title, assetName: assetName, action: action)
-    }
-
-    private func toolbarActionButton(title: String, systemImage: String, action: @escaping () -> Void) -> some View {
-        ReaderToolbarActionButton(title: title, systemImage: systemImage, action: action)
-    }
 
     private func toolbarTextButton(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
         ReaderToolbarTextButton(title: title, isSelected: isSelected, action: action)
@@ -3531,6 +2931,7 @@ private struct ReaderScreen: View {
     ) {
         guard !chapter.isVolume else { return }
         cancelCatalogJump()
+        slideLoad.pending = nil
         handleUserPageNavigation()
         if let textOffset {
             textNavigation.begin(chapterID: chapter.id, offset: textOffset, anchor: anchor)
@@ -3570,6 +2971,7 @@ private struct ReaderScreen: View {
             bookTitle: viewModel.bookTitle,
             availableSources: viewModel.availableSources,
             unmatchedSources: viewModel.unmatchedAlternativeSources,
+            retryingSourceID: viewModel.retryingSourceID,
             isLoadingSources: viewModel.isLoadingSources,
             isSwitchingSource: viewModel.isSwitchingSource,
             switchingSourceID: sourceSwitchingSourceID,
@@ -3646,7 +3048,12 @@ private struct ReaderScreen: View {
                     container: container,
                     onMessage: { message in Task { await showToast(message) } },
                     onCompleted: {
-                        await viewModel.loadAlternativeSources(forceRefresh: true)
+                        if !viewModel.isLoadingSources,
+                           viewModel.unmatchedAlternativeSources.contains(where: { $0.sourceID == sourceID }) {
+                            await viewModel.retryUnmatchedAlternativeSource(sourceID: sourceID)
+                        } else {
+                            await viewModel.loadAlternativeSources(forceRefresh: true)
+                        }
                     }
                 )
             },
@@ -3660,7 +3067,12 @@ private struct ReaderScreen: View {
                         try await viewModel.disableAlternativeSource(sourceID: sourceID)
                     },
                     onCompleted: {
-                        await viewModel.loadAlternativeSources(forceRefresh: true)
+                        if !viewModel.isLoadingSources,
+                           viewModel.unmatchedAlternativeSources.contains(where: { $0.sourceID == sourceID }) {
+                            await viewModel.retryUnmatchedAlternativeSource(sourceID: sourceID)
+                        } else {
+                            await viewModel.loadAlternativeSources(forceRefresh: true)
+                        }
                     }
                 )
             },
@@ -3673,8 +3085,20 @@ private struct ReaderScreen: View {
                         await showToast("禁用失败：\(error.localizedDescription)")
                     }
                 }
+            },
+            onRetryUnmatchedSource: { item in
+                Task {
+                    if viewModel.isLoadingSources {
+                        await showToast("正在搜索全部书源，请稍候或先点击停止")
+                    } else {
+                        await viewModel.retryUnmatchedAlternativeSource(sourceID: item.sourceID)
+                    }
+                }
             }
         )
+        .onDisappear {
+            viewModel.cancelAlternativeSourceSearch()
+        }
     }
 
     private func fontPreviewButton(for option: ReaderFontOption) -> some View {
@@ -3905,47 +3329,11 @@ private struct ReaderScreen: View {
 
     private func toggleReaderNightTheme() {
         wallpaperActionTask?.cancel()
-        if readerPreferences.toggleSessionAppearanceIfFollowingSystem(isDark: readerTheme.isDark) { return }
-        if readerPreferences.toggleBookAppearance() { return }
-        let wasDark = readerTheme.isDark
-        if wasDark { readerPreferences.preferredNightThemeIndex = readerTheme.storageIndex }
-        guard appearance.theme(for: themeIndex).isDark == wasDark else { return }
-        if wasDark {
-            // Leaving night mode restores the previously used non-dark theme
-            // (day theme when nothing was recorded), never a fixed default.
-            let fallback = readerThemeOption(id: ReaderChromeAppearanceKind.active.defaultDayThemeID).storageIndex
-            let restored = appearance.theme(for: readerPreferences.previousThemeIndex)
-            themeIndex = !restored.isDark && appearance.canRestoreTheme(restored) ? restored.storageIndex : fallback
-        } else {
-            readerPreferences.previousThemeIndex = themeIndex
-            themeIndex = appearance.preferredNightPaper(for: readerPreferences)?.storageIndex ?? readerThemeOption(
-                id: ReaderChromeAppearanceKind.active.defaultNightThemeID
-            ).storageIndex
-        }
+        appearance.toggleNight(for: readerPreferences, current: readerTheme, followsSystem: true)
     }
 
     private var readerQuickThemeChoices: [ReaderQuickThemeChoice] {
-        if ReaderChromeAppearanceKind.active.offersPaperBackgrounds {
-            return [
-                ReaderQuickThemeChoice(title: "宣纸", theme: readerThemeOption(id: ReaderThemeOption.dengxiaPaperID)),
-                ReaderQuickThemeChoice(title: "竹纸", theme: readerThemeOption(id: "theme_dengxia_bamboo")),
-                ReaderQuickThemeChoice(title: "青瓷", theme: readerThemeOption(id: "theme_dengxia_celadon")),
-                ReaderQuickThemeChoice(title: "灯下", theme: readerThemeOption(id: ReaderThemeOption.dengxiaNightID)),
-                ReaderQuickThemeChoice(title: "更多", theme: readerThemeOption(id: "theme_dengxia_letter"), opensThemePanel: true)
-            ]
-        }
-        return [
-            // 香色快捷主题：推荐 / 默认 / 护眼 / 舒适 / 更多；夜间走右侧悬浮钮，烟灰等在「更多」里。
-            ReaderQuickThemeChoice(title: "推荐", theme: readerThemeOption(id: "theme_yangpizhi")),
-            ReaderQuickThemeChoice(title: "默认", theme: readerThemeOption(id: "theme_bg1")),
-            ReaderQuickThemeChoice(title: "护眼", theme: readerThemeOption(id: "theme_huyanlv")),
-            ReaderQuickThemeChoice(title: "舒适", theme: readerThemeOption(id: "theme_shushi")),
-            ReaderQuickThemeChoice(title: "更多", theme: readerThemeOption(id: "theme_bg8"), opensThemePanel: true)
-        ]
-    }
-
-    private func readerThemeOption(id: String) -> ReaderThemeOption {
-        ReaderThemeOption.presets.first(where: { $0.id == id }) ?? ReaderThemeOption.presets[0]
+        ReaderQuickThemeChoice.shortcuts(current: readerTheme)
     }
 
     private var readerChromeTitle: String {
@@ -4019,11 +3407,7 @@ private struct ReaderScreen: View {
     /// 听书唯一入口：Reader 只负责用当前可见章节启动，
     /// 之后 Session 经独立章节源自己取章节。离开 ReaderView 不再停止播放。
     private func startReadAloudFromSelection(_ selection: ReaderRoleSelection, text: String) {
-        guard CloudTTSConsentStore.shared.isGranted(for: ttsProfileStore.activeProfile) else {
-            afterCloudConsent = { startReadAloudFromSelection(selection, text: text) }
-            pendingCloudConsent = ttsProfileStore.activeProfile
-            return
-        }
+        guard consentGate.requireConsent(for: ttsProfileStore.activeProfile, retry: { startReadAloudFromSelection(selection, text: text) }) else { return }
         guard ttsProfileStore.activeProfile.isCredentialConfigurationComplete else {
             isShowingTTSConfigSheet = true
             return
@@ -4041,11 +3425,7 @@ private struct ReaderScreen: View {
     }
 
     private func startReadAloudFromCurrentLocation() {
-        guard CloudTTSConsentStore.shared.isGranted(for: ttsProfileStore.activeProfile) else {
-            afterCloudConsent = { startReadAloudFromCurrentLocation() }
-            pendingCloudConsent = ttsProfileStore.activeProfile
-            return
-        }
+        guard consentGate.requireConsent(for: ttsProfileStore.activeProfile, retry: { startReadAloudFromCurrentLocation() }) else { return }
         readAloudStartRequestedAt = Date()
         beginFollowingSpeech()
         let chapterIndex = visibleChapterIndex
@@ -4167,8 +3547,10 @@ private struct ReaderScreen: View {
                 readingOffset: readingOffset,
                 pageLength: currentVisiblePageText.utf16.count
                ) {
-                switch positionPreference {
-                case .currentReading:
+                switch ReadAloudPositionChoiceResolver.outcome(
+                    plan: plan, candidateResume: resume, needsChoice: true,
+                    preference: positionPreference) {
+                case .startFromCurrent:
                     startReadAloudFromCurrentLocation()
                     return
                 case .ask:
@@ -4182,7 +3564,7 @@ private struct ReaderScreen: View {
                         resumesPausedSession: decision == .resumePaused
                     )
                     return
-                case .lastListened:
+                case .proceedStored:
                     break
                 }
             }
@@ -4244,6 +3626,7 @@ private struct ReaderScreen: View {
                 await persistCurrentReaderProgress()
                 guard ticket.isCurrent(generation: readAloudStartGeneration, bookID: viewModel.bookID) else { return }
                 autoReadSession.pause()
+                slideLoad.pending = nil
                 pendingJumpToLastPage = false
                 let opened = await viewModel.jumpToChapter(chapter)
                 guard !didRequestReaderExit,
@@ -4273,11 +3656,7 @@ private struct ReaderScreen: View {
     /// 用整章 UTF-16 offset 恢复到附近当前句。
     /// 入参优先使用启动决策时读取的最新值，回退读缓存展示值。
     private func startReadAloudResume(with resume: ReadAloudProgressEntry? = nil) {
-        guard CloudTTSConsentStore.shared.isGranted(for: ttsProfileStore.activeProfile) else {
-            afterCloudConsent = { startReadAloudResume(with: resume) }
-            pendingCloudConsent = ttsProfileStore.activeProfile
-            return
-        }
+        guard consentGate.requireConsent(for: ttsProfileStore.activeProfile, retry: { startReadAloudResume(with: resume) }) else { return }
         readAloudStartRequestedAt = Date()
         beginFollowingSpeech()
         if !ttsProfileStore.activeProfile.isCredentialConfigurationComplete {
@@ -4504,7 +3883,7 @@ private struct ReaderScreen: View {
     private func exportAnnotations() {
         let entries = annotationController.annotations
         guard !entries.isEmpty else {
-            annotationController.notify("暂无划线或笔记")
+            Task { await showToast("暂无划线或笔记") }
             return
         }
         let markdown = BookAnnotationExportFormatter.markdown(
@@ -5518,6 +4897,7 @@ private struct ReaderScreen: View {
     private func revealChrome() {
         autoReadSession.pause()
         showTutorialNudge = false
+        updateSwipeGestureHint(nil)
         AppHaptics.light()
         withAnimation(readerChromeAnimation) {
             barsHidden = false
@@ -5543,39 +4923,33 @@ private struct ReaderScreen: View {
         cancelCatalogJump()
         ReaderPerformance.event("PanelClose")
         readerPreferences.setTypographyEditing(false)
-        panelTransitionID += 1
         panelNavigation.clear()
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            isRenderedPanelVisible = false
-            activePanel = nil
-            renderedPanel = nil
+            panelState.finishImmediately()
             barsHidden = true
         }
     }
 
     private func closeChrome() {
-        panelTransitionID += 1
-        let transition = panelTransitionID
         withAnimation(readerChromeAnimation) {
-            isRenderedPanelVisible = false
-            activePanel = nil
+            panelState.applyClose()
             barsHidden = true
         }
+        let transition = panelState.transitionID
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: readerPanelCleanupDelayNanoseconds)
-            if transition == panelTransitionID, activePanel == nil {
-                renderedPanel = nil
-                panelNavigation.clear()
-            }
+            try? await Task.sleep(nanoseconds: ReaderPanelTransitionState<ReaderPanel>.cleanupDelayNanoseconds(reduceMotion: reduceMotion))
+            guard panelState.shouldRetireRendered(token: transition) else { return }
+            panelState.retireRendered()
+            panelNavigation.clear()
         }
     }
 
     private func openPanel(_ panel: ReaderPanel, returningToParent: Bool = false) {
         autoReadSession.pause()
         showTutorialNudge = false
-        panelTransitionID += 1
+        updateSwipeGestureHint(nil)
         if panel == .catalog {
             viewModel.cancelBackgroundChapterWork()
             catalogSegmentSelection = 0
@@ -5586,14 +4960,11 @@ private struct ReaderScreen: View {
             }
         }
         panelContentDirection = panelNavigation.open(panel, asDetail: returningToParent || (panel.isSettingsDetail && activePanel != nil))
-        let animation = renderedPanel != nil && isRenderedPanelVisible
-            ? AppMotion.overlay(reduceMotion: reduceMotion) : readerChromeAnimation
+        let animation = panelState.openingAnimation(reduceMotion: reduceMotion)
         ReaderPerformance.event("PanelOpen")
         withAnimation(animation) {
-            renderedPanel = panel
-            activePanel = panel
+            panelState.applyOpen(panel)
             barsHidden = false
-            isRenderedPanelVisible = true
         }
     }
 
@@ -5608,18 +4979,15 @@ private struct ReaderScreen: View {
     private func closeActivePanel() {
         ReaderPerformance.event("PanelClose")
         readerPreferences.setTypographyEditing(false)
-        panelTransitionID += 1
-        let transition = panelTransitionID
         withAnimation(readerChromeAnimation) {
-            isRenderedPanelVisible = false
-            activePanel = nil
+            panelState.applyClose()
         }
+        let transition = panelState.transitionID
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: readerPanelCleanupDelayNanoseconds)
-            if transition == panelTransitionID, activePanel == nil {
-                renderedPanel = nil
-                panelNavigation.clear()
-            }
+            try? await Task.sleep(nanoseconds: ReaderPanelTransitionState<ReaderPanel>.cleanupDelayNanoseconds(reduceMotion: reduceMotion))
+            guard panelState.shouldRetireRendered(token: transition) else { return }
+            panelState.retireRendered()
+            panelNavigation.clear()
         }
     }
 
@@ -5686,14 +5054,6 @@ private struct ReaderScreen: View {
 
     private var readerChromeAnimation: Animation {
         AppMotion.panel(reduceMotion: reduceMotion)
-    }
-
-    /// Post-animation cleanup delay, kept in step with the chrome animation
-    /// above (panel duration, shorter when motion is reduced). Business state
-    /// (activePanel/renderedPanel) still drives visibility; this only retires
-    /// the hidden panel's content after it slides out.
-    private var readerPanelCleanupDelayNanoseconds: UInt64 {
-        reduceMotion ? 120_000_000 : 320_000_000
     }
 
     private func openTutorialPanel() {
@@ -5846,54 +5206,7 @@ private struct ReaderScreen: View {
         #endif
     }
 
-    private func syncReaderBrightness() {
-        #if canImport(UIKit)
-        captureOriginalBrightnessIfNeeded()
-        guard let activeScreen else { return }
-        uiStore.readerBrightness = Double(activeScreen.brightness)
-        #endif
-    }
-
-    private func applyReaderBrightness(_ value: Double) {
-        let clamped = min(max(value, 0.05), 1)
-        uiStore.readerBrightness = clamped
-        #if canImport(UIKit)
-        isAppChangingBrightness = true
-        appBrightnessWriteDeadline = Date().addingTimeInterval(2)
-        activeScreen?.brightness = CGFloat(clamped)
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            if Date() >= appBrightnessWriteDeadline {
-                isAppChangingBrightness = false
-            }
-        }
-        #endif
-    }
-
-    private func handleScreenBrightnessDidChange() {
-        #if canImport(UIKit)
-        guard let activeScreen else { return }
-        let current = Double(activeScreen.brightness)
-        let isEchoOfAppWrite = Date() <= appBrightnessWriteDeadline
-            && abs(current - uiStore.readerBrightness) < 0.005
-        if isAppChangingBrightness, isEchoOfAppWrite {
-            isAppChangingBrightness = false
-            return
-        }
-        isAppChangingBrightness = false
-        uiStore.readerBrightness = current
-        originalScreenBrightness = current
-        #endif
-    }
-
     private func runReaderLifecycleTask() async {
-        captureOriginalBrightnessIfNeeded()
-        let brightnessTask = Task { @MainActor in
-            await observeScreenBrightnessChanges()
-        }
-        defer {
-            brightnessTask.cancel()
-        }
         logReaderEvent("task loadIfNeeded contentReady=\(viewModel.content != nil)")
         if viewModel.content == nil {
             if viewModel.openingTrace == nil {
@@ -5904,31 +5217,6 @@ private struct ReaderScreen: View {
         guard !Task.isCancelled, !didRequestReaderExit else { return }
         await updateReaderDisplayText()
         logReaderEvent("task finished contentReady=\(viewModel.content != nil) loading=\(viewModel.isLoading)")
-        await brightnessTask.value
-    }
-
-    private func observeScreenBrightnessChanges() async {
-        #if canImport(UIKit)
-        let sequence = NotificationCenter.default.notifications(named: UIScreen.brightnessDidChangeNotification)
-        for await _ in sequence {
-            handleScreenBrightnessDidChange()
-        }
-        #endif
-    }
-
-    private func captureOriginalBrightnessIfNeeded() {
-        #if canImport(UIKit)
-        if let activeScreen, originalScreenBrightness == nil {
-            originalScreenBrightness = Double(activeScreen.brightness)
-        }
-        #endif
-    }
-
-    private func restoreOriginalBrightness() {
-        #if canImport(UIKit)
-        guard let originalScreenBrightness, let activeScreen else { return }
-        activeScreen.brightness = CGFloat(min(max(originalScreenBrightness, 0.05), 1))
-        #endif
     }
 
     private var readerSafeAreaTopInset: CGFloat {
@@ -6088,42 +5376,10 @@ private struct ReaderScreen: View {
             let capsuleHeight: CGFloat = 32
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                HStack(spacing: 0) {
-                    Button(action: returnToReadAloudPosition) {
-                        Label("原进度", systemImage: "arrow.uturn.backward")
-                            .padding(.horizontal, 12)
-                            .frame(height: capsuleHeight)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("reader.speech.returnToSpeech")
-                    .accessibilityHint("跳到正在朗读的位置并继续跟随")
-
-                    Rectangle()
-                        .fill(Color.white.opacity(0.35))
-                        .frame(width: 1, height: 14)
-
-                    Button(action: listenFromCurrentPage) {
-                        Label("从本页听", systemImage: "headphones")
-                            .padding(.horizontal, 12)
-                            .frame(height: capsuleHeight)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("reader.speech.listenFromPage")
-                    .accessibilityHint("从当前看到的这一页开始听")
-                }
-                .appChromeFont(size: 13, weight: .medium)
-                .labelStyle(CompactSpeechLabelStyle())
-                .foregroundStyle(.white)
-                // iOS 26：深色调的玻璃（白字在浅色/带图案的页面上也看得清）；低版本是不透明深灰。
-                .appGlass(
-                    in: Capsule(),
-                    tint: Color.black.opacity(0.5),
-                    fallback: Color(white: 0.16).opacity(0.94),
-                    interactive: true
+                ReaderReturnToSpeechCapsule(
+                    onReturn: returnToReadAloudPosition,
+                    onListenFromHere: listenFromCurrentPage
                 )
-                .shadow(color: .black.opacity(0.15), radius: 6, y: 1)
                 .padding(.bottom, max(footerCenterFromBottom - capsuleHeight / 2, 2))
             }
             .frame(maxWidth: .infinity)
@@ -6195,6 +5451,7 @@ private struct ReaderScreen: View {
         logReaderEvent("speechFollow jump speechChapter=\(position.chapterIndex) readerChapter=\(viewModel.chapterIndex) matchedByID=\(matchingOffset != nil)")
 
         speechFollowTask?.cancel()
+        slideLoad.pending = nil
         speechFollowTargetChapterIndex = position.chapterIndex
         speechFollowTask = Task { @MainActor in
             let success = await viewModel.jumpToChapter(target)
@@ -6225,8 +5482,10 @@ private struct ReaderScreen: View {
 
     @discardableResult
     private func switchChapter(
-        previous: Bool, jumpToLastInTarget: Bool, from baseIndex: Int? = nil, retry: Bool = false
+        previous: Bool, jumpToLastInTarget: Bool, from baseIndex: Int? = nil, retry: Bool = false,
+        preserveSlideRequest: ReaderPageTurnPolicy.SlideChapterLoad.Request? = nil
     ) async -> Bool {
+        if slideLoad.pending !== preserveSlideRequest { slideLoad.pending = nil }
         guard !isHandlingChapterTurn, !Task.isCancelled else { return false }
         isHandlingChapterTurn = true
         defer { isHandlingChapterTurn = false }
@@ -6247,9 +5506,10 @@ private struct ReaderScreen: View {
         // Step from the *visible* chapter, not the store's base chapter:
         // after continuous page turning the two can differ, and stepping
         // from the base would send the user backwards.
+        let sourceIndex = baseIndex ?? visibleChapterIndex
         let succeeded = previous
-            ? await viewModel.goToPreviousChapter(from: visibleChapterIndex)
-            : await viewModel.goToNextChapter(from: baseIndex ?? visibleChapterIndex, retry: retry)
+            ? await viewModel.goToPreviousChapter(from: sourceIndex)
+            : await viewModel.goToNextChapter(from: sourceIndex, retry: retry)
 
         guard !Task.isCancelled else { return false }
         if succeeded {
@@ -6290,20 +5550,25 @@ private struct ReaderScreen: View {
         }
     }
 
-    private func handleReachLeadingEdge() async {
-        guard readableChapterIndex(before: visibleChapterIndex) != nil else {
-            await showToast("已经是第一章")
+    private func handleChapterEdge(previous: Bool) {
+        let request = slideLoad.pending
+        // 连点跨越预排章节时 SwiftUI 的可见章节可能还没收到中间报告，
+        // 以分页容器创建请求时的章号为准。
+        let source = request?.source ?? visibleChapterIndex
+        guard let target = previous ? readableChapterIndex(before: source) : readableChapterIndex(after: source) else {
+            slideLoad.pending = nil
+            Task { await showToast(previous ? "已经是第一章" : "已经是最后一章") }
             return
         }
-        await switchChapter(previous: true, jumpToLastInTarget: true)
-    }
-
-    private func handleReachTrailingEdge() async {
-        guard readableChapterIndex(after: visibleChapterIndex) != nil else {
-            await showToast("已经是最后一章")
-            return
+        request?.target = target
+        Task {
+            guard slideLoad.pending === request else { return }
+            if request == nil, visibleChapterIndex != source { return }
+            let success = await switchChapter(
+                previous: previous, jumpToLastInTarget: previous, from: source, preserveSlideRequest: request
+            )
+            if let request { slideLoad.finish(request, success: success) }
         }
-        await switchChapter(previous: false, jumpToLastInTarget: false)
     }
 
     private func handleReachEdge(
@@ -6462,10 +5727,6 @@ private struct ReaderScreen: View {
     }
 
     private var isCurrentPageBookmarked: Bool { currentPageBookmark != nil }
-
-    private var bookmarkToggleAccessibilityLabel: String {
-        isCurrentPageBookmarked ? "取消书签" : "添加书签"
-    }
 
     private func toggleBookmark() {
         guard !bookmarkWriteInProgress else { return }
@@ -7031,15 +6292,5 @@ struct ReadAloudPositionChoiceCard: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(identifier)
-    }
-}
-
-/// 胶囊里图标和文字之间只留 4pt，比默认的 Label 紧凑。
-private struct CompactSpeechLabelStyle: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 4) {
-            configuration.icon.font(.system(size: 12, weight: .medium))
-            configuration.title
-        }
     }
 }
