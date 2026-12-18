@@ -109,10 +109,13 @@ final class PremiumGate {
         cancellable = entitlements.$entitlements
             .combineLatest(entitlements.$hasResolvedEntitlements, entitlements.$hasResolvedStoreKit)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _, _, _ in
+            .sink { [weak self] granted, resolved, storeKitReady in
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     for handler in self.changeHandlers { handler() }
+                    // receive(on:) 排队时，旧事件也可能读到刷新后的属性。
+                    // 只有已经完整确认、且仍与当前权益一致的事件可以执行降级。
+                    guard resolved, storeKitReady, granted == self.entitlements.entitlements else { return }
                     self.applyDowngradeIfNeeded()
                 }
             }
