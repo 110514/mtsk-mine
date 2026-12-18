@@ -26,6 +26,23 @@ final class ConfigTransferServiceTests: XCTestCase {
         super.tearDown()
     }
 
+    @MainActor
+    func testBackupFallbacksAreNotExportedAndExplicitValuesSurvive() {
+        XCTAssertEqual(ICloudBackupController.intervalHours(in: defaults), 24)
+        XCTAssertTrue(ICloudBackupController.includesLocalBooks(in: defaults))
+        XCTAssertTrue(ConfigTransferService.collectCurrent(from: defaults).isEmpty)
+        defaults.set(false, forKey: ICloudBackupController.includeBooksKey)
+        defaults.set(12, forKey: ICloudBackupController.intervalKey)
+        defaults.set(true, forKey: "discover.prefersCurated")
+        defaults.set(false, forKey: "reader.swipeGesture.showHint")
+        XCTAssertFalse(ICloudBackupController.includesLocalBooks(in: defaults))
+        XCTAssertEqual(ICloudBackupController.intervalHours(in: defaults), 12)
+        XCTAssertEqual(Set(ConfigTransferService.collectCurrent(from: defaults).map(\.key)), [
+            ICloudBackupController.includeBooksKey, ICloudBackupController.intervalKey,
+            "discover.prefersCurated", "reader.swipeGesture.showHint"
+        ])
+    }
+
     // MARK: 导出
 
     func testCollectCurrentOnlyIncludesConfiguredKeys() {

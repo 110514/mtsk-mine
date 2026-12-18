@@ -21,13 +21,21 @@ final class ICloudBackupController: ObservableObject {
         self.gate = gate
         self.defaults = defaults
         self.makeViewModel = makeViewModel
-        defaults.register(defaults: [Self.includeBooksKey: true, Self.intervalKey: 24])
         gate.onChange { [weak self] in
             guard let self, !self.gate.allows(.iCloudBackup) else { return }
             self.store.disconnect()
             self.lastPreparedAt = nil
             self.message = "iCloud 备份与恢复需要 Pro。"
         }
+    }
+
+    // 注册域会被配置导出和重置当成用户写入的值，默认值仅在实际读取时补齐。
+    static func intervalHours(in defaults: UserDefaults) -> Int {
+        defaults.object(forKey: intervalKey) as? Int ?? 24
+    }
+
+    static func includesLocalBooks(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: includeBooksKey) as? Bool ?? true
     }
 
     func refresh() async {
@@ -52,7 +60,7 @@ final class ICloudBackupController: ObservableObject {
         try await gate.requireResolved(.iCloudBackup)
         try await store.connect()
         guard let account = store.accountID else { throw ICloudBackupError.unavailable }
-        let includeBooks = defaults.bool(forKey: Self.includeBooksKey)
+        let includeBooks = Self.includesLocalBooks(in: defaults)
         let localBooks = try await library.snapshotForBackup()
         let books = includeBooks ? localBooks : []
         guard !books.contains(where: { $0.pendingArchiveRestore == true }) else {
@@ -121,7 +129,7 @@ final class ICloudBackupController: ObservableObject {
         guard let account = ICloudBackupStore.currentAccountID() else { return false }
         let last = defaults.object(forKey: "icloud.backup.checked.\(account)") as? Date
             ?? defaults.object(forKey: "icloud.backup.last.\(account)") as? Date
-        guard Self.isDue(last: last, now: now, intervalHours: defaults.integer(forKey: Self.intervalKey)) else { return true }
+        guard Self.isDue(last: last, now: now, intervalHours: Self.intervalHours(in: defaults)) else { return true }
         do {
             try await backup(automatic: true)
             guard ICloudBackupStore.currentAccountID() == account else { throw ICloudBackupError.accountChanged }

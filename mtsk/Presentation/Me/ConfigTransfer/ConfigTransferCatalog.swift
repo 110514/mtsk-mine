@@ -323,6 +323,7 @@ enum ConfigTransferCatalog {
         ConfigTransferSwitch("tr_showFProgress", .bool, "显示全书进度", .readerInteraction),
         ConfigTransferSwitch("cr_popGestureType", .int, "侧滑返回手势", .readerInteraction),
         ConfigTransferSwitch("reader.tapZones", .string, "九宫格点按区域", .readerInteraction),
+        ConfigTransferSwitch("reader.swipeGesture.showHint", .bool, "滑动手势提示", .readerInteraction),
         ConfigTransferSwitch("reader.swipeGesture.up", .string, "上拉手势动作", .readerInteraction),
         ConfigTransferSwitch("reader.swipeGesture.down", .string, "下拉手势动作", .readerInteraction),
         ConfigTransferSwitch("reader.swipeGesture.left", .string, "左拉手势动作", .readerInteraction),
@@ -435,6 +436,7 @@ enum ConfigTransferCatalog {
     private static let interfaceSwitches: [ConfigTransferSwitch] = [
         ConfigTransferSwitch("home.showReadingStatsTab", .bool, "首页显示阅读统计", .interface),
         ConfigTransferSwitch("sourceCheck.showBanner", .bool, "显示书源检测横幅", .interface),
+        ConfigTransferSwitch("discover.prefersCurated", .bool, "发现页优先显示精选", .interface),
         ConfigTransferSwitch("dengxia.discover.listGrid", .bool, "发现页列表/网格", .interface)
     ]
 
