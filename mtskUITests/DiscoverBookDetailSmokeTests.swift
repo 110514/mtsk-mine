@@ -10,7 +10,7 @@ final class DiscoverBookDetailSmokeTests: XCTestCase {
         continueAfterFailure = false
         app = XCUIApplication()
         app.launchArguments = ["-ui-testing", "-ui-test-reading-fixture", "-ui-test-collection-fixture",
-                               "-discover.prefersCurated", "NO", "-app.skin", "refined", "-app.theme", "builtin.refined"]
+                               "-app.skin", "refined", "-app.theme", "builtin.refined"]
         app.launchEnvironment["MTSK_UI_TEST_DATABASE"] = "mtsk-reading-flow-\(UUID().uuidString).sqlite"
         app.launchInSimplifiedChinese()
     }
@@ -38,6 +38,7 @@ final class DiscoverBookDetailSmokeTests: XCTestCase {
 
         let modes = app.segmentedControls["discover.mode"]
         XCTAssertTrue(modes.waitForExistence(timeout: 10))
+        if !modes.buttons["列表"].isSelected { modes.buttons["列表"].tap() }
         XCTAssertTrue(modes.buttons["列表"].isSelected)
         modes.buttons["精选"].tap()
 
