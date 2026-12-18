@@ -291,6 +291,7 @@ struct RootView: View {
     @ObservedObject private var checkJobs: SourceCheckCoordinator
     @ObservedObject private var readAloudSession: ReadAloudSessionStore = .shared
     @ObservedObject private var audioBookSession: AudioBookSessionStore = .shared
+    @ObservedObject private var localReaderPresentation: LocalReaderPresentationState = .shared
     @ObservedObject private var miniPillDismissal: ListeningMiniPillDismissal = .shared
     @ObservedObject private var voicePackCoordinator: VoicePackImportCoordinator = .shared
     @State private var sourcePickerSearchText = ""
@@ -769,11 +770,13 @@ struct RootView: View {
     .fullScreenCover(item: $historyLocalReader, onDismiss: { historyRefreshRevision += 1 }) { presentation in
         localReader(for: presentation)
     }
-    .fullScreenCover(isPresented: $readAloudSession.isFullPlayerPresented) {
+    // 本地阅读器以全屏模态覆盖根视图时，播放页由本地阅读器自己按会话状态呈现；
+    // 这里在本地阅读器打开期间让出 cover，避免两个 fullScreenCover 冲突（深链/实时活动“回到播放页”）。
+    .fullScreenCover(isPresented: readAloudFullPlayerBinding) {
         AudioBookPlayerModalView(sessionStore: readAloudSession)
             .environmentObject(container)
     }
-    .fullScreenCover(isPresented: $audioBookSession.isFullPlayerPresented) {
+    .fullScreenCover(isPresented: audioBookFullPlayerBinding) {
         if let activeAudioVM = audioBookSession.activeViewModel {
             CompatibleNavigationRoot {
                 AudioBookPlayerView(viewModel: activeAudioVM)
@@ -2920,6 +2923,28 @@ struct RootView: View {
             )
             .hidesNavigationBarCompat(false)
         }
+    }
+
+    /// 根视图层面的听书 / 有声书全屏播放页绑定：本地阅读器覆盖期间让出 cover，
+    /// 让覆盖在最上层的本地阅读器自己按全局会话状态呈现（避免两个 fullScreenCover 冲突）。
+    private var readAloudFullPlayerBinding: Binding<Bool> {
+        Binding(
+            get: { readAloudSession.isFullPlayerPresented && !localReaderPresentation.isActive
+                && historyLocalReader == nil && historyLocalOpeningBookID == nil },
+            set: { presented in
+                if !presented { readAloudSession.isFullPlayerPresented = false }
+            }
+        )
+    }
+
+    private var audioBookFullPlayerBinding: Binding<Bool> {
+        Binding(
+            get: { audioBookSession.isFullPlayerPresented && !localReaderPresentation.isActive
+                && historyLocalReader == nil && historyLocalOpeningBookID == nil },
+            set: { presented in
+                if !presented { audioBookSession.isFullPlayerPresented = false }
+            }
+        )
     }
 
     private func localReader(for presentation: HistoryLocalReaderPresentation) -> some View {

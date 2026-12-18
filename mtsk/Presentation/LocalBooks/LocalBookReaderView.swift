@@ -146,6 +146,18 @@ struct LocalBookReadingSessionCoordinator {
     }
 }
 
+/// 当前是否有本地阅读器以全屏模态覆盖在根视图之上（根视图历史记录与书架卡片两条打开路径都会登记）。
+/// 根视图据此让出听书/有声书播放页的 fullScreenCover，改由本地阅读器按全局会话状态呈现。
+@MainActor
+final class LocalReaderPresentationState: ObservableObject {
+    static let shared = LocalReaderPresentationState()
+    @Published private(set) var activeCount = 0
+    var isActive: Bool { activeCount > 0 }
+    private init() {}
+    func begin() { activeCount += 1 }
+    func end() { activeCount = max(0, activeCount - 1) }
+}
+
 struct LocalBookReaderView: View {
     @Environment(\.colorScheme) private var inheritedColorScheme
     @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
@@ -179,7 +191,12 @@ struct LocalBookReaderView: View {
     @AppStorage(ReaderLongPressSelectionPreference.storageKey) private var longPressSelectText = true
     @State private var showsSelectionMenuEditor = false
     @ObservedObject private var speechSession = ReadAloudSessionStore.shared
+    @ObservedObject private var audioBookSession = AudioBookSessionStore.shared
     @ObservedObject private var miniPillDismissal = ListeningMiniPillDismissal.shared
+    /// 跟随朗读（对齐在线阅读器 `ReadAloudFollowPolicy`）：上次处理的朗读章节与正在跳转的章节。
+    @State private var lastFollowedSpeechChapterIndex: Int?
+    @State private var speechFollowTargetChapterIndex: Int?
+    @State private var speechFollowTask: Task<Void, Never>?
     @State private var readingSession = LocalBookReadingSessionCoordinator()
     @State private var isReaderVisible = false
     @Environment(\.dismiss) private var dismiss
@@ -279,6 +296,8 @@ struct LocalBookReaderView: View {
     @State private var lastScheduledProgressKey: String?
     /// 本书已保存的听书进度，只影响听书面板的展示（继续听标题、跳到听书进度），启动决策仍以读库为准。
     @State private var speechResumeProgress: ReadAloudProgressEntry?
+    /// “跳到听书进度”的异步定位任务；重复点击或离场时取消旧任务。
+    @State private var speechJumpTask: Task<Void, Never>?
     /// 划线导出 PR3：本地书阅读器没有现成的 .fileExporter，单独开一套（在线阅读器复用的是
     /// 整本导出已有的 readerExportDocument / isReaderExporterPresented）。
     @State private var annotationExportDocument: ReaderExportDocument?
@@ -504,10 +523,6 @@ struct LocalBookReaderView: View {
                                         }
                                     })
                                     .accessibilityIdentifier("reader.floating.listen")
-                                    .disabled(speech.isStarting || chapterCount == 0)
-                                    .contextMenu {
-                                        Button("从当前位置听", systemImage: "headphones") { chooseListeningMode(fromCurrentChapter: true) }
-                                    }
                             }
                             ReaderFloatingCircleButton(systemImage: theme.isDark ? "sun.max" : "moon.stars",
                                 accessibilityLabel: theme.isDark ? "白天模式" : "夜间模式", action: toggleNight)
@@ -521,17 +536,25 @@ struct LocalBookReaderView: View {
                 .accessibilityHidden(!floatingVisible)
                 if speechSession.isMiniPillVisible, panel == nil, !usesOriginalEPUB,
                    speechSession.readAloudBookID == annotationBookID {
-                    VStack(spacing: 0) {
-                        Spacer(minLength: 0)
-                        ReaderReturnToSpeechCapsule(
-                            onReturn: { returnToSpeechPosition() },
-                            onListenFromHere: { chooseListeningMode(fromCurrentChapter: true) },
-                            returnAccessibilityIdentifier: "local.reader.speech.returnToSpeech",
-                            listenAccessibilityIdentifier: "local.reader.speech.listenFromPage"
-                        )
-                        .padding(.bottom, safeBottom + 12)
+                    GeometryReader { proxy in
+                        // 与在线阅读器同一行：页脚（时间/电量 ↔ 进度）正中。
+                        let safeBottom = proxy.safeAreaInsets.bottom
+                        let footerBottom = max(CGFloat(preferences.widgetBottom), safeBottom > 0 ? safeBottom + 4 : 0)
+                        let footerCenterFromBottom = footerBottom + ReaderViewportLayout.footerHeight / 2
+                        let capsuleHeight: CGFloat = 32
+                        VStack(spacing: 0) {
+                            Spacer(minLength: 0)
+                            ReaderReturnToSpeechCapsule(
+                                onReturn: { returnToSpeechPosition() },
+                                onListenFromHere: { chooseListeningMode(fromCurrentChapter: true) },
+                                returnAccessibilityIdentifier: "local.reader.speech.returnToSpeech",
+                                listenAccessibilityIdentifier: "local.reader.speech.listenFromPage"
+                            )
+                            .padding(.bottom, max(footerCenterFromBottom - capsuleHeight / 2, 2))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .ignoresSafeArea()
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .transition(.opacity)
                 }
                 if usesOriginalEPUB && originalLinkOrigin != nil && panel == nil {
@@ -592,7 +615,7 @@ struct LocalBookReaderView: View {
             .overlay { listeningOverlay }
         .readerSystemStatusBar(
             followsSystemAppearance: preferences.autoDarkMode && !usesPDFImageLayout,
-            isFullPlayerPresented: speech.isPlayerPresented,
+            isFullPlayerPresented: speechSession.isFullPlayerPresented,
             menuVisible: barsVisible || panel != nil,
             backgroundColor: theme.fallbackBackgroundColor
         )
@@ -616,6 +639,7 @@ struct LocalBookReaderView: View {
             UIApplication.shared.isIdleTimerDisabled = preferences.keepScreenOn || autoReadSession.phase.isAdvancing
             isReaderVisible = true
             brightnessController.activate(scenePhase: scenePhase)
+            LocalReaderPresentationState.shared.begin()
             syncLocalReadingSession()
         }
         .onChangeCompat(of: book.id) { _ in
@@ -696,9 +720,7 @@ struct LocalBookReaderView: View {
         }
         .modifier(ReaderSafeAreaObserver(insets: $viewportSafeAreaInsets, hasMeasured: $hasMeasuredViewport))
         .onChangeCompat(of: speechSession.activeSpeechPosition) { position in
-            guard !usesOriginalEPUB, followsSpeech, let position, position.bookID == LocalBookReadAloudSource.bookID(for: book),
-                  (0..<chapterCount).contains(position.chapterIndex), position.chapterIndex != chapter else { return }
-            goToChapter(position.chapterIndex, offset: usesPDFImageLayout ? 0 : position.range.location)
+            handleSpeechPositionChange(position)
         }
     }
 
@@ -909,12 +931,18 @@ struct LocalBookReaderView: View {
                 return
             }
             isReaderVisible = false
+            LocalReaderPresentationState.shared.end()
             endLocalReadingSession()
             autoReadSession.end()
             wallpaperActionTask?.cancel()
             if !isClosingEPUB { save() }
-            speech.cancelPendingStart()
-            if originalImagePreview == nil && !speech.isPlayerPresented {
+            // 离开阅读器不取消尚未完成的起播：与在线阅读器一致，后台继续由全局听书胶囊接管。
+            speechJumpTask?.cancel()
+            speechJumpTask = nil
+            speechFollowTask?.cancel()
+            speechFollowTask = nil
+            speechFollowTargetChapterIndex = nil
+            if originalImagePreview == nil && !speechSession.isFullPlayerPresented && !audioBookSession.isFullPlayerPresented {
                 brightnessController.deactivate()
             }
             if let previousIdleTimer {
@@ -940,16 +968,53 @@ struct LocalBookReaderView: View {
         .overlay {
             if let choice = speech.positionChoice {
                 ReadAloudPositionChoiceCard(choice: choice,
-                    onResume: { speech.positionChoice = nil; startListening(useStored: true) },
+                    onResume: {
+                        speech.positionChoice = nil
+                        if choice.resumesPausedSession { speechSession.resume() }
+                        else { startListening(useStored: true) }
+                    },
                     onFromReading: { speech.positionChoice = nil; startListening(fromCurrentChapter: true) },
                     onCancel: { speech.positionChoice = nil })
+                .zIndex(45)
+                .transition(.opacity)
             }
         }
-        .fullScreenCover(isPresented: $speech.isPlayerPresented) {
+        // 播放页状态统一由全局会话持有（与在线阅读器一致）：根视图在本地阅读器覆盖期间让出 cover，
+        // 本地阅读器自己按 readAloudSession.isFullPlayerPresented 呈现，深链/实时活动也能正常打开。
+        .fullScreenCover(isPresented: $speechSession.isFullPlayerPresented) {
             AudioBookPlayerModalView(sessionStore: speechSession).environmentObject(container)
         }
-        .onChangeCompat(of: speech.isPlayerPresented) { presented in
-            if presented { miniPillDismissal.readAloudPlayerDidOpen() }
+        .fullScreenCover(isPresented: $audioBookSession.isFullPlayerPresented) {
+            if let activeAudioVM = audioBookSession.activeViewModel {
+                CompatibleNavigationRoot {
+                    AudioBookPlayerView(viewModel: activeAudioVM)
+                }
+                .environmentObject(container)
+            }
+        }
+        // 与在线阅读器一致：位置选择卡出现时先把读到的进度写入面板展示缓存。
+        .onChangeCompat(of: speech.positionChoice) { choice in
+            if let choice { speechResumeProgress = choice.resume }
+        }
+        // 听书进度在后台推进/暂停/停止后，面板展示（“继续听 · 第 N 章”“跳到听书进度”）要跟着数据库走，
+        // 与在线一致：先等在途保存落盘再读库刷新。
+        .onChangeCompat(of: speechSession.isPlaying) { _ in
+            Task {
+                await speechSession.flushReadAloudProgress()
+                await refreshSpeechResumeProgress()
+            }
+        }
+        .onChangeCompat(of: speechSession.currentChapterIndex) { _ in
+            Task {
+                await speechSession.flushReadAloudProgress()
+                await refreshSpeechResumeProgress()
+            }
+        }
+        // 起播读库失败等轻提示走 toast（与在线阅读器一致），不弹窗。
+        .onChangeCompat(of: speech.noticeMessage) { message in
+            guard let message else { return }
+            speech.noticeMessage = nil
+            showReaderToast(message)
         }
         .background(
             Color.clear
@@ -1050,9 +1115,6 @@ struct LocalBookReaderView: View {
             }
             .preferredColorScheme(theme.isDark ? .dark : .light)
         }
-        .alert("听书", isPresented: Binding(get: { speech.errorMessage != nil }, set: { if !$0 { speech.errorMessage = nil } })) {
-            Button("确定", role: .cancel) { speech.errorMessage = nil }
-        } message: { Text(speech.errorMessage ?? "") }
     }
 
     private var localSpeechSource: RepositoryReadAloudChapterSource {
@@ -1072,25 +1134,67 @@ struct LocalBookReaderView: View {
         listeningRequest = SpeechListeningRequest(bookID: source.context.bookID, source: source, chapter: chapter, startPlayback: start)
     }
 
+    /// 起播。跟随状态与在线阅读器一致：只有真正从当前位置/存储进度/选段起播时才 `beginFollowingSpeech()`；
+    /// 原地恢复暂停或同书已在播不改变用户的自由浏览状态。
     private func startListening(fromCurrentChapter: Bool = false, useStored: Bool = false) {
-        autoReadSession.pause()
-        followsSpeech = true
         speech.start(book: book, currentChapter: chapter, pdfPageCount: pdf?.pageCount ?? 0,
                      transform: ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original,
                      repository: container.readAloudProgressRepository, fromCurrentChapter: fromCurrentChapter, currentTextOffset: usesPDFImageLayout ? 0 : (textOffset ?? 0),
-                     currentPageLength: currentPageUTF16Length, checkPositionConflict: !useStored, consentGate: consentGate)
+                     currentPageLength: currentPageUTF16Length, checkPositionConflict: !useStored, consentGate: consentGate,
+                     currentLocationReadiness: currentLocationReadiness,
+                     onBeginFollowing: { beginFollowingSpeech() })
     }
 
-    // 本地书以全屏模态打开，根视图的悬浮层在它下方。
+    /// 当前阅读位置是否可用于“从当前位置听”（对齐在线阅读器起播前的正文/位置检查）。
+    private var currentLocationReadiness: LocalSpeechLocationReadiness {
+        guard !usesOriginalEPUB, (0..<chapterCount).contains(chapter),
+              let content = paging.chapters[chapter] else { return .notReady }
+        return content.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .empty : .ready
+    }
+
+    /// 恢复跟随朗读（起播、从本页听、继续听存储进度、选段朗读），与在线 `beginFollowingSpeech` 一致：
+    /// 暂停自动阅读、清掉上一章记录和在途的跟随跳章。
+    private func beginFollowingSpeech() {
+        autoReadSession.pause()
+        followsSpeech = true
+        lastFollowedSpeechChapterIndex = nil
+        speechFollowTask?.cancel()
+        speechFollowTask = nil
+        speechFollowTargetChapterIndex = nil
+    }
+
+    // 本地书以全屏模态打开，根视图的悬浮层在它下方；这里复刻根视图的全局胶囊与撤销条：
+    // 朗读与有声书按 resolveActiveMiniPill 仲裁优先级，任意书在播都显示，播放页呈现期间隐藏胶囊。
     @ViewBuilder private var listeningOverlay: some View {
-        if speechSession.readAloudBookID == annotationBookID, !speech.isPlayerPresented {
-            if let pending = miniPillDismissal.pending, pending.kind == .readAloud {
-                ListeningMiniPillUndoOverlay(pending: pending)
-            } else if speechSession.isMiniPillVisible {
-                ReadAloudMiniPillBar(sessionStore: speechSession) {
-                    speech.isPlayerPresented = true
-                }
+        let activeMiniPill = AudioBookSessionStore.resolveActiveMiniPill(
+            readAloudVisible: speechSession.isMiniPillVisible && !speechSession.isFullPlayerPresented
+                && !miniPillDismissal.isSuppressing(.readAloud),
+            readAloudActive: speechSession.isMiniPillActivelyPlaying,
+            readAloudSequence: speechSession.miniPillActivationSequence,
+            audioBookVisible: audioBookSession.isMiniPillVisible && !miniPillDismissal.isSuppressing(.audioBook),
+            audioBookActive: audioBookSession.isMiniPillActivelyPlaying,
+            audioBookSequence: audioBookSession.miniPillActivationSequence
+        )
+        if activeMiniPill == .readAloud {
+            ReadAloudMiniPillBar(sessionStore: speechSession) {
+                speechSession.isFullPlayerPresented = true
             }
+        } else if activeMiniPill == .audioBook, let activeAudioVM = audioBookSession.activeViewModel {
+            GeometryReader { pillGeo in
+                AudioBookMiniPillBar(
+                    sessionStore: audioBookSession,
+                    viewModel: activeAudioVM,
+                    containerSize: pillGeo.size,
+                    safeAreaInsets: pillGeo.safeAreaInsets
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+                .zIndex(9999)
+            }
+        }
+        // 关闭悬浮胶囊后的撤销条（朗读与有声书共用，几秒内可撤销）。
+        if let pending = miniPillDismissal.pending {
+            ListeningMiniPillUndoOverlay(pending: pending)
         }
     }
 
@@ -1116,34 +1220,57 @@ struct LocalBookReaderView: View {
         speechResumeProgress = progress
     }
 
-    /// 把阅读页跳到上次听到的位置（只移阅读位置，不改变播放状态）。
+    /// 把阅读页跳到上次听到的位置（只移阅读位置，不改变播放状态），流程与在线阅读器一致：
+    /// 正在播时先回到活动朗读位置并恢复跟随；否则读库取最新进度，按目录定位章节、打开正文、
+    /// 用文字锚点把保存偏移换算到当前文本后再跳过去。
     private func jumpToSavedListeningPosition() {
-        guard let saved = speechResumeProgress else { return }
-        let targetIndex: Int
-        if !saved.chapterURL.isEmpty,
-           let matched = book.chapters.firstIndex(where: { $0.path == saved.chapterURL }) {
-            targetIndex = matched
-        } else if (0..<chapterCount).contains(saved.chapterIndex) {
-            targetIndex = saved.chapterIndex
-        } else {
-            showReaderToast("找不到上次听书的章节")
+        if localSpeechPosition != nil {
+            closePanel()
+            setBars(false)
+            returnToSpeechPosition()
             return
         }
-        followsSpeech = false
-        if targetIndex == chapter {
-            let text = paging.chapters[targetIndex]?.text ?? ""
-            let offset = text.isEmpty
-                ? saved.textOffset
-                : ReadAloudAnchor.locate(offset: saved.textOffset, anchor: saved.anchorText,
-                                         prefix: saved.anchorPrefix, savedLength: saved.chapterLength, in: text).offset
-            initialTextOffset = offset
-            textOffset = offset
-            navigationRevision += 1
-        } else {
-            goToChapter(targetIndex, offset: saved.textOffset)
+        speechJumpTask?.cancel()
+        let bookID = annotationBookID
+        let source = localSpeechSource
+        speechJumpTask = Task { @MainActor in
+            do {
+                let saved = try await container.readAloudProgressRepository.fetch(bookID: bookID)
+                guard !Task.isCancelled, bookID == annotationBookID else { return }
+                guard let saved, let descriptor = source.resolveResumeDescriptor(for: saved),
+                      (0..<chapterCount).contains(descriptor.index) else {
+                    showReaderToast("找不到上次听书的章节")
+                    return
+                }
+                save()
+                guard !Task.isCancelled, bookID == annotationBookID else { return }
+                autoReadSession.pause()
+                jumpToLastPage = false
+                let transform = ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original
+                let opened = await paging.prepareChapter(descriptor.index, transform: transform, pdfDisplayMode: pdfDisplayMode)
+                guard !Task.isCancelled, bookID == annotationBookID else { return }
+                goToChapter(descriptor.index, offset: saved.textOffset)
+                guard opened, chapter == descriptor.index, let content = paging.chapters[descriptor.index] else {
+                    showReaderToast("暂时无法打开听书进度所在章节")
+                    return
+                }
+                let text = content.text
+                let target = ReadAloudAnchor.locate(
+                    offset: saved.textOffset, anchor: saved.anchorText, prefix: saved.anchorPrefix,
+                    savedLength: saved.chapterLength, in: text
+                )
+                let offset = min(max(target.offset, 0), max(text.utf16.count - 1, 0))
+                initialTextOffset = offset
+                textOffset = offset
+                navigationRevision += 1
+                closePanel()
+                setBars(false)
+            } catch is CancellationError {
+            } catch {
+                guard !Task.isCancelled, bookID == annotationBookID else { return }
+                showReaderToast("读取听书进度失败，请重试")
+            }
         }
-        closePanel()
-        setBars(false)
     }
 
     private var speechPanel: some View {
@@ -1187,7 +1314,7 @@ struct LocalBookReaderView: View {
                 changeChapter(1)
                 if isPlayingCurrentBook { startListening(fromCurrentChapter: true) }
             },
-            onOpenFullPlayer: { speech.isPlayerPresented = true }
+            onOpenFullPlayer: { speechSession.isFullPlayerPresented = true }
         )
     }
 
@@ -1223,46 +1350,6 @@ struct LocalBookReaderView: View {
         }
     }
 
-    /// 顶栏/底栏底色：新版纸墨用随明暗自适应的实色栏（纸色 / 墨色），经典保持深灰 chrome。
-    private var barBackground: Color {
-        AppSkinLayout.active.readerBars.isInk ? InkChrome.paperBar : ReadingChromeStyle.background
-    }
-
-    /// 顶栏/底栏控件前景：新版用纸墨自适应前景（浅色主题墨色、夜间白色），经典用香色 chrome 灰。
-    private var barForeground: Color {
-        AppSkinLayout.active.readerBars.isInk ? InkReader.text.opacity(0.88) : ReadingChromeStyle.iconTint
-    }
-
-    /// 底栏按钮。新版与在线阅读器 `inkBottomOverlay` 一致，用 `InkReaderBarIcon`
-    /// （前景色 0.78，设置用文字 A）；经典皮肤保留原来的位图工具栏。
-    @ViewBuilder
-    private var bottomToolbar: some View {
-        if AppSkinLayout.active.readerBars.isInk {
-            HStack(spacing: 0) {
-                InkReaderBarIcon(systemImage: "list.bullet", accessibilityLabel: "目录",
-                                 isSelected: panel == .contents) {
-                    open(.contents)
-                }
-                InkReaderBarIcon(systemImage: nil, text: "A", accessibilityLabel: "设置",
-                                 isSelected: panel.map(Self.isSettingsPanel) ?? false) {
-                    open(.settings)
-                }
-            }
-            .frame(height: ReadingChromeStyle.toolbarHeight)
-            .padding(.horizontal, 6)
-        } else {
-            ReaderBottomToolbar(items: [
-                .init(id: "catalog", title: "目录", assetName: "target_mulu", selectedAssetName: "target_mulu_hl",
-                      isSelected: panel == .contents) { open(.contents) },
-                .init(id: "settings", title: "设置", assetName: "target_zihao", selectedAssetName: "target_zihao_hl",
-                      isSelected: panel.map(Self.isSettingsPanel) ?? false) { open(.settings) }
-            ], accent: ReadingChromeStyle.accent, animation: AppMotion.panel(reduceMotion: reduceMotion))
-        }
-    }
-
-    /// 新版「纸墨」顶栏：与在线阅读器 `inkTopOverlay` 同一套——线性 SF 图标、居中书名、
-    /// 随阅读主题明暗自适应的前景色。经典皮肤保持原来的位图图标与香色 chrome。
-    @ViewBuilder
     private var topBar: some View {
         let isInk = AppSkinLayout.active.readerBars.isInk
         return ReaderTopBar(
@@ -1440,7 +1527,7 @@ struct LocalBookReaderView: View {
     }
     private func seek(_ value: Double) {
         if usesPageControls {
-            followsSpeech = false
+            enterSpeechBrowsing()
             goToChapter(Int((value * Double(max(chapterCount - 1, 0))).rounded()))
         } else if usesOriginalEPUB {
             originalTargetPath = nil
@@ -1561,7 +1648,7 @@ struct LocalBookReaderView: View {
             slideLoad: slideLoad,
             speechPosition: usesPDFImageLayout ? nil : displaySpeechPosition(in: filtered),
             speechFollowMode: followsSpeech ? .following : .browsing,
-            onUserPageNavigation: { followsSpeech = false },
+            onUserPageNavigation: { enterSpeechBrowsing() },
             restoreTextOffset: resolvedInitialTextOffset != nil, navigationRevision: navigationRevision,
             mediaHTML: content.mediaHTML,
             onInlineAction: { action, _, chapterPath, _ in
@@ -1624,12 +1711,13 @@ struct LocalBookReaderView: View {
             onSwipeHintChange: updateSwipeGestureHint,
             onReadFromSelection: { selection, _ in
                 let sourceRange = sourceSelectionRange(selection, displayedChapter: index, filtered: filtered)
-                followsSpeech = true
                 speech.start(book: book, currentChapter: selection.chapterIndex, pdfPageCount: pdf?.pageCount ?? 0,
                     transform: ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original,
                     repository: container.readAloudProgressRepository, fromCurrentChapter: true,
                     currentTextOffset: sourceRange.location, currentPageLength: sourceRange.length,
-                    checkPositionConflict: false, consentGate: consentGate)
+                    checkPositionConflict: false, consentGate: consentGate,
+                    currentLocationReadiness: currentLocationReadiness,
+                    onBeginFollowing: { beginFollowingSpeech() })
             },
             annotations: annotationsForDisplay(current: filtered, chapterIndex: index),
             onSelectionAction: { context, chapterText in
@@ -1650,12 +1738,13 @@ struct LocalBookReaderView: View {
                     repository: container.bookAnnotationRepository,
                     onReadFromHere: { selection, _ in
                         let sourceRange = sourceSelectionRange(selection, displayedChapter: index, filtered: filtered)
-                        followsSpeech = true
                         speech.start(book: book, currentChapter: selection.chapterIndex, pdfPageCount: pdf?.pageCount ?? 0,
                             transform: ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original,
                             repository: container.readAloudProgressRepository, fromCurrentChapter: true,
                             currentTextOffset: sourceRange.location, currentPageLength: sourceRange.length,
-                            checkPositionConflict: false, consentGate: consentGate)
+                            checkPositionConflict: false, consentGate: consentGate,
+                            currentLocationReadiness: currentLocationReadiness,
+                            onBeginFollowing: { beginFollowingSpeech() })
                     },
                     onToast: { showReaderToast($0) }
                 )
@@ -1744,18 +1833,67 @@ struct LocalBookReaderView: View {
               position.bookID == LocalBookReadAloudSource.bookID(for: book) else { return nil }
         return position
     }
-    /// “原进度”：恢复跟随，并立刻跳到正在朗读的章节/页。
-    private func returnToSpeechPosition() {
-        followsSpeech = true
-        guard !usesOriginalEPUB, let position = localSpeechPosition,
-              (0..<chapterCount).contains(position.chapterIndex) else { return }
-        if position.chapterIndex == chapter {
-            initialTextOffset = position.range.location
-            textOffset = position.range.location
-            navigationRevision += 1
-        } else {
-            goToChapter(position.chapterIndex, offset: position.range.location)
+
+    /// 朗读章节在本地目录中的位置：优先按章节 ID 匹配，其次按索引（对齐在线 `speechPositionInCurrentCatalog`）。
+    private func resolvedSpeechChapterIndex(for position: ReadAloudSpeechPosition) -> Int? {
+        guard chapterCount > 0 else { return nil }
+        if !position.chapterID.isEmpty,
+           let matched = (0..<chapterCount).first(where: { localChapterID($0) == position.chapterID }) {
+            return matched
         }
+        return (0..<chapterCount).contains(position.chapterIndex) ? position.chapterIndex : nil
+    }
+
+    /// 与在线阅读器 `handleReadAloudSpeechPositionChange` 同一套规则：只在跟随模式下按
+    /// `ReadAloudFollowPolicy` 决定是否跳章；朗读所在章已显示时由渲染器跟随（autoFollow），
+    /// 用户离开朗读章后进入自由浏览，直到再次点“原进度/从本页听”。
+    private func handleSpeechPositionChange(_ position: ReadAloudSpeechPosition?) {
+        guard !usesOriginalEPUB, followsSpeech, let position,
+              position.bookID == LocalBookReadAloudSource.bookID(for: book) else { return }
+        autoReadSession.pause()
+        let previousSpeechChapter = lastFollowedSpeechChapterIndex
+        lastFollowedSpeechChapterIndex = position.chapterIndex
+        let currentChapterID = (0..<chapterCount).contains(chapter) ? localChapterID(chapter) : ""
+        switch ReadAloudFollowPolicy.decide(
+            speechChapterID: position.chapterID,
+            speechChapterIndex: position.chapterIndex,
+            currentChapterID: currentChapterID,
+            visibleChapterIndex: chapter,
+            previousHandledSpeechChapterIndex: previousSpeechChapter,
+            pendingSpeechChapterIndex: speechFollowTargetChapterIndex
+        ) {
+        case .awaitingChapter, .alreadyVisible:
+            return
+        case .enterBrowsing:
+            enterSpeechBrowsing()
+            return
+        case .jumpToSpeech:
+            break
+        }
+        guard let target = resolvedSpeechChapterIndex(for: position) else { return }
+        speechFollowTask?.cancel()
+        speechFollowTargetChapterIndex = position.chapterIndex
+        speechFollowTask = Task { @MainActor in
+            guard !Task.isCancelled else { return }
+            goToChapter(target, offset: usesPDFImageLayout ? 0 : position.range.location)
+            guard !Task.isCancelled else { return }
+            speechFollowTargetChapterIndex = nil
+            speechFollowTask = nil
+        }
+    }
+
+    /// “原进度”：恢复跟随，并立刻回到正在朗读的位置（与在线 `returnToReadAloudPosition` 一致）。
+    private func returnToSpeechPosition() {
+        beginFollowingSpeech()
+        handleSpeechPositionChange(localSpeechPosition)
+    }
+
+    /// 用户手动翻页/跳转：进入自由浏览，取消在途的跟随跳章（对齐在线 `handleUserPageNavigation`）。
+    private func enterSpeechBrowsing() {
+        followsSpeech = false
+        speechFollowTask?.cancel()
+        speechFollowTask = nil
+        speechFollowTargetChapterIndex = nil
     }
 
     private func localChapterID(_ index: Int) -> String {
@@ -1878,7 +2016,7 @@ struct LocalBookReaderView: View {
         guard book.format == .epub else { return }
         autoReadSession.end()
         speech.cancelPendingStart()
-        followsSpeech = false
+        enterSpeechBrowsing()
         originalLinkOrigin = nil
         if usesOriginalEPUB {
             targetPath = resourcePath
@@ -2301,7 +2439,7 @@ struct LocalBookReaderView: View {
         } else {
             return
         }
-        followsSpeech = false
+        enterSpeechBrowsing()
         if targetIndex == chapter {
             let chapterText = paging.chapters[targetIndex]?.text ?? ""
             let resolvedOffset = chapterText.isEmpty
@@ -2352,14 +2490,14 @@ struct LocalBookReaderView: View {
         }
     }
     private func selectCatalogChapter(_ item: ChapterItem) {
-        followsSpeech = false
+        enterSpeechBrowsing()
         if book.format == .pdf || book.format == .txt { goToChapter(item.index) }
         else if !openBookResource(item.url) { return }
         catalogSearch = ""; closePanel(); setBars(false)
     }
 
     private func followOriginalLink(_ path: String) {
-        followsSpeech = false
+        enterSpeechBrowsing()
         let origin = usesOriginalEPUB && !originalPresented
             ? OriginalLinkOrigin(chapter: chapter, progression: progression, resourcePath: resourcePath, textOffset: textOffset)
             : nil
@@ -2431,7 +2569,7 @@ struct LocalBookReaderView: View {
 
     private func startAutoRead() {
         guard canStartAutoRead, scenePhase == .active else { return }
-        followsSpeech = false
+        enterSpeechBrowsing()
         closePanel()
         setBars(false)
         autoReadSession.start()
@@ -2511,7 +2649,7 @@ struct LocalBookReaderView: View {
 
     private func changeChapter(_ delta: Int, lastPage: Bool = false) {
         guard (0..<chapterCount).contains(chapter + delta) else { return }
-        followsSpeech = false
+        enterSpeechBrowsing()
         goToChapter(chapter + delta, lastPage: lastPage)
     }
 
@@ -2683,7 +2821,7 @@ struct LocalBookReaderView: View {
     }
 
     private func jumpToLocalBookmark(_ bookmark: BookmarkEntry) {
-        followsSpeech = false
+        enterSpeechBrowsing()
         let targetIndex: Int? = LocalBookBookmarkController.chapterIndex(for: bookmark, in: book) ?? {
             if bookmark.chapterURL.hasPrefix("local-chapter-"),
                let parsed = Int(bookmark.chapterURL.dropFirst("local-chapter-".count)),
@@ -2819,11 +2957,7 @@ struct LocalBookReaderView: View {
         case .toggleNightMode:
             toggleNight()
         case .toggleReadAloud:
-            if speechSession.readAloudBookID == LocalBookReadAloudSource.bookID(for: book) && speechSession.isPlaying {
-                speechSession.pause()
-            } else if !speech.isStarting && chapterCount > 0 {
-                chooseListeningMode()
-            }
+            chooseListeningMode { startListening(); open(.speech) }
         case .toggleMenu:
             setBars(!barsVisible)
         case .none, .openSourceSwitch:
