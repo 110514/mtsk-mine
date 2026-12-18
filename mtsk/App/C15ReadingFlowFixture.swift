@@ -154,27 +154,30 @@ enum C15ReadingFlowFixture {
             sources[alias]?["shupingList"] = action(actionID: "shupingList", requestInfo: page,
                                                    list: "//li", title: "//h3/text()")
         }
-        if ProcessInfo.processInfo.arguments.contains("-ui-test-collection-fixture") {
+        let includeLoginSource = ProcessInfo.processInfo.arguments.contains("-ui-test-discover-login-fixture")
+        if includeLoginSource || ProcessInfo.processInfo.arguments.contains("-ui-test-collection-fixture") {
             let category = action(actionID: "category", requestInfo: searchURL,
                                   list: "//li", bookName: "//a/text()", detailUrl: "//a/@href", author: "//span/text()")
             var browseSource = source
             browseSource["bookWorld"] = ["category": category]
             sources[alias] = browseSource
 
-            // 第二个书源使用本地表单声明，验证切换后出现真实登录面板，不需要账号或公网。
-            let loginURL = "https://c15-login.example"
-            var loginSource = browseSource
-            loginSource["sourceName"] = "发现登录测试书源"
-            loginSource["sourceUrl"] = loginURL
-            loginSource["weight"] = "90"
-            loginSource["legadoSource"] = [
-                "bookSourceUrl": loginURL,
-                "bookSourceName": "发现登录测试书源",
-                "enabledExplore": true,
-                "exploreUrl": "测试分类::\(loginURL)/browse",
-                "loginUi": #"[{"name":"测试账号","type":"text"},{"name":"测试密码","type":"password"}]"#
-            ] as [String: Any]
-            sources[alias + "-login"] = loginSource
+            if includeLoginSource {
+                // 第二个书源使用本地表单声明，验证切换后出现真实登录面板，不需要账号或公网。
+                let loginURL = "https://c15-login.example"
+                var loginSource = browseSource
+                loginSource["sourceName"] = "发现登录测试书源"
+                loginSource["sourceUrl"] = loginURL
+                loginSource["weight"] = "90"
+                loginSource["legadoSource"] = [
+                    "bookSourceUrl": loginURL,
+                    "bookSourceName": "发现登录测试书源",
+                    "enabledExplore": true,
+                    "exploreUrl": "测试分类::\(loginURL)/browse",
+                    "loginUi": #"[{"name":"测试账号","type":"text"},{"name":"测试密码","type":"password"}]"#
+                ] as [String: Any]
+                sources[alias + "-login"] = loginSource
+            }
         }
 
         guard let data = try? JSONSerialization.data(
