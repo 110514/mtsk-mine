@@ -134,6 +134,62 @@ struct TestFlightProAccessTests {
         #expect(store.proAccessSource == .none)
     }
 
+    @Test("verified lifetime Pro survives account changes only for this installation", arguments: ["production", "sandbox"])
+    func installationAccess(environment: String) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let installation = try #require(LifetimeEntitlementCache.installationIdentifier(in: folder))
+        #expect(LifetimeEntitlementCache.installationIdentifier(in: folder) == installation)
+        let history = DistributionTransactionHistory()
+        let client = DistributionPurchaseClient()
+        func launch(_ id: UUID, channel: String) -> EntitlementStore {
+            let cache = LifetimeEntitlementCache(store: history, environment: channel, installationID: id)
+            return EntitlementStore(client: client, lifetimeCache: cache)
+        }
+        let now = Date()
+        func snapshot(revoked: Bool) -> PremiumTransactionSnapshot {
+            let record = LifetimePurchaseRecord(
+                productID: PremiumProduct.proLifetime.rawValue,
+                transactionID: 42, originalTransactionID: 42, appTransactionID: nil,
+                purchaseDate: now, signedDate: now, revocationDate: revoked ? now : nil,
+                environment: environment, signedTransactionJWS: "verified-fixture"
+            )
+            return PremiumTransactionSnapshot(productID: record.productID,
+                                              revocationDate: record.revocationDate, lifetimeRecord: record)
+        }
+        let first = launch(installation, channel: environment)
+        await first.refreshEntitlements()
+        #expect(!first.has(.pro))
+        await client.configure(snapshots: [snapshot(revoked: false)])
+        await first.refreshEntitlements()
+        #expect(first.has(.pro))
+        await client.configure()
+        await first.refreshEntitlements()
+        #expect(first.has(.pro))
+        #expect(first.purchasedEntitlements.isEmpty)
+        let restarted = launch(installation, channel: environment)
+        #expect(restarted.has(.pro))
+        await restarted.restorePurchases()
+        #expect(restarted.has(.pro))
+        #expect(restarted.message?.contains("本次安装") == true)
+        let other = launch(installation, channel: environment == "production" ? "sandbox" : "production")
+        #expect(!other.has(.pro))
+        try FileManager.default.removeItem(at: folder)
+        let newID = try #require(LifetimeEntitlementCache.installationIdentifier(in: folder))
+        #expect(newID != installation)
+        let reinstalled = launch(newID, channel: environment)
+        await reinstalled.refreshEntitlements()
+        #expect(!reinstalled.has(.pro))
+        await client.configure(snapshots: [snapshot(revoked: false)])
+        await reinstalled.restorePurchases()
+        #expect(reinstalled.has(.pro))
+        #expect(launch(newID, channel: environment).has(.pro))
+        await client.configure(snapshots: [snapshot(revoked: true)])
+        await reinstalled.refreshEntitlements()
+        #expect(!reinstalled.has(.pro))
+        #expect(!launch(newID, channel: environment).has(.pro))
+    }
+
     @Test("a saved purchase does not unlock Pro without a current StoreKit entitlement")
     func cachedPurchaseRequiresCurrentEntitlement() async throws {
         let client = DistributionPurchaseClient()
