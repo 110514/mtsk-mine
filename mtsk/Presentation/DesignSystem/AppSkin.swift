@@ -72,6 +72,7 @@ final class AppSkinStore: ObservableObject {
         self.defaults = defaults
         self.notifications = notifications
         self.library = library
+        defaults.removeObject(forKey: "blackHole.appearance")
         let fallback = AppTheme.builtin(AppSkin.persisted(in: defaults))
         var reason: String?
         var resolved = fallback
@@ -80,8 +81,8 @@ final class AppSkinStore: ObservableObject {
             if let builtin = AppTheme.builtin(id: id) {
                 // 旧版本只写 app.skin；两个键不一致时以 app.skin 为准（可能被降级后的旧版本改过）。
                 resolved = builtin.base == fallback.base ? builtin : fallback
-                if resolved.id != id, resolved.id == AppTheme.canonicalID(id) {
-                    // 已移除的内置主题（清白）改记成接替它的主题。
+                if id != AppTheme.canonicalID(id) {
+                    // 已移除的内置主题改记成接替它的主题。
                     defaults.set(resolved.id, forKey: Self.themeDefaultsKey)
                 }
                 startupLog = ("startup theme=\(resolved.id) base=\(resolved.base.rawValue) source=builtin"

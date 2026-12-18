@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum BlackHoleShelfBook: Identifiable {
+enum ShelfResumeBook: Identifiable {
     enum ID: Hashable {
         case online(String)
         case local(String)
@@ -64,17 +64,21 @@ enum BlackHoleShelfBook: Identifiable {
             .first { !$0.isEmpty }
     }
 
-    static func recent(online: [BookshelfItemViewData], local: [LocalBook]) -> [Self] {
-        Array((online.map(Self.online) + local.map(Self.local)).sorted { first, second in
-            if first.hasPosition != second.hasPosition { return first.hasPosition }
-            if first.date != second.date { return first.date > second.date }
-            return first.id.key < second.id.key
-        }.prefix(4))
+    static func latest(online: [BookshelfItemViewData], local: [LocalBook]) -> Self? {
+        let books = online.lazy.map(Self.online)
+        let files = local.lazy.map(Self.local)
+        func newest(_ a: Self?, _ b: Self) -> Self? {
+            guard b.hasPosition else { return a }
+            guard let a else { return b }
+            if a.date == b.date { return a.id.key < b.id.key ? a : b }
+            return a.date > b.date ? a : b
+        }
+        return files.reduce(books.reduce(nil, newest), newest)
     }
 }
 
-struct BlackHoleReadingCard: View {
-    let book: BlackHoleShelfBook
+struct ShelfResumeCard: View {
+    let book: ShelfResumeBook
     let kind: ReaderDestinationKind
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -119,7 +123,7 @@ struct BlackHoleReadingCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: "arrow.right")
                 .appFont(size: 14, weight: .semibold)
-                .foregroundStyle(BlackHoleStyle.buttonText)
+                .foregroundStyle(InkPaper.surface)
                 .frame(width: 36, height: 36)
                 .background(RoundedRectangle(cornerRadius: 8).fill(InkPaper.accent))
                 .accessibilityHidden(true)

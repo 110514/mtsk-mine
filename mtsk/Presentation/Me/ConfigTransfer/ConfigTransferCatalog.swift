@@ -410,7 +410,6 @@ enum ConfigTransferCatalog {
 
     private static let appearanceSwitches: [ConfigTransferSwitch] = [
         ConfigTransferSwitch("app.skin", .string, "应用皮肤", .appearance),
-        ConfigTransferSwitch("blackHole.appearance", .string, "黑洞主题外观", .appearance),
         ConfigTransferSwitch("yelan.appearance", .string, "夜阑主题外观", .appearance)
     ]
 

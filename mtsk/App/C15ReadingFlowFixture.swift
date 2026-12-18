@@ -154,7 +154,7 @@ enum C15ReadingFlowFixture {
             sources[alias]?["shupingList"] = action(actionID: "shupingList", requestInfo: page,
                                                    list: "//li", title: "//h3/text()")
         }
-        if ProcessInfo.processInfo.arguments.contains("-ui-test-blackhole-discover-fixture") {
+        if ProcessInfo.processInfo.arguments.contains("-ui-test-discover-fixture") {
             let category = action(actionID: "category", requestInfo: searchURL,
                                   list: "//li", bookName: "//a/text()", detailUrl: "//a/@href", author: "//span/text()")
             var browseSource = source
@@ -162,7 +162,7 @@ enum C15ReadingFlowFixture {
             sources[alias] = browseSource
 
             // 第二个书源使用本地表单声明，验证切换后出现真实登录面板，不需要账号或公网。
-            let loginURL = "https://c15-blackhole-login.example"
+            let loginURL = "https://c15-login.example"
             var loginSource = browseSource
             loginSource["sourceName"] = "发现登录测试书源"
             loginSource["sourceUrl"] = loginURL

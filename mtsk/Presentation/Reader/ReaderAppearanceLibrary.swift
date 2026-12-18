@@ -333,9 +333,6 @@ final class ReaderAppearanceLibrary: ObservableObject {
         let previous = theme(for: preferences.previousThemeIndex)
         if previous.isDark == dark, canRestoreTheme(previous),
            !usesYelanPaper || previous.isYelanPaper { return previous }
-        if appTheme.id == AppTheme.blackHoleID {
-            return .option(forStorageIndex: dark ? ReaderThemeOption.blackHoleNightIndex : ReaderThemeOption.blackHoleDayIndex)
-        }
         let chrome = ReaderChromeAppearanceKind(appTheme.layout.readerChrome)
         let id = dark ? chrome.defaultNightThemeID : chrome.defaultDayThemeID
         let fallback = ReaderThemeOption.presets.first { $0.id == id } ?? selected

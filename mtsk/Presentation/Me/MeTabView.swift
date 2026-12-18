@@ -2794,10 +2794,6 @@ private struct AppearanceSettingsSection: View {
                 Text(applyError ?? "")
             }
 
-            if store.theme.id == AppTheme.blackHoleID {
-                BlackHoleAppearanceSettings()
-            }
-
             if store.theme.id == AppTheme.yelanID {
                 YelanAppearanceSettings()
             }

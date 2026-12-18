@@ -194,12 +194,12 @@ struct ReaderThemeOption: Identifiable, Equatable {
               text: (59, 37, 32), sub: (160, 110, 98), base: (247, 232, 222)),
         paper("theme_dengxia_ink", "夜墨", index: 19, image: "ReaderPaperYemo",
               text: (189, 184, 172), sub: (111, 107, 99), base: (30, 29, 27), dark: true),
-        ReaderThemeOption(id: "theme_blackhole_day", title: "暖纸", textColor: BlackHoleStyle.color(0x30271F),
-            subTextColor: BlackHoleStyle.color(0x796653), fallbackBackgroundColor: BlackHoleStyle.color(0xF6EDE1),
-            isDark: false, storageIndex: blackHoleDayIndex, shouldTileImage: false),
-        ReaderThemeOption(id: "theme_blackhole_night", title: "深夜", textColor: BlackHoleStyle.color(0xE4DACE),
-            subTextColor: BlackHoleStyle.color(0xA4988A), fallbackBackgroundColor: BlackHoleStyle.color(0x181819),
-            isDark: true, storageIndex: blackHoleNightIndex, shouldTileImage: false),
+        ReaderThemeOption(id: "theme_blackhole_day", title: "暖纸", textColor: paperColor(0x30271F),
+            subTextColor: paperColor(0x796653), fallbackBackgroundColor: paperColor(0xF6EDE1),
+            isDark: false, storageIndex: warmPaperIndex, shouldTileImage: false),
+        ReaderThemeOption(id: "theme_blackhole_night", title: "深夜", textColor: paperColor(0xE4DACE),
+            subTextColor: paperColor(0xA4988A), fallbackBackgroundColor: paperColor(0x181819),
+            isDark: true, storageIndex: deepNightIndex, shouldTileImage: false),
         // 22–25 是夜阑的水墨山水纸：整页大图，上半页留白（纸色），下半页露出山脊、云雾和松影。
         paper(yelanPaperID, "素纸", index: yelanPaperIndex, image: "ReaderPaperYelanDay",
               text: (43, 38, 34), sub: (139, 129, 118), base: (252, 241, 225)),
@@ -213,8 +213,8 @@ struct ReaderThemeOption: Identifiable, Equatable {
 
     /// 灯下主题下的日 / 夜阅读主题。
     static let dengxiaPaperID = "theme_dengxia_paper"
-    static let blackHoleDayIndex = 20
-    static let blackHoleNightIndex = 21
+    static let warmPaperIndex = 20
+    static let deepNightIndex = 21
     static let dengxiaNightID = "theme_dengxia_night"
     /// 灯下的全部纸张，按阅读器背景面板里的顺序。
     static let dengxiaPaperIDs = [
@@ -231,6 +231,12 @@ struct ReaderThemeOption: Identifiable, Equatable {
     static let yelanInkIndex = 25
     /// 夜阑的全部纸张，按阅读器背景面板里的顺序。
     static let yelanPaperIDs = [yelanPaperID, "theme_yelan_lamp", yelanNightID, "theme_yelan_ink"]
+
+    // 保留旧背景的持久化 ID 和索引，独立于界面主题。
+    private static func paperColor(_ hex: UInt32) -> Color {
+        Color(red: Double(hex >> 16) / 255, green: Double((hex >> 8) & 255) / 255,
+              blue: Double(hex & 255) / 255)
+    }
 
     private static func paper(_ id: String, _ title: String, index: Int, image: String,
                               text: (Double, Double, Double), sub: (Double, Double, Double),
