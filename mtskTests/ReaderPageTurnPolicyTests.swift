@@ -4,6 +4,109 @@ import XCTest
 /// ReaderPageTurnPolicy: release semantics for finger-following turns.
 /// Thresholds mirror the legacy swipe behavior; only the decision table is new.
 final class ReaderPageTurnPolicyTests: XCTestCase {
+    func testSlideLandsEveryPageOfBurst() {
+        var target = ReaderPageTurnPolicy.SlideTarget()
+        for tap in 0..<5 { target.tap(1, at: Double(tap) * 0.08) }
+        for expected in [4, 3, 2, 1, 0] {
+            target.landed(1)
+            XCTAssertEqual(target.distance, expected)
+        }
+    }
+
+    func testSlideReversesToVisibleOriginThenContinuesBackward() {
+        var target = ReaderPageTurnPolicy.SlideTarget()
+        target.tap(1, at: 0)
+        target.tap(1, at: 0.08)
+        target.tap(-1, at: 0.14)
+        XCTAssertEqual(target.distance, 0)
+        target.tap(-1, at: 0.20)
+        XCTAssertEqual(target.distance, -1)
+        target.landed(-1)
+        XCTAssertEqual(target.distance, 0)
+    }
+
+    func testSlideDurationScalesWithRemainingDistanceAndTapInterval() {
+        var target = ReaderPageTurnPolicy.SlideTarget()
+        target.tap(1, at: 0)
+        XCTAssertEqual(target.duration(fractionRemaining: 1), 0.25)
+        target.tap(1, at: 0.2)
+        XCTAssertEqual(target.duration(fractionRemaining: 0.6), 0.12, accuracy: 0.001)
+        target.tap(1, at: 0.33)
+        XCTAssertEqual(target.duration(fractionRemaining: 1), 0.15)
+        target.tap(1, at: 0.4)
+        XCTAssertEqual(target.duration(fractionRemaining: 0.4), 0.04, accuracy: 0.001)
+        XCTAssertGreaterThan(target.duration(fractionRemaining: 0), 0)
+    }
+
+    func testDelayedChapterLoadKeepsRemainingBurstTurns() {
+        // 本章倒数第二页连点三次：第一次到本章末页，另两次要在下一章逐页落定。
+        var target = ReaderPageTurnPolicy.SlideTarget()
+        for tap in 0..<3 { target.tap(1, at: Double(tap) * 0.08) }
+        target.landed(1)
+        XCTAssertEqual(target.distance, 2)
+
+        let load = ReaderPageTurnPolicy.SlideChapterLoad()
+        let request = ReaderPageTurnPolicy.SlideChapterLoad.Request(source: 0, turns: target)
+        request.target = 1
+        load.pending = request
+        // 加载成功可能早于目标章边界页在容器里落定。
+        load.finish(request, success: true)
+        XCTAssertTrue(load.pending === request)
+
+        var resumed: [Int] = []
+        load.landed(request, chapter: 1, page: 0, count: 2) { turns in
+            resumed.append(turns.distance)
+        }
+        XCTAssertNil(load.pending)
+        XCTAssertEqual(resumed, [1])
+    }
+
+    func testChapterLoadCanLandBeforeSuccessIsReported() {
+        var target = ReaderPageTurnPolicy.SlideTarget()
+        for tap in 0..<3 { target.tap(1, at: Double(tap) * 0.08) }
+        target.landed(1)
+        let load = ReaderPageTurnPolicy.SlideChapterLoad()
+        let request = ReaderPageTurnPolicy.SlideChapterLoad.Request(source: 0, turns: target)
+        request.target = 1
+        load.pending = request
+
+        var resumed: [Int] = []
+        load.landed(request, chapter: 1, page: 0, count: 2) { resumed.append($0.distance) }
+        XCTAssertTrue(load.pending === request)
+        XCTAssertTrue(resumed.isEmpty)
+        load.finish(request, success: true)
+        XCTAssertNil(load.pending)
+        XCTAssertEqual(resumed, [1])
+    }
+
+    func testChapterLoadFailureOrWrongLandingDropsRemainingTurns() {
+        var target = ReaderPageTurnPolicy.SlideTarget()
+        for tap in 0..<3 { target.tap(1, at: Double(tap) * 0.08) }
+        target.landed(1)
+        let load = ReaderPageTurnPolicy.SlideChapterLoad()
+        let failed = ReaderPageTurnPolicy.SlideChapterLoad.Request(source: 0, turns: target)
+        failed.target = 1
+        load.pending = failed
+        load.finish(failed, success: false)
+        XCTAssertNil(load.pending)
+
+        let wrongPage = ReaderPageTurnPolicy.SlideChapterLoad.Request(source: 0, turns: target)
+        wrongPage.target = 1
+        load.pending = wrongPage
+        var resumed = false
+        load.landed(wrongPage, chapter: 1, page: 1, count: 2) { _ in resumed = true }
+        XCTAssertNil(load.pending)
+        XCTAssertFalse(resumed)
+
+        let wrongChapter = ReaderPageTurnPolicy.SlideChapterLoad.Request(source: 0, turns: target)
+        wrongChapter.target = 1
+        load.pending = wrongChapter
+        load.finish(wrongChapter, success: true)
+        load.landed(wrongChapter, chapter: 2, page: 0, count: 2) { _ in resumed = true }
+        XCTAssertNil(load.pending)
+        XCTAssertFalse(resumed)
+    }
+
     func testThresholdScalesWithWidth() {
         XCTAssertEqual(ReaderPageTurnPolicy.commitThreshold(containerWidth: 375), 187.5, accuracy: 0.001)
         XCTAssertEqual(ReaderPageTurnPolicy.commitThreshold(containerWidth: 200), 100, accuracy: 0.001)
@@ -150,6 +253,86 @@ final class ReaderPageTurnPolicyTests: XCTestCase {
                 currentChapterID: "ch5",
                 currentPageIndex: 14
             )
+        )
+    }
+
+    // MARK: - Rapid tap accumulation regression
+    // 快速连续点按翻页：动画未完成时点按按净步数累计，落地一次合并；
+    // 单槽覆盖会把连点吞掉（进度不动），累计封顶防止队列无限膨胀。
+
+    func testRelativeDeltaAccumulatesAndCancels() {
+        var delta = 0
+        delta = ReaderPageTurnPolicy.accumulatedDelta(current: delta, step: 1)
+        delta = ReaderPageTurnPolicy.accumulatedDelta(current: delta, step: 1)
+        delta = ReaderPageTurnPolicy.accumulatedDelta(current: delta, step: 1)
+        XCTAssertEqual(delta, 3)
+        // 反向点按抵消，不额外动画化。
+        delta = ReaderPageTurnPolicy.accumulatedDelta(current: delta, step: -1)
+        XCTAssertEqual(delta, 2)
+        delta = ReaderPageTurnPolicy.accumulatedDelta(current: delta, step: -2)
+        XCTAssertEqual(delta, 0)
+    }
+
+    func testRelativeDeltaIsCapped() {
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.accumulatedDelta(
+                current: ReaderPageTurnPolicy.maxPendingRelativeDelta, step: 1
+            ),
+            ReaderPageTurnPolicy.maxPendingRelativeDelta
+        )
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.accumulatedDelta(
+                current: -ReaderPageTurnPolicy.maxPendingRelativeDelta, step: -1
+            ),
+            -ReaderPageTurnPolicy.maxPendingRelativeDelta
+        )
+    }
+
+    func testRelativeDeltaLegJumpsWithinChapter() {
+        // 一次动画内 4 连点：落地直接跳 4 页，不再逐页排队。
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: 4, currentPage: 2, pageCount: 20),
+            .goToPage(6)
+        )
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: -3, currentPage: 9, pageCount: 20),
+            .goToPage(6)
+        )
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: 0, currentPage: 2, pageCount: 20),
+            .none
+        )
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: 1, currentPage: 0, pageCount: 0),
+            .none
+        )
+    }
+
+    func testRelativeDeltaLegKeepsRemainderAtChapterEdge() {
+        // Forward burst runs past the last page: land on it, keep remainder.
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: 7, currentPage: 16, pageCount: 20),
+            .goToPageKeepingRemainder(page: 19, remainder: 4)
+        )
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: -7, currentPage: 3, pageCount: 20),
+            .goToPageKeepingRemainder(page: 0, remainder: -4)
+        )
+    }
+
+    func testRelativeDeltaLegCrossesChapterFromEdge() {
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: 3, currentPage: 19, pageCount: 20),
+            .crossChapter(remainder: 2)
+        )
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: -2, currentPage: 0, pageCount: 20),
+            .crossChapter(remainder: -1)
+        )
+        // 恰好落到章界页也算整段跳完，不跨章。
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.relativeDeltaLeg(delta: 3, currentPage: 16, pageCount: 20),
+            .goToPage(19)
         )
     }
 

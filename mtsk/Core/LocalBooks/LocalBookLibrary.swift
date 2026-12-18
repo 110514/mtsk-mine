@@ -215,7 +215,47 @@ actor LocalBookLibraryWorker {
         return books
     }
 
-    func edit(id: String, title: String, coverData: Data?, removeCustomCover: Bool) throws -> [LocalBook] {
+    func updateIntroduction(id: String, text: String) throws -> [LocalBook] {
+        var books = try load()
+        guard let index = books.firstIndex(where: { $0.id == id }) else {
+            throw LocalBookImportError.invalid("书籍已不存在。")
+        }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+        guard books[index].introduction != value else { return books }
+        books[index].introduction = value
+        try save(books)
+        return books
+    }
+
+    /// 写入最终的作者、标签和简介；三者均由调用方决定，nil 标签或简介表示清空。
+    func updateInfo(id: String, author: String, tags: [String]?, introduction: String?) throws -> [LocalBook] {
+        var books = try load()
+        guard let index = books.firstIndex(where: { $0.id == id }) else {
+            throw LocalBookImportError.invalid("书籍已不存在。")
+        }
+        let trimmedAuthor = author.trimmingCharacters(in: .whitespacesAndNewlines)
+        var seen = Set<String>()
+        let cleanedTags = tags?.compactMap { raw -> String? in
+            let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty, seen.insert(value).inserted else { return nil }
+            return value
+        }
+        let finalTags = cleanedTags?.isEmpty == false ? cleanedTags : nil
+        let finalIntroduction = introduction.flatMap { text -> String? in
+            text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+        }
+        guard books[index].author != trimmedAuthor
+            || books[index].tags != finalTags
+            || books[index].introduction != finalIntroduction else { return books }
+        books[index].author = trimmedAuthor
+        books[index].tags = finalTags
+        books[index].introduction = finalIntroduction
+        try save(books)
+        return books
+    }
+
+    func edit(id: String, title: String, coverData: Data?, removeCustomCover: Bool,
+              matchedInfo: LocalBookMatchedInfo? = nil) throws -> [LocalBook] {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { throw LocalBookImportError.invalid("书名不能为空。") }
         var books = try load()
@@ -223,6 +263,11 @@ actor LocalBookLibraryWorker {
         let oldCover = books[i].customCoverPath
         var createdURL: URL?
         books[i].title = title
+        if let matchedInfo {
+            if let author = matchedInfo.author { books[i].author = author }
+            if !matchedInfo.tags.isEmpty { books[i].tags = matchedInfo.tags }
+            if let introduction = matchedInfo.introduction { books[i].introduction = introduction }
+        }
         if let coverData {
             let data = try BookCoverImage.prepare(coverData)
             let name = "custom-cover-" + UUID().uuidString + ".jpg"
@@ -268,6 +313,18 @@ actor LocalBookLibraryWorker {
             changed = true
         }
         guard changed else { return books }
+        try save(books)
+        return books
+    }
+
+    func setFanjianMode(id: String, mode: Int?) throws -> [LocalBook] {
+        var books = try load()
+        guard let index = books.firstIndex(where: { $0.id == id }) else {
+            throw LocalBookImportError.invalid("书籍已不存在。")
+        }
+        let normalized = mode.flatMap { (0...2).contains($0) ? $0 : nil }
+        guard books[index].fanjianMode != normalized else { return books }
+        books[index].fanjianMode = normalized
         try save(books)
         return books
     }
@@ -450,8 +507,16 @@ final class LocalBookLibrary: ObservableObject {
         }
         catch { errorMessage = "阅读进度保存失败：\(error.localizedDescription)" }
     }
-    func edit(id: String, title: String, coverData: Data?, removeCustomCover: Bool) async throws {
-        books = try await worker.edit(id: id, title: title, coverData: coverData, removeCustomCover: removeCustomCover)
+    func updateIntroduction(id: String, text: String) async throws {
+        books = try await worker.updateIntroduction(id: id, text: text)
+    }
+    func updateInfo(id: String, author: String, tags: [String]?, introduction: String?) async throws {
+        books = try await worker.updateInfo(id: id, author: author, tags: tags, introduction: introduction)
+    }
+    func edit(id: String, title: String, coverData: Data?, removeCustomCover: Bool,
+              matchedInfo: LocalBookMatchedInfo? = nil) async throws {
+        books = try await worker.edit(id: id, title: title, coverData: coverData, removeCustomCover: removeCustomCover,
+                                      matchedInfo: matchedInfo)
     }
     func move(id: String, toGroupID groupID: String?) async throws {
         books = try await worker.move(id: id, toGroupID: groupID)
@@ -461,6 +526,9 @@ final class LocalBookLibrary: ObservableObject {
     }
     func clearGroupID(_ groupID: String) async throws {
         books = try await worker.clearGroupID(groupID)
+    }
+    func setFanjianMode(id: String, mode: Int?) async throws {
+        books = try await worker.setFanjianMode(id: id, mode: mode)
     }
     func previewTXTChapters(id: String, pattern: String, replacement: String = "") async throws -> [LocalBook.Chapter] {
         try await worker.previewTXTChapters(id: id, pattern: pattern, replacement: replacement)

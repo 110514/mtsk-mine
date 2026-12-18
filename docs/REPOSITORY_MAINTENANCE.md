@@ -1,5 +1,9 @@
 # 仓库维护
 
+## AI 助手协作
+
+遵守[仓库协作规则](../AGENTS.md)。只有用户明确要求本次构建时才能构建。开始工作前先告知计划，过程中主动同步进展。
+
 ## 本机官方模型配置
 
 官方构建的维护者可在 `Config/OfficialSpeech.local.xcconfig` 设置 `MTSK_OFFICIAL_SPEECH_CONFIG_URL`。使用 Xcode 的可选 include，文件已加入 Git 忽略规则。XCConfig 会把连续的两个斜杠解析为注释，配置示例如下。

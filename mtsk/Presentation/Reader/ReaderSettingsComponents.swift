@@ -57,13 +57,19 @@ struct ReaderDrawerHeader: View {
     }
 }
 
+/// 设置面板两边共用的理想高度。在线统一外壳与本地阅读器都从这里取值，避免再写两份 368。
+enum ReaderSettingsPanelMetrics {
+    static let settingsIdealHeight: CGFloat = 368
+}
+
 struct ReaderQuickSettingsPanel: View {
     @Binding var fontSize: Double
     @Binding var fontWeight: Double
     /// 新版面板的「边距」「行距」微调；不传时不显示。
     var horizontalPadding: Binding<Double>? = nil
     var lineSpacing: Binding<Double>? = nil
-    @Binding var brightness: Double
+    let brightness: Double
+    let followsSystemBrightness: Bool
     let selectedTheme: ReaderThemeOption
     let themeChoices: [ReaderQuickThemeChoice]
     let onThemeSelect: (ReaderQuickThemeChoice) -> Void
@@ -72,6 +78,7 @@ struct ReaderQuickSettingsPanel: View {
     let onOpenFontSettings: () -> Void
     let onOpenMoreSettings: () -> Void
     let onBrightnessChange: (Double) -> Void
+    let onFollowsSystemBrightnessChange: (Bool) -> Void
     var isBookAppearanceEnabled: Bool = false
     var bookAppearanceStatus: String = "默认"
     var editingScopeNotice: String? = nil
@@ -128,17 +135,11 @@ struct ReaderQuickSettingsPanel: View {
                 inkPill("交互", action: onOpenMoreSettings)
             }
 
-            InkCapsuleSlider(
-                value: Binding(get: { brightness * 100 }, set: { value in
-                    brightness = value / 100
-                    onBrightnessChange(value / 100)
-                }),
-                range: 0...100,
-                leading: AnyView(Image(systemName: "sun.min").font(.system(size: 14, weight: .medium))),
-                trailing: AnyView(Image(systemName: "sun.max").font(.system(size: 17, weight: .medium))),
-                thumbTitle: "亮度",
-                commitsOnRelease: false,
-                accessibilityLabel: "亮度"
+            ReaderSettingsBrightnessControl(
+                brightness: brightness,
+                followsSystemBrightness: followsSystemBrightness,
+                onChange: onBrightnessChange,
+                onFollowsSystemBrightnessChange: onFollowsSystemBrightnessChange
             )
 
             if let onOpenBookAppearance {
@@ -255,8 +256,10 @@ struct ReaderQuickSettingsPanel: View {
             ReaderSettingsDivider()
 
             ReaderSettingsBrightnessControl(
-                brightness: $brightness,
-                onChange: onBrightnessChange
+                brightness: brightness,
+                followsSystemBrightness: followsSystemBrightness,
+                onChange: onBrightnessChange,
+                onFollowsSystemBrightnessChange: onFollowsSystemBrightnessChange
             )
             .padding(.horizontal, AppSpacing.large)
             .padding(.vertical, 10)
@@ -701,59 +704,84 @@ struct ReaderSettingsModeRow: View {
 }
 
 struct ReaderSettingsBrightnessControl: View {
-    @Binding var brightness: Double
+    let brightness: Double
+    let followsSystemBrightness: Bool
     let onChange: (Double) -> Void
+    let onFollowsSystemBrightnessChange: (Bool) -> Void
 
     @ViewBuilder
     var body: some View {
-        if AppSkinLayout.active.readerSettings.isInk {
-            HStack(spacing: 12) {
-                Image(systemName: "sun.min.fill")
-                    .appChromeFont(size: 15, weight: .medium)
-                    .foregroundStyle(InkReader.secondary)
-                ReaderSettingsValueSlider(
-                    value: brightness,
-                    onChange: { value in
-                        brightness = value
-                        onChange(value)
-                    },
-                    accessibilityLabelText: "亮度",
-                    accessibilityValueText: "\(Int((min(max(brightness, 0), 1) * 100).rounded()))%"
+        let isInk = AppSkinLayout.active.readerSettings.isInk
+        VStack(spacing: 10) {
+            followSystemToggle(isInk: isInk)
+
+            if isInk {
+                InkCapsuleSlider(
+                    value: Binding(
+                        get: { brightness * 100 },
+                        set: { value in
+                            guard !followsSystemBrightness else { return }
+                            onChange(value / 100)
+                        }
+                    ),
+                    range: 0...100,
+                    leading: AnyView(Image(systemName: "sun.min").font(.system(size: 14, weight: .medium))),
+                    trailing: AnyView(Image(systemName: "sun.max").font(.system(size: 17, weight: .medium))),
+                    thumbTitle: "亮度",
+                    commitsOnRelease: false,
+                    accessibilityLabel: "亮度"
                 )
-                .frame(height: 36)
-                Image(systemName: "sun.max.fill")
-                    .appChromeFont(size: 19, weight: .medium)
-                    .foregroundStyle(InkReader.text.opacity(0.85))
+                .disabled(followsSystemBrightness)
+                .accessibilityIdentifier("reader.brightness.slider")
+            } else {
+                classicSliderRow
             }
-            .padding(.horizontal, 14)
-            .frame(height: 50)
-            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(InkReader.fill))
-        } else {
-            classicBody
         }
     }
 
-    private var classicBody: some View {
+    private func followSystemToggle(isInk: Bool) -> some View {
+        Toggle(isOn: Binding(
+            get: { followsSystemBrightness },
+            set: { newValue in
+                guard newValue != followsSystemBrightness else { return }
+                AppHaptics.light()
+                onFollowsSystemBrightnessChange(newValue)
+            }
+        )) {
+            Text("跟随系统亮度")
+                .appChromeFont(size: isInk ? 14 : 15, weight: isInk ? .medium : .regular)
+                .foregroundStyle(isInk ? ReadingChromeStyle.onChrome(0.85) : ReadingChromeStyle.iconTint)
+        }
+        .toggleStyle(.switch)
+        .tint(isInk ? InkReader.accent : ReaderSettingsStyle.accent)
+        .padding(.horizontal, isInk ? 4 : 0)
+        .accessibilityIdentifier("reader.brightness.followSystem")
+    }
+
+    private var classicSliderRow: some View {
         HStack(spacing: 18) {
             Image(systemName: "sun.min")
                 .appChromeFont(size: 27, weight: .regular)
-                .foregroundStyle(ReadingChromeStyle.onChrome(0.28))
+                .foregroundStyle(ReadingChromeStyle.onChrome(followsSystemBrightness ? 0.16 : 0.28))
                 .frame(width: 34)
 
             ReaderSettingsValueSlider(
                 value: brightness,
+                isEnabled: !followsSystemBrightness,
                 onChange: { value in
-                    brightness = value
+                    guard !followsSystemBrightness else { return }
                     onChange(value)
                 },
                 accessibilityLabelText: "亮度",
                 accessibilityValueText: "\(Int((min(max(brightness, 0), 1) * 100).rounded()))%"
             )
+            .disabled(followsSystemBrightness)
             .frame(height: 42)
+            .accessibilityIdentifier("reader.brightness.slider")
 
             Image(systemName: "sun.max")
                 .appChromeFont(size: 31, weight: .regular)
-                .foregroundStyle(ReadingChromeStyle.onChrome(0.30))
+                .foregroundStyle(ReadingChromeStyle.onChrome(followsSystemBrightness ? 0.16 : 0.30))
                 .frame(width: 34)
         }
     }
@@ -761,6 +789,7 @@ struct ReaderSettingsBrightnessControl: View {
 
 struct ReaderSettingsValueSlider: View {
     let value: Double
+    var isEnabled: Bool = true
     let onChange: (Double) -> Void
     let accessibilityLabelText: String
     let accessibilityValueText: String
@@ -768,7 +797,7 @@ struct ReaderSettingsValueSlider: View {
     var onEditingChanged: (Bool) -> Void = { _ in }
 
     var body: some View {
-        ReaderSettingsNativeSlider(value: value, onChange: onChange,
+        ReaderSettingsNativeSlider(value: value, isEnabled: isEnabled, onChange: onChange,
             accessibilityLabelText: accessibilityLabelText, accessibilityValueText: accessibilityValueText,
             previewInterval: previewInterval, onEditingChanged: onEditingChanged)
     }
@@ -897,6 +926,7 @@ struct ReaderNumericInputValidator {
     ) -> Double {
         guard current.isFinite, delta.isFinite else { return stepRange.lowerBound }
         let effectiveLower = min(stepRange.lowerBound, inputRange.lowerBound)
+        let effectiveUpper = max(stepRange.upperBound, inputRange.upperBound)
         if delta > 0 {
             if current >= stepRange.upperBound - 1e-6 {
                 return current
@@ -906,11 +936,11 @@ struct ReaderNumericInputValidator {
             let result = allowsDecimal ? ReaderTypographyLimits.roundedOneDecimal(clamped) : clamped.rounded()
             return abs(result) < 1e-6 ? 0 : result
         } else if delta < 0 {
-            if current <= effectiveLower + 1e-6 {
+            if current <= stepRange.lowerBound + 1e-6 {
                 return current
             }
-            let raw = current + delta
-            let clamped = max(raw, effectiveLower)
+            let raw = min(effectiveUpper, current + delta)
+            let clamped = max(raw, stepRange.lowerBound)
             let result = allowsDecimal ? ReaderTypographyLimits.roundedOneDecimal(clamped) : clamped.rounded()
             return abs(result) < 1e-6 ? 0 : result
         } else {
@@ -935,7 +965,8 @@ enum ReaderPreviewGuideKind: Equatable, Hashable, Sendable {
     case topMargin
     case bottomMargin
     case horizontalMargin
-    case titleParagraphSpacing
+    case titleTopSpacing
+    case titleBottomSpacing
     case headerMargins
     case footerMargins
 }
@@ -1276,6 +1307,7 @@ private struct ReaderStepperRepeatButton: UIViewRepresentable {
 struct ReaderTypographyStepperRow: View {
     let title: String
     let value: Double
+    var displayValue: Double? = nil
     let range: ClosedRange<Double>
     let step: Double
     let onCommit: (Double) -> Void
@@ -1316,17 +1348,21 @@ struct ReaderTypographyStepperRow: View {
         fieldID ?? "reader.typography.field.\(title)"
     }
 
+    private var effectiveValue: Double {
+        displayValue ?? value
+    }
+
     private var canDecrease: Bool {
-        !isDisabled && value > min(range.lowerBound, effectiveInputRange.lowerBound) + 0.0001
+        !isDisabled && effectiveValue > range.lowerBound + 0.0001
     }
 
     private var canIncrease: Bool {
-        !isDisabled && value < range.upperBound - 0.0001
+        !isDisabled && effectiveValue < range.upperBound - 0.0001
     }
 
     private var showsResetButton: Bool {
         guard !isDisabled, let resetValue else { return false }
-        return abs(value - resetValue) > 0.001
+        return abs(effectiveValue - resetValue) > 0.001
     }
 
     private var resetButtonTint: Color {
@@ -1336,7 +1372,7 @@ struct ReaderTypographyStepperRow: View {
     }
 
     private var valueText: String {
-        ReaderNumericInputValidator.format(value, allowsDecimal: effectiveAllowsDecimal)
+        ReaderNumericInputValidator.format(effectiveValue, allowsDecimal: effectiveAllowsDecimal)
     }
 
     private var titleTint: Color {
@@ -1534,7 +1570,7 @@ struct ReaderTypographyStepperRow: View {
         .onAppear {
             editText = valueText
         }
-        .onChangeCompat(of: value) { newValue in
+        .onChangeCompat(of: effectiveValue) { newValue in
             if !isFieldFocused {
                 editText = ReaderNumericInputValidator.format(newValue, allowsDecimal: effectiveAllowsDecimal)
                 validationMessage = nil
@@ -1574,7 +1610,7 @@ struct ReaderTypographyStepperRow: View {
         ) {
         case .success(let valid):
             validationMessage = nil
-            if abs(valid - value) > 1e-6 {
+            if abs(valid - effectiveValue) > 1e-6 {
                 onCommit(valid)
             }
         case .failure(let error):
@@ -1590,7 +1626,7 @@ struct ReaderTypographyStepperRow: View {
         ) {
         case .success(let valid):
             validationMessage = nil
-            if abs(valid - value) > 1e-6 {
+            if abs(valid - effectiveValue) > 1e-6 {
                 AppHaptics.light()
                 onCommit(valid)
             }
@@ -1628,7 +1664,7 @@ struct ReaderTypographyStepperRow: View {
         ) {
         case .success(let valid):
             validationMessage = nil
-            if abs(valid - value) > 1e-6 {
+            if abs(valid - effectiveValue) > 1e-6 {
                 onCommit(valid)
             }
             editText = ReaderNumericInputValidator.format(valid, allowsDecimal: effectiveAllowsDecimal)
@@ -1644,7 +1680,8 @@ struct ReaderTypographyStepperRow: View {
         if abs(preEditValue - value) > 1e-6 {
             onCommit(preEditValue)
         }
-        editText = ReaderNumericInputValidator.format(preEditValue, allowsDecimal: effectiveAllowsDecimal)
+        let formattedSource = displayValue != nil ? max(preEditValue, range.lowerBound) : preEditValue
+        editText = ReaderNumericInputValidator.format(formattedSource, allowsDecimal: effectiveAllowsDecimal)
     }
 
     private func handleStepperHoldChanged(_ holding: Bool) {
@@ -1695,14 +1732,14 @@ struct ReaderTypographyStepperRow: View {
             _ = handleCommitFromUser(keepFocusOnError: false)
         }
         let next = ReaderNumericInputValidator.stepValue(
-            value,
+            effectiveValue,
             delta: delta,
             stepRange: range,
             inputRange: effectiveInputRange,
             step: step,
             allowsDecimal: effectiveAllowsDecimal
         )
-        guard abs(next - value) > 1e-6 else { return }
+        guard abs(next - effectiveValue) > 1e-6 else { return }
         AppHaptics.light()
         validationMessage = nil
         onCommit(next)
@@ -1717,6 +1754,7 @@ struct ReaderTypographyStepperRow: View {
 /// Keep the thumb local to UIKit so expensive text previews cannot stall it.
 private struct ReaderSettingsNativeSlider: UIViewRepresentable {
     let value: Double
+    let isEnabled: Bool
     let onChange: (Double) -> Void
     let accessibilityLabelText: String
     let accessibilityValueText: String
@@ -1760,6 +1798,13 @@ private struct ReaderSettingsNativeSlider: UIViewRepresentable {
 
     func updateUIView(_ slider: UISlider, context: Context) {
         context.coordinator.parent = self
+        let enabled = context.environment.isEnabled && isEnabled
+        slider.isEnabled = enabled
+        slider.alpha = enabled ? 1.0 : 0.45
+        if !enabled && context.coordinator.isEditing {
+            context.coordinator.isEditing = false
+            onEditingChanged(false)
+        }
         if !context.coordinator.isEditing { slider.value = Float(min(max(value, 0), 1)) }
         slider.accessibilityLabel = accessibilityLabelText
         slider.accessibilityValue = accessibilityValueText
@@ -1776,13 +1821,14 @@ private struct ReaderSettingsNativeSlider: UIViewRepresentable {
         init(_ parent: ReaderSettingsNativeSlider) { self.parent = parent }
 
         @objc func began(_ slider: UISlider) {
-            guard !isEditing else { return }
+            guard slider.isEnabled, !isEditing else { return }
             isEditing = true
             lastPreviewTime = 0
             parent.onEditingChanged(true)
         }
 
         @objc func changed(_ slider: UISlider) {
+            guard slider.isEnabled else { return }
             // VoiceOver changes arrive without a touch and commit immediately.
             let now = ProcessInfo.processInfo.systemUptime
             if !isEditing || parent.previewInterval == 0 || now - lastPreviewTime >= parent.previewInterval {
@@ -1794,7 +1840,9 @@ private struct ReaderSettingsNativeSlider: UIViewRepresentable {
         @objc func ended(_ slider: UISlider) {
             guard isEditing else { return }
             isEditing = false
-            parent.onChange(Double(slider.value))
+            if slider.isEnabled {
+                parent.onChange(Double(slider.value))
+            }
             parent.onEditingChanged(false)
         }
     }
@@ -2217,16 +2265,63 @@ struct ReaderTypographyDraftControls: View {
         return nil
     }
 
-    private var titleParagraphSpacingConstraintHint: String? {
-        guard let availableBodyHeight, availableBodyHeight.isFinite, availableBodyHeight > 0 else { return nil }
-        let safeGap = ReaderTypographyLimits.safeTitleParagraphSpacing(
-            draft.titleParagraphSpacing,
-            availableHeight: availableBodyHeight
+    private var referenceViewportLayout: ReaderViewportLayout {
+        let resolvedSize = CGSize(
+            width: referenceViewportSize.width.isFinite && referenceViewportSize.width > 0 ? referenceViewportSize.width : 390,
+            height: referenceViewportSize.height.isFinite && referenceViewportSize.height > 0 ? referenceViewportSize.height : 844
         )
-        if Double(safeGap) < draft.titleParagraphSpacing - 0.5 {
-            return "当前页面实际生效上限约 \(Int(safeGap.rounded()))"
+        return ReaderViewportLayout.make(
+            for: draft,
+            bounds: CGRect(origin: .zero, size: resolvedSize),
+            safeAreaInsets: referenceSafeAreaInsets,
+            allowsDoubleColumn: allowsDoubleColumn,
+            isScroll: isScrollMode
+        )
+    }
+
+    private var titleTopSpacingRanges: (step: ClosedRange<Double>, input: ClosedRange<Double>) {
+        ReaderViewportLayout.effectiveTitleTopSpacingRanges(
+            for: referenceViewportLayout,
+            isScroll: isScrollMode
+        )
+    }
+
+    private var titleSpacingConstraintHints: (top: String?, bottom: String?) {
+        let referenceLayout = referenceViewportLayout
+        let titleTopRanges = titleTopSpacingRanges
+        let effectiveAvailableHeight: CGFloat
+        if isScrollMode {
+            effectiveAvailableHeight = (availableBodyHeight.flatMap { $0.isFinite && $0 > 0 ? $0 : nil })
+                ?? referenceLayout.titleSpacingReferenceHeight
+        } else {
+            effectiveAvailableHeight = referenceLayout.titleSpacingReferenceHeight
         }
-        return nil
+        let maxNegativeTop = isScrollMode ? 0 : referenceLayout.maxTitleUpwardShift
+        let maxTotal = effectiveAvailableHeight > 0 ? Int(max(0, (effectiveAvailableHeight * 0.45).rounded(.down))) : 0
+        let safeSpacings = ReaderTypographyLimits.safeTitleSpacings(
+            top: draft.titleTopSpacing,
+            bottom: draft.titleBottomSpacing,
+            availableHeight: effectiveAvailableHeight > 0 ? effectiveAvailableHeight : nil,
+            maxNegativeTopSpacing: maxNegativeTop
+        )
+        let topHint: String?
+        if draft.titleTopSpacing < 0 {
+            if isScrollMode {
+                topHint = "连续滚动模式下负上间距不生效，当前实际生效 0（已保留原设置）"
+            } else if draft.titleTopSpacing < titleTopRanges.step.lowerBound - 0.001 {
+                topHint = "已保留跨设备设置 \(Int(draft.titleTopSpacing.rounded()))，当前页面下限为 \(Int(titleTopRanges.step.lowerBound.rounded()))（已贴顶）"
+            } else {
+                topHint = nil
+            }
+        } else if effectiveAvailableHeight > 0, Double(safeSpacings.top) < draft.titleTopSpacing - 0.5 {
+            topHint = "当前页面实际生效约 \(Int(safeSpacings.top.rounded()))（正留白合计上限约 \(maxTotal)）"
+        } else {
+            topHint = nil
+        }
+        let bottomHint = effectiveAvailableHeight > 0 && Double(safeSpacings.bottom) < draft.titleBottomSpacing - 0.5
+            ? "当前页面实际生效约 \(Int(safeSpacings.bottom.rounded()))（正留白合计上限约 \(maxTotal)）"
+            : nil
+        return (topHint, bottomHint)
     }
 
     var body: some View {
@@ -2402,17 +2497,32 @@ struct ReaderTypographyDraftControls: View {
         ) {
             draft.titleLineSpacing = $0
         }
+        let titleSpacingHints = titleSpacingConstraintHints
+        let titleTopRanges = titleTopSpacingRanges
         draftRow(
-            "标题段距",
-            value: draft.titleParagraphSpacing,
-            range: ReaderTypographyLimits.titleParagraphSpacingSlider,
-            step: ReaderTypographyLimits.titleParagraphSpacingStep,
-            customInputRange: ReaderTypographyLimits.titleParagraphSpacingInput,
-            constraintHint: titleParagraphSpacingConstraintHint,
-            guide: .titleParagraphSpacing,
-            id: "title.paragraphSpacing"
+            "标题上间距",
+            value: draft.titleTopSpacing,
+            displayValue: max(draft.titleTopSpacing, titleTopRanges.step.lowerBound),
+            range: titleTopRanges.step,
+            step: ReaderTypographyLimits.titleSpacingStep,
+            customInputRange: titleTopRanges.input,
+            constraintHint: titleSpacingHints.top,
+            guide: .titleTopSpacing,
+            id: "title.topSpacing"
         ) {
-            draft.titleParagraphSpacing = $0
+            draft.titleTopSpacing = $0
+        }
+        draftRow(
+            "标题下间距",
+            value: draft.titleBottomSpacing,
+            range: ReaderTypographyLimits.titleSpacingSlider,
+            step: ReaderTypographyLimits.titleSpacingStep,
+            customInputRange: ReaderTypographyLimits.titleSpacingInput,
+            constraintHint: titleSpacingHints.bottom,
+            guide: .titleBottomSpacing,
+            id: "title.bottomSpacing"
+        ) {
+            draft.titleBottomSpacing = $0
         }
         draftRow(
             "标题字距",
@@ -2780,6 +2890,7 @@ struct ReaderTypographyDraftControls: View {
     private func draftRow(
         _ title: String,
         value: Double,
+        displayValue: Double? = nil,
         range: ClosedRange<Double>,
         step: Double,
         customInputRange: ClosedRange<Double>? = nil,
@@ -2797,6 +2908,7 @@ struct ReaderTypographyDraftControls: View {
         ReaderTypographyStepperRow(
             title: title,
             value: value,
+            displayValue: displayValue,
             range: range,
             step: step,
             onCommit: onCommit,

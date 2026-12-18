@@ -218,6 +218,13 @@ actor SQLiteBookmarkRepository: BookmarkRepositoryProtocol {
         return rows.map(makeBookmarkEntry(from:))
     }
 
+    func removeBook(bookID: String) async throws {
+        try await database.execute(
+            "DELETE FROM bookmarks WHERE book_id = ?;",
+            bindings: [.text(bookID)]
+        )
+    }
+
     func exists(bookID: String, chapterURL: String) async throws -> Bool {
         let rows = try await database.query(
             "SELECT 1 AS exists_flag FROM bookmarks WHERE book_id = ? AND chapter_url = ? LIMIT 1;",

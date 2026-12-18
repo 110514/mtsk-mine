@@ -85,6 +85,7 @@ enum RemoteCoverPipeline {
 
 struct BookCoverCandidate: Identifiable, Hashable, Sendable {
     let id: String
+    let item: SearchBookItem
     let sourceID: String
     let sourceName: String
     let sourceType: String?
@@ -283,6 +284,7 @@ struct SearchBookCoversUseCase: Sendable {
             output.append(
                 BookCoverCandidate(
                     id: "\(entry.item.sourceID)::\(entry.dedupeKey)",
+                    item: entry.item,
                     sourceID: entry.item.sourceID,
                     sourceName: entry.item.sourceName,
                     sourceType: entry.item.sourceType,

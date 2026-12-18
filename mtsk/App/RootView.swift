@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import Foundation
 import UniformTypeIdentifiers
 import CoreSpotlight
 #if canImport(UIKit)
@@ -32,7 +33,10 @@ struct CompatibleNavigationRoot<Sidebar: View, Content: View>: View {
     }
 
     var body: some View {
-        if #available(iOS 16.0, *) {
+        // iOS 16 的 NavigationStack 存在 AttributeGraph 无限布局循环（navigationDestination
+        // 挂在已 push 的子视图上、以及 .searchable+.toolbar 组合），iOS 17 已修复。
+        // iOS 16 回退到久经验证的 NavigationView，iOS 17+ 继续用 NavigationStack。
+        if #available(iOS 17.0, *) {
             if prefersSplitNavigation {
                 NavigationSplitView {
                     sidebar
@@ -287,6 +291,7 @@ struct RootView: View {
     @ObservedObject private var checkJobs: SourceCheckCoordinator
     @ObservedObject private var readAloudSession: ReadAloudSessionStore = .shared
     @ObservedObject private var audioBookSession: AudioBookSessionStore = .shared
+    @ObservedObject private var localReaderPresentation: LocalReaderPresentationState = .shared
     @ObservedObject private var miniPillDismissal: ListeningMiniPillDismissal = .shared
     @ObservedObject private var voicePackCoordinator: VoicePackImportCoordinator = .shared
     @State private var sourcePickerSearchText = ""
@@ -311,6 +316,8 @@ struct RootView: View {
     @State private var showsQRSourceScanner = false
     @State private var externalSourceFiles: [(url: URL, didAccess: Bool)] = []
     @State private var externalSourceImportTask: Task<Void, Never>?
+    /// 从「文件」App 打开 `.mtskconfig` 时，用它拉起配置管理页并预载文件。
+    @State private var pendingConfigurationImport: PendingConfigurationImport?
     @SceneStorage("root.navigation.path.snapshot") private var rootNavigationPathSnapshot = ""
     private let isUITesting: Bool = {
         #if DEBUG
@@ -657,15 +664,8 @@ struct RootView: View {
             audioBookSequence: audioBookSession.miniPillActivationSequence
         )
         if activeMiniPill == .readAloud {
-            GeometryReader { pillGeo in
-                ReadAloudMiniPillBar(
-                    sessionStore: readAloudSession,
-                    containerSize: pillGeo.size,
-                    safeAreaInsets: pillGeo.safeAreaInsets
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .transition(.scale(scale: 0.85).combined(with: .opacity))
-                .zIndex(9999)
+            ReadAloudMiniPillBar(sessionStore: readAloudSession) {
+                readAloudSession.isFullPlayerPresented = true
             }
         } else if activeMiniPill == .audioBook, let activeAudioVM = audioBookSession.activeViewModel {
             GeometryReader { pillGeo in
@@ -682,16 +682,7 @@ struct RootView: View {
         }
         // 关闭悬浮胶囊后的撤销条（听书 L3）：几秒内可撤销，过时才真正停止听书。
         if let pending = miniPillDismissal.pending {
-            GeometryReader { undoGeo in
-                ListeningMiniPillUndoBar(pending: pending) {
-                    withAnimation(AppMotion.standard) { miniPillDismissal.undo() }
-                }
-                .padding(.horizontal, AppSpacing.extraLarge)
-                .padding(.bottom, max(16, undoGeo.safeAreaInsets.bottom + 12))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            }
-            .transition(.move(edge: .bottom).combined(with: .opacity))
-            .zIndex(9999)
+            ListeningMiniPillUndoOverlay(pending: pending)
         }
     }
     // iOS 16 卡死修复：主题切换原本靠 .id(renderIdentity) 把整棵内容树销毁重建，
@@ -779,11 +770,13 @@ struct RootView: View {
     .fullScreenCover(item: $historyLocalReader, onDismiss: { historyRefreshRevision += 1 }) { presentation in
         localReader(for: presentation)
     }
-    .fullScreenCover(isPresented: $readAloudSession.isFullPlayerPresented) {
+    // 本地阅读器以全屏模态覆盖根视图时，播放页由本地阅读器自己按会话状态呈现；
+    // 这里在本地阅读器打开期间让出 cover，避免两个 fullScreenCover 冲突（深链/实时活动“回到播放页”）。
+    .fullScreenCover(isPresented: readAloudFullPlayerBinding) {
         AudioBookPlayerModalView(sessionStore: readAloudSession)
             .environmentObject(container)
     }
-    .fullScreenCover(isPresented: $audioBookSession.isFullPlayerPresented) {
+    .fullScreenCover(isPresented: audioBookFullPlayerBinding) {
         if let activeAudioVM = audioBookSession.activeViewModel {
             CompatibleNavigationRoot {
                 AudioBookPlayerView(viewModel: activeAudioVM)
@@ -937,6 +930,17 @@ struct RootView: View {
             )
         }
         .onAppear { PerfTrace.markOnce("coldStart.rootAppear") }
+        .sheet(item: $pendingConfigurationImport, onDismiss: processExternalSourceFilesIfNeeded) { pending in
+            NavigationView {
+                ConfigTransferView(initialFileURL: pending.url)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(String(localized: "关闭")) { pendingConfigurationImport = nil }
+                        }
+                    }
+            }
+            .navigationViewStyle(.stack)
+        }
         .onReceive(NotificationCenter.default.publisher(for: ReaderContentFilterStore.didAutoDisableRulesNotification)) { note in
             guard let names = note.userInfo?["names"] as? [String], !names.isEmpty else { return }
             let message = ReaderContentFilterStore.autoDisabledMessage(names: names)
@@ -2008,7 +2012,7 @@ struct RootView: View {
     }
 
     private static var unsupportedExternalFileMessage: String {
-        String(localized: "支持 PDF、EPUB、TXT 书籍、JSON/JS/XBS 书源、MTSKBACKUP 备份、排版方案、TTF/OTF/TTC 字体、XMS 阅读主题、MTSKTHEME 界面主题及语音包。")
+        String(localized: "支持 PDF、EPUB、TXT 书籍、JSON/JS/XBS 书源、MTSKBACKUP 备份、MTSKCONFIG 配置文件、排版方案、TTF/OTF/TTC 字体、XMS 阅读主题、MTSKTHEME 界面主题及语音包。")
     }
 
     private var externalBackupConfirmationHook: some View {
@@ -2170,6 +2174,7 @@ struct RootView: View {
         guard didCompleteBootstrap,
               externalSourceImportTask == nil,
               pendingExternalBackup == nil,
+              pendingConfigurationImport == nil,
               pendingExternalLayoutPreset == nil,
               queuedExternalLayoutTrial == nil,
               pendingExternalLayoutTrial == nil,
@@ -2223,6 +2228,15 @@ struct RootView: View {
                 case .voicePack:
                     appState.showToast("正在解析语音包…")
                     await voicePackCoordinator.importFromFileURL(fileURL)
+                case .configuration:
+                    do {
+                        let staged = try await Task.detached(priority: .userInitiated) {
+                            try Self.stageConfigurationFileForImport(fileURL)
+                        }.value
+                        pendingConfigurationImport = PendingConfigurationImport(url: staged)
+                    } catch {
+                        appState.showToast(String(localized: "读取配置文件失败：\(error.localizedDescription)"))
+                    }
                 case .appearance:
                     do {
                         let isTheme = fileURL.pathExtension.lowercased() == "xms"
@@ -2264,11 +2278,26 @@ struct RootView: View {
                 }
                 if file.didAccess { file.url.stopAccessingSecurityScopedResource() }
                 externalSourceFiles.removeFirst()
-                if pendingExternalBackup != nil || pendingExternalLayoutPreset != nil {
+                if pendingExternalBackup != nil || pendingConfigurationImport != nil
+                    || pendingExternalLayoutPreset != nil {
                     break
                 }
             }
         }
+    }
+
+    /// 把外部打开的配置文件复制到临时目录再交给导入页。
+    ///
+    /// 「文件」App 传进来的安全作用域 URL 在外部文件处理循环结束后就会失效，
+    /// 而导入预览是稍后异步进行的，先复制一份最稳。
+    nonisolated private static func stageConfigurationFileForImport(_ url: URL) throws -> URL {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let destination = directory.appendingPathComponent(
+            "mtsk-config-import-\(UUID().uuidString).\(ConfigTransferPackage.fileExtension)"
+        )
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.copyItem(at: url, to: destination)
+        return destination
     }
 
     private func syncDrawerState(menuWidth: CGFloat) {
@@ -2695,8 +2724,34 @@ struct RootView: View {
                 comicProgressRepository: container.comicReadingProgressRepository
             ),
             autoPresentSourceSwitch: autoPresentSourceSwitch,
-            onSourceSwitchCompleted: onSourceSwitchCompleted
+            onSourceSwitchCompleted: onSourceSwitchCompleted,
+            authorSearchFactory: { author in
+                AnyView(makeAuthorSearchView(author: author))
+            }
         )
+    }
+
+    private func makeAuthorSearchView(author: String) -> some View {
+        StableViewModelHost {
+            let vm = SearchViewModel(
+                searchBooksUseCase: container.searchBooksUseCase,
+                fetchSearchHistoryUseCase: container.fetchSearchHistoryUseCase,
+                saveSearchHistoryUseCase: container.saveSearchHistoryUseCase,
+                logger: container.logger,
+                sessionMode: .temporaryAuthor
+            )
+            vm.updateBookshelfKeys(from: bookshelfViewModel.books)
+            return vm
+        } content: { vm in
+            SearchView(
+                viewModel: vm,
+                initialQuery: author,
+                detailFactory: { makeBookDetailView($0) }
+            )
+            .onReceive(bookshelfViewModel.$books) { books in
+                vm.updateBookshelfKeys(from: books)
+            }
+        }
     }
 
     private func makeBookDetailView(
@@ -2704,6 +2759,13 @@ struct RootView: View {
         detailURL: String,
         bookID: String? = nil
     ) -> BookDetailView {
+        // 书架里已有这本书时，用已有标题/作者/封面先渲染，避免详情页在网络返回前显示占位标题。
+        if let bookID,
+           let shelfItem = bookshelfViewModel.books.first(where: { $0.bookID == bookID }),
+           shelfItem.sourceID == sourceID,
+           let item = shelfItem.asSearchBookItem(sourceName: sourceDisplayName(for: sourceID)) {
+            return makeBookDetailView(item, preferredBookID: bookID)
+        }
         let name = sourceDisplayName(for: sourceID)
         let placeholderItem = SearchBookItem(
             sourceID: sourceID,
@@ -2861,6 +2923,28 @@ struct RootView: View {
             )
             .hidesNavigationBarCompat(false)
         }
+    }
+
+    /// 根视图层面的听书 / 有声书全屏播放页绑定：本地阅读器覆盖期间让出 cover，
+    /// 让覆盖在最上层的本地阅读器自己按全局会话状态呈现（避免两个 fullScreenCover 冲突）。
+    private var readAloudFullPlayerBinding: Binding<Bool> {
+        Binding(
+            get: { readAloudSession.isFullPlayerPresented && !localReaderPresentation.isActive
+                && historyLocalReader == nil && historyLocalOpeningBookID == nil },
+            set: { presented in
+                if !presented { readAloudSession.isFullPlayerPresented = false }
+            }
+        )
+    }
+
+    private var audioBookFullPlayerBinding: Binding<Bool> {
+        Binding(
+            get: { audioBookSession.isFullPlayerPresented && !localReaderPresentation.isActive
+                && historyLocalReader == nil && historyLocalOpeningBookID == nil },
+            set: { presented in
+                if !presented { audioBookSession.isFullPlayerPresented = false }
+            }
+        )
     }
 
     private func localReader(for presentation: HistoryLocalReaderPresentation) -> some View {
@@ -3150,7 +3234,7 @@ struct RootView: View {
 /// 目的地的 view model 只在首次出现时创建一次。父视图每次刷新都会重新求值导航目的地，
 /// 直接在闭包里 make 会反复构造：文字阅读每次都要按缓存目录重新定位章节；
 /// 有声书页面用 @ObservedObject 持有，会被换成一个没在播放的新播放器。
-private struct StableViewModelHost<Model: ObservableObject, Content: View>: View {
+struct StableViewModelHost<Model: ObservableObject, Content: View>: View {
     @StateObject private var model: Model
     private let content: (Model) -> Content
 
@@ -3227,7 +3311,7 @@ extension View {
         item: Binding<Item?>,
         @ViewBuilder destination: @escaping (Item) -> Destination
     ) -> some View {
-        if #available(iOS 16.0, *) {
+        if #available(iOS 17.0, *) {
             self.navigationDestination(
                 isPresented: Binding(
                     get: { item.wrappedValue != nil },
@@ -3289,6 +3373,8 @@ extension View {
         }
     }
 
+    /// - Parameter fullScreenBack: 传入后启用全屏右滑返回；配合
+    ///   `disableMisTouchDuringSwipeBack(_:)` 可在滑动期间屏蔽页面点击。
     @ViewBuilder
     func hidesNavigationBarCompat(
         _ hidden: Bool = true,
@@ -3296,7 +3382,7 @@ extension View {
         onInterceptedBack: (() -> Void)? = nil,
         interactiveClose: BookInteractiveCloseAction? = nil,
         isNavigationRoot: Bool = false,
-        onBodySwipeBack: (() -> Void)? = nil
+        fullScreenBack: FullScreenBackAction? = nil
     ) -> some View {
         // 栈底页没有可返回的地方，照旧真隐藏：它的安全区会随首页内容自己变，透明栏的高度校正跟不住。
         if #available(iOS 26.0, *), hidden, !isNavigationRoot {
@@ -3308,19 +3394,19 @@ extension View {
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
                                           interactiveClose: interactiveClose, keepsInvisibleBar: true,
-                                          onBodySwipeBack: onBodySwipeBack)
+                                          fullScreenBack: fullScreenBack)
                 }
-        } else if #available(iOS 16.0, *) {
+        } else if #available(iOS 17.0, *) {
             toolbar(hidden ? .hidden : .visible, for: .navigationBar)
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
-                                          interactiveClose: interactiveClose, onBodySwipeBack: onBodySwipeBack)
+                                          interactiveClose: interactiveClose, fullScreenBack: fullScreenBack)
                 }
         } else {
             navigationBarHidden(hidden)
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
-                                          interactiveClose: interactiveClose, onBodySwipeBack: onBodySwipeBack)
+                                          interactiveClose: interactiveClose, fullScreenBack: fullScreenBack)
                 }
         }
     }
@@ -3328,11 +3414,11 @@ extension View {
     @ViewBuilder
     private func navigationBackGesture(isEnabled: Bool, onInterceptedBack: (() -> Void)?,
                                        interactiveClose: BookInteractiveCloseAction?, keepsInvisibleBar: Bool = false,
-                                       onBodySwipeBack: (() -> Void)? = nil) -> some View {
+                                       fullScreenBack: FullScreenBackAction? = nil) -> some View {
         #if canImport(UIKit)
         NavigationBackGesture(isEnabled: isEnabled, onInterceptedBack: onInterceptedBack,
                               interactiveClose: interactiveClose, keepsInvisibleBar: keepsInvisibleBar,
-                              onBodySwipeBack: onBodySwipeBack)
+                              fullScreenBack: fullScreenBack)
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -3507,3 +3593,9 @@ private struct RootSkinStateDiagnosticProbe: View {
     }
 }
 #endif
+
+/// 待导入的配置文件（用 UUID 作为 Identifiable，便于同一个文件重复打开时重新弹窗）。
+struct PendingConfigurationImport: Identifiable {
+    let id = UUID()
+    let url: URL
+}

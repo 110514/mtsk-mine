@@ -20,6 +20,7 @@ final class ChapterListViewModel: ObservableObject {
     @Published private(set) var isLoadingSources = false
     @Published private(set) var sourceSearchProgress: CandidateSearchProgress?
     @Published private(set) var sourceSearchErrorMessage: String?
+    @Published private(set) var retryingSourceID: String?
     private let candidateSearchRunner = AlternativeSourceSearchRunner()
     private var sourceSearchID: UUID?
     private var sessionDisabledSourceIDs: Set<String> = []
@@ -157,6 +158,14 @@ final class ChapterListViewModel: ObservableObject {
             isPersistedBookshelfEntry = loaded.isInBookshelf
         } catch {
             logWarning("Failed to refresh reading progress for \(self.bookID): \(error.localizedDescription)")
+        }
+    }
+
+    /// 本地书进度保存在 `LocalBookLibrary`，不经过在线进度仓库；由详情页直接同步过来。
+    func applyReadingProgress(_ entry: ReadingProgressEntry?) {
+        progress = entry
+        if let entry {
+            isPersistedBookshelfEntry = entry.isInBookshelf
         }
     }
 
@@ -349,6 +358,46 @@ final class ChapterListViewModel: ObservableObject {
         sourceSearchID = nil
         candidateSearchRunner.cancel()
         isLoadingSources = false
+        retryingSourceID = nil
+    }
+
+    /// 仅重新搜索单个未命中书源（极简单飞策略）。
+    @discardableResult
+    func retryUnmatchedAlternativeSource(sourceID: String) async -> Bool {
+        let key = "\(bookID)|\(detail.displayTitle)|\(detail.sourceID)|\(SourceSwitchPreferences.requireAuthorMatch)"
+        return await candidateSearchRunner.retrySingleSource(
+            sourceID: sourceID,
+            useCase: switchBookSourceUseCase,
+            title: detail.displayTitle,
+            author: detail.author,
+            currentSourceID: detail.sourceID,
+            expectedSourceType: sourceType,
+            expectedBookKey: key,
+            currentBookKey: { [weak self] in
+                guard let self else { return nil }
+                return "\(self.bookID)|\(self.detail.displayTitle)|\(self.detail.sourceID)|\(SourceSwitchPreferences.requireAuthorMatch)"
+            },
+            disabledSourceIDs: { [weak self] in self?.sessionDisabledSourceIDs ?? [] },
+            readCurrentState: { [weak self] in
+                guard let self else { return ([], []) }
+                return (self.availableSources, self.unmatchedAlternativeSources)
+            },
+            applyMergedState: { [weak self] candidates, unmatched in
+                guard let self else { return }
+                self.availableSources = candidates
+                let prev = self.sourceSearchProgress
+                self.sourceSearchProgress = CandidateSearchProgress(
+                    candidates: candidates,
+                    completedSources: prev?.completedSources ?? 0,
+                    failedSources: prev?.failedSources ?? 0,
+                    snapshotDate: prev?.snapshotDate,
+                    unmatchedSources: unmatched
+                )
+            },
+            onRetryingChanged: { [weak self] retrying in
+                self?.retryingSourceID = retrying
+            }
+        )
     }
 
     /// 给候选书源打好/差评（Legado 式评分），并立即按新评分重排列表。

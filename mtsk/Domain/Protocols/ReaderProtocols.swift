@@ -317,6 +317,8 @@ protocol BookshelfRemovalRepositoryProtocol: Sendable {
 
 protocol BookmarkRepositoryProtocol: Sendable {
     func fetch(bookID: String) async throws -> [BookmarkEntry]
+    /// 删除一本书的全部书签；删除本地书时与笔记、听书进度一起清理。
+    func removeBook(bookID: String) async throws
     /// 本章任意位置是否有书签（章节级判断，不区分页码）。
     func exists(bookID: String, chapterURL: String) async throws -> Bool
     func save(_ entry: BookmarkEntry) async throws
@@ -390,6 +392,17 @@ protocol SourceActionRunning {
     ) async throws -> ([LegadoChapterReviewItem], SourceRunReport)
 }
 
+/// Optional capability for runners that accept an explicit XBS keyword prefilter toggle
+/// via normal parameters (needed on iOS 16 where TaskLocal.withValue is avoided).
+protocol SearchKeywordPrefilterConfigurable {
+    func runSearch(
+        source: NormalizedBookSource,
+        keyword: String,
+        page: Int,
+        usesXBSKeywordPrefilter: Bool
+    ) async throws -> ([SearchBookItem], SourceRunReport)
+}
+
 /// Optional capability for runners that carry Android BookChapter variables
 /// from TOC parsing into the subsequent Content evaluation. Keeping this as a
 /// secondary protocol preserves existing test doubles and legacy runners.
@@ -444,6 +457,23 @@ extension SourceActionRunning {
             chapterTitle: chapterTitle,
             book: book
         )
+    }
+
+    func runSearch(
+        source: NormalizedBookSource,
+        keyword: String,
+        page: Int,
+        usesXBSKeywordPrefilter: Bool
+    ) async throws -> ([SearchBookItem], SourceRunReport) {
+        if let configurable = self as? SearchKeywordPrefilterConfigurable {
+            return try await configurable.runSearch(
+                source: source,
+                keyword: keyword,
+                page: page,
+                usesXBSKeywordPrefilter: usesXBSKeywordPrefilter
+            )
+        }
+        return try await runSearch(source: source, keyword: keyword, page: page)
     }
 
     func runSearch(source: NormalizedBookSource, keyword: String) async throws -> ([SearchBookItem], SourceRunReport) {

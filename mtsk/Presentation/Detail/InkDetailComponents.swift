@@ -52,6 +52,7 @@ struct InkDetailCatalogCard: View {
     let progress: ReadingProgressEntry?
     let latestTitle: String?
     let conversionMode: Int
+    var showsPages = false
 
     var body: some View {
         let chapters = list.chapters
@@ -63,7 +64,7 @@ struct InkDetailCatalogCard: View {
                     .modifier(CatalogCardTitleFont())
                     .foregroundStyle(InkPaper.ink)
                 if !chapters.isEmpty {
-                    Text("共 \(chapters.count) 章")
+                    Text(showsPages ? "共 \(chapters.count) 页" : "共 \(chapters.count) 章")
                         .appFont(size: 14)
                         .foregroundStyle(InkPaper.inkTertiary)
                 }

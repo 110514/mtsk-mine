@@ -3,7 +3,6 @@ import ImageIO
 
 struct LocalBookshelfSection: View {
     @ObservedObject var library: LocalBookLibrary
-    @EnvironmentObject private var container: DependencyContainer
     let isEditing: Bool
     let displayMode: BookshelfDisplayMode
     let viewportWidth: CGFloat
@@ -15,11 +14,15 @@ struct LocalBookshelfSection: View {
     var onToast: ((String) -> Void)? = nil
     var onCreateGroupAndMove: ((String) -> Void)? = nil
     var onPresentBook: ((String) -> Void)? = nil
+    @AppStorage("bs_tapCoverOpensDetail") private var tapCoverOpensDetail = false
     let selectedBookIDs: Set<String>
     let canChangeSelection: Bool
-    let onBeginSelection: (String) -> Void
     let onSelectBook: (String) -> Void
     let onRemoveBook: (LocalBook) async -> Bool
+    /// 与在线书架共用同一个展开会话：同一时间整个书架只展开一行，也共用抽屉手势门禁。
+    let swipeSession: BookshelfSwipeSession
+    let pinnedBookIDs: [String]
+    let onTogglePin: (String) -> Void
     @State private var readingBook: LocalBook?
     /// 打开前在后台读取版式及识别漫画，呈现时直接使用结果。
     @State private var comicBookIDs: Set<String> = []
@@ -28,9 +31,14 @@ struct LocalBookshelfSection: View {
     @State private var recognizingBook: LocalBook?
     @State private var lastOpenedID: String?
     @State private var preloadedPaging: (bookID: String, store: LocalBookPagingStore)?
+    @State private var detailBook: LocalBook?
+    @State private var readerInitialChapter: Int?
+    @State private var readerInitialChapterPath: String?
 
-    private func open(_ book: LocalBook) {
+    private func open(_ book: LocalBook, initialChapter: Int? = nil, initialChapterPath: String? = nil) {
         guard openingBookID == nil, readingBook == nil, !BookOpenAnimator.shared.isAnimating else { return }
+        readerInitialChapter = initialChapter
+        readerInitialChapterPath = initialChapterPath
         guard book.format == .epub else { present(book); return }
         let preference = UserDefaults.standard.object(forKey: book.originalEPUBPreferenceKey) as? Bool
         let root = LocalBookReaderView.contentRoot(for: book, in: library)
@@ -38,7 +46,9 @@ struct LocalBookshelfSection: View {
         Task {
             let (layout, isComic) = await Task.detached(priority: .userInitiated) {
                 let layout = (try? EPUBPublicationParser.spineLayout(in: root)) ?? .unknown
-                let isComic = preference != true && !layout.containsFixedPage && LocalComicPages.isComic(book, root: root)
+                // 漫画阅读器只支持书脊章节。书脊外的目录项交给原书浏览处理。
+                let canOpenAsComic = initialChapterPath == nil || initialChapter != nil
+                let isComic = canOpenAsComic && preference != true && !layout.containsFixedPage && LocalComicPages.isComic(book, root: root)
                 return (layout, isComic)
             }.value
             if isComic { comicBookIDs.insert(book.id) } else { comicBookIDs.remove(book.id) }
@@ -61,14 +71,22 @@ struct LocalBookshelfSection: View {
         let opensOriginal = book.format == .epub && (preference ?? epubSpineLayout.isEntirelyFixed)
         if book.format != .pdf, !opensOriginal, !comicBookIDs.contains(book.id), !book.chapters.isEmpty {
             let store = LocalBookPagingStore(book: book)
-            let initialChapter = min(max(0, book.chapterIndex), max(0, book.chapters.count - 1))
+            let initialChapter = min(max(0, readerInitialChapter ?? book.chapterIndex), max(0, book.chapters.count - 1))
             let transform = ReadAloudTextTransform(rawValue: UserDefaults.standard.integer(forKey: "fanjianZi")) ?? .original
             Task { await store.load(index: initialChapter, count: book.chapters.count, transform: transform) }
             preloadedPaging = (book.id, store)
         } else {
             preloadedPaging = nil
         }
-        let animated = BookOpenAnimator.shared.open(bookID: Self.anchorID(book)) {
+        // 目录页没有可见封面，不能截取下层详情页或书架的位置。
+        if detailBook != nil, readerInitialChapter != nil || readerInitialChapterPath != nil {
+            lastOpenedID = nil
+            readingBook = book
+            return
+        }
+        let anchor = detailBook?.id == book.id ? "detail:\(book.detailBookID)" : Self.anchorID(book)
+        lastOpenedID = anchor
+        let animated = BookOpenAnimator.shared.open(bookID: anchor) {
             var transaction = Transaction()
             transaction.disablesAnimations = true
             withTransaction(transaction) { readingBook = book }
@@ -78,8 +96,8 @@ struct LocalBookshelfSection: View {
 
     /// 阅读器的返回：合上封面再缩回书架。返回 false 时阅读器自己 dismiss。
     private func close(_ book: LocalBook) -> Bool {
-        guard readingBook?.id == book.id else { return false }
-        return BookOpenAnimator.shared.close(bookID: Self.anchorID(book), pop: {
+        guard readingBook?.id == book.id, let lastOpenedID else { return false }
+        return BookOpenAnimator.shared.close(bookID: lastOpenedID, pop: {
             var transaction = Transaction()
             transaction.disablesAnimations = true
             withTransaction(transaction) { readingBook = nil }
@@ -89,8 +107,36 @@ struct LocalBookshelfSection: View {
     /// 本地书与在线书共用封面锚点表，加前缀避免撞 ID。
     private static func anchorID(_ book: LocalBook) -> String { "local:\(book.id)" }
     @State private var deletingBook: LocalBook?
-    @State private var editingBook: LocalBook?
-    @State private var coverPickerBook: LocalBook?
+
+    private func openFromDetail(_ book: LocalBook, chapter: ChapterItem?) {
+        guard let chapter else {
+            open(book)
+            return
+        }
+        switch book.format {
+        case .epub:
+            let root = LocalBookReaderView.contentRoot(for: book, in: library)
+            if case .chapter(let index) = try? LocalBookNavigationTarget.resolve(chapter.url, book: book, root: root) {
+                open(book, initialChapter: index, initialChapterPath: chapter.url)
+            } else {
+                // 保留原路径，阅读器会打开附录等资源，或显示解析错误。
+                open(book, initialChapterPath: chapter.url)
+            }
+        case .txt:
+            let index = book.chapters.firstIndex(where: { $0.path == chapter.url }) ?? chapter.index
+            open(book, initialChapter: book.chapters.indices.contains(index) ? index : nil)
+        case .pdf:
+            open(book, initialChapter: chapter.index)
+        }
+    }
+
+    private func handleBookTap(_ book: LocalBook) {
+        if tapCoverOpensDetail {
+            detailBook = book
+        } else {
+            open(book)
+        }
+    }
 
     private var listColumns: [GridItem] {
         [GridItem(.adaptive(minimum: 360), spacing: 0, alignment: .top)]
@@ -98,12 +144,14 @@ struct LocalBookshelfSection: View {
 
     private var displayedBooks: [LocalBook] {
         let validGroupIDs = Set(customGroups.map(\.id))
-        return library.books.filter { $0.matchesShelf(selectedShelf, validGroupIDs: validGroupIDs) }
+        let books = library.books.filter { $0.matchesShelf(selectedShelf, validGroupIDs: validGroupIDs) }
+        // 与在线书架一致：置顶书按置顶顺序排在前面，本地书用 "local:" 前缀避免 ID 冲突。
+        return BookshelfPinStore.ordered(books, pinned: pinnedBookIDs, id: { BookshelfPinStore.localKey($0.id) })
     }
 
     private var presentsOverlay: Bool {
-        readingBook != nil || openingBookID != nil || editingBook != nil || coverPickerBook != nil
-            || recognizingBook != nil || deletingBook != nil
+        readingBook != nil || openingBookID != nil
+            || recognizingBook != nil || deletingBook != nil || detailBook != nil
     }
 
     var body: some View {
@@ -143,52 +191,34 @@ struct LocalBookshelfSection: View {
                 } else {
                     LazyVGrid(columns: listColumns, alignment: .leading, spacing: 0) {
                         ForEach(displayedBooks) { book in
-                            localBookCell(book) { localListRow(book) }
+                            localListCell(book)
                         }
                     }
                 }
             }
         }
         .foregroundStyle(Color.primary)
-        .sheet(item: $editingBook) { book in
-            BookMetadataEditor(
-                title: book.title,
-                localCoverPath: book.effectiveCoverPath.flatMap { try? LocalBookFiles.resource($0, in: LocalBookFiles.directory(book.id)).path },
-                author: book.author,
-                sourceType: "text",
-                searchBookCoversUseCase: container.searchBookCoversUseCase
-            ) { title, data, reset in
-                try await library.edit(id: book.id, title: title, coverData: data, removeCustomCover: reset)
-            }
-        }
-#if canImport(UIKit)
-        .sheet(item: $coverPickerBook) { book in
-            SourceCoverPickerSheet(
-                initialTitle: book.title,
-                author: book.author,
-                currentSourceID: "",
-                currentCoverURL: nil,
-                preferredSourceType: "text",
-                useCase: container.searchBookCoversUseCase
-            ) { data in
-                try await library.edit(id: book.id, title: book.title, coverData: data, removeCustomCover: false)
-            }
-        }
-#endif
         .sheet(item: $recognizingBook) { book in
             LocalTXTChapterEditor(book: book, library: library)
+        }
+        .compatibleNavigationDestination(item: $detailBook) { book in
+            LocalBookDetailRoute(book: book, library: library) { openedBook, chapter in
+                openFromDetail(openedBook, chapter: chapter)
+            }
         }
         .fullScreenCover(item: $readingBook) { book in
             // 纯图片 EPUB 按漫画打开（竖向滚动，轻点显示返回栏），其余走正文阅读器。
             Group {
                 if comicBookIDs.contains(book.id) {
-                    LocalComicReaderView(book: book, library: library)
+                    LocalComicReaderView(book: book, library: library, initialChapter: readerInitialChapter)
                 } else {
                     LocalBookReaderView(
                         book: book,
                         library: library,
                         epubSpineLayout: epubSpineLayout,
-                        preloadedPaging: preloadedPaging?.bookID == book.id ? preloadedPaging?.store : nil
+                        preloadedPaging: preloadedPaging?.bookID == book.id ? preloadedPaging?.store : nil,
+                        initialChapter: readerInitialChapter,
+                        initialChapterPath: readerInitialChapterPath
                     )
                 }
             }
@@ -199,9 +229,11 @@ struct LocalBookshelfSection: View {
         .onChangeCompat(of: readingBook?.id) { id in
             if id == nil {
                 preloadedPaging = nil
+                readerInitialChapter = nil
+                readerInitialChapterPath = nil
                 if let opened = lastOpenedID { BookOpenAnimator.shared.forgetCover(bookID: opened) }
+                lastOpenedID = nil
             }
-            if let book = readingBook { lastOpenedID = Self.anchorID(book) }
         }
         .onChangeCompat(of: requestedOpenBookID) { id in
             guard let id else { return }
@@ -211,7 +243,7 @@ struct LocalBookshelfSection: View {
         .onChangeCompat(of: presentsOverlay) { isShowingOverlay = $0 }
         .onAppear { isShowingOverlay = presentsOverlay }
         .onDisappear {
-            if readingBook == nil { isShowingOverlay = false }
+            if readingBook == nil, detailBook == nil { isShowingOverlay = false }
         }
         .alert("删除本地书籍？", isPresented: Binding(get: { deletingBook != nil }, set: { if !$0 { deletingBook = nil } }), presenting: deletingBook) { book in
             Button("取消", role: .cancel) { deletingBook = nil }
@@ -230,34 +262,72 @@ struct LocalBookshelfSection: View {
                 action: { onSelectBook(book.id) }, label: card)
                 .disabled(!canChangeSelection)
         } else {
-            Button { open(book) } label: { card() }
+            Button {
+                guard !BookshelfSwipeGate.isDrawerDragging,
+                      !BookshelfSwipeGate.shouldSuppressTap() else { return }
+                handleBookTap(book)
+            } label: { card() }
             .buttonStyle(AppRowHighlightButtonStyle())
             .accessibilityAddTraits(focusedBookID == book.id ? .isSelected : [])
             .accessibilityIdentifier(identifier)
-            .contextMenu {
-                Button { onBeginSelection(book.id) } label: { Label("多选书籍", systemImage: "checkmark.circle") }
-                    .accessibilityIdentifier("bookshelf.selection.context")
-                Button { editingBook = book } label: { Label("编辑书籍", systemImage: "pencil") }
-                Button { coverPickerBook = book } label: { Label("从其他源获取封面", systemImage: "photo.on.rectangle.angled") }
-                if book.format == .txt {
-                    Button { recognizingBook = book } label: { Label("重新识别目录", systemImage: "list.bullet.rectangle") }
-                }
-                BookshelfMoveGroupMenu(
-                    bookID: "local:\(book.id)",
-                    currentGroupID: book.groupID,
-                    customGroups: customGroups,
-                    onSelectGroup: { groupID in move(book, to: groupID) },
-                    onCreateAndMove: onCreateGroupAndMove.map { handler in { handler(book.id) } }
-                )
-                Button(role: .destructive) { deletingBook = book } label: { Label("删除本地书籍", systemImage: "trash") }
-            }
+            .contextMenu { localBookshelfContextMenu(book) }
 
         }
     }
 
-    private func localListRow(_ book: LocalBook) -> some View {
+    /// 本地书列表行左滑：与在线书共用同一套「置顶 / 详情 / 删除」动作与手势门禁。
+    @ViewBuilder
+    private func localListCell(_ book: LocalBook) -> some View {
+        let swipeID = BookshelfPinStore.localKey(book.id)
+        let identifier = "bookshelf.local.\(book.id)"
+        if isEditing {
+            localBookCell(book) { localListRow(book) }
+        } else {
+            BookshelfSwipeRow(
+                session: swipeSession,
+                rowHeight: 84 + 2 * 12,
+                isPinned: pinnedBookIDs.contains(swipeID),
+                onPin: { onTogglePin(swipeID) },
+                onDetail: { detailBook = book },
+                onDelete: { deletingBook = book },
+                onTap: { open(book) },
+                onTapCover: tapCoverOpensDetail ? { detailBook = book } : nil
+            ) { coverAction in
+                localListRow(book, coverAction: coverAction)
+                    .contextMenu { localBookshelfContextMenu(book) }
+                    .accessibilityElement(children: coverAction == nil ? .combine : .contain)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAddTraits(focusedBookID == book.id ? .isSelected : [])
+                    .accessibilityHint("轻点继续阅读，左滑置顶、查看详情或删除，长按置顶、查看详情、移动分组或删除")
+                    .accessibilityIdentifier(identifier)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func localBookshelfContextMenu(_ book: LocalBook) -> some View {
+        let key = BookshelfPinStore.localKey(book.id)
+        let isPinned = pinnedBookIDs.contains(key)
+        Button { onTogglePin(key) } label: {
+            Label(isPinned ? "取消置顶" : "置顶", systemImage: isPinned ? "pin.slash" : "pin")
+        }
+        Button { detailBook = book } label: { Label("书籍详情", systemImage: "info.circle") }
+        BookshelfMoveGroupMenu(
+            bookID: key,
+            currentGroupID: book.groupID,
+            customGroups: customGroups,
+            onSelectGroup: { groupID in move(book, to: groupID) },
+            onCreateAndMove: onCreateGroupAndMove.map { handler in { handler(book.id) } }
+        )
+        if book.format == .txt {
+            Button { recognizingBook = book } label: { Label("重新识别目录", systemImage: "list.bullet.rectangle") }
+        }
+        Button(role: .destructive) { deletingBook = book } label: { Label("删除本地书籍", systemImage: "trash") }
+    }
+
+    private func localListRow(_ book: LocalBook, coverAction: (() -> Void)? = nil) -> some View {
         HStack(alignment: .top, spacing: 16) {
-            localCover(book, preset: .shelfRow)
+            localListCover(book, action: coverAction)
             VStack(alignment: .leading, spacing: 0) {
                 Text(book.title)
                     .appFont(size: 18)
@@ -279,6 +349,18 @@ struct LocalBookshelfSection: View {
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func localListCover(_ book: LocalBook, action: (() -> Void)?) -> some View {
+        if let action {
+            Button(action: action) { localCover(book, preset: .shelfRow) }
+                .buttonStyle(.plain)
+                .accessibilityLabel("查看《\(book.title)》详情")
+                .accessibilityIdentifier("bookshelf.cover.detail.\(book.title)")
+        } else {
+            localCover(book, preset: .shelfRow)
+        }
     }
 
     private func localCoverCard(_ book: LocalBook, preset: AppBookCoverPreset) -> some View {
@@ -344,7 +426,11 @@ struct LocalBookshelfSection: View {
 
     private func progressText(_ book: LocalBook) -> String {
         if book.format == .pdf { return "读到第 \(book.chapterIndex + 1) 页 · PDF" }
-        return "\(book.chapters.indices.contains(book.chapterIndex) ? book.chapters[book.chapterIndex].title : "继续阅读") · \(Int(book.progression * 100))%"
+        let title = book.chapters.indices.contains(book.chapterIndex) ? book.chapters[book.chapterIndex].title : "继续阅读"
+        // 与阅读器页脚同一份算法：章序 + 章内进度，再折算总章数。
+        // 与阅读器页脚同样保留一位小数，避免 21.6% 被四舍五入成 22% 后看起来不一致。
+        let percent = String(format: "%.1f", book.storedWholeBookProgress * 100)
+        return "\(title) · \(percent)%"
     }
 
     private func move(_ book: LocalBook, to groupID: String?) {

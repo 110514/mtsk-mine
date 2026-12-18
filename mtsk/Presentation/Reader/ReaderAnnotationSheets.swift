@@ -77,11 +77,9 @@ final class ReaderAnnotationController: ObservableObject {
     @Published private(set) var annotations: [BookAnnotationEntry] = []
     @Published var activeNoteDraft: ReaderNoteDraft?
     @Published var activeSharePayload: ReaderQuoteSharePayload?
-    @Published var statusNotice: String?
 
     private var loadedBookID: String?
     private weak var storedDatabaseRef: AnyObject?
-    private var noticeTask: Task<Void, Never>?
 
     func load(bookID: String, repository: any BookAnnotationRepositoryProtocol) async {
         loadedBookID = bookID
@@ -293,21 +291,6 @@ final class ReaderAnnotationController: ObservableObject {
 
     private func publishToast(_ message: String, onToast: @escaping (String) -> Void) {
         onToast(message)
-        noticeTask?.cancel()
-        statusNotice = message
-        noticeTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled else { return }
-            if self?.statusNotice == message {
-                self?.statusNotice = nil
-            }
-        }
-    }
-
-    /// 划线导出 PR3：导出入口不经过选区菜单的 `onToast` 回调，但想弹同一套 2 秒气泡提示
-    /// （例如“暂无划线或笔记”），直接复用 publishToast 的逻辑，调用方不用关心内部计时器。
-    func notify(_ message: String) {
-        publishToast(message) { _ in }
     }
 }
 

@@ -28,8 +28,11 @@ final class EntitlementStore: ObservableObject {
 
     @Published private(set) var entitlements: Set<PremiumEntitlement> = []
     @Published private(set) var purchasedEntitlements: Set<PremiumEntitlement> = []
-    /// 首次 StoreKit 查询和本机终身记录均已读取，门禁可以执行降级。
+    /// 首次 StoreKit 查询和本机撤销记录已读取，门禁可以给出本次启动的结论。
     @Published private(set) var hasResolvedEntitlements = false
+    /// 这次进程里真正拿到了 StoreKit 的当前交易结果。降级（回退 Pro 主题 / 字体）只认它，
+    /// 免得续订用户因旧快照的到期时间在冷启动时被误降级。
+    @Published private(set) var hasResolvedStoreKit = false
     @Published private(set) var products: [PremiumProductInfo] = []
     @Published private(set) var productsState: ProductsState = .idle
     /// 正在购买的产品 ID；同一时间只允许一笔。
@@ -44,8 +47,8 @@ final class EntitlementStore: ObservableObject {
     private let now: () -> Date
     private let buildPolicy: PremiumBuildPolicy
     private let lifetimeCache: LifetimeEntitlementCache?
+    private let snapshotCache: EntitlementSnapshotCache?
     private var currentSnapshots: [PremiumTransactionSnapshot] = []
-    private var hasResolvedStoreKit = false
     private var updatesTask: Task<Void, Never>?
     private var expirationTask: Task<Void, Never>?
     private var foregroundObserver: NSObjectProtocol?
@@ -54,14 +57,22 @@ final class EntitlementStore: ObservableObject {
     init(client: PremiumStoreClient, logger: AppLogger? = nil, now: @escaping () -> Date = Date.init,
          offeredProducts: [PremiumProduct] = PremiumProduct.offered,
          buildPolicy: PremiumBuildPolicy = .current,
-         lifetimeCache: LifetimeEntitlementCache? = nil) {
+         lifetimeCache: LifetimeEntitlementCache? = nil,
+         snapshotCache: EntitlementSnapshotCache? = nil) {
         self.client = client
         self.offeredProducts = offeredProducts
         self.logger = logger
         self.now = now
         self.buildPolicy = buildPolicy
         self.lifetimeCache = buildPolicy == .storeKit ? lifetimeCache : nil
-        if buildPolicy == .selfSigned { self.entitlements = Set(PremiumEntitlement.allCases) }
+        self.snapshotCache = buildPolicy == .storeKit ? snapshotCache : nil
+        if buildPolicy == .selfSigned {
+            self.entitlements = Set(PremiumEntitlement.allCases)
+        } else if snapshotCache?.load() != nil {
+            // The previous summary may belong to another Apple account or a revoked transaction.
+            // Only the StoreKit result from this process is allowed to grant access.
+            log("loaded previous StoreKit summary, awaiting current transactions")
+        }
     }
 
     /// 停止监听（测试用；App 内这个 store 与进程同寿）。
@@ -101,6 +112,11 @@ final class EntitlementStore: ObservableObject {
     }
 
     var isSelfSignedBuild: Bool { buildPolicy == .selfSigned }
+
+    /// 权威结论已就绪：StoreKit 本次已返回，且本机撤销记录已读（或无需读取）。
+    var hasAuthoritativeEntitlements: Bool {
+        hasResolvedStoreKit && lifetimeCache?.hasLoaded != false
+    }
 
     func hasResolvedAccess(to feature: PremiumFeature) -> Bool {
         isUnlocked(feature) ||
@@ -156,15 +172,23 @@ final class EntitlementStore: ObservableObject {
         currentSnapshots = snapshots
         hasResolvedStoreKit = true
         publishEntitlements()
+        // 只回写来自 StoreKit 的最终结果；写入失败只影响下次冷启动速度。
+        if lifetimeCache?.hasLoaded != false {
+            snapshotCache?.save(grants: Self.grants(from: permittedSnapshots), resolvedAt: now())
+        }
         let current = now()
         scheduleExpirationCheck(at: Self.nextExpiration(from: snapshots, now: current), now: current)
     }
 
-    private func publishEntitlements() {
-        let permittedSnapshots = currentSnapshots.filter { snapshot in
+    /// 当前交易里没有被本机撤销记录否决的部分。
+    private var permittedSnapshots: [PremiumTransactionSnapshot] {
+        currentSnapshots.filter { snapshot in
             guard let record = snapshot.lifetimeRecord else { return true }
             return lifetimeCache?.permits(record) ?? true
         }
+    }
+
+    private func publishEntitlements() {
         let purchased = Self.resolveEntitlements(from: permittedSnapshots, now: now())
         if purchased != purchasedEntitlements { purchasedEntitlements = purchased }
         if purchased != entitlements {
@@ -173,6 +197,14 @@ final class EntitlementStore: ObservableObject {
         }
         if hasResolvedStoreKit, lifetimeCache?.hasLoaded != false, !hasResolvedEntitlements {
             hasResolvedEntitlements = true
+        }
+    }
+
+    /// 把已验证、未撤销的交易转成可缓存的最小凭据。
+    private static func grants(from snapshots: [PremiumTransactionSnapshot]) -> [EntitlementGrant] {
+        snapshots.compactMap { snapshot in
+            guard snapshot.revocationDate == nil, PremiumProduct(rawValue: snapshot.productID) != nil else { return nil }
+            return EntitlementGrant(productID: snapshot.productID, expirationDate: snapshot.accessExpirationDate)
         }
     }
 

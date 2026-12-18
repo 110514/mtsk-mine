@@ -43,10 +43,16 @@ final class DependencyContainer: ObservableObject {
             },
             syncReadingProgress: { [weak self] entry in
                 guard let self else { return }
-                try await self.syncReadingProgressFromReadAloudUseCase.execute(entry)
+                if LocalBookReadAloudSource.isLocalBookID(entry.bookID) {
+                    await self.syncLocalReadingProgressFromReadAloudUseCase.execute(entry)
+                } else {
+                    try await self.syncReadingProgressFromReadAloudUseCase.execute(entry)
+                }
             }
         )
     }
+
+    private lazy var syncLocalReadingProgressFromReadAloudUseCase = SyncLocalReadingProgressFromReadAloudUseCase(library: localBookLibrary)
 
     let comicManifestRepository: SQLiteComicManifestRepository
     let comicReadingProgressRepository: SQLiteComicReadingProgressRepository
@@ -75,9 +81,13 @@ final class DependencyContainer: ObservableObject {
     lazy var entitlementStore: EntitlementStore = {
         let config = LifetimeEntitlementCacheConfiguration.resolve()
         let recordStore = KeychainLifetimeEntitlementRecordStore(service: config.keychainService)
+        let snapshotStore = KeychainLifetimeEntitlementRecordStore(
+            service: config.keychainService, account: EntitlementSnapshotCache.keychainAccount
+        )
         return EntitlementStore(
             client: StoreKitPremiumClient(), logger: logger,
-            lifetimeCache: LifetimeEntitlementCache(store: recordStore, environment: config.environment, logger: logger)
+            lifetimeCache: LifetimeEntitlementCache(store: recordStore, environment: config.environment, logger: logger),
+            snapshotCache: EntitlementSnapshotCache(store: snapshotStore, environment: config.environment, logger: logger)
         )
     }()
     /// 付费功能判断；Pro 入口隐藏时不加锁。
