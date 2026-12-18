@@ -433,7 +433,8 @@ private struct ReaderScreen: View {
             paragraphSpacing: readerPreferences.paragraphSpacing,
             titleWordSpacing: readerPreferences.titleWordSpacing,
             titleLineSpacing: readerPreferences.titleLineSpacing,
-            titleParagraphSpacing: readerPreferences.titleParagraphSpacing,
+            titleTopSpacing: readerPreferences.titleTopSpacing,
+            titleBottomSpacing: readerPreferences.titleBottomSpacing,
             titleFontWeight: readerPreferences.titleFontWeight,
             titleFontSizeOffset: readerPreferences.titleFontSizeOffset,
             titleAlignmentRaw: readerPreferences.titleAlignmentRaw
