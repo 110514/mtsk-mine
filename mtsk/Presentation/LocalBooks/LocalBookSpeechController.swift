@@ -7,39 +7,32 @@ final class LocalBookSpeechController: ObservableObject {
     @Published var needsConfiguration = false
     @Published var errorMessage: String?
     @Published var positionChoice: ReadAloudPositionChoice?
-    @Published var pendingCloudConsent: TTSProviderProfile?
     @Published private(set) var isStarting = false
     private var startTask: Task<Void, Never>?
     private var generation: UInt64 = 0
     private let activeProfile: @MainActor () -> TTSProviderProfile
-    private let consent: CloudTTSConsentStore
-    private var afterCloudConsent: (() -> Void)?
-    private var cloudConsentApproved = false
+    private var activeConsentGate: ReaderCloudConsentGate?
 
-    init(activeProfile: @escaping @MainActor () -> TTSProviderProfile = { TTSProfileStore.shared.activeProfile },
-         consent: CloudTTSConsentStore = .shared) {
+    init(activeProfile: @escaping @MainActor () -> TTSProviderProfile = { TTSProfileStore.shared.activeProfile }) {
         self.activeProfile = activeProfile
-        self.consent = consent
     }
 
     func start(book: LocalBook, currentChapter: Int, pdfPageCount: Int,
                transform: ReadAloudTextTransform,
                repository: any ReadAloudProgressRepositoryProtocol,
                fromCurrentChapter: Bool = false, currentTextOffset: Int = 0,
-               currentPageLength: Int = 1, checkPositionConflict: Bool = true) {
+               currentPageLength: Int = 1, checkPositionConflict: Bool = true,
+               consentGate: ReaderCloudConsentGate) {
         cancelPendingStart()
+        activeConsentGate = consentGate
         errorMessage = nil
         let profile = activeProfile()
-        guard consent.isGranted(for: profile) else {
-            pendingCloudConsent = profile
-            afterCloudConsent = { [weak self] in
-                self?.start(book: book, currentChapter: currentChapter, pdfPageCount: pdfPageCount,
-                    transform: transform, repository: repository, fromCurrentChapter: fromCurrentChapter,
-                    currentTextOffset: currentTextOffset, currentPageLength: currentPageLength,
-                    checkPositionConflict: checkPositionConflict)
-            }
-            return
-        }
+        guard consentGate.requireConsent(for: profile, retry: { [weak self] in
+            self?.start(book: book, currentChapter: currentChapter, pdfPageCount: pdfPageCount,
+                transform: transform, repository: repository, fromCurrentChapter: fromCurrentChapter,
+                currentTextOffset: currentTextOffset, currentPageLength: currentPageLength,
+                checkPositionConflict: checkPositionConflict, consentGate: consentGate)
+        }) else { return }
         let ticket = generation
         isStarting = true
         startTask = Task { [weak self] in
@@ -54,22 +47,23 @@ final class LocalBookSpeechController: ObservableObject {
                 try Task.checkCancellation()
                 guard ticket == self.generation else { return }
                 let candidateResume = plan.resume ?? (plan.decision == .resumePaused ? session.currentResumeProgress : nil)
-                if checkPositionConflict, plan.decision == .resumeStored || plan.decision == .resumePaused,
-                   let resume = candidateResume,
-                   ReadAloudReadingPosition.needsChoice(listeningChapter: resume.chapterIndex,
-                       listeningOffset: resume.textOffset, readingChapter: currentChapter,
-                       readingOffset: currentTextOffset, pageLength: currentPageLength) {
-                    switch ReadAloudPositionPreference.current {
+                if checkPositionConflict, let resume = candidateResume {
+                    let needsChoice = ReadAloudReadingPosition.needsChoice(listeningChapter: resume.chapterIndex,
+                        listeningOffset: resume.textOffset, readingChapter: currentChapter,
+                        readingOffset: currentTextOffset, pageLength: currentPageLength)
+                    switch ReadAloudPositionChoiceResolver.outcome(
+                        plan: plan, candidateResume: resume, needsChoice: needsChoice,
+                        preference: ReadAloudPositionPreference.current) {
                     case .ask:
                         self.positionChoice = ReadAloudPositionChoice(resume: resume,
                             listenTitle: resume.chapterTitle,
                             readingTitle: book.chapters.indices.contains(currentChapter)
                                 ? book.chapters[currentChapter].title : "第 \(currentChapter + 1) 页")
                         return
-                    case .lastListened:
-                        break
-                    case .currentReading:
+                    case .startFromCurrent:
                         plan = ReadAloudStartPlan(decision: .fromCurrentLocation, resume: nil)
+                    case .proceedStored:
+                        break
                     }
                 }
                 if plan.decision == .none || plan.decision == .resumePaused {
@@ -101,25 +95,8 @@ final class LocalBookSpeechController: ObservableObject {
         }
     }
 
-    func approveCloudConsent() {
-        guard let profile = pendingCloudConsent, consent.isGranted(for: profile) else { return }
-        cloudConsentApproved = true
-    }
-
-    /// 等授权页关闭后再启动播放器，拒绝/下滑关闭不会启动任何朗读任务。
-    func cloudConsentPresentationDidDismiss() {
-        let action = afterCloudConsent
-        let approved = cloudConsentApproved
-        afterCloudConsent = nil
-        cloudConsentApproved = false
-        pendingCloudConsent = nil
-        if approved { action?() }
-    }
-
     func cancelPendingStart() {
-        afterCloudConsent = nil
-        cloudConsentApproved = false
-        pendingCloudConsent = nil
+        activeConsentGate?.cancelPending()
         positionChoice = nil
         generation &+= 1
         startTask?.cancel()

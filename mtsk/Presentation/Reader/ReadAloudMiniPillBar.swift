@@ -11,11 +11,19 @@ import SwiftUI
 struct ReadAloudMiniPillBar: View {
     @ObservedObject var sessionStore: ReadAloudSessionStore = .shared
 
-    /// 宿主经 GeometryReader 传入（RootView 全局悬浮层）。
-    var containerSize: CGSize = .zero
-    var safeAreaInsets: EdgeInsets = EdgeInsets()
+    /// 全屏本地阅读器和应用根视图各自负责呈现播放器。
+    let onOpenPlayer: () -> Void
 
     var body: some View {
+        GeometryReader { geometry in
+            pill(in: geometry)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+                .zIndex(9999)
+        }
+    }
+
+    private func pill(in geometry: GeometryProxy) -> some View {
         ListeningMiniPill(
             content: ListeningMiniPillContent(
                 bookTitle: sessionStore.bookTitle,
@@ -29,15 +37,32 @@ struct ReadAloudMiniPillBar: View {
                 isLoading: sessionStore.isMiniPillActivelyPlaying && !sessionStore.isPlaying,
                 chapterProgress: sessionStore.chapterProgress,
                 onTogglePlayback: { sessionStore.togglePlayPause() },
-                onOpenPlayer: { sessionStore.isFullPlayerPresented = true },
+                onOpenPlayer: onOpenPlayer,
                 onClose: {
                     withAnimation(AppMotion.standard) {
                         ListeningMiniPillDismissal.shared.dismissReadAloud(sessionStore)
                     }
                 }
             ),
-            containerSize: containerSize,
-            safeAreaInsets: safeAreaInsets
+            containerSize: geometry.size,
+            safeAreaInsets: geometry.safeAreaInsets
         )
+    }
+}
+
+struct ListeningMiniPillUndoOverlay: View {
+    let pending: ListeningMiniPillDismissal.Pending
+
+    var body: some View {
+        GeometryReader { geometry in
+            ListeningMiniPillUndoBar(pending: pending) {
+                withAnimation(AppMotion.standard) { ListeningMiniPillDismissal.shared.undo() }
+            }
+            .padding(.horizontal, AppSpacing.extraLarge)
+            .padding(.bottom, max(16, geometry.safeAreaInsets.bottom + 12))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        }
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .zIndex(9999)
     }
 }

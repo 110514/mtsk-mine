@@ -633,9 +633,10 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         do {
             try await container.readAloudProgressRepository.retire(bookID: id)
             try await container.readAloudProgressRepository.remove(bookID: id)
+            try await container.bookmarkRepository.removeBook(bookID: id)
             try await container.bookAnnotationRepository.removeBook(bookID: id)
         } catch {
-            localLibrary.errorMessage = "听书进度清理失败：\(error.localizedDescription)"
+            localLibrary.errorMessage = "本地阅读数据清理失败：\(error.localizedDescription)"
         }
         return true
     }
