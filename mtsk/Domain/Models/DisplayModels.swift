@@ -246,6 +246,8 @@ struct BookshelfItemViewData: Codable, Hashable, Identifiable {
     /// 摘要取自的缓存行版本（地址 + 抓取时间）。重载时只有版本相同才沿用已补上的完整目录。
     var cachedCatalogRevision: String? = nil
     var groupID: String? = nil
+    /// 整书阅读进度（0…1），由阅读位置和章数折算；仅用于可定制的列表百分比字段。
+    var storedWholeBookProgress: Double? = nil
 
     var id: String { bookID }
 

@@ -192,6 +192,7 @@ struct BookshelfSelectionButton<Content: View>: View {
                 HStack(spacing: 0) {
                     label()
                     AppSelectionCheckmark(isSelected: isSelected)
+                        .frame(width: AppSpacing.extraLarge)
                         .padding(.trailing, AppSpacing.standard)
                 }
                 .contentShape(Rectangle())

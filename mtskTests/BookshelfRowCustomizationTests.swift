@@ -1,0 +1,572 @@
+import XCTest
+import UIKit
+@testable import mtsk
+
+final class BookshelfRowCustomizationTests: XCTestCase {
+    private let canvasWidth: CGFloat = 282
+
+    private var sampleValues: ShelfCustomRowValues {
+        ShelfCustomRowValues(
+            title: "长宁夜雨", author: "沈知微", readingPosition: "第 18 章 旧伞",
+            percentage: 0.3642, latestChapter: "第 48 章 渡口", unreadCount: 30,
+            updateStatus: "更新中", bookType: "文本"
+        )
+    }
+
+    private var longValues: ShelfCustomRowValues {
+        ShelfCustomRowValues(
+            title: "长宁夜雨之南城旧事与一封漂洋过海的家书", author: "檐下听雨的旅人",
+            readingPosition: "第 109 章 从旧渡口一路向北直到灯火阑珊处", percentage: 0.8721,
+            latestChapter: "第 125 章 一场迟到了十年的重逢与久别后的第一场雨", unreadCount: 16,
+            updateStatus: "停更", bookType: "漫画"
+        )
+    }
+
+    private func fakeMeasure(_ field: ShelfCustomField, _ text: String, _ style: ShelfFieldStyle) -> CGSize {
+        let size = CGFloat(style.fontSize)
+        let width = text.reduce(CGFloat(0)) { partial, character in
+            partial + (character.isASCII ? size * 0.56 : size)
+        }
+        return CGSize(width: ceil(width), height: ceil(size * 1.18))
+    }
+
+    private func layout(
+        _ configuration: BookshelfRowCustomizationConfiguration,
+        values: ShelfCustomRowValues? = nil,
+        width: CGFloat? = nil
+    ) -> ShelfRowLayoutResult {
+        ShelfRowLayoutEngine.layout(
+            configuration: configuration, values: values ?? sampleValues,
+            canvasWidth: width ?? canvasWidth, measure: fakeMeasure
+        )
+    }
+
+    private func idealWidth(_ text: String, style: ShelfFieldStyle) -> CGFloat {
+        fakeMeasure(.title, text, style).width
+    }
+
+    private func assertNoOverlap(
+        _ result: ShelfRowLayoutResult, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        for (index, item) in result.blocks.enumerated() {
+            XCTAssertGreaterThanOrEqual(item.frame.minX, -0.01, file: file, line: line)
+            XCTAssertLessThanOrEqual(item.frame.maxX, result.infoWidth + 0.01, file: file, line: line)
+            XCTAssertGreaterThanOrEqual(item.frame.minY, -0.01, file: file, line: line)
+            XCTAssertLessThanOrEqual(item.frame.maxY, result.infoHeight + 0.01, file: file, line: line)
+            XCTAssertGreaterThan(item.frame.width, 0, file: file, line: line)
+            for other in result.blocks.dropFirst(index + 1) {
+                let a = item.frame
+                let b = other.frame
+                let apart = a.maxX <= b.minX + 0.01 || b.maxX <= a.minX + 0.01
+                    || a.maxY <= b.minY + 0.01 || b.maxY <= a.minY + 0.01
+                XCTAssertTrue(apart, "\(item.field) 与 \(other.field) 发生重叠", file: file, line: line)
+            }
+        }
+    }
+
+    private func block(
+        _ field: ShelfCustomField, in result: ShelfRowLayoutResult
+    ) -> ShelfRowBlockFrame? {
+        result.blocks.first { $0.field == field }
+    }
+
+    func testDefaultUsesDailyThreeLineLayout() {
+        let config = BookshelfRowCustomizationConfiguration()
+        XCTAssertEqual(config.lines, ShelfLayoutPreset.daily.lines)
+        XCTAssertEqual(config.lines.count, 3)
+        XCTAssertEqual(config.separator, .dot)
+        XCTAssertEqual(config.lineSpacing, 3)
+        XCTAssertEqual(config.styles.count, ShelfCustomField.allCases.count)
+        XCTAssertEqual(config.style(for: .title).fontSize, 17)
+        XCTAssertTrue(config.style(for: .title).isBold)
+        XCTAssertEqual(config.style(for: .title).color, .primary)
+        XCTAssertEqual(config.style(for: .percentage).color, .accent)
+        XCTAssertEqual(config.style(for: .percentage).percentageFractionDigits, 1)
+        XCTAssertEqual(config.style(for: .readingPosition).showsPrefix, true)
+        XCTAssertEqual(config.style(for: .readingPosition).fontSize, 13)
+        XCTAssertEqual(config.style(for: .latestChapter).fontSize, 13)
+        XCTAssertEqual(config.style(for: .bookType).fontSize, 12)
+    }
+
+    func testFieldNamesAndLargeUnreadCountFormatting() {
+        XCTAssertEqual(ShelfCustomField.percentage.title, "阅读进度")
+        XCTAssertEqual(ShelfCustomField.readingPosition.title, "读到章节")
+        XCTAssertEqual(ShelfCustomField.latestChapter.title, "最新章节")
+        let style = ShelfCustomField.unreadCount.defaultStyle
+        XCTAssertEqual(ShelfCustomRowValues(title: "书", unreadCount: 2000).text(for: .unreadCount, style: style),
+                       "2000 章未读")
+        XCTAssertEqual(ShelfCustomRowValues(title: "书", unreadCount: 12345).text(for: .unreadCount, style: style),
+                       "12345 章未读")
+        XCTAssertEqual(ShelfCustomRowValues(title: "书", unreadCount: 30).text(for: .unreadCount, style: style),
+                       "30 章未读")
+    }
+
+    func testDefaultLayoutFitsCoverAndKeepsFieldsInTheirLines() {
+        let result = layout(BookshelfRowCustomizationConfiguration())
+        XCTAssertEqual(result.blocks.count, 5)
+        XCTAssertEqual(result.infoWidth, canvasWidth)
+        XCTAssertEqual(result.infoHeight, 84)
+        XCTAssertEqual(result.rowHeight, 108)
+        assertNoOverlap(result)
+        let title = block(.title, in: result)!
+        let percentage = block(.percentage, in: result)!
+        XCTAssertEqual(title.frame.midY, percentage.frame.midY, accuracy: 0.01)
+        XCTAssertEqual(percentage.frame.maxX, canvasWidth, accuracy: 0.01)
+        XCTAssertLessThan(title.frame.maxX, percentage.frame.minX)
+        let author = block(.author, in: result)!
+        let position = block(.readingPosition, in: result)!
+        XCTAssertEqual(author.frame.midY, position.frame.midY, accuracy: 0.01)
+        XCTAssertLessThan(author.frame.maxX, position.frame.minX)
+        let latest = block(.latestChapter, in: result)!
+        XCTAssertGreaterThan(latest.frame.minY, author.frame.maxY)
+        // 书名行和追更行都用两端对齐的百分比，圆点只出现在连续排列的字段之间。
+        XCTAssertEqual(result.separators.count, 1)
+    }
+
+    func testLongTitleShrinksWithoutMovingTrailingPercentageOrOtherLines() {
+        var config = BookshelfRowCustomizationConfiguration()
+        config.lineSpacing = 3
+        let short = layout(config)
+        let result = layout(config, values: longValues)
+        let title = block(.title, in: result)!
+        let percentage = block(.percentage, in: result)!
+        let shortPercentage = block(.percentage, in: short)!
+        XCTAssertEqual(percentage.frame.maxX, canvasWidth, accuracy: 0.01)
+        XCTAssertEqual(percentage.frame.midY, title.frame.midY, accuracy: 0.01)
+        XCTAssertEqual(percentage.frame.width, shortPercentage.frame.width, accuracy: 0.01)
+        XCTAssertLessThan(title.frame.width, idealWidth(longValues.text(for: .title, style: config.style(for: .title))))
+        XCTAssertGreaterThanOrEqual(percentage.frame.minX - title.frame.maxX, 12 - 0.01)
+        XCTAssertEqual(title.text, longValues.title, "省略交给标签，不截断原始文本")
+        let author = block(.author, in: result)!
+        let position = block(.readingPosition, in: result)!
+        XCTAssertEqual(author.frame.midY, position.frame.midY, accuracy: 0.01)
+        XCTAssertLessThan(author.frame.maxX, position.frame.minX)
+        XCTAssertGreaterThan(author.frame.minY, title.frame.maxY)
+        assertNoOverlap(result)
+    }
+
+    func testSeparatorsReserveSpaceAndDotMarkersOnlyAppearForDot() {
+        var config = BookshelfRowCustomizationConfiguration()
+        config.lines = [ShelfLine([.author, .readingPosition])]
+        for separator in ShelfFieldSeparator.allCases {
+            config.separator = separator
+            let result = layout(config)
+            let author = block(.author, in: result)!
+            let position = block(.readingPosition, in: result)!
+            XCTAssertEqual(author.frame.midY, position.frame.midY, accuracy: 0.01)
+            let expectedGap: CGFloat = separator == .none ? 2 : (separator == .space ? 7 : 12)
+            XCTAssertEqual(position.frame.minX - author.frame.maxX, expectedGap, accuracy: 0.01)
+            XCTAssertEqual(result.separators.count, separator == .dot ? 1 : 0)
+            assertNoOverlap(result)
+        }
+    }
+
+    func testThreeFieldsOnOneLineKeepShortFieldsIntact() {
+        var config = BookshelfRowCustomizationConfiguration()
+        config.lines = [ShelfLine([.title, .author, .percentage], trailing: .percentage)]
+        let values = longValues
+        let result = layout(config, values: values)
+        XCTAssertEqual(result.blocks.count, 3)
+        let title = block(.title, in: result)!
+        let author = block(.author, in: result)!
+        let percentage = block(.percentage, in: result)!
+        XCTAssertEqual(percentage.frame.width, idealWidth("87.2%", style: config.style(for: .percentage)), accuracy: 0.01)
+        XCTAssertEqual(percentage.frame.maxX, canvasWidth, accuracy: 0.01)
+        XCTAssertEqual(title.frame.midY, percentage.frame.midY, accuracy: 0.01)
+        XCTAssertEqual(author.frame.midY, percentage.frame.midY, accuracy: 0.01)
+        XCTAssertLessThan(title.frame.maxX, author.frame.minX)
+        XCTAssertLessThan(author.frame.maxX, percentage.frame.minX)
+        XCTAssertEqual(result.separators.count, 1)
+        assertNoOverlap(result)
+    }
+
+    func testMissingValuesCollapseWithoutDanglingSeparators() {
+        var config = BookshelfRowCustomizationConfiguration()
+        config.lines = [ShelfLine([.author, .readingPosition, .latestChapter])]
+        let values = ShelfCustomRowValues(title: "山间来信", author: "未知作者", readingPosition: "第 3 章 回信",
+                                          latestChapter: " ", unreadCount: 0)
+        let result = layout(config, values: values)
+        XCTAssertEqual(result.blocks.map(\.field), [.readingPosition])
+        XCTAssertTrue(result.separators.isEmpty)
+        XCTAssertEqual(block(.readingPosition, in: result)!.frame.minX, 0, accuracy: 0.01)
+        XCTAssertEqual(result.infoHeight, 84)
+        // 只有未读章数没有进度时仍显示书名，避免整行空白。
+        config.lines = [ShelfLine([.unreadCount])]
+        let empty = layout(config, values: ShelfCustomRowValues(title: "山间来信"))
+        XCTAssertEqual(empty.blocks.map(\.field), [.title])
+    }
+
+    func testLayoutEditingOperationsKeepStylesAndSingleField() {
+        var config = BookshelfRowCustomizationConfiguration()
+        config.setStyle(ShelfFieldStyle(fontSize: 23, fontName: "STSong"), for: .author)
+        config.hide(.latestChapter)
+        XCTAssertTrue(config.unusedFields.contains(.latestChapter))
+        XCTAssertEqual(config.unusedFields.count, 4)
+        XCTAssertEqual(config.style(for: .author).fontSize, 23)
+
+        config.place(.percentage, in: 1)
+        XCTAssertEqual(config.lineIndex(of: .percentage), 1)
+        XCTAssertEqual(config.lines[0].fields, [.title])
+        XCTAssertEqual(config.lines[1].fields, [.author, .readingPosition, .percentage])
+
+        config.toggleTrailing(.author)
+        XCTAssertEqual(config.lines[1].trailing, .author)
+        XCTAssertEqual(config.lines[1].fields, [.readingPosition, .percentage, .author])
+        let result = layout(config)
+        XCTAssertEqual(block(.author, in: result)!.frame.maxX, canvasWidth, accuracy: 0.01)
+
+        config.toggleTrailing(.author)
+        XCTAssertNil(config.lines[1].trailing)
+        XCTAssertEqual(config.lines[1].fields, [.readingPosition, .percentage, .author])
+
+        config.split(.percentage)
+        XCTAssertEqual(config.lines[2].fields, [.percentage])
+        XCTAssertFalse(config.lines[1].fields.contains(.percentage))
+
+        var single = BookshelfRowCustomizationConfiguration()
+        single.lines = [ShelfLine([.title])]
+        single.hide(.title)
+        XCTAssertEqual(single.lines, [ShelfLine([.title])])
+        single.toggleTrailing(.title)
+        XCTAssertEqual(single.lines, [ShelfLine([.title], trailing: .title)])
+        single.split(.title)
+        XCTAssertEqual(single.lines, [ShelfLine([.title], trailing: .title)])
+        XCTAssertEqual(single.unusedFields.count, ShelfCustomField.allCases.count - 1)
+    }
+
+    func testHidingLeftFieldKeepsRightOnlyLineAndAlignment() {
+        var config = BookshelfRowCustomizationConfiguration()
+        config.lines = [ShelfLine([.title, .percentage], trailing: .percentage)]
+        config.hide(.title)
+        XCTAssertEqual(config.lines, [ShelfLine([.percentage], trailing: .percentage)])
+        let result = layout(config)
+        let percentage = block(.percentage, in: result)!
+        XCTAssertEqual(percentage.frame.maxX, canvasWidth, accuracy: 0.01)
+        XCTAssertEqual(percentage.frame.minX, canvasWidth - percentage.frame.width, accuracy: 0.01)
+        XCTAssertFalse(result.isExpanded)
+        // 再隐藏唯一剩下的字段会被拒绝，避免整行变空。
+        config.hide(.percentage)
+        XCTAssertEqual(config.lines, [ShelfLine([.percentage], trailing: .percentage)])
+    }
+
+    func testSingleFieldCanToggleRightAlignmentWithoutDisappearing() {
+        var config = BookshelfRowCustomizationConfiguration()
+        config.lines = [ShelfLine([.author])]
+        XCTAssertNil(config.lines[0].trailing)
+        config.toggleTrailing(.author)
+        XCTAssertEqual(config.lines, [ShelfLine([.author], trailing: .author)])
+        let rightAligned = layout(config)
+        XCTAssertEqual(block(.author, in: rightAligned)!.frame.maxX, canvasWidth, accuracy: 0.01)
+        XCTAssertLessThan(block(.author, in: rightAligned)!.frame.minX, canvasWidth)
+        config.toggleTrailing(.author)
+        XCTAssertNil(config.lines[0].trailing)
+        let leftAligned = layout(config)
+        XCTAssertEqual(block(.author, in: leftAligned)!.frame.minX, 0, accuracy: 0.01)
+    }
+
+    func testManualLineReorderingAndMovingAcrossLines() {
+        var config = BookshelfRowCustomizationConfiguration()
+        let original = config.lines
+        config.moveLine(from: 2, to: 0)
+        XCTAssertEqual(config.lines, [original[2], original[0], original[1]])
+        config.moveLine(from: 0, to: 2)
+        XCTAssertEqual(config.lines, original)
+        config.moveLine(from: 0, to: 9)
+        XCTAssertEqual(config.lines, original)
+        config.moveLine(from: 1, to: 1)
+        XCTAssertEqual(config.lines, original)
+
+        // 把书名移到下一行：上一行只剩靠右的百分比，不会因为左侧为空而消失。
+        config.place(.title, in: 1)
+        XCTAssertEqual(config.lines[0], ShelfLine([.percentage], trailing: .percentage))
+        XCTAssertEqual(config.lines[1].fields, [.author, .readingPosition, .title])
+        XCTAssertNil(config.lines[1].trailing)
+        XCTAssertEqual(config.lineIndex(of: .title), 1)
+
+        // 行内前移不影响靠右字段仍处在末尾。
+        config.place(.title, in: 1, at: 0)
+        XCTAssertEqual(config.lines[1].fields, [.title, .author, .readingPosition])
+        let result = layout(config)
+        XCTAssertEqual(block(.percentage, in: result)!.frame.maxX, canvasWidth, accuracy: 0.01)
+    }
+
+    func testHideRevealsFieldAgainWithPreviousStyle() {
+        var config = BookshelfRowCustomizationConfiguration()
+        config.setStyle(ShelfFieldStyle(fontSize: 25, fontName: "STSong", color: .accent), for: .latestChapter)
+        config.hide(.latestChapter)
+        XCTAssertNil(config.lineIndex(of: .latestChapter))
+        config.place(.latestChapter, in: config.lines.count)
+        XCTAssertEqual(config.lineIndex(of: .latestChapter), config.lines.count - 1)
+        XCTAssertEqual(config.style(for: .latestChapter).fontSize, 25)
+        XCTAssertEqual(config.style(for: .latestChapter).fontName, "STSong")
+        XCTAssertEqual(config.style(for: .latestChapter).color, .accent)
+    }
+
+    func testLargeFontsGrowRowAndNeverOverlap() {
+        var config = BookshelfRowCustomizationConfiguration()
+        config.lines = ShelfLayoutPreset.updates.lines
+        for field in ShelfCustomField.allCases {
+            var style = config.style(for: field)
+            style.fontSize = 32
+            style.isBold = true
+            style.showsPrefix = true
+            config.setStyle(style, for: field)
+        }
+        let result = layout(config, values: longValues)
+        XCTAssertGreaterThan(result.infoHeight, 84)
+        XCTAssertEqual(result.rowHeight, result.infoHeight + 24)
+        // 书名、百分比；作者、未读章数；读到；最新章节。
+        XCTAssertEqual(result.blocks.count, 6)
+        assertNoOverlap(result)
+    }
+
+    func testNarrowAndWideWidthsNeverOverlap() {
+        var config = BookshelfRowCustomizationConfiguration()
+        config.lines = [
+            ShelfLine([.title, .author, .percentage], trailing: .percentage),
+            ShelfLine([.readingPosition, .latestChapter, .unreadCount, .bookType])
+        ]
+        for width in [80.0, 120.0, 220.0, 282.0, 560.0] as [CGFloat] {
+            let result = layout(config, values: longValues, width: width)
+            XCTAssertGreaterThanOrEqual(result.infoWidth, width - 0.01)
+            XCTAssertEqual(result.isExpanded, result.infoWidth > width + 0.5)
+            assertNoOverlap(result)
+        }
+        let wide = layout(config, values: longValues, width: 560)
+        XCTAssertFalse(wide.isExpanded)
+        XCTAssertEqual(wide.infoWidth, 560, accuracy: 0.01)
+    }
+
+    func testAllEightFieldsOnOneLineWidenWholeRowToFitEveryField() {
+        var config = BookshelfRowCustomizationConfiguration()
+        config.lines = [ShelfLine(ShelfCustomField.allCases)]
+        let result = layout(config, values: sampleValues, width: canvasWidth)
+        XCTAssertTrue(result.isExpanded)
+        XCTAssertGreaterThan(result.infoWidth, canvasWidth)
+        XCTAssertEqual(result.blocks.count, ShelfCustomField.allCases.count)
+        for item in result.blocks {
+            let style = config.style(for: item.field)
+            let text = sampleValues.text(for: item.field, style: style)
+            XCTAssertEqual(item.frame.width, fakeMeasure(item.field, text, style).width, accuracy: 0.01,
+                           "\(item.field) 应完整显示")
+        }
+        XCTAssertEqual(result.blocks.last!.frame.maxX, result.infoWidth, accuracy: 0.01)
+        XCTAssertEqual(result.infoHeight, 84)
+        assertNoOverlap(result)
+    }
+
+    func testManyFieldsStillWidenWhenOnlyIdealWidthExceedsCanvas() {
+        var config = BookshelfRowCustomizationConfiguration()
+        config.lines = [ShelfLine(ShelfCustomField.allCases)]
+        let fullWidth = ShelfCustomField.allCases.reduce(CGFloat(0)) { partial, field in
+            let style = config.style(for: field)
+            let text = sampleValues.text(for: field, style: style)
+            return partial + fakeMeasure(field, text, style).width
+        } + CGFloat(ShelfCustomField.allCases.count - 1) * 12
+        // 500 大于基本可读宽度、小于完整理想宽度；字段最多的行仍应拓宽以完整显示。
+        let result = layout(config, values: sampleValues, width: 500)
+        XCTAssertGreaterThan(fullWidth, 500)
+        XCTAssertTrue(result.isExpanded)
+        XCTAssertEqual(result.infoWidth, fullWidth, accuracy: 0.01)
+        for item in result.blocks {
+            let style = config.style(for: item.field)
+            let text = sampleValues.text(for: item.field, style: style)
+            XCTAssertEqual(item.frame.width, fakeMeasure(item.field, text, style).width, accuracy: 0.01)
+        }
+        assertNoOverlap(result)
+    }
+
+    func testExpandedWidthIsCalculatedFromLineWithMostFields() {
+        let fields: [ShelfCustomField] = [.title, .author, .percentage, .readingPosition,
+                                          .unreadCount, .updateStatus, .bookType]
+        var config = BookshelfRowCustomizationConfiguration()
+        config.lines = [ShelfLine(fields), ShelfLine([.latestChapter])]
+        let result = layout(config, values: sampleValues, width: canvasWidth)
+        XCTAssertTrue(result.isExpanded)
+        let expectedWidth = fields.reduce(CGFloat(0)) { partial, field in
+            let style = config.style(for: field)
+            let text = sampleValues.text(for: field, style: style)
+            return partial + fakeMeasure(field, text, style).width
+        } + CGFloat(fields.count - 1) * 12
+        XCTAssertEqual(result.infoWidth, expectedWidth, accuracy: 0.01)
+        XCTAssertEqual(result.blocks.count, fields.count + 1)
+        let latest = block(.latestChapter, in: result)!
+        XCTAssertGreaterThan(latest.frame.minY, result.blocks.first!.frame.maxY)
+        XCTAssertLessThanOrEqual(latest.frame.maxX, result.infoWidth + 0.01)
+        assertNoOverlap(result)
+    }
+
+    func testOrdinaryLayoutsStillTruncateInsteadOfExpanding() {
+        let daily = layout(BookshelfRowCustomizationConfiguration(), values: longValues)
+        XCTAssertFalse(daily.isExpanded)
+        XCTAssertEqual(daily.infoWidth, canvasWidth)
+        let title = block(.title, in: daily)!
+        let style = BookshelfRowCustomizationConfiguration().style(for: .title)
+        XCTAssertLessThan(title.frame.width,
+                          fakeMeasure(.title, longValues.text(for: .title, style: style), style).width)
+        // 单字段的超长文本也不拓宽整行。
+        var single = BookshelfRowCustomizationConfiguration()
+        single.lines = [ShelfLine([.title])]
+        let longSingle = layout(single, values: longValues)
+        XCTAssertFalse(longSingle.isExpanded)
+        XCTAssertEqual(longSingle.infoWidth, canvasWidth)
+        XCTAssertEqual(block(.title, in: longSingle)!.frame.width, canvasWidth, accuracy: 0.01)
+    }
+
+    func testCustomFieldColorNormalizesPersistsAndFallsBack() throws {
+        XCTAssertEqual(ShelfHexColor.normalized(" #ff00aa "), "#FF00AA")
+        XCTAssertEqual(ShelfHexColor.normalized("f0a"), "#FF00AA")
+        XCTAssertNil(ShelfHexColor.normalized("#12"))
+        let rgb = try XCTUnwrap(ShelfHexColor.rgb("#FF8000"))
+        XCTAssertEqual(rgb.red, 1, accuracy: 0.001)
+        XCTAssertEqual(rgb.green, 128.0 / 255.0, accuracy: 0.001)
+        XCTAssertEqual(rgb.blue, 0, accuracy: 0.001)
+
+        var config = BookshelfRowCustomizationConfiguration()
+        var style = config.style(for: .title)
+        style.color = .custom
+        style.customColorHex = " #12ab34 "
+        config.setStyle(style, for: .title)
+        XCTAssertEqual(config.style(for: .title).color, .custom)
+        XCTAssertEqual(config.style(for: .title).customColorHex, "#12AB34")
+        style.customColorHex = "not-a-color"
+        config.setStyle(style, for: .title)
+        XCTAssertEqual(config.style(for: .title).customColorHex, ShelfHexColor.fallback)
+        style.customColorHex = "#ABCDEF"
+        config.setStyle(style, for: .title)
+        let encoded = try XCTUnwrap(BookshelfRowCustomizationStore.encode(ShelfLayoutLibrary(current: config)))
+        let decoded = try XCTUnwrap(BookshelfRowCustomizationStore.decode(encoded))
+        XCTAssertEqual(decoded.current.style(for: .title).color, .custom)
+        XCTAssertEqual(decoded.current.style(for: .title).customColorHex, "#ABCDEF")
+    }
+
+    @MainActor
+    func testClassicThemeAccentUsesBlueSystemAccent() {
+        XCTAssertNil(AppSkinPalette.classic.optional(.appTint))
+        XCTAssertEqual(ShelfCustomizationTheme.accentUIColor(for: .classic), UIColor.systemBlue)
+    }
+
+    func testPercentageFormattingDigitsAndFinishedState() {
+        XCTAssertEqual(ShelfProgressTextFormatter.percentage(fraction: 0.3642, digits: 0), "36%")
+        XCTAssertEqual(ShelfProgressTextFormatter.percentage(fraction: 0.3642, digits: 1), "36.4%")
+        XCTAssertEqual(ShelfProgressTextFormatter.percentage(fraction: 0.3642, digits: 2), "36.42%")
+        XCTAssertEqual(ShelfProgressTextFormatter.percentage(fraction: 0.999, digits: 2), "99.90%")
+        XCTAssertEqual(ShelfProgressTextFormatter.percentage(fraction: 1, digits: 2), String(localized: "已读完"))
+        XCTAssertEqual(ShelfProgressTextFormatter.percentage(fraction: 1.2, digits: 1), String(localized: "已读完"))
+        XCTAssertEqual(ShelfProgressTextFormatter.percentage(fraction: nil, digits: 2), "")
+        XCTAssertEqual(ShelfProgressTextFormatter.percentage(fraction: .nan, digits: 2), "")
+        XCTAssertEqual(ShelfProgressTextFormatter.percentage(fraction: -1, digits: 1), "0.0%")
+    }
+
+    func testPrefixToggleAndMissingAuthorAreHandledByRenderer() {
+        var config = BookshelfRowCustomizationConfiguration()
+        var positionStyle = config.style(for: .readingPosition)
+        let values = sampleValues
+        XCTAssertEqual(values.text(for: .readingPosition, style: positionStyle), "读到 第 18 章 旧伞")
+        XCTAssertEqual(values.text(for: .latestChapter, style: config.style(for: .latestChapter)), "最新 第 48 章 渡口")
+        positionStyle.showsPrefix = false
+        XCTAssertEqual(values.text(for: .readingPosition, style: positionStyle), "第 18 章 旧伞")
+        var unreadStyle = config.style(for: .unreadCount)
+        unreadStyle.showsPrefix = false
+        XCTAssertEqual(values.text(for: .unreadCount, style: unreadStyle), "30 章未读")
+        let pending = ShelfCustomRowValues(title: "书", readingPosition: "继续阅读", latestChapter: "读到 第 2 章")
+        XCTAssertEqual(pending.text(for: .readingPosition, style: positionStyle), "继续阅读")
+        XCTAssertEqual(pending.text(for: .latestChapter, style: config.style(for: .latestChapter)), "读到 第 2 章")
+        XCTAssertEqual(pending.text(for: .author, style: config.style(for: .author)), "")
+        config.setStyle(ShelfFieldStyle(fontSize: 200, weightDelta: -99, percentageFractionDigits: 7), for: .author)
+        XCTAssertEqual(config.style(for: .author).fontSize, 36)
+        XCTAssertEqual(config.style(for: .author).weightDelta, -3)
+        XCTAssertEqual(config.style(for: .author).percentageFractionDigits, 2)
+    }
+
+    func testLegacySlotConfigurationMigratesEnabledFieldsAndStyles() throws {
+        let raw = """
+        {"version":1,"separator":"space","fields":[
+          {"field":"title","isEnabled":false,"slot":{"column":0,"row":0},"offsetX":999,
+           "style":{"fontSize":18,"fontName":"","isBold":true,"weightDelta":0,"isItalic":false}},
+          {"field":"author","isEnabled":true,"slot":{"column":0,"row":1},"anchor":"leading",
+           "style":{"fontSize":200,"fontName":"  PingFangSC-Regular ","isBold":true,"weightDelta":99,"isItalic":true}},
+          {"field":"percentage","isEnabled":true,"slot":{"column":2,"row":0},"anchor":"top",
+           "style":{"fontSize":15,"fontName":"","isBold":true,"weightDelta":0,"isItalic":false},"percentageFractionDigits":2},
+          {"field":"readingPosition","isEnabled":true,"slot":{"column":1,"row":1},"anchor":"leading",
+           "style":{"fontSize":13,"fontName":"","isBold":false,"weightDelta":0,"isItalic":false}},
+          {"field":"unknownField","isEnabled":true,"slot":{"column":0,"row":2}}
+        ]}
+        """
+        let library = try XCTUnwrap(BookshelfRowCustomizationStore.decode(raw))
+        let config = library.current
+        XCTAssertEqual(config.separator, .space)
+        XCTAssertTrue(library.saved.isEmpty)
+        XCTAssertEqual(config.lines, [ShelfLine([.percentage]),
+                                      ShelfLine([.author, .readingPosition], trailing: .readingPosition)])
+        XCTAssertFalse(config.lines.flatMap(\.fields).contains(.title))
+        XCTAssertEqual(config.style(for: .author).fontSize, 36)
+        XCTAssertEqual(config.style(for: .author).fontName, "PingFangSC-Regular")
+        XCTAssertTrue(config.style(for: .author).isBold)
+        XCTAssertEqual(config.style(for: .author).weightDelta, 3)
+        XCTAssertTrue(config.style(for: .author).isItalic)
+        XCTAssertEqual(config.style(for: .percentage).percentageFractionDigits, 2)
+        XCTAssertEqual(config.style(for: .title).fontSize, 17, "未迁移的字段采用新版默认样式")
+    }
+
+    func testLegacyAllDisabledFallsBackToTitleLineAndGarbageIsRejected() throws {
+        let disabled = """
+        {"version":1,"separator":"dot","fields":[{"field":"title","isEnabled":false},{"field":"author","isEnabled":false}]}
+        """
+        let library = try XCTUnwrap(BookshelfRowCustomizationStore.decode(disabled))
+        XCTAssertEqual(library.current.lines, [ShelfLine([.title])])
+        XCTAssertNil(BookshelfRowCustomizationStore.decode(""))
+        XCTAssertNil(BookshelfRowCustomizationStore.decode("not json"))
+        XCTAssertNil(BookshelfRowCustomizationStore.decode("{}"))
+        XCTAssertNil(BookshelfRowCustomizationStore.decode("[]"))
+    }
+
+    func testLibraryRoundTripNormalizesNamesAndLimits() throws {
+        var config = BookshelfRowCustomizationConfiguration()
+        config.lines = ShelfLayoutPreset.compact.lines
+        config.setStyle(ShelfFieldStyle(fontSize: 22, fontName: "STSong", isItalic: true), for: .title)
+        var saved: [ShelfLayoutEntry] = [ShelfLayoutEntry(name: "   ", configuration: config),
+                                         ShelfLayoutEntry(name: String(repeating: "书", count: 40), configuration: config)]
+        for index in 2..<24 {
+            saved.append(ShelfLayoutEntry(name: "样式 \(index)", configuration: config))
+        }
+        let library = ShelfLayoutLibrary(current: config, saved: saved)
+        let encoded = try XCTUnwrap(BookshelfRowCustomizationStore.encode(library))
+        let decoded = try XCTUnwrap(BookshelfRowCustomizationStore.decode(encoded))
+        XCTAssertEqual(decoded, library)
+        XCTAssertEqual(decoded.saved.count, ShelfLayoutLibrary.maxSavedCount)
+        XCTAssertEqual(decoded.saved[0].name, "未命名样式")
+        XCTAssertEqual(decoded.saved[1].name, String(repeating: "书", count: ShelfLayoutLibrary.nameLimit))
+        XCTAssertEqual(decoded.current.lines, ShelfLayoutPreset.compact.lines)
+        XCTAssertEqual(decoded.current.style(for: .title).fontSize, 22)
+        XCTAssertEqual(decoded.current.style(for: .title).fontName, "STSong")
+        XCTAssertTrue(decoded.current.style(for: .title).isItalic)
+        XCTAssertEqual(decoded.saved[0].configuration, config)
+    }
+
+    func testVersionedDecodeToleratesUnknownFieldsAndMissingStyleKeys() throws {
+        let raw = """
+        {"version":2,"current":{"lines":[{"fields":["title","futureField","percentage"],"trailing":"percentage"}],
+         "separator":"dot","lineSpacing":99,"styles":[{"fontSize":30,"fontName":"  STSong  ","fontNameExtra":1}]},
+         "saved":[{"id":"not-a-uuid","name":"我的样式","configuration":{"lines":[{"fields":["futureField"],"trailing":"nope"}]}},
+                  "broken-entry"]}
+        """
+        let library = try XCTUnwrap(BookshelfRowCustomizationStore.decode(raw))
+        XCTAssertEqual(library.current.lines, [ShelfLine([.title, .percentage], trailing: .percentage)])
+        XCTAssertEqual(library.current.lineSpacing, 16)
+        XCTAssertEqual(library.current.style(for: .title).fontSize, 30)
+        XCTAssertEqual(library.current.style(for: .title).fontName, "STSong")
+        XCTAssertEqual(library.current.style(for: .title).customColorHex, ShelfHexColor.fallback)
+        XCTAssertEqual(library.current.style(for: .author).fontSize, 13)
+        XCTAssertEqual(library.saved.count, 1)
+        XCTAssertEqual(library.saved[0].name, "我的样式")
+        XCTAssertEqual(library.saved[0].configuration.lines, [ShelfLine([.title])])
+    }
+
+    func testWeightUsesRelativeBaseline() {
+        XCTAssertEqual(ShelfFieldStyle(isBold: false, weightDelta: 0).resolvedWeightValue, 0)
+        XCTAssertEqual(ShelfFieldStyle(isBold: true, weightDelta: 0).resolvedWeightValue, 2)
+        XCTAssertEqual(ShelfFieldStyle(isBold: true, weightDelta: 1).resolvedWeightValue, 3)
+        XCTAssertEqual(ShelfFieldStyle(isBold: false, weightDelta: -2).resolvedWeightValue, -2)
+    }
+}
