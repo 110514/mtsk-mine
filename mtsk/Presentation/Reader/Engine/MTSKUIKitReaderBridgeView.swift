@@ -45,6 +45,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
     var typesetStyle: ReaderTypesetStyle = .classic
     var dialogueHighlight = ReaderDialogueHighlightSettings()
     let pageTurnAnimationEnabled: Bool
+    var followsSystemReduceMotion: Bool = true
     let isDoubleColumnOnPad: Bool
     let horizontalPadding: CGFloat
     let verticalPadding: CGFloat
@@ -114,6 +115,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         typesetStyle: ReaderTypesetStyle = .classic,
         dialogueHighlight: ReaderDialogueHighlightSettings = .init(),
         pageTurnAnimationEnabled: Bool = true,
+        followsSystemReduceMotion: Bool = true,
         isDoubleColumnOnPad: Bool = true,
         horizontalPadding: CGFloat = 20,
         verticalPadding: CGFloat = 20,
@@ -193,6 +195,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         self.typesetStyle = typesetStyle
         self.dialogueHighlight = dialogueHighlight
         self.pageTurnAnimationEnabled = pageTurnAnimationEnabled
+        self.followsSystemReduceMotion = followsSystemReduceMotion
         self.isDoubleColumnOnPad = isDoubleColumnOnPad
         self.horizontalPadding = horizontalPadding
         self.verticalPadding = verticalPadding
@@ -480,6 +483,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         host.typesetStyle = typesetStyle
         host.dialogueHighlight = dialogueHighlight
         host.pageTurnAnimationEnabled = pageTurnAnimationEnabled
+        host.followsSystemReduceMotion = followsSystemReduceMotion
         host.isDoubleColumnOnPad = isDoubleColumnOnPad
         host.horizontalPadding = horizontalPadding
         host.verticalPadding = verticalPadding

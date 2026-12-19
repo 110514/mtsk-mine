@@ -196,6 +196,15 @@ final class MTSKLightWipeLayerCoordinator {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
+        if reduceMotion {
+            if let resting = restingCandidate {
+                restingPageView = resting.page
+                lastRestingOriginX = originX
+            }
+            resetAppearance(on: pagePairs.map(\.page))
+            return
+        }
+
         guard let left = leftCandidate,
               let right = rightCandidate,
               pageHasContent(left.page),
@@ -236,16 +245,6 @@ final class MTSKLightWipeLayerCoordinator {
         outgoing.page.layer.zPosition = 0
         incoming.page.layer.zPosition = 1
         outgoing.page.layer.opacity = 1
-
-        if reduceMotion {
-            if outgoing.page.layer.mask is MaskGradientLayer { outgoing.page.layer.mask = nil }
-            if incoming.page.layer.mask is MaskGradientLayer { incoming.page.layer.mask = nil }
-            hideBeamLayer(on: outgoing.page)
-            hideBeamLayer(on: incoming.page)
-            incoming.page.layer.opacity = Float(progress)
-            return
-        }
-
         incoming.page.layer.opacity = 1
         let spec = MTSKLightWipeTransitionSpec(
             direction: direction,

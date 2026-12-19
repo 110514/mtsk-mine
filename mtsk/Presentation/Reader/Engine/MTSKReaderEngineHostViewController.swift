@@ -90,6 +90,8 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         didSet {
             guard oldValue != themeBackgroundColor else { return }
             cachedBackgroundSize = .zero
+            cachedBackgroundScale = 0
+            cachedBackgroundImage = nil
             updateBackgroundSurface()
         }
     }
@@ -98,52 +100,82 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         didSet {
             guard oldValue != backgroundTheme else { return }
             cachedBackgroundSize = .zero
+            cachedBackgroundScale = 0
+            cachedBackgroundImage = nil
             updateBackgroundSurface()
             let secondary = backgroundTheme.map { UIColor($0.subTextColor) }
             pageContainer?.themeSubTextColor = secondary
             scrollContainer?.themeSubTextColor = secondary
         }
     }
+    private let backgroundImageView = UIImageView()
     private var cachedBackgroundSize: CGSize = .zero
-    private var cachedBackgroundColor: UIColor?
+    private var cachedBackgroundScale: CGFloat = 0
+    private var cachedBackgroundImage: UIImage?
 
-    private func backgroundSurfaceColor() -> UIColor {
+    private func renderedBackgroundImage() -> UIImage? {
         guard let theme = backgroundTheme,
               let image = ReaderAppearanceLibrary.shared.image(for: theme),
-              view.bounds.width > 0, view.bounds.height > 0 else { return themeBackgroundColor }
-        if cachedBackgroundSize == view.bounds.size, let color = cachedBackgroundColor { return color }
+              view.bounds.width > 0, view.bounds.height > 0,
+              image.size.width > 0, image.size.height > 0 else {
+            cachedBackgroundSize = .zero
+            cachedBackgroundScale = 0
+            cachedBackgroundImage = nil
+            return nil
+        }
         let size = view.bounds.size
+        let rawScale = view.window?.screen.scale ?? traitCollection.displayScale
+        let scale = rawScale > 0 ? rawScale : UIScreen.main.scale
+        if cachedBackgroundSize == size, cachedBackgroundScale == scale, let cached = cachedBackgroundImage {
+            return cached
+        }
         let style = theme.backgroundStyle ?? (theme.shouldTileImage ? .tile : .fill)
         let format = UIGraphicsImageRendererFormat()
-        format.scale = view.window?.screen.scale ?? traitCollection.displayScale
+        format.scale = scale
         format.opaque = true
         let rendered = UIGraphicsImageRenderer(size: size, format: format).image { context in
             themeBackgroundColor.setFill()
             context.fill(CGRect(origin: .zero, size: size))
             switch style {
             case .tile:
-                UIColor(patternImage: image).setFill()
-                context.fill(CGRect(origin: .zero, size: size))
+                let tileW = image.size.width
+                let tileH = image.size.height
+                var y: CGFloat = 0
+                while y < size.height {
+                    var x: CGFloat = 0
+                    while x < size.width {
+                        image.draw(at: CGPoint(x: x, y: y))
+                        x += tileW
+                    }
+                    y += tileH
+                }
             case .stretch:
                 image.draw(in: CGRect(origin: .zero, size: size))
             case .fill:
-                let scale = max(size.width / image.size.width, size.height / image.size.height)
-                let width = image.size.width * scale, height = image.size.height * scale
+                let fillScale = max(size.width / image.size.width, size.height / image.size.height)
+                let width = image.size.width * fillScale, height = image.size.height * fillScale
                 image.draw(in: CGRect(x: (size.width - width) / 2, y: (size.height - height) / 2, width: width, height: height))
             }
         }
-        let color = UIColor(patternImage: rendered)
         cachedBackgroundSize = size
-        cachedBackgroundColor = color
-        return color
+        cachedBackgroundScale = scale
+        cachedBackgroundImage = rendered
+        return rendered
     }
 
     private func updateBackgroundSurface() {
-        let color = backgroundSurfaceColor()
-        if view.backgroundColor != color { view.backgroundColor = color }
-        if pageContainer?.themeBackgroundColor != color { pageContainer?.themeBackgroundColor = color }
-        // 连续滚动：背景图以 patternImage 画在宿主 view（不随内容滚动）上，滚动容器自身保持透明。
-        // 否则 tableView 的 pattern 会跟着 contentOffset 一起滚，且每个 cell 各自从原点重铺，出现接缝。
+        let image = renderedBackgroundImage()
+        if view.backgroundColor != themeBackgroundColor { view.backgroundColor = themeBackgroundColor }
+        backgroundImageView.image = image
+        backgroundImageView.isHidden = (image == nil)
+        if pageContainer?.themeBackgroundColor != themeBackgroundColor {
+            pageContainer?.themeBackgroundColor = themeBackgroundColor
+        }
+        if pageContainer?.themeBackgroundImage !== image {
+            pageContainer?.themeBackgroundImage = image
+        }
+        // 连续滚动：背景图画在宿主 backgroundImageView（不随内容滚动）上，滚动容器自身保持透明。
+        // 否则 tableView 的背景会跟着 contentOffset 一起滚，且每个 cell 各自从原点重铺，出现接缝。
         if scrollContainer?.themeBackgroundColor != .clear { scrollContainer?.themeBackgroundColor = .clear }
         scrollContainer?.selectionMagnifierBackgroundColor = themeBackgroundColor
     }
@@ -249,6 +281,9 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
 
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        if backgroundImageView.frame != view.bounds {
+            backgroundImageView.frame = view.bounds
+        }
         // SwiftUI proposes a new viewport independently of UIKit's rotation.
         // Keep the child controller's viewport in sync before it draws pages.
         for child in children where child.view.frame != view.bounds {
@@ -388,6 +423,12 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         didSet {
             guard oldValue != pageTurnAnimationEnabled else { return }
             pageContainer?.pageTurnAnimationEnabled = pageTurnAnimationEnabled
+        }
+    }
+    public var followsSystemReduceMotion: Bool = true {
+        didSet {
+            guard oldValue != followsSystemReduceMotion else { return }
+            pageContainer?.followsSystemReduceMotion = followsSystemReduceMotion
         }
     }
     public var isDoubleColumnOnPad: Bool = false { didSet { if oldValue != isDoubleColumnOnPad { view.setNeedsLayout() } } }
@@ -559,7 +600,15 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
 
     public override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = backgroundSurfaceColor()
+        view.backgroundColor = themeBackgroundColor
+        backgroundImageView.contentMode = .scaleToFill
+        backgroundImageView.isUserInteractionEnabled = false
+        backgroundImageView.accessibilityElementsHidden = true
+        backgroundImageView.isOpaque = true
+        backgroundImageView.frame = view.bounds
+        backgroundImageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.insertSubview(backgroundImageView, at: 0)
+        updateBackgroundSurface()
         rebuildContainers()
         setupSwipeUpExitGesture()
         setupCustomSwipeGesture()
@@ -792,7 +841,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
             left: leftRange,
             right: rightRange,
             autoFollow: autoFollow,
-            animated: pageTurnAnimationEnabled && turnPageType != 1
+            animated: (pageContainer?.motionPolicy.animatesTapAndProgrammatic ?? pageTurnAnimationEnabled) && turnPageType != 1
         )
     }
 
@@ -855,9 +904,11 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
             let page = MTSKReadPageContainer.create(turnPageType: turnPageType)
             page.slideLoad = slideLoad
             page.pageTurnAnimationEnabled = pageTurnAnimationEnabled
+            page.followsSystemReduceMotion = followsSystemReduceMotion
             page.pageDelegate = self
             page.onInlineAction = { [weak self] action, sourceID, chapterURL, chapterTitle in self?.onInlineAction?(action, sourceID, chapterURL, chapterTitle) }
-            page.themeBackgroundColor = backgroundSurfaceColor()
+            page.themeBackgroundColor = themeBackgroundColor
+            page.themeBackgroundImage = renderedBackgroundImage()
             page.themeSubTextColor = backgroundTheme.map { UIColor($0.subTextColor) }
             page.themeTextColor = themeTextColor
             page.speakingColor = speakingColor
@@ -1807,7 +1858,7 @@ extension MTSKReaderEngineHostViewController: ReaderAutoReadEngine {
               page.canAdvanceAutomatically else { return false }
         let chapterIndex = page.currentChapterIndex
         if page.hasPreparedAutomaticPage(nextChapterIndex: navigation.nextChapter(chapterIndex)) {
-            page.gotoNextPage(animated: pageTurnAnimationEnabled && !UIAccessibility.isReduceMotionEnabled)
+            page.gotoNextPage(animated: page.motionPolicy.animatesTapAndProgrammatic)
         } else {
             navigation.session.reachedBoundary(after: chapterIndex)
         }

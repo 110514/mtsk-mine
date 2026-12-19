@@ -321,6 +321,8 @@ struct ConfigTransferImportResult: Sendable {
 
 /// 无状态的服务：所有方法都接受 `UserDefaults`，方便单元测试注入。
 enum ConfigTransferService {
+    static let defaultsUserInfoKey = "defaults"
+
     /// 读取本机当前配置，只包含已经存在（用户真正设过）的键。
     static func collectCurrent(
         from defaults: UserDefaults,
@@ -472,7 +474,11 @@ enum ConfigTransferService {
         defaults.synchronize()
 
         if written > 0 {
-            NotificationCenter.default.post(name: .appConfigurationDidImport, object: nil)
+            NotificationCenter.default.post(
+                name: .appConfigurationDidImport,
+                object: nil,
+                userInfo: [defaultsUserInfoKey: defaults]
+            )
         }
         return ConfigTransferImportResult(writtenCount: written, skippedCount: skipped, undoSnapshot: undo)
     }
@@ -491,7 +497,11 @@ enum ConfigTransferService {
         }
         defaults.synchronize()
         if !undoSnapshot.isEmpty {
-            NotificationCenter.default.post(name: .appConfigurationDidImport, object: nil)
+            NotificationCenter.default.post(
+                name: .appConfigurationDidImport,
+                object: nil,
+                userInfo: [defaultsUserInfoKey: defaults]
+            )
         }
     }
 
@@ -511,7 +521,11 @@ enum ConfigTransferService {
         defaults.synchronize()
 
         if removed > 0 {
-            NotificationCenter.default.post(name: .appConfigurationDidReset, object: nil)
+            NotificationCenter.default.post(
+                name: .appConfigurationDidReset,
+                object: nil,
+                userInfo: [defaultsUserInfoKey: defaults]
+            )
         }
         return removed
     }

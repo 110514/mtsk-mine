@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Finger-following page-turn decisions (pure, unit-tested).
@@ -202,5 +203,165 @@ enum ReaderPageTurnPolicy {
         guard !hasCandidateInDragDirection else { return translation }
         let capped = min(abs(translation), resistanceCap / resistanceFactor)
         return (translation >= 0 ? 1 : -1) * capped * resistanceFactor
+    }
+
+    // MARK: - Reader reduce-motion policy
+
+    /// 集中计算阅读器翻页动画与手势的实际策略。
+    /// 仅作用于阅读器翻页路径；其他 App 界面仍直接遵循系统减弱动态效果设置。
+    struct MotionPolicy: Equatable, Sendable {
+        let pageTurnAnimationEnabled: Bool
+        let followsSystemReduceMotion: Bool
+        let systemReduceMotionEnabled: Bool
+
+        var effectiveReduceMotion: Bool {
+            followsSystemReduceMotion && systemReduceMotionEnabled
+        }
+
+        var animatesSwipes: Bool {
+            !effectiveReduceMotion
+        }
+
+        var animatesTapAndProgrammatic: Bool {
+            pageTurnAnimationEnabled && !effectiveReduceMotion
+        }
+
+        func resolvesAnimated(_ requestedAnimated: Bool, isAppActive: Bool = true) -> Bool {
+            requestedAnimated && isAppActive && !effectiveReduceMotion
+        }
+    }
+
+    // MARK: - Non-animated swipe decision (减弱动态效果下的替代滑动手势)
+
+    enum ReducedMotionSwipe {
+        enum Decision: Equatable, Sendable {
+            case none
+            case next
+            case previous
+        }
+
+        static let distanceFraction: CGFloat = 0.15
+        static let minDistanceThreshold: CGFloat = 32
+        static let maxDistanceThreshold: CGFloat = 72
+        static let fastSwipeVelocityThreshold: CGFloat = 450
+        static let fastSwipeMinDistance: CGFloat = 12
+        static let axisDominanceRatio: CGFloat = 1.2
+        /// 抬手时若反向速度达到该值，视为明确回拖取消；小于该值的微小抖动不误杀慢滑翻页。
+        static let reverseCancelVelocityThreshold: CGFloat = 180
+        /// 若同一手势曾先向反方向拉开超过该位移，再甩回略过原点，阻止其误触发反方向快滑。
+        static let reverseExcursionBlockThreshold: CGFloat = 24
+
+        static func distanceThreshold(axisLength: CGFloat) -> CGFloat {
+            let safeLength = axisLength.isFinite ? max(axisLength, 0) : 0
+            return min(maxDistanceThreshold, max(minDistanceThreshold, safeLength * distanceFraction))
+        }
+
+        static func shouldBegin(
+            translation: CGPoint,
+            velocity: CGPoint,
+            isVerticalPaging: Bool
+        ) -> Bool {
+            guard translation.x.isFinite, translation.y.isFinite,
+                  velocity.x.isFinite, velocity.y.isFinite else {
+                return false
+            }
+            let primaryVelocity = abs(isVerticalPaging ? velocity.y : velocity.x)
+            let crossVelocity = abs(isVerticalPaging ? velocity.x : velocity.y)
+            if primaryVelocity > 0 || crossVelocity > 0 {
+                return primaryVelocity >= crossVelocity * axisDominanceRatio
+            }
+            let primaryTranslation = abs(isVerticalPaging ? translation.y : translation.x)
+            let crossTranslation = abs(isVerticalPaging ? translation.x : translation.y)
+            if primaryTranslation > 0 || crossTranslation > 0 {
+                return primaryTranslation >= crossTranslation * axisDominanceRatio
+            }
+            return false
+        }
+
+        static func decide(
+            translation: CGPoint,
+            velocity: CGPoint,
+            axisLength: CGFloat,
+            isVerticalPaging: Bool,
+            oppositePeakExcursion: CGFloat = 0
+        ) -> Decision {
+            guard translation.x.isFinite, translation.y.isFinite,
+                  velocity.x.isFinite, velocity.y.isFinite else {
+                return .none
+            }
+            let primaryTranslation = isVerticalPaging ? translation.y : translation.x
+            let crossTranslation = isVerticalPaging ? translation.x : translation.y
+            let primaryVelocity = isVerticalPaging ? velocity.y : velocity.x
+
+            guard primaryTranslation != 0,
+                  abs(primaryTranslation) >= abs(crossTranslation) * axisDominanceRatio else {
+                return .none
+            }
+
+            if primaryTranslation * primaryVelocity < 0,
+               abs(primaryVelocity) >= reverseCancelVelocityThreshold {
+                return .none
+            }
+
+            let threshold = distanceThreshold(axisLength: axisLength)
+            let distanceEnough = abs(primaryTranslation) >= threshold
+            let safeOppositePeak = oppositePeakExcursion.isFinite ? max(oppositePeakExcursion, 0) : 0
+            let fastSwipe = abs(primaryVelocity) >= fastSwipeVelocityThreshold
+                && abs(primaryTranslation) >= fastSwipeMinDistance
+                && primaryTranslation * primaryVelocity > 0
+                && safeOppositePeak < reverseExcursionBlockThreshold
+
+            guard distanceEnough || fastSwipe else { return .none }
+            return primaryTranslation < 0 ? .next : .previous
+        }
+
+        struct Tracker: Equatable, Sendable {
+            private(set) var maxPositiveExcursion: CGFloat = 0
+            private(set) var maxNegativeExcursion: CGFloat = 0
+            private(set) var hasTriggered = false
+
+            mutating func reset() {
+                maxPositiveExcursion = 0
+                maxNegativeExcursion = 0
+                hasTriggered = false
+            }
+
+            mutating func begin(translation: CGPoint, isVerticalPaging: Bool) {
+                reset()
+                update(translation: translation, isVerticalPaging: isVerticalPaging)
+            }
+
+            mutating func update(translation: CGPoint, isVerticalPaging: Bool) {
+                guard !hasTriggered, translation.x.isFinite, translation.y.isFinite else { return }
+                let primary = isVerticalPaging ? translation.y : translation.x
+                if primary > maxPositiveExcursion {
+                    maxPositiveExcursion = primary
+                } else if -primary > maxNegativeExcursion {
+                    maxNegativeExcursion = -primary
+                }
+            }
+
+            mutating func finish(
+                translation: CGPoint,
+                velocity: CGPoint,
+                axisLength: CGFloat,
+                isVerticalPaging: Bool
+            ) -> Decision {
+                guard !hasTriggered else { return .none }
+                update(translation: translation, isVerticalPaging: isVerticalPaging)
+                hasTriggered = true
+                let primary = isVerticalPaging ? translation.y : translation.x
+                let oppositePeak = primary < 0 ? maxPositiveExcursion : maxNegativeExcursion
+                maxPositiveExcursion = 0
+                maxNegativeExcursion = 0
+                return ReducedMotionSwipe.decide(
+                    translation: translation,
+                    velocity: velocity,
+                    axisLength: axisLength,
+                    isVerticalPaging: isVerticalPaging,
+                    oppositePeakExcursion: oppositePeak
+                )
+            }
+        }
     }
 }

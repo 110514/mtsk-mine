@@ -255,6 +255,7 @@ private struct ReaderSettingsPage: View {
     @AppStorage("changLiang") private var keepScreenOn = false
     @AppStorage("tr_autoHomeIndicator") private var autoHideHomeIndicator = true
     @AppStorage("reader.page.turn.animation") private var pageTurnAnimationEnabled = true
+    @AppStorage(ReaderPreferencesStore.followsSystemReduceMotionKey) private var followsSystemReduceMotion = true
     @AppStorage(ReaderPrefetchPolicy.forwardCountKey) private var prefetchForwardCount = ReaderPrefetchPolicy.normalForwardCount
 
     private var currentWindowSafeAreaInsets: UIEdgeInsets {
@@ -421,6 +422,11 @@ private struct ReaderSettingsPage: View {
                     .foregroundStyle(.secondary)
                 Toggle("轻点翻页动画", isOn: $pageTurnAnimationEnabled)
                 Text("关闭后，轻点直接翻页，手指滑动仍跟手翻页。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle("跟随系统减弱动态效果", isOn: $followsSystemReduceMotion)
+                    .accessibilityIdentifier("reader.settings.followSystemReduceMotion")
+                Text("开启时在系统减弱动态效果下改用无动画滑动和点击翻页；关闭后仍按所选方式播放阅读器翻页动画。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Picker("小说自动预缓存", selection: $prefetchForwardCount) {

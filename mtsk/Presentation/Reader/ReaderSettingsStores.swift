@@ -820,6 +820,7 @@ struct ReaderLayoutEditSession: Equatable, Sendable {
 @MainActor
 final class ReaderPreferencesStore: ObservableObject {
     nonisolated static let readerTutorialNeverShowKey = "reader.tutorial.never.show"
+    nonisolated static let followsSystemReduceMotionKey = "reader.page.turn.followSystemReduceMotion"
     nonisolated static let themeIndexStorageKey = "reader.theme.index"
     nonisolated static let previousThemeIndexStorageKey = "reader.theme.previousIndex"
     nonisolated static let preferredNightThemeStorageKey = "reader.theme.preferredNightIndex"
@@ -874,6 +875,7 @@ final class ReaderPreferencesStore: ObservableObject {
         static let statusBarStatus = "r_statusBarStatus"
         static let turnPageType = "tr_turnPageType"
         static let pageTurnAnimationEnabled = "reader.page.turn.animation"
+        static let followsSystemReduceMotion = ReaderPreferencesStore.followsSystemReduceMotionKey
         static let showTime = "tr_showTime"
         static let showBatteryView = "tr_showBatView"
         static let showBatteryLabel = "tr_showBatLabel"
@@ -896,6 +898,8 @@ final class ReaderPreferencesStore: ObservableObject {
     @Published private(set) var dialogueHighlightRevision = 0
     private var dialogueHighlightObserver: NSObjectProtocol?
     private var standardLayoutReloadObserver: NSObjectProtocol?
+    private var configTransferImportObserver: NSObjectProtocol?
+    private var configTransferResetObserver: NSObjectProtocol?
 
     var globalDialogueHighlight: ReaderDialogueHighlightSettings {
         storedDialogueHighlight(forKey: Key.globalDialogueHighlight) ?? .init()
@@ -986,6 +990,7 @@ final class ReaderPreferencesStore: ObservableObject {
     @Published private var bookAppearance: BookAppearance?
     @Published private var standardLayout: ReaderLayoutPreferences
     @Published private(set) var isAdjustingTypography = false
+    private var isSyncingStandardPreferences = false
     private var fontObserver: NSObjectProtocol?
 
     /// 全局昼夜方案是否已开启（无论当前是否绑定了具体书籍，供设置页与全局开关使用）。
@@ -1267,7 +1272,18 @@ final class ReaderPreferencesStore: ObservableObject {
     @Published var autoHideHomeIndicator: Bool { didSet { defaults.set(autoHideHomeIndicator, forKey: Key.autoHideHomeIndicator) } }
     @Published var statusBarStatus: Int { didSet { defaults.set(statusBarStatus, forKey: Key.statusBarStatus) } }
     @Published var turnPageType: Int { didSet { defaults.set(turnPageType, forKey: Key.turnPageType) } }
-    @Published var pageTurnAnimationEnabled: Bool { didSet { defaults.set(pageTurnAnimationEnabled, forKey: Key.pageTurnAnimationEnabled) } }
+    @Published var pageTurnAnimationEnabled: Bool {
+        didSet {
+            guard !isSyncingStandardPreferences else { return }
+            defaults.set(pageTurnAnimationEnabled, forKey: Key.pageTurnAnimationEnabled)
+        }
+    }
+    @Published var followsSystemReduceMotion: Bool {
+        didSet {
+            guard !isSyncingStandardPreferences else { return }
+            defaults.set(followsSystemReduceMotion, forKey: Key.followsSystemReduceMotion)
+        }
+    }
     var showTime: Bool {
         get { layout.showTime }
         set { updateLayout(\.showTime, value: newValue, key: Key.showTime) }
@@ -1342,6 +1358,7 @@ final class ReaderPreferencesStore: ObservableObject {
         statusBarStatus = defaults.integer(forKey: Key.statusBarStatus)
         turnPageType = defaults.object(forKey: Key.turnPageType) as? Int ?? 0
         pageTurnAnimationEnabled = defaults.object(forKey: Key.pageTurnAnimationEnabled) as? Bool ?? true
+        followsSystemReduceMotion = defaults.object(forKey: Key.followsSystemReduceMotion) as? Bool ?? true
         readerTutorialCompleted = defaults.bool(forKey: Key.readerTutorialCompleted)
         readerTutorialNeverShow = defaults.bool(forKey: Self.readerTutorialNeverShowKey)
         hapticsEnabled = defaults.object(forKey: Key.hapticsEnabled) as? Bool ?? true
@@ -1372,6 +1389,28 @@ final class ReaderPreferencesStore: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.syncStandardPreferencesFromDefaults() }
+        }
+        configTransferImportObserver = NotificationCenter.default.addObserver(
+            forName: .appConfigurationDidImport,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let targetDefaults = notification.userInfo?[ConfigTransferService.defaultsUserInfoKey] as? UserDefaults
+            MainActor.assumeIsolated {
+                guard let self, targetDefaults == nil || targetDefaults === self.defaults else { return }
+                self.syncPageTurnPreferencesFromDefaults()
+            }
+        }
+        configTransferResetObserver = NotificationCenter.default.addObserver(
+            forName: .appConfigurationDidReset,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let targetDefaults = notification.userInfo?[ConfigTransferService.defaultsUserInfoKey] as? UserDefaults
+            MainActor.assumeIsolated {
+                guard let self, targetDefaults == nil || targetDefaults === self.defaults else { return }
+                self.syncPageTurnPreferencesFromDefaults()
+            }
         }
         bookAppearanceAccessObservation = bookAppearanceGate?.accessChanges(for: .readerBookAppearance).sink { [weak self] allowed in
             MainActor.assumeIsolated {
@@ -1498,6 +1537,8 @@ final class ReaderPreferencesStore: ObservableObject {
     /// 从 UserDefaults 重新同步最新落盘的默认排版、默认背景、自动深色和全局方案，
     /// 避免在设置页通过 @AppStorage 修改后新建方案仍读到旧内存缓存。
     func syncStandardPreferencesFromDefaults() {
+        isSyncingStandardPreferences = true
+        defer { isSyncingStandardPreferences = false }
         let latestLayout = Self.loadStandardLayout(from: defaults, deviceClass: Self.defaultDeviceClass)
         if standardLayout != latestLayout {
             standardLayout = latestLayout
@@ -1518,6 +1559,7 @@ final class ReaderPreferencesStore: ObservableObject {
         if standardAutoDarkMode != latestAutoDarkMode {
             standardAutoDarkMode = latestAutoDarkMode
         }
+        syncPageTurnPreferencesFromDefaults()
         let latestGlobal = loadGlobalAppearance()
         if globalAppearance != latestGlobal {
             globalAppearance = latestGlobal
@@ -1530,6 +1572,20 @@ final class ReaderPreferencesStore: ObservableObject {
         }
     }
 
+    private func syncPageTurnPreferencesFromDefaults() {
+        let wasSyncing = isSyncingStandardPreferences
+        isSyncingStandardPreferences = true
+        defer { isSyncingStandardPreferences = wasSyncing }
+        let latestPageTurnAnimation = defaults.object(forKey: Key.pageTurnAnimationEnabled) as? Bool ?? true
+        if pageTurnAnimationEnabled != latestPageTurnAnimation {
+            pageTurnAnimationEnabled = latestPageTurnAnimation
+        }
+        let latestFollowsReduceMotion = defaults.object(forKey: Key.followsSystemReduceMotion) as? Bool ?? true
+        if followsSystemReduceMotion != latestFollowsReduceMotion {
+            followsSystemReduceMotion = latestFollowsReduceMotion
+        }
+    }
+
     deinit {
         if let fontObserver {
             NotificationCenter.default.removeObserver(fontObserver)
@@ -1539,6 +1595,12 @@ final class ReaderPreferencesStore: ObservableObject {
         }
         if let standardLayoutReloadObserver {
             NotificationCenter.default.removeObserver(standardLayoutReloadObserver)
+        }
+        if let configTransferImportObserver {
+            NotificationCenter.default.removeObserver(configTransferImportObserver)
+        }
+        if let configTransferResetObserver {
+            NotificationCenter.default.removeObserver(configTransferResetObserver)
         }
     }
 

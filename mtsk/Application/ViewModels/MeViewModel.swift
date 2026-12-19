@@ -683,6 +683,7 @@ enum BackupConstants {
         ReaderSwipeGestureConfiguration.hintEnabledStorageKey: .bool,
         ReaderTapZoneConfiguration.key: .string,
         "reader.page.turn.animation": .bool,
+        ReaderPreferencesStore.followsSystemReduceMotionKey: .bool,
         "tr_showTime": .bool,
         "tr_showBatView": .bool,
         "tr_showBatLabel": .bool,

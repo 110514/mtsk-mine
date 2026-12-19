@@ -1306,6 +1306,7 @@ private struct ReaderScreen: View {
                         dialogueHighlight: readerPreferences.effectiveDialogueHighlight(
                             for: viewModel.bookID, allowed: allowsDialogueHighlight),
                         pageTurnAnimationEnabled: readerPreferences.pageTurnAnimationEnabled,
+                        followsSystemReduceMotion: readerPreferences.followsSystemReduceMotion,
                         pageInfoVisibility: pageInfoVisibility,
                         pageInfoSnapshot: pageInfoSnapshot,
                         useDoubleColumnOnPad: iPadDoubleCol,
@@ -2161,7 +2162,7 @@ private struct ReaderScreen: View {
         case .settings:
             return ReaderSettingsPanelMetrics.settingsIdealHeight
         case .paging:
-            return 278
+            return 360
         case .fonts:
             return 348
         case .theme:
@@ -2230,12 +2231,16 @@ private struct ReaderScreen: View {
             currentPage: currentPage,
             turnPageType: readerPreferences.turnPageType,
             pageTurnAnimationEnabled: readerPreferences.pageTurnAnimationEnabled,
+            followsSystemReduceMotion: readerPreferences.followsSystemReduceMotion,
             onBack: nil,
             onTurnPageTypeChange: { newType in
                 readerPreferences.turnPageType = newType
             },
             onPageTurnAnimationChange: { enabled in
                 readerPreferences.pageTurnAnimationEnabled = enabled
+            },
+            onFollowsSystemReduceMotionChange: { enabled in
+                readerPreferences.followsSystemReduceMotion = enabled
             },
             onProgressChange: { value in
                 guard let page = ReaderPaginationController.pageIndex(forProgress: value, totalPages: totalPages) else { return }
@@ -5821,9 +5826,11 @@ struct ReaderPagingPanel: View {
     let currentPage: Int
     let turnPageType: Int
     let pageTurnAnimationEnabled: Bool
+    var followsSystemReduceMotion: Bool = true
     var onBack: (() -> Void)? = nil
     let onTurnPageTypeChange: (Int) -> Void
     let onPageTurnAnimationChange: (Bool) -> Void
+    var onFollowsSystemReduceMotionChange: (Bool) -> Void = { _ in }
     let onProgressChange: (Double) -> Void
     let onPreviousChapter: () -> Void
     let onNextChapter: () -> Void
@@ -5938,6 +5945,31 @@ struct ReaderPagingPanel: View {
                 )
                 .labelsHidden()
                 .tint(.orange)
+            }
+            .padding(.horizontal, AppSpacing.large)
+            .padding(.vertical, 10)
+
+            ReaderSettingsDivider()
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Label("跟随系统减弱动态效果", systemImage: "figure.walk.motion")
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.82))
+                    Spacer()
+                    Toggle(
+                        "跟随系统减弱动态效果",
+                        isOn: Binding(
+                            get: { followsSystemReduceMotion },
+                            set: onFollowsSystemReduceMotionChange
+                        )
+                    )
+                    .labelsHidden()
+                    .tint(.orange)
+                    .accessibilityIdentifier("reader.paging.followSystemReduceMotion")
+                }
+                Text("关闭后，即使系统开启减弱动态效果，阅读器仍播放所选翻页动画。")
+                    .appChromeFont(size: 12, weight: .regular)
+                    .foregroundStyle(ReadingChromeStyle.onChrome(0.46))
             }
             .padding(.horizontal, AppSpacing.large)
             .padding(.vertical, 10)

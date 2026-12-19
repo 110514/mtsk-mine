@@ -282,6 +282,7 @@ enum ConfigTransferCatalog {
         ConfigTransferSwitch("tr_turnPageType", .int, "翻页方式", .reader,
                              validator: intIn(Bounds.turnPage)),
         ConfigTransferSwitch("reader.page.turn.animation", .bool, "翻页动画", .reader),
+        ConfigTransferSwitch(ReaderPreferencesStore.followsSystemReduceMotionKey, .bool, "跟随系统减弱动态效果", .reader),
         ConfigTransferSwitch("tr_iPadDoubleCol", .bool, "iPad 双栏显示", .reader),
         ConfigTransferSwitch("tr_autoDarkModel", .bool, "自动切换日夜间模式", .reader),
         ConfigTransferSwitch("tr_autoHomeIndicator", .bool, "自动隐藏 Home 指示条", .reader),

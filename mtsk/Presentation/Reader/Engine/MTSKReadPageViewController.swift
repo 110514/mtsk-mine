@@ -124,8 +124,15 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
     public var themeBackgroundColor: UIColor = .systemBackground {
         didSet {
             guard oldValue != themeBackgroundColor else { return }
-            view.backgroundColor = themeBackgroundColor
+            viewIfLoaded?.backgroundColor = themeBackgroundColor
             updateSpineGutterAppearance()
+        }
+    }
+
+    public var themeBackgroundImage: UIImage? {
+        didSet {
+            guard oldValue !== themeBackgroundImage else { return }
+            applyBackgroundImage()
         }
     }
 
@@ -186,6 +193,7 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
     public var rightMargin: CGFloat = 20
 
     // 视图组件
+    private let backgroundImageView = UIImageView()
     public let titleLabel = UILabel()
     /// 章首页正文顶部的大号标题（只在第一页出现）。
     private let chapterHeadingLabel = UILabel()
@@ -245,6 +253,14 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
 
     private func setupUI() {
         view.backgroundColor = themeBackgroundColor
+        backgroundImageView.contentMode = .scaleToFill
+        backgroundImageView.isUserInteractionEnabled = false
+        backgroundImageView.accessibilityElementsHidden = true
+        backgroundImageView.isOpaque = true
+        backgroundImageView.frame = view.bounds
+        backgroundImageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.insertSubview(backgroundImageView, at: 0)
+        applyBackgroundImage()
         textViewL.speakingColor = speakingColor
         textViewR.speakingColor = speakingColor
 
@@ -316,6 +332,11 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
         selectionOverlay = overlay
 
         applyChromeContent()
+    }
+
+    private func applyBackgroundImage() {
+        backgroundImageView.image = themeBackgroundImage
+        backgroundImageView.isHidden = (themeBackgroundImage == nil)
     }
 
     private func applyThemeTextColor() {
@@ -390,6 +411,7 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
     private func updateLayout() {
         let bounds = view.bounds
         guard bounds.width > 1, bounds.height > 1 else { return }
+        backgroundImageView.frame = bounds
 
         let layout = viewportLayout ?? ReaderViewportLayout(
             bounds: bounds, safeAreaInsets: ReaderViewportLayout.safeAreaInsets(in: view),
@@ -912,6 +934,24 @@ public final class MTSKReadPageViewController: UIViewController, UIGestureRecogn
     /// 供容器识别菜单内按钮点击，防止外层翻页点按手势截断按钮响应。
     func isMenuTouch(_ touch: UITouch) -> Bool {
         selectionOverlay?.isMenuTouch(touch) ?? false
+    }
+
+    /// 供容器判断触摸是否落在选区水滴光标拖拽感应范围内。
+    func isTouchingSelectionCursor(_ touch: UITouch) -> Bool {
+        guard let overlay = selectionOverlay, overlay.isShowingCursors else { return false }
+        let point = touch.location(in: view)
+        return overlay.hitTestCursorHandle(at: point, radiusPadding: 30) != nil
+    }
+
+    /// 正在进行长按选词、拖光标或当前已有选区/操作条展示。
+    var isSelectionGestureActive: Bool {
+        hasTextSelection
+            || isDraggingCursor
+            || longPressWordDrag != nil
+            || longPressGesture?.state == .began
+            || longPressGesture?.state == .changed
+            || cursorPanGesture?.state == .began
+            || cursorPanGesture?.state == .changed
     }
 
     /// 更新当前页左右的持久化划线与笔记装饰。
