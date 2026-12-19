@@ -2374,8 +2374,15 @@ struct AboutPage: View {
     @State private var diagnosticExcludedCategories: Set<LogCategory> = []
     @State private var diagnosticExcludingSensitive = false
     @State private var isBuildingPreview = false
+    @State private var isResetRuntimeLogsConfirmPresented = false
+    @State private var isResettingRuntimeLogs = false
     @State private var isXProfileActionPresented = false
     @State private var didCopyXProfileLink = false
+
+    private var isLogOperationBusy: Bool {
+        isBuildingPreview || isResettingRuntimeLogs || sharePresenter.isBusy
+            || diagnosticPreview != nil || pendingDiagnosticShareURL != nil
+    }
 
     private let contactGroupURL = URL(string: "https://qm.qq.com/q/hnQ9sXO6Uo")!
     private let developerGroupURL = URL(string: "https://qm.qq.com/q/izSWsOvSv0")!
@@ -2468,6 +2475,19 @@ struct AboutPage: View {
                 .accessibilityIdentifier("about.developerGroup")
             actionRow("联系我们", subtitle: String(localized: "点击链接加入群聊【红笺墨语】"))
             actionRow("发送日志", subtitle: String(localized: "预览确认后导出最近日志与书源回放记录"))
+                .disabled(isLogOperationBusy)
+            actionRow("重置运行日志", subtitle: String(localized: "清空本机运行记录，从现在开始重新记录"))
+                .accessibilityIdentifier("about.resetRuntimeLogs")
+                .disabled(isLogOperationBusy)
+                .alert("重置运行日志？", isPresented: $isResetRuntimeLogsConfirmPresented) {
+                    Button("取消", role: .cancel) {}
+                    Button("确认重置", role: .destructive) {
+                        confirmResetRuntimeLogs()
+                    }
+                    .disabled(isLogOperationBusy)
+                } message: {
+                    Text("将清空本机运行日志并立即重新记录。书架、书源、阅读进度、下载内容和登录状态不受影响。已有导出文件、书源回放和系统崩溃记录会保留。")
+                }
             actionRow("分享 App")
             actionRow("隐私政策")
             actionRow("用户协议")
@@ -2552,8 +2572,7 @@ struct AboutPage: View {
 
     private func actionRow(_ title: String, subtitle: String? = nil, subtitleLineLimit: Int = 1) -> some View {
         Button {
-            guard !isBuildingPreview, !sharePresenter.isBusy,
-                  diagnosticPreview == nil, pendingDiagnosticShareURL == nil else { return }
+            guard !isLogOperationBusy else { return }
             handleAction(title)
         } label: {
             HStack {
@@ -2605,6 +2624,8 @@ struct AboutPage: View {
             isDisclaimerPresented = true
         case "发送日志":
             buildDiagnosticPreview()
+        case "重置运行日志":
+            isResetRuntimeLogsConfirmPresented = true
         case "版本更新":
             openURL(AppAnnouncements.officialWebsiteURL)
         case "分享 App":
@@ -2619,7 +2640,7 @@ struct AboutPage: View {
 
     /// 先搭预览快照再弹确认页；快照构建在后台线程，不卡 UI。
     private func buildDiagnosticPreview() {
-        guard !isBuildingPreview else { return }
+        guard !isLogOperationBusy else { return }
         isBuildingPreview = true
         diagnosticExcludedCategories = []
         diagnosticExcludingSensitive = false
@@ -2635,6 +2656,24 @@ struct AboutPage: View {
                 } else {
                     diagnosticPreview = preview
                 }
+            }
+        }
+    }
+
+    private func confirmResetRuntimeLogs() {
+        guard !isLogOperationBusy else { return }
+        isResettingRuntimeLogs = true
+        let logger = container.logger
+        Task { @MainActor in
+            defer { isResettingRuntimeLogs = false }
+            do {
+                try await logger.resetRuntimeLogs()
+                diagnosticPreview = nil
+                diagnosticExcludedCategories = []
+                diagnosticExcludingSensitive = false
+                shareErrorMessage = String(localized: "运行日志已重置，正在记录新日志")
+            } catch {
+                shareErrorMessage = String(localized: "运行日志未完全清空，请重试")
             }
         }
     }

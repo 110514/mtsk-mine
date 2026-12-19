@@ -21,10 +21,8 @@ struct DiscoverView<Detail: View>: View {
     @State private var isControlsSheetPresented = false
     @State private var pendingExploreControl: ExploreControlSelection?
     @State private var sourceSheetAlias: String?
-    @State private var settingsSourceAlias: String?
+    @State private var sourceSheetUsesDiscoverResume = false
     @AppStorage("discover.prefersCurated") private var prefersCurated = false
-    /// 精选缓存代次：下拉刷新、登录面板关闭后加一，让精选 / 分类 / 榜单重新取数。
-    @State private var reloadKey = 0
     let bottomSafeAreaInset: CGFloat
     let onManageSources: () -> Void
     let onOpenSourceSettings: (String) -> Void
@@ -62,7 +60,6 @@ struct DiscoverView<Detail: View>: View {
             .accessibilityIdentifier("discover.scroll")
             .scrollViewRefreshable {
                 await viewModel.refreshCurrentSource()
-                reloadKey += 1
             }
         }
         .background(appearance.hasTransparentPageBackground ? Color.clear : InkPaper.pageCanvas)
@@ -77,14 +74,7 @@ struct DiscoverView<Detail: View>: View {
             }
         }
         .task {
-            if let settingsSourceAlias, settingsSourceAlias == viewModel.selectedSource?.alias {
-                self.settingsSourceAlias = nil
-                await viewModel.refreshCurrentSource()
-                reloadKey += 1
-            } else {
-                settingsSourceAlias = nil
-                await viewModel.activateAndLoadIfNeeded()
-            }
+            await viewModel.activateAndSyncAfterAppear()
         }
         .onDisappear {
             activeLoadTask?.cancel()
@@ -96,14 +86,30 @@ struct DiscoverView<Detail: View>: View {
             expandedCategoryDimensions.removeAll()
         }
         .onChangeCompat(of: authCoordinator.pending?.source.alias) { alias in
-            // 登录面板里的「书源设置」等按钮会改源变量；面板关闭后按新设置重新生成发现分类。
-            if alias != nil {
-                sourceSheetAlias = alias
-            } else if let closed = sourceSheetAlias {
+            guard !viewModel.isDeactivated else {
                 sourceSheetAlias = nil
-                guard closed == viewModel.selectedSource?.alias else { return }
-                startLoad { await viewModel.refreshCurrentSource() }
-                reloadKey += 1
+                sourceSheetUsesDiscoverResume = false
+                return
+            }
+            // 登录面板里的「书源设置」等按钮会改源变量；仅在实际发生变更时重新生成发现分类。
+            if let alias {
+                sourceSheetAlias = alias
+                sourceSheetUsesDiscoverResume = authCoordinator.pending?.intent?.action?.kind == .reloadDiscoverEntry
+                viewModel.beginAuthSheetObservation(for: alias)
+            } else if let closed = sourceSheetAlias {
+                let usesDiscoverResume = sourceSheetUsesDiscoverResume
+                sourceSheetAlias = nil
+                sourceSheetUsesDiscoverResume = false
+                if usesDiscoverResume,
+                   closed == viewModel.selectedSource?.alias,
+                   authCoordinator.phase != .idle {
+                    // 发现页直接登录成功时由 `.reloadDiscoverEntry` 恢复动作负责刷新一次，避免重复请求。
+                    viewModel.clearAuthSheetObservation(for: closed)
+                    return
+                }
+                if viewModel.consumeAuthSheetRefreshIfNeeded(closedSourceAlias: closed) {
+                    startLoad { await viewModel.refreshCurrentSource() }
+                }
             }
         }
         .sheet(isPresented: $isControlsSheetPresented, onDismiss: runPendingExploreControl) {
@@ -138,7 +144,7 @@ struct DiscoverView<Detail: View>: View {
                     .padding(.top, 28)
             } else if prefersCurated && canBrowseCollections {
                 DiscoverCollections(viewModel: viewModel, sourceName: currentSourceName,
-                                    detailFactory: detailFactory, reloadKey: reloadKey)
+                                    detailFactory: detailFactory, reloadKey: viewModel.curatedReloadRevision)
             } else {
                 topTabBar
                 if !viewModel.activeEntries.isEmpty {
@@ -204,7 +210,7 @@ struct DiscoverView<Detail: View>: View {
                     .accessibilityIdentifier("discover.source.controls")
                 }
                 Button {
-                    settingsSourceAlias = source.alias
+                    viewModel.beginSettingsRoundTrip(for: source)
                     onOpenSourceSettings(source.alias)
                 } label: {
                     Image(systemName: "gearshape").frame(width: 44, height: 44)

@@ -5,6 +5,7 @@
 //  Created by Codex on 2026/3/20.
 //
 
+import CryptoKit
 import Foundation
 
 @MainActor
@@ -44,6 +45,7 @@ final class DiscoverViewModel: ObservableObject {
     @Published private(set) var exploreControlNotice: String?
     @Published private(set) var isRunningExploreControl = false
     @Published var isSourceSheetPresented = false
+    @Published private(set) var curatedReloadRevision = 0
 
     private enum StorageKey {
         static let preferredSourceAlias = "discover.preferredSourceAlias"
@@ -69,7 +71,7 @@ final class DiscoverViewModel: ObservableObject {
     private var inFlightSwitchToken: UUID?
     /// 发现页离开屏幕（cancelActiveLoads）到重新出现（activateAndLoadIfNeeded）之间为 true：
     /// 这期间跑完的切换不加载首屏，等页面重新出现时由 loadIfNeeded 接上。
-    private var isDeactivated = false
+    private(set) var isDeactivated = false
     private var loadingEntryKey: DiscoverLoadKey?
     private var loadedEntryKey: DiscoverLoadKey?
     private var entryActionOverrides: [String: NormalizedSourceAction] = [:]
@@ -85,6 +87,29 @@ final class DiscoverViewModel: ObservableObject {
     /// Set by RootView; catalog/entry failures land in exports when present.
     private let appLogger: AppLogger?
     private let onInvalidateResponseCache: ((StoredSource) -> Void)?
+    private let cookieManager: CookieManager
+    private let exploreInfoStore: ExploreInfoStore
+    private var settingsRoundTripBaseline: SourceRoundTripBaseline?
+    private var authSheetBaseline: SourceRoundTripBaseline?
+    private var failedLoginFormTransitionsBySource: [String: [SourceFailedLoginFormTransition]] = [:]
+    private var pendingAuthChangedAliases: Set<String> = []
+
+    private struct SourceRuntimeSettingsSnapshot: Equatable {
+        let alias: String
+        let sourceVariableDigest: Data
+        let authLoginInfoDigest: Data
+        let fallbackLoginInfoDigest: Data
+        let loginHeaderDigest: Data
+        let exploreInfoDigest: Data
+        let xbsScriptSharingGrant: String?
+        let xbsReadingPreferencesGrant: String?
+        let xbsCopyCacheSignature: String?
+    }
+
+    private struct SourceRoundTripBaseline {
+        let source: StoredSource
+        let runtimeSettings: SourceRuntimeSettingsSnapshot
+    }
 
     private struct DiscoverLoadKey: Equatable {
         let sourceAlias: String
@@ -104,7 +129,9 @@ final class DiscoverViewModel: ObservableObject {
         discoverEntryResolver: DiscoverEntryResolver,
         userDefaults: UserDefaults = .standard,
         appLogger: AppLogger? = nil,
-        onInvalidateResponseCache: ((StoredSource) -> Void)? = nil
+        onInvalidateResponseCache: ((StoredSource) -> Void)? = nil,
+        cookieManager: CookieManager = .shared,
+        exploreInfoStore: ExploreInfoStore = .shared
     ) {
         self.sourceRepository = sourceRepository
         self.fetchSourceBookWorldUseCase = fetchSourceBookWorldUseCase
@@ -112,6 +139,8 @@ final class DiscoverViewModel: ObservableObject {
         self.userDefaults = userDefaults
         self.appLogger = appLogger
         self.onInvalidateResponseCache = onInvalidateResponseCache
+        self.cookieManager = cookieManager
+        self.exploreInfoStore = exploreInfoStore
         self.hiddenEmptyEntryTimesBySource = Self.restoreHiddenEmptyEntryTimes(from: userDefaults)
         MemoryPressureCoordinator.shared.register(self)
     }
@@ -138,20 +167,298 @@ final class DiscoverViewModel: ObservableObject {
         await load()
     }
 
-    func activateAndLoadIfNeeded() async {
+    func activate() {
         isDeactivated = false
-        if deferredCancellationTask != nil {
-            cancelDeferredCancellationReset()
-            if activeBookWorldTask == nil {
-                if isLoading {
-                    isLoading = false
+        cancelDeferredCancellationReset()
+        if activeBookWorldTask == nil, inFlightSwitchToken == nil {
+            if isLoading {
+                isLoading = false
+            }
+            if isLoadingMore {
+                isLoadingMore = false
+            }
+        }
+    }
+
+    func activateAndLoadIfNeeded() async {
+        activate()
+        await loadIfNeeded()
+    }
+
+    func beginSettingsRoundTrip(for source: StoredSource) {
+        failedLoginFormTransitionsBySource.removeValue(forKey: source.alias)
+        settingsRoundTripBaseline = SourceRoundTripBaseline(
+            source: source,
+            runtimeSettings: runtimeSettingsSnapshot(for: source)
+        )
+    }
+
+    func markAuthStateChanged(for sources: [StoredSource]) {
+        for source in sources {
+            pendingAuthChangedAliases.insert(source.alias)
+            failedLoginFormTransitionsBySource.removeValue(forKey: source.alias)
+        }
+    }
+
+    func recordFailedLoginFormTransition(_ transition: SourceFailedLoginFormTransition) {
+        guard settingsRoundTripBaseline?.source.alias == transition.sourceAlias
+                || authSheetBaseline?.source.alias == transition.sourceAlias else {
+            return
+        }
+        var list = failedLoginFormTransitionsBySource[transition.sourceAlias, default: []]
+        if list.count >= 32 {
+            list.removeFirst(list.count - 31)
+        }
+        list.append(transition)
+        failedLoginFormTransitionsBySource[transition.sourceAlias] = list
+    }
+
+    func beginAuthSheetObservation(for sourceAlias: String) {
+        if let current = selectedSource, current.alias == sourceAlias {
+            if settingsRoundTripBaseline?.source.alias != sourceAlias {
+                failedLoginFormTransitionsBySource.removeValue(forKey: sourceAlias)
+            }
+            authSheetBaseline = SourceRoundTripBaseline(
+                source: current,
+                runtimeSettings: runtimeSettingsSnapshot(for: current)
+            )
+        } else {
+            authSheetBaseline = nil
+        }
+    }
+
+    func clearAuthSheetObservation(for sourceAlias: String) {
+        if authSheetBaseline?.source.alias == sourceAlias {
+            authSheetBaseline = nil
+            if settingsRoundTripBaseline?.source.alias != sourceAlias {
+                failedLoginFormTransitionsBySource.removeValue(forKey: sourceAlias)
+            }
+        }
+    }
+
+    func consumeAuthSheetRefreshIfNeeded(closedSourceAlias: String) -> Bool {
+        let baseline = authSheetBaseline
+        authSheetBaseline = nil
+        guard let current = selectedSource else { return false }
+        let failedTransitions = failedLoginFormTransitionsBySource.removeValue(forKey: current.alias) ?? []
+        if pendingAuthChangedAliases.remove(current.alias) != nil {
+            return true
+        }
+        if let baseline, baseline.source.alias == current.alias, closedSourceAlias == current.alias {
+            if Self.hasSourceRuleChanged(from: baseline.source, to: current) {
+                return true
+            }
+            return Self.hasRuntimeSettingsChanged(
+                from: baseline.runtimeSettings,
+                to: runtimeSettingsSnapshot(for: current),
+                failedLoginTransitions: failedTransitions
+            )
+        }
+        return false
+    }
+
+    func activateAndSyncAfterAppear() async {
+        guard let current = selectedSource else {
+            settingsRoundTripBaseline = nil
+            await activateAndLoadIfNeeded()
+            return
+        }
+        let currentAlias = current.alias
+        if let roundTrip = settingsRoundTripBaseline, roundTrip.source.alias == currentAlias {
+            let liveSource: StoredSource?
+            do {
+                liveSource = try await sourceRepository.fetchSource(alias: currentAlias)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, selectedSource?.alias == currentAlias else { return }
+                activate()
+                errorMessage = error.localizedDescription
+                appLogger?.log(
+                    "discover source refresh check failed: sourceID=\(currentAlias) error=\(error.localizedDescription)",
+                    category: .source,
+                    level: .error
+                )
+                return
+            }
+            guard !Task.isCancelled, selectedSource?.alias == currentAlias else { return }
+            if settingsRoundTripBaseline?.source.alias == currentAlias {
+                settingsRoundTripBaseline = nil
+            }
+            let hasPendingAuthChange = pendingAuthChangedAliases.remove(currentAlias) != nil
+            let failedTransitions = failedLoginFormTransitionsBySource.removeValue(forKey: currentAlias) ?? []
+            guard let live = liveSource,
+                  live.alias == currentAlias,
+                  SourceSummary(live).isDiscoverEligible else {
+                guard !Task.isCancelled else { return }
+                await refreshSourceCatalog()
+                guard !Task.isCancelled else { return }
+                activate()
+                if let replacement = selectedSource,
+                   replacement.alias != currentAlias,
+                   SourceSummary(replacement).isDiscoverEligible {
+                    await loadIfNeeded()
                 }
-                if isLoadingMore {
-                    isLoadingMore = false
+                return
+            }
+            let ruleChanged = Self.hasSourceRuleChanged(from: roundTrip.source, to: live)
+            let stateChanged = Self.hasRuntimeSettingsChanged(
+                from: roundTrip.runtimeSettings,
+                to: runtimeSettingsSnapshot(for: live),
+                failedLoginTransitions: failedTransitions
+            )
+            if ruleChanged || stateChanged || hasPendingAuthChange {
+                activate()
+                if ruleChanged {
+                    selectedSource = live
+                }
+                await refreshCurrentSource()
+                return
+            }
+            await activateAndLoadIfNeeded()
+            return
+        }
+        settingsRoundTripBaseline = nil
+        if pendingAuthChangedAliases.remove(currentAlias) != nil {
+            failedLoginFormTransitionsBySource.removeValue(forKey: currentAlias)
+            activate()
+            await refreshCurrentSource()
+            return
+        }
+        await activateAndLoadIfNeeded()
+    }
+
+    private func runtimeSettingsSnapshot(for source: StoredSource) -> SourceRuntimeSettingsSnapshot {
+        let authKey = source.cookiePartitionKey
+        let legadoKey = source.source.legadoSource?.bookSourceUrl ?? source.bookSourceUrl
+        let cookieKeys = legadoKey == authKey ? [authKey] : [authKey, legadoKey]
+
+        let variableParts = cookieKeys.map { key in
+            "\(key)=\(Self.canonicalJSONString(cookieManager.getSourceVariable(for: key)))"
+        }.joined(separator: "\u{1e}")
+        let authLoginInfoDigest = SourceFailedLoginFormTransition.loginInfoDigest(
+            sourceKey: authKey,
+            map: cookieManager.getLoginInfoMap(for: authKey)
+        )
+        let fallbackLoginInfoDigest = legadoKey == authKey
+            ? Data()
+            : SourceFailedLoginFormTransition.loginInfoDigest(
+                sourceKey: legadoKey,
+                map: cookieManager.getLoginInfoMap(for: legadoKey)
+            )
+        let loginHeaderParts = cookieKeys.map { key in
+            "\(key)=\(Self.canonicalSortedDictionary(cookieManager.getLoginHeaderMap(for: key)))"
+        }.joined(separator: "\u{1e}")
+        let exploreInfoText = source.source.legadoSource.map {
+            Self.canonicalSortedDictionary(exploreInfoStore.infoMap(forSource: $0.bookSourceUrl))
+        } ?? ""
+
+        let isNativeXBS = SourceRuntimeEngine.isNativeXiangse(source.normalized.ruleEngine)
+        let sharingGrant = isNativeXBS ? userDefaults.string(forKey: "xbs.scriptSharing." + source.alias) : nil
+        let readingPrefGrant = isNativeXBS ? userDefaults.string(forKey: "xbs.readingPreferences." + source.alias) : nil
+        let copyCacheSignature = isNativeXBS
+            ? userDefaults.string(forKey: "xbs.copyCache." + source.alias)?
+                .split(separator: ".", maxSplits: 1)
+                .first
+                .map(String.init)
+            : nil
+
+        return SourceRuntimeSettingsSnapshot(
+            alias: source.alias,
+            sourceVariableDigest: Self.sha256Digest(variableParts),
+            authLoginInfoDigest: authLoginInfoDigest,
+            fallbackLoginInfoDigest: fallbackLoginInfoDigest,
+            loginHeaderDigest: Self.sha256Digest(loginHeaderParts),
+            exploreInfoDigest: Self.sha256Digest(exploreInfoText),
+            xbsScriptSharingGrant: sharingGrant,
+            xbsReadingPreferencesGrant: readingPrefGrant,
+            xbsCopyCacheSignature: copyCacheSignature
+        )
+    }
+
+    private static func hasSourceRuleChanged(from baseline: StoredSource, to live: StoredSource) -> Bool {
+        if baseline.updatedAt == live.updatedAt,
+           baseline.importedAt == live.importedAt,
+           baseline.normalized.isEnabled == live.normalized.isEnabled,
+           StoredSource.sameUTF8Bytes(baseline.alias, live.alias),
+           StoredSource.sameUTF8Bytes(baseline.rawJSON, live.rawJSON) {
+            return false
+        }
+        if !StoredSource.sameUTF8Bytes(baseline.rawJSON, live.rawJSON) {
+            return true
+        }
+        return baseline.source != live.source || baseline.normalized != live.normalized
+    }
+
+    private static func hasRuntimeSettingsChanged(
+        from baseline: SourceRuntimeSettingsSnapshot,
+        to current: SourceRuntimeSettingsSnapshot,
+        failedLoginTransitions: [SourceFailedLoginFormTransition]
+    ) -> Bool {
+        if baseline.sourceVariableDigest != current.sourceVariableDigest
+            || baseline.fallbackLoginInfoDigest != current.fallbackLoginInfoDigest
+            || baseline.loginHeaderDigest != current.loginHeaderDigest
+            || baseline.exploreInfoDigest != current.exploreInfoDigest
+            || baseline.xbsScriptSharingGrant != current.xbsScriptSharingGrant
+            || baseline.xbsReadingPreferencesGrant != current.xbsReadingPreferencesGrant
+            || baseline.xbsCopyCacheSignature != current.xbsCopyCacheSignature {
+            return true
+        }
+        return !isExplainedByFailedLoginFormOnly(
+            from: baseline.authLoginInfoDigest,
+            to: current.authLoginInfoDigest,
+            transitions: failedLoginTransitions
+        )
+    }
+
+    private static func isExplainedByFailedLoginFormOnly(
+        from baselineDigest: Data,
+        to currentDigest: Data,
+        transitions: [SourceFailedLoginFormTransition]
+    ) -> Bool {
+        if baselineDigest == currentDigest {
+            return true
+        }
+        guard !transitions.isEmpty else {
+            return false
+        }
+        var visited: Set<Data> = [baselineDigest]
+        var frontier: [Data] = [baselineDigest]
+        while let digest = frontier.popLast() {
+            for transition in transitions where transition.beforeLoginInfoDigest == digest {
+                let next = transition.afterLoginInfoDigest
+                if next == currentDigest {
+                    return true
+                }
+                if visited.insert(next).inserted {
+                    frontier.append(next)
                 }
             }
         }
-        await loadIfNeeded()
+        return false
+    }
+
+    private static func canonicalJSONString(_ raw: String?) -> String {
+        guard let raw, !raw.isEmpty else { return "" }
+        guard let data = raw.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              JSONSerialization.isValidJSONObject(object),
+              let normalized = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+              let string = String(data: normalized, encoding: .utf8) else {
+            return raw
+        }
+        return string
+    }
+
+    private static func canonicalSortedDictionary(_ map: [String: String]) -> String {
+        guard !map.isEmpty else { return "" }
+        return map.sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: "\u{1f}")
+    }
+
+    private static func sha256Digest(_ text: String) -> Data {
+        Data(SHA256.hash(data: Data(text.utf8)))
     }
 
     func loadSourceCatalogIfNeeded() async {
@@ -374,7 +681,9 @@ final class DiscoverViewModel: ObservableObject {
     private func performSwitchSource(_ source: StoredSource) async {
         guard !Task.isCancelled else { return }
         cancelDeferredCancellationReset()
-        if let currentSource = selectedSource,
+        let authChanged = pendingAuthChangedAliases.remove(source.alias) != nil
+        if !authChanged,
+           let currentSource = selectedSource,
            currentSource.alias == source.alias,
            currentSource.rawJSON == source.rawJSON,
            currentSource.source == source.source,
@@ -387,12 +696,20 @@ final class DiscoverViewModel: ObservableObject {
             }
         }
 
-        if let current = selectedSource, current.alias == source.alias,
-           current.rawJSON != source.rawJSON || current.source != source.source || current.normalized != source.normalized {
+        if authChanged || (
+            selectedSource?.alias == source.alias && (
+                selectedSource?.rawJSON != source.rawJSON
+                    || selectedSource?.source != source.source
+                    || selectedSource?.normalized != source.normalized
+            )
+        ) {
             bookWorldCache.removeAll()
             hiddenEmptyEntryTimesBySource[source.alias] = nil
             persistHiddenEmptyEntryTimes()
         }
+        settingsRoundTripBaseline = nil
+        authSheetBaseline = nil
+        failedLoginFormTransitionsBySource.removeValue(forKey: source.alias)
         let switchToken = UUID()
         activeLoadToken = switchToken
         activeBookWorldTask?.cancel()
@@ -564,6 +881,14 @@ final class DiscoverViewModel: ObservableObject {
             await loadIfNeeded()
             return
         }
+        pendingAuthChangedAliases.remove(source.alias)
+        failedLoginFormTransitionsBySource.removeValue(forKey: source.alias)
+        if settingsRoundTripBaseline?.source.alias == source.alias {
+            settingsRoundTripBaseline = nil
+        }
+        if authSheetBaseline?.source.alias == source.alias {
+            authSheetBaseline = nil
+        }
         let token = UUID()
         activeLoadToken = token
         activeBookWorldTask?.cancel()
@@ -594,6 +919,7 @@ final class DiscoverViewModel: ObservableObject {
             )
             guard refreshed, !Task.isCancelled, activeLoadToken == token,
                   selectedSource?.alias == source.alias else { return }
+            curatedReloadRevision &+= 1
             guard let defaultEntry = selectedEntry else {
                 errorMessage = errorMessage ?? String(localized: "当前书源没有可浏览分类，请更新规则或尝试其他书源。")
                 return

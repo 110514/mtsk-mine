@@ -531,6 +531,10 @@ struct RootView: View {
                         sourceRepository: container.sourceRepository,
                         onInvalidateSourceCache: { sources in
                             container.invalidateXBSResponseCache(for: sources)
+                            discoverViewModel.markAuthStateChanged(for: sources)
+                        },
+                        onFailedLoginFormWrite: { transition in
+                            discoverViewModel.recordFailedLoginFormTransition(transition)
                         }
                     )
 

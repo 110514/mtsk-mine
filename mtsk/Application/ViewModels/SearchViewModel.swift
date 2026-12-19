@@ -249,7 +249,8 @@ final class SearchViewModel: ObservableObject {
                 scope: context.scope,
                 resultFilter: context.resultFilterMode,
                 page: 1,
-                observer: SearchProgressSessionObserver(owner: self, sessionID: sessionID, operationID: operationID)
+                observer: SearchProgressSessionObserver(owner: self, sessionID: sessionID, operationID: operationID),
+                publishFirstNonemptyImmediately: true
             )
             guard isCurrentSearchOperation(sessionID, operationID: operationID) else { return }
             clearProgressThrottle()
@@ -932,6 +933,12 @@ final class SearchViewModel: ObservableObject {
             }
             pendingProgressReports = reports
         }
+        if isSearching, !isLoadingNextPage, !isResuming,
+           activeResultPage == 1, results.isEmpty,
+           pendingProgressItems?.isEmpty == false {
+            flushPendingProgress(sessionID: sessionID)
+            return
+        }
         let elapsed = Date().timeIntervalSince(lastProgressFlushAt)
         if elapsed >= progressUpdateInterval {
             flushPendingProgress(sessionID: sessionID)
@@ -942,11 +949,16 @@ final class SearchViewModel: ObservableObject {
 
     private func scheduleProgressFlush(after delay: TimeInterval, sessionID: Int) {
         guard progressFlushTask == nil else { return }
+        let operationID = activeOperationID
         progressFlushTask = Task { [weak self] in
             let nanoseconds = UInt64(max(0, delay) * 1_000_000_000)
             try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
-                self?.flushPendingProgress(sessionID: sessionID)
+                guard !Task.isCancelled,
+                      let self,
+                      self.isCurrentSearchOperation(sessionID, operationID: operationID) else { return }
+                self.flushPendingProgress(sessionID: sessionID)
             }
         }
     }
