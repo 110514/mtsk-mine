@@ -10,7 +10,8 @@ final class DiscoverBookDetailSmokeTests: XCTestCase {
         continueAfterFailure = false
         app = XCUIApplication()
         app.launchArguments = ["-ui-testing", "-ui-test-reading-fixture", "-ui-test-collection-fixture",
-                               "-app.skin", "refined", "-app.theme", "builtin.refined"]
+                               "-app.skin", "refined", "-app.theme", "builtin.refined",
+                               "-discover.displayMode", "curated"]
         app.launchEnvironment["MTSK_UI_TEST_DATABASE"] = "mtsk-reading-flow-\(UUID().uuidString).sqlite"
         app.launchInSimplifiedChinese()
     }
@@ -35,12 +36,6 @@ final class DiscoverBookDetailSmokeTests: XCTestCase {
 
         let sourceButton = app.buttons["discover.source.c15-reading-flow"]
         XCTAssertTrue(sourceButton.waitForExistence(timeout: 10), "发现页 fixture 书源未加载")
-
-        let modes = app.segmentedControls["discover.mode"]
-        XCTAssertTrue(modes.waitForExistence(timeout: 10))
-        if !modes.buttons["列表"].isSelected { modes.buttons["列表"].tap() }
-        XCTAssertTrue(modes.buttons["列表"].isSelected)
-        modes.buttons["精选"].tap()
 
         let hero = app.descendants(matching: .any)["dengxia.discover.hero.0"].firstMatch
         XCTAssertTrue(hero.waitForExistence(timeout: 10), "发现页没有可点击的书")
@@ -80,5 +75,57 @@ final class DiscoverBookDetailSmokeTests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(0.5))
         }
         return false
+    }
+}
+
+final class DiscoverThemeDefaultsSmokeTests: XCTestCase {
+    private var app: XCUIApplication!
+
+    override func tearDownWithError() throws {
+        if testRun?.failureCount ?? 0 > 0, let app {
+            let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            attachment.name = "Discover theme defaults failure"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        app?.terminate()
+    }
+
+    @MainActor
+    func testRefinedFollowThemeDefaultsToListWithoutModePicker() throws {
+        app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-test-reading-fixture", "-ui-test-collection-fixture",
+                               "-app.skin", "refined", "-app.theme", "builtin.refined"]
+        app.launchEnvironment["MTSK_UI_TEST_DATABASE"] = "mtsk-refined-defaults-\(UUID().uuidString).sqlite"
+        app.launchInSimplifiedChinese()
+
+        let rootModePicker = app.descendants(matching: .any)["home.mode.picker"].firstMatch
+        XCTAssertTrue(rootModePicker.waitForExistence(timeout: 10), "首页未加载")
+        rootModePicker.buttons["发现"].tap()
+
+        XCTAssertTrue(app.buttons["discover.source.c15-reading-flow"].waitForExistence(timeout: 10), "发现页书源未加载")
+        XCTAssertFalse(app.segmentedControls["discover.mode"].exists, "首屏不应出现列表/精选分段器")
+        XCTAssertFalse(app.descendants(matching: .any)["dengxia.discover.hero.0"].firstMatch.exists, "纸墨跟随主题默认应为列表模式")
+    }
+
+    @MainActor
+    func testDengxiaFollowThemeDefaultsToCuratedWithSharedHeader() throws {
+        app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-test-reading-fixture", "-ui-test-collection-fixture",
+                               "-premium.entryVisible", "NO",
+                               "-app.skin", "refined", "-app.theme", "builtin.dengxia"]
+        app.launchEnvironment["MTSK_UI_TEST_DATABASE"] = "mtsk-dengxia-defaults-\(UUID().uuidString).sqlite"
+        app.launchInSimplifiedChinese()
+
+        let rootModePicker = app.descendants(matching: .any)["home.mode.picker"].firstMatch
+        XCTAssertTrue(rootModePicker.waitForExistence(timeout: 10), "首页未加载")
+        rootModePicker.buttons["发现"].tap()
+
+        XCTAssertTrue(rootModePicker.waitForExistence(timeout: 5), "灯下发现页应保留共用顶栏模式切换")
+        XCTAssertFalse(app.segmentedControls["discover.mode"].exists, "首屏不应出现列表/精选分段器")
+        let sourceButton = app.buttons["discover.source.c15-reading-flow"]
+        XCTAssertTrue(sourceButton.waitForExistence(timeout: 10), "灯下发现页正文顶部应显示书源入口")
+        let hero = app.descendants(matching: .any)["dengxia.discover.hero.0"].firstMatch
+        XCTAssertTrue(hero.waitForExistence(timeout: 10), "灯下跟随主题默认应进入精选模式")
     }
 }

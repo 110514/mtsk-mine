@@ -378,7 +378,8 @@ struct SearchBooksUseCase {
         resultFilter: SearchResultFilterMode = .noFilter,
         page: Int = 1,
         observer: SearchProgressObserver = NoOpSearchProgressObserver(),
-        excludingSourceIDs: Set<String> = []
+        excludingSourceIDs: Set<String> = [],
+        publishFirstNonemptyImmediately: Bool = false
     ) async throws -> SearchBooksResponse {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -463,6 +464,7 @@ struct SearchBooksUseCase {
         var hasAnySuccess = false
         var lastProgressAt: TimeInterval?
         var firstResultLogged = false
+        var didPublishNonemptyResults = false
         var timedOutCount = 0
         var mirrorSignatures: [String: String] = [:]
 
@@ -592,7 +594,12 @@ struct SearchBooksUseCase {
                 let now = ProcessInfo.processInfo.systemUptime
                 // Merge at the producer: UI throttling alone still performs
                 // a full dedup/sort for every source in a burst.
-                if lastProgressAt == nil || now - (lastProgressAt ?? 0) >= SearchSchedulingPolicy.progressInterval {
+                let needsFirstResults = publishFirstNonemptyImmediately
+                    && !didPublishNonemptyResults
+                    && !filtered.isEmpty
+                let intervalElapsed = lastProgressAt == nil
+                    || now - (lastProgressAt ?? 0) >= SearchSchedulingPolicy.progressInterval
+                if needsFirstResults || intervalElapsed {
                     lastProgressAt = now
                     let incrementalDeduplicated = deduplicator.mergeSearchResults(
                         accumulatedRawItems, keyword: trimmed, mode: resultFilter
@@ -600,6 +607,9 @@ struct SearchBooksUseCase {
                     await observer.searchProgressUpdated(
                         incrementalDeduplicated, rawItems: accumulatedRawItems, reports: allReports
                     )
+                    if !incrementalDeduplicated.isEmpty {
+                        didPublishNonemptyResults = true
+                    }
                 }
             }
         }

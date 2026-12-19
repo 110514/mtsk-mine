@@ -546,4 +546,84 @@ final class BackupImportCompatibilityTests: XCTestCase {
         XCTAssertTrue(mixedMsg.contains("已恢复本地书籍笔记 1 条"))
         XCTAssertTrue(mixedMsg.contains("跳过 1 条本地笔记"))
     }
+
+    @MainActor
+    func testFullBackupNormalizesLegacyDiscoverPrefersCuratedAndValidatesTriStatePreferences() throws {
+        // 旧 bool 键归一化为三态字符串键
+        let legacyValidated = try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "discover.prefersCurated", kind: .bool, value: "true")
+        ])
+        XCTAssertEqual(legacyValidated, [
+            BackupSettingRecord(key: "discover.displayMode", kind: .string, value: "curated")
+        ])
+
+        // 新旧并存时以规范键为准
+        let precedenceValidated = try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "discover.prefersCurated", kind: .bool, value: "true"),
+            BackupSettingRecord(key: "discover.displayMode", kind: .string, value: "list")
+        ])
+        XCTAssertEqual(precedenceValidated, [
+            BackupSettingRecord(key: "discover.displayMode", kind: .string, value: "list")
+        ])
+
+        // 非法三态值或非法旧 bool 值必须拒绝
+        XCTAssertThrowsError(try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "discover.displayMode", kind: .string, value: "unexpected")
+        ]))
+        XCTAssertThrowsError(try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "bookshelf.resumeCardMode", kind: .string, value: "unexpected")
+        ]))
+        XCTAssertThrowsError(try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "discover.prefersCurated", kind: .bool, value: "maybe")
+        ]))
+
+        // applyBackupSettings 写入规范键时应移除遗留旧键
+        let suite = "BackupLegacyDiscover.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "discover.prefersCurated")
+        _ = try MeViewModel.applyBackupSettings([
+            BackupSettingRecord(key: "discover.displayMode", kind: .string, value: "followTheme"),
+            BackupSettingRecord(key: "bookshelf.resumeCardMode", kind: .string, value: "show")
+        ], userDefaults: defaults)
+        XCTAssertEqual(defaults.string(forKey: "discover.displayMode"), "followTheme")
+        XCTAssertEqual(defaults.string(forKey: "bookshelf.resumeCardMode"), "show")
+        XCTAssertNil(defaults.object(forKey: "discover.prefersCurated"))
+    }
+
+    @MainActor
+    func testBackupRoundTripsFollowsSystemReduceMotionAndLegacyDefaultsToTrue() throws {
+        let key = ReaderPreferencesStore.followsSystemReduceMotionKey
+        let sourceSuite = "BackupReduceMotion.source.\(UUID().uuidString)"
+        let sourceDefaults = try XCTUnwrap(UserDefaults(suiteName: sourceSuite))
+        defer { sourceDefaults.removePersistentDomain(forName: sourceSuite) }
+
+        // 旧备份缺失该键时默认开启（跟随系统减弱动态效果），且不污染 UserDefaults
+        let freshStore = ReaderPreferencesStore(defaults: sourceDefaults, premiumGate: nil)
+        XCTAssertTrue(freshStore.followsSystemReduceMotion)
+        XCTAssertNil(sourceDefaults.object(forKey: key))
+
+        sourceDefaults.set(false, forKey: key)
+        let collected = try MeViewModel.collectBackupSettings(userDefaults: sourceDefaults)
+        let record = try XCTUnwrap(collected.first(where: { $0.key == key }))
+        XCTAssertEqual(record.kind, .bool)
+        XCTAssertEqual(record.value, "false")
+
+        let validated = try BackupPackage.validatedSettings([record])
+        XCTAssertEqual(validated, [record])
+
+        let targetSuite = "BackupReduceMotion.target.\(UUID().uuidString)"
+        let targetDefaults = try XCTUnwrap(UserDefaults(suiteName: targetSuite))
+        defer { targetDefaults.removePersistentDomain(forName: targetSuite) }
+        let liveStore = ReaderPreferencesStore(defaults: targetDefaults, premiumGate: nil)
+        XCTAssertTrue(liveStore.followsSystemReduceMotion)
+
+        _ = try MeViewModel.applyBackupSettings(
+            validated,
+            userDefaults: targetDefaults,
+            migrationSafeArea: .zero
+        )
+        XCTAssertEqual(targetDefaults.object(forKey: key) as? Bool, false)
+        XCTAssertFalse(liveStore.followsSystemReduceMotion)
+    }
 }

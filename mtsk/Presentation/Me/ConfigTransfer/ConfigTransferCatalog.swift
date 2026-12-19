@@ -282,6 +282,7 @@ enum ConfigTransferCatalog {
         ConfigTransferSwitch("tr_turnPageType", .int, "翻页方式", .reader,
                              validator: intIn(Bounds.turnPage)),
         ConfigTransferSwitch("reader.page.turn.animation", .bool, "翻页动画", .reader),
+        ConfigTransferSwitch(ReaderPreferencesStore.followsSystemReduceMotionKey, .bool, "跟随系统减弱动态效果", .reader),
         ConfigTransferSwitch("tr_iPadDoubleCol", .bool, "iPad 双栏显示", .reader),
         ConfigTransferSwitch("tr_autoDarkModel", .bool, "自动切换日夜间模式", .reader),
         ConfigTransferSwitch("tr_autoHomeIndicator", .bool, "自动隐藏 Home 指示条", .reader),
@@ -367,6 +368,8 @@ enum ConfigTransferCatalog {
 
     private static let bookshelfSwitches: [ConfigTransferSwitch] = [
         ConfigTransferSwitch("bs_sortType", .string, "书架排序方式", .bookshelf),
+        ConfigTransferSwitch("bookshelf.resumeCardMode", .string, "书架顶部续读卡", .bookshelf,
+                             validator: stringIn(["followTheme", "show", "hide"])),
         ConfigTransferSwitch("bs_updateType", .string, "书架更新策略", .bookshelf),
         ConfigTransferSwitch("bs_notifyOnUpdate", .bool, "新章节通知", .bookshelf),
         ConfigTransferSwitch("bs_showUpdateBadge", .bool, "显示更新标记", .bookshelf),
@@ -436,7 +439,8 @@ enum ConfigTransferCatalog {
     private static let interfaceSwitches: [ConfigTransferSwitch] = [
         ConfigTransferSwitch("home.showReadingStatsTab", .bool, "首页显示阅读统计", .interface),
         ConfigTransferSwitch("sourceCheck.showBanner", .bool, "显示书源检测横幅", .interface),
-        ConfigTransferSwitch("discover.prefersCurated", .bool, "发现页优先显示精选", .interface),
+        ConfigTransferSwitch("discover.displayMode", .string, "发现页展示模式", .interface,
+                             validator: stringIn(["followTheme", "list", "curated"])),
         ConfigTransferSwitch("dengxia.discover.listGrid", .bool, "发现页列表/网格", .interface)
     ]
 
@@ -460,6 +464,7 @@ enum ConfigTransferCatalog {
         "rss.articles",                      // RSS 文章内容
         "reader.bookmarks",                  // 书签
         "bs_pinnedBookIDs",                  // 书架置顶的书（属于书架内容）
+        "app.theme.favorites",               // 主题广场本机收藏的主题 ID（可能含本地导入主题）
         // 诊断、额度与实验开关。
         "com.mtsk.speech.official_listening_quota.v1",
         "com.mtsk.speech.role-analysis.v1",
@@ -483,6 +488,13 @@ enum ConfigTransferCatalog {
         { value in
             guard case .double(let number) = value else { return false }
             return number.isFinite && range.contains(number)
+        }
+    }
+
+    private static func stringIn(_ allowed: Set<String>) -> @Sendable (ConfigTransferValue) -> Bool {
+        { value in
+            guard case .string(let text) = value else { return false }
+            return allowed.contains(text)
         }
     }
 

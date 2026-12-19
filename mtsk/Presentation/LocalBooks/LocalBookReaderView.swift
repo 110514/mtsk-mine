@@ -1608,7 +1608,8 @@ struct LocalBookReaderView: View {
                 titleFontSizeOffset: preferences.titleFontSizeOffset, titleAlignmentRaw: preferences.titleAlignmentRaw),
             typesetStyle: preferences.typesetStyle,
             dialogueHighlight: preferences.effectiveDialogueHighlight(for: annotationBookID, allowed: allowsDialogueHighlight),
-            pageTurnAnimationEnabled: preferences.pageTurnAnimationEnabled && !reduceMotion,
+            pageTurnAnimationEnabled: preferences.pageTurnAnimationEnabled,
+            followsSystemReduceMotion: preferences.followsSystemReduceMotion,
             pageInfoVisibility: preferences.pageInfoVisibility,
             pageInfoSnapshot: .init(clockText: ReaderPageInfoText.clock(date),
                 batteryLevel: UIDevice.current.batteryLevel >= 0 ? UIDevice.current.batteryLevel : nil),
@@ -2193,9 +2194,12 @@ struct LocalBookReaderView: View {
             ReaderPagingPanel(progress: usesPageControls ? bookProgress : progression,
                 totalPages: usesPageControls ? chapterCount : visiblePageCount,
                 currentPage: usesPageControls ? chapter : visiblePage,
-                turnPageType: preferences.turnPageType, pageTurnAnimationEnabled: preferences.pageTurnAnimationEnabled,
+                turnPageType: preferences.turnPageType,
+                pageTurnAnimationEnabled: preferences.pageTurnAnimationEnabled,
+                followsSystemReduceMotion: preferences.followsSystemReduceMotion,
                 onTurnPageTypeChange: { preferences.turnPageType = $0 },
                 onPageTurnAnimationChange: { preferences.pageTurnAnimationEnabled = $0 },
+                onFollowsSystemReduceMotionChange: { preferences.followsSystemReduceMotion = $0 },
                 onProgressChange: seek, onPreviousChapter: { changeChapter(-1) }, onNextChapter: { changeChapter(1) },
                 onShowTutorial: { tutorialPresented = true })
         case .interaction: interactionPanel

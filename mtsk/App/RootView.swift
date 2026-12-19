@@ -296,6 +296,7 @@ struct RootView: View {
     @ObservedObject private var voicePackCoordinator: VoicePackImportCoordinator = .shared
     @State private var sourcePickerSearchText = ""
     @State private var pendingDiscoverSourceAlias: String?
+    @State private var sourcePickerSettingsAlias: String?
     /// 切换书源页最近一次关闭的时刻（`ProcessInfo.systemUptime`），给 DiscoverBackGuard 用。
     @State private var sourcePickerClosedAt: TimeInterval?
     @State private var isBookshelfEditing = false
@@ -531,6 +532,10 @@ struct RootView: View {
                         sourceRepository: container.sourceRepository,
                         onInvalidateSourceCache: { sources in
                             container.invalidateXBSResponseCache(for: sources)
+                            discoverViewModel.markAuthStateChanged(for: sources)
+                        },
+                        onFailedLoginFormWrite: { transition in
+                            discoverViewModel.recordFailedLoginFormTransition(transition)
                         }
                     )
 
@@ -895,6 +900,9 @@ struct RootView: View {
         }
         .onChangeCompat(of: navigationCoordinator.route) { route in
             rootNavigationPathSnapshot = navigationCoordinator.encodedPathSnapshot()
+            if route != .discoverSourcePicker {
+                sourcePickerSettingsAlias = nil
+            }
             if route != .readingHistory {
                 historyStatsPresentationID = nil
             }
@@ -1008,7 +1016,7 @@ struct RootView: View {
         .tint(skinStore.theme.palette.optional(.appTint))
         .readerSystemStatusBarHost(
             defaultColorScheme: {
-                switch skinStore.theme.id {
+                switch skinStore.theme.presetID {
                 case AppTheme.yelanID: return YelanAppearance.stored(yelanAppearanceRaw).colorScheme
                 default: return nil
                 }
@@ -1067,6 +1075,7 @@ struct RootView: View {
                         onToggleDisplayMode: {
                             bookshelfDisplayModeRaw = (bookshelfDisplayMode == .cover ? BookshelfDisplayMode.list : .cover).rawValue
                         },
+                        importActions: homeImportActions,
                         onCreateGroupAndMoveOnline: { bookID in
                             quickGroupMoveTarget = .online(bookID)
                         },
@@ -1198,24 +1207,20 @@ struct RootView: View {
     private func homeHeader(menuWidth: CGFloat, screenWidth: CGFloat) -> some View {
         let metrics = RootHomeHeaderMetrics(screenWidth: screenWidth)
 
-        if homeMode == .discover {
+        if HomeHeaderAppearanceKind.active.headerStyle == .dengxia {
+            dengxiaHomeHeader(metrics: metrics, menuWidth: menuWidth)
+        } else if homeMode == .discover {
             discoverHomeHeader(metrics: metrics)
         } else {
             ZStack {
-                Group {
-                    if HomeHeaderAppearanceKind.active.headerStyle == .dengxia {
-                        dengxiaModeSwitch
-                    } else {
-                        AppSegmentedControl(
-                            options: visibleHomeModes.map { (value: $0, title: $0.title) },
-                            selection: $homeMode,
-                            style: .surface,
-                            height: 34,
-                            accessibilityIdentifier: "home.mode.picker",
-                            providesSelectionFeedback: false
-                        )
-                    }
-                }
+                AppSegmentedControl(
+                    options: visibleHomeModes.map { (value: $0, title: $0.title) },
+                    selection: $homeMode,
+                    style: .surface,
+                    height: 34,
+                    accessibilityIdentifier: "home.mode.picker",
+                    providesSelectionFeedback: false
+                )
                 .frame(width: metrics.modePickerWidth(count: visibleHomeModes.count))
 
                 HStack(spacing: metrics.iconSpacing) {
@@ -1229,6 +1234,47 @@ struct RootView: View {
             .padding(.top, metrics.bookshelfTopPadding)
             .padding(.bottom, metrics.bookshelfBottomPadding)
         }
+    }
+
+    private func dengxiaHomeHeader(metrics: RootHomeHeaderMetrics, menuWidth: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            Button {
+                if homeMode != .bookshelf {
+                    homeMode = .bookshelf
+                    Task { @MainActor in
+                        await Task.yield()
+                        toggleDrawer(menuWidth: menuWidth)
+                    }
+                } else {
+                    toggleDrawer(menuWidth: menuWidth)
+                }
+            } label: {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 19, weight: .regular))
+                    .foregroundStyle(InkPaper.ink)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel("打开菜单")
+            .accessibilityIdentifier("root.drawer.button")
+            Spacer(minLength: 8)
+            dengxiaModeSwitch
+            Spacer(minLength: 8)
+            Button { presentSearch() } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 18, weight: .regular))
+                    .foregroundStyle(InkPaper.ink)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel("搜索")
+            .accessibilityIdentifier("root.search.button")
+        }
+        .frame(minHeight: 50)
+        .padding(.horizontal, 10)
+        .padding(.top, 2)
     }
 
     @ViewBuilder
@@ -1305,7 +1351,7 @@ struct RootView: View {
     /// 「书架 / 发现 / 统计」胶囊：选中项白底轻投影。
     private var dengxiaModeSwitch: some View {
         let modes = visibleHomeModes
-        let horizontalPadding: CGFloat = modes.count > 2 ? 5 : 10
+        let horizontalPadding: CGFloat = modes.count > 2 ? 14 : 20
         return HStack(spacing: 0) {
             ForEach(modes) { mode in
                 let selected = homeMode == mode
@@ -1483,15 +1529,26 @@ struct RootView: View {
             },
             current: sourcePickerSearchText.isEmpty ? discoverViewModel.selectedSource.map(SourceSummary.init) : nil,
             selectedAlias: pendingDiscoverSourceAlias,
-            isSearching: !sourcePickerSearchText.isEmpty
+            isSearching: !sourcePickerSearchText.isEmpty,
+            onOpenSourceSettings: { alias in
+                if let selected = discoverViewModel.selectedSource, selected.alias == alias {
+                    discoverViewModel.beginSettingsRoundTrip(for: selected)
+                }
+                sourcePickerSettingsAlias = alias
+            }
         ) { source in
             pendingDiscoverSourceAlias = source.alias
+            sourcePickerSettingsAlias = nil
             // 选中就关页，不等新书源加载完：书源慢时选择页停着不动，用户会去点左上角「<」，
             // 选择页自己关掉的瞬间这一下就落到发现页同一位置的「< 返回」上，直接回了书架。
             sourcePickerClosedAt = ProcessInfo.processInfo.systemUptime
             discoverViewModel.isSourceSheetPresented = false
             navigationCoordinator.dismissPresentedRoute()
             discoverViewModel.startSourceSwitch(source)
+        }
+        .compatibleNavigationDestination(item: $sourcePickerSettingsAlias) { alias in
+            SourceDetailLoader(alias: alias, library: sourceLibraryViewModel)
+                .environmentObject(container)
         }
         .searchable(text: $sourcePickerSearchText, prompt: String(localized: "搜索名称与 host"))
         .navigationTitle("切换书源")
@@ -1500,6 +1557,7 @@ struct RootView: View {
             pendingDiscoverSourceAlias = discoverViewModel.selectedSource?.alias
         }
         .onDisappear {
+            guard sourcePickerSettingsAlias == nil else { return }
             discoverViewModel.isSourceSheetPresented = false
             // 点「<」或左滑关掉也一样记下：保护期从选择页真正离开屏幕时算起。
             sourcePickerClosedAt = ProcessInfo.processInfo.systemUptime

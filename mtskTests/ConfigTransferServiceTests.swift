@@ -33,14 +33,64 @@ final class ConfigTransferServiceTests: XCTestCase {
         XCTAssertTrue(ConfigTransferService.collectCurrent(from: defaults).isEmpty)
         defaults.set(false, forKey: ICloudBackupController.includeBooksKey)
         defaults.set(12, forKey: ICloudBackupController.intervalKey)
-        defaults.set(true, forKey: "discover.prefersCurated")
+        defaults.set(DiscoverDisplayModePreference.curated.rawValue, forKey: DiscoverDisplayModePreference.discoverModeStorageKey)
+        defaults.set(BookshelfResumeCardPreference.show.rawValue, forKey: BookshelfResumeCardPreference.resumeCardStorageKey)
         defaults.set(false, forKey: "reader.swipeGesture.showHint")
         XCTAssertFalse(ICloudBackupController.includesLocalBooks(in: defaults))
         XCTAssertEqual(ICloudBackupController.intervalHours(in: defaults), 12)
         XCTAssertEqual(Set(ConfigTransferService.collectCurrent(from: defaults).map(\.key)), [
             ICloudBackupController.includeBooksKey, ICloudBackupController.intervalKey,
-            "discover.prefersCurated", "reader.swipeGesture.showHint"
+            DiscoverDisplayModePreference.discoverModeStorageKey,
+            BookshelfResumeCardPreference.resumeCardStorageKey,
+            "reader.swipeGesture.showHint"
         ])
+    }
+
+    func testLegacyDiscoverPrefersCuratedTransfersAndResetsAsTriState() throws {
+        // 1. 仅存在旧布尔键时，导出为规范三态键
+        defaults.set(true, forKey: DiscoverDisplayModePreference.legacyBoolKey)
+        let exported = ConfigTransferService.collectCurrent(from: defaults)
+        XCTAssertEqual(exported, [
+            ConfigTransferEntry(key: DiscoverDisplayModePreference.discoverModeStorageKey, kind: .string, value: "curated")
+        ])
+
+        // 2. 导入旧布尔包 -> 规范化写入并移除旧键；撤销后还原
+        let legacyPackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: DiscoverDisplayModePreference.legacyBoolKey, kind: .bool, value: "false")
+        ])
+        let targetSuite = "config.transfer.legacy.\(UUID().uuidString)"
+        let targetDefaults = try XCTUnwrap(UserDefaults(suiteName: targetSuite))
+        defer { targetDefaults.removePersistentDomain(forName: targetSuite) }
+        targetDefaults.set(true, forKey: DiscoverDisplayModePreference.legacyBoolKey)
+
+        let result = try ConfigTransferService.apply(legacyPackage, to: targetDefaults)
+        XCTAssertEqual(targetDefaults.string(forKey: DiscoverDisplayModePreference.discoverModeStorageKey), "list")
+        XCTAssertNil(targetDefaults.object(forKey: DiscoverDisplayModePreference.legacyBoolKey))
+
+        ConfigTransferService.revert(undoSnapshot: result.undoSnapshot, in: targetDefaults)
+        XCTAssertNil(targetDefaults.object(forKey: DiscoverDisplayModePreference.discoverModeStorageKey))
+        XCTAssertEqual(targetDefaults.object(forKey: DiscoverDisplayModePreference.legacyBoolKey) as? Bool, true)
+
+        // 3. 新旧并存时规范键优先
+        let precedencePackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: DiscoverDisplayModePreference.legacyBoolKey, kind: .bool, value: "true"),
+            ConfigTransferEntry(key: DiscoverDisplayModePreference.discoverModeStorageKey, kind: .string, value: "list")
+        ])
+        let validated = try ConfigTransferService.validate(precedencePackage)
+        XCTAssertEqual(validated.entries.count, 1)
+        XCTAssertEqual(validated.entries.first?.item.key, DiscoverDisplayModePreference.discoverModeStorageKey)
+        XCTAssertEqual(validated.entries.first?.value, .string("list"))
+
+        // 4. 非法三态值必须拒绝
+        let invalidPackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: DiscoverDisplayModePreference.discoverModeStorageKey, kind: .string, value: "invalid")
+        ])
+        XCTAssertThrowsError(try ConfigTransferService.validate(invalidPackage))
+
+        // 5. resetToDefaults 同时清理旧键
+        let removed = ConfigTransferService.resetToDefaults(in: defaults)
+        XCTAssertEqual(removed, 1)
+        XCTAssertNil(defaults.object(forKey: DiscoverDisplayModePreference.legacyBoolKey))
     }
 
     // MARK: 导出
@@ -490,6 +540,85 @@ final class ConfigTransferServiceTests: XCTestCase {
                 "分组「\(group.title)」没有任何开关"
             )
         }
+    }
+
+    func testFollowsSystemReduceMotionTransfersRevertsAndResets() throws {
+        let key = ReaderPreferencesStore.followsSystemReduceMotionKey
+        XCTAssertTrue(ConfigTransferService.collectCurrent(from: defaults).isEmpty)
+
+        defaults.set(false, forKey: key)
+        let package = try ConfigTransferService.makePackage(from: defaults)
+        let decoded = try ConfigTransferPackage.decode(from: try package.encodedData())
+        XCTAssertEqual(decoded.entries, [ConfigTransferEntry(key: key, kind: .bool, value: "false")])
+
+        let targetSuite = "config.transfer.reduceMotion.\(UUID().uuidString)"
+        let target = try XCTUnwrap(UserDefaults(suiteName: targetSuite))
+        defer { target.removePersistentDomain(forName: targetSuite) }
+
+        let result = try ConfigTransferService.apply(decoded, to: target)
+        XCTAssertEqual(target.object(forKey: key) as? Bool, false)
+
+        ConfigTransferService.revert(undoSnapshot: result.undoSnapshot, in: target)
+        XCTAssertNil(target.object(forKey: key))
+
+        let removed = ConfigTransferService.resetToDefaults(in: defaults)
+        XCTAssertEqual(removed, 1)
+        XCTAssertNil(defaults.object(forKey: key))
+    }
+
+    @MainActor
+    func testConfigTransferSyncsLiveReaderPreferencesStoreOnImportRevertAndReset() throws {
+        let animKey = "reader.page.turn.animation"
+        let followKey = ReaderPreferencesStore.followsSystemReduceMotionKey
+        let targetSuite = "config.transfer.live.\(UUID().uuidString)"
+        let otherSuite = "config.transfer.other.\(UUID().uuidString)"
+        let target = try XCTUnwrap(UserDefaults(suiteName: targetSuite))
+        let other = try XCTUnwrap(UserDefaults(suiteName: otherSuite))
+        target.removePersistentDomain(forName: targetSuite)
+        other.removePersistentDomain(forName: otherSuite)
+        defer {
+            target.removePersistentDomain(forName: targetSuite)
+            other.removePersistentDomain(forName: otherSuite)
+        }
+
+        let liveStore = ReaderPreferencesStore(defaults: target, premiumGate: nil)
+        XCTAssertTrue(liveStore.pageTurnAnimationEnabled)
+        XCTAssertTrue(liveStore.followsSystemReduceMotion)
+
+        let disablePackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: animKey, kind: .bool, value: "false"),
+            ConfigTransferEntry(key: followKey, kind: .bool, value: "false")
+        ])
+        let importResult = try ConfigTransferService.apply(disablePackage, to: target)
+        XCTAssertFalse(liveStore.pageTurnAnimationEnabled)
+        XCTAssertFalse(liveStore.followsSystemReduceMotion)
+
+        // 导入其他 UserDefaults 不得干扰当前存活实例
+        let enablePackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: animKey, kind: .bool, value: "true"),
+            ConfigTransferEntry(key: followKey, kind: .bool, value: "true")
+        ])
+        _ = try ConfigTransferService.apply(enablePackage, to: other)
+        XCTAssertFalse(liveStore.pageTurnAnimationEnabled)
+        XCTAssertFalse(liveStore.followsSystemReduceMotion)
+
+        // 撤销导入后应回到默认值，且不得反向把默认值写回 UserDefaults
+        ConfigTransferService.revert(undoSnapshot: importResult.undoSnapshot, in: target)
+        XCTAssertTrue(liveStore.pageTurnAnimationEnabled)
+        XCTAssertTrue(liveStore.followsSystemReduceMotion)
+        XCTAssertNil(target.object(forKey: animKey))
+        XCTAssertNil(target.object(forKey: followKey))
+
+        // 再次导入并恢复默认
+        _ = try ConfigTransferService.apply(disablePackage, to: target)
+        XCTAssertFalse(liveStore.pageTurnAnimationEnabled)
+        XCTAssertFalse(liveStore.followsSystemReduceMotion)
+
+        _ = ConfigTransferService.resetToDefaults(in: target)
+        XCTAssertTrue(liveStore.pageTurnAnimationEnabled)
+        XCTAssertTrue(liveStore.followsSystemReduceMotion)
+        XCTAssertNil(target.object(forKey: animKey))
+        XCTAssertNil(target.object(forKey: followKey))
     }
 }
 

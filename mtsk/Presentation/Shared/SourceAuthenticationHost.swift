@@ -20,6 +20,7 @@ struct SourceAuthenticationHost: View {
     var loginRejections: SourceLoginRejectionStore? = nil
     var sourceRepository: SQLiteSourceRepository? = nil
     var onInvalidateSourceCache: (([StoredSource]) -> Void)? = nil
+    var onFailedLoginFormWrite: ((SourceFailedLoginFormTransition) -> Void)? = nil
 
     var body: some View {
         Color.clear
@@ -35,6 +36,7 @@ struct SourceAuthenticationHost: View {
                     loginRejections: loginRejections,
                     sourceRepository: sourceRepository,
                     onInvalidateSourceCache: onInvalidateSourceCache,
+                    onFailedLoginFormWrite: onFailedLoginFormWrite,
                     onAuthenticated: {
                         // 同步消费先于 dismiss：dismiss 随时关闭页面，
                         // 但 work 已经拿到，不受影响。
