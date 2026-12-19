@@ -171,6 +171,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     /// 下拉更新的结果提示（装配层转给全局 toast）。
     var onToast: ((String) -> Void)? = nil
     var onToggleDisplayMode: (() -> Void)? = nil
+    var importActions: HomeImportActions? = nil
     var onCreateGroupAndMoveOnline: ((String) -> Void)? = nil
     var onCreateGroupAndMoveLocal: ((String) -> Void)? = nil
     /// 第三个参数非空时：详情页是从书架阅读器里的「换源」推进来的，换源成功把结果交回这里，
@@ -198,6 +199,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     @AppStorage("bs_sortType") private var bookshelfSortTypeRaw = BookshelfSortMode.mixed.rawValue
     @AppStorage("bs_tapCoverOpensDetail") private var tapCoverOpensDetail = false
     @AppStorage("bs_showUpdateBadge") private var showsUpdateBadge = true
+    @AppStorage(BookshelfResumeCardPreference.resumeCardStorageKey) private var resumeCardModeRaw = BookshelfResumeCardPreference.followTheme.rawValue
     @State private var pinnedBookIDs: [String] = BookshelfPinStore.load()
     @StateObject private var swipeSession = BookshelfSwipeSession()
     @State private var requestedLocalBookID: String?
@@ -228,6 +230,11 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         )
     }
 
+    private var showsResumeCard: Bool {
+        BookshelfResumeCardPreference.fromRaw(resumeCardModeRaw)
+            .resolved(themeDefault: ThemePresentationDefaults.active.showsBookshelfResumeCard)
+    }
+
     private var selectedBookCount: Int { selectedOnlineBookIDs.count + selectedLocalBookIDs.count }
 
     private func togglePin(bookID: String) {
@@ -244,7 +251,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                if selectedShelf == .primary, !isEditing,
+                if showsResumeCard, selectedShelf == .primary, !isEditing,
                    let book = ShelfResumeBook.latest(online: filteredBooks, local: filteredLocalBooks,
                                                      lastReading: LastActualReadingStore.shared.latest) {
                     resumeButton(book)
@@ -534,64 +541,155 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         .padding(.top, 4)
     }
 
+    private var shelfDisplayTitle: String {
+        switch selectedShelf {
+        case .primary:
+            return String(localized: "默认书架")
+        case .custom(let id):
+            return customGroups.first { $0.id == id }?.name ?? String(localized: "藏书")
+        }
+    }
+
     private var shelfHeader: some View {
-        let masthead = ShelfCoverAppearanceKind.active.headerStyle == .masthead
         let count = filteredBooks.count + filteredLocalBooks.count
-        return VStack(alignment: .leading, spacing: 0) {
-            if case .custom(let id) = selectedShelf,
-               let group = customGroups.first(where: { $0.id == id }) {
-                activeCustomShelfBanner(groupName: group.name, count: count)
-            }
-            HStack(spacing: 0) {
-                if masthead, selectedShelf == .primary {
-                    DengxiaHeading(title: String(localized: "默认书架"), count: String(localized: "\(count) 本"))
-                }
-                Spacer(minLength: 0)
-                Menu {
-                    ForEach(BookshelfSortMode.allCases) { mode in
-                        Button { bookshelfSortTypeRaw = mode.rawValue } label: {
-                            if mode == sortMode { Label(mode.title, systemImage: "checkmark") }
-                            else { Text(mode.title) }
+        let showsHeaderSort = ThemePresentationDefaults.active.bookshelfSortPlacement == .header
+        return Group {
+            switch ShelfCoverAppearanceKind.active.headerStyle {
+            case .masthead:
+                BookshelfDengxiaHeaderBar {
+                    if case .custom = selectedShelf {
+                        VStack(alignment: .leading, spacing: 2) {
+                            DengxiaHeading(title: shelfDisplayTitle, count: String(localized: "\(count) 本"))
+                            primaryShelfReturnTrigger {
+                                BookshelfDengxiaReturnPrimaryLabel()
+                            }
+                        }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("bookshelf.activeGroup.banner")
+                    } else {
+                        DengxiaHeading(title: shelfDisplayTitle, count: String(localized: "\(count) 本"))
+                    }
+                } importMenu: {
+                    shelfImportMenu {
+                        BookshelfDengxiaHeaderIconLabel(systemImage: "plus", iconSize: 15)
+                    }
+                } sort: {
+                    if showsHeaderSort {
+                        shelfSortMenu {
+                            BookshelfDengxiaHeaderIconLabel(systemImage: "arrow.up.arrow.down", iconSize: 14)
                         }
                     }
-                } label: {
-                    Image(systemName: "arrow.up.arrow.down").frame(width: 44, height: 44)
+                } selection: {
+                    shelfSelectionTrigger {
+                        BookshelfDengxiaHeaderIconLabel(systemImage: "checkmark.circle", iconSize: 15)
+                    }
+                } display: {
+                    shelfDisplayTrigger { mode in
+                        BookshelfDengxiaHeaderIconLabel(
+                            systemImage: mode == .cover ? "list.bullet" : "square.grid.2x2",
+                            iconSize: 14
+                        )
+                    }
                 }
-                .accessibilityLabel("书架排序")
-                .accessibilityValue(Text(sortMode.title))
-                .accessibilityIdentifier("bookshelf.sort")
-                shelfSelectionButton
-                shelfDisplayButton
+            case .standard:
+                BookshelfStandardHeaderBar {
+                    if case .custom(let id) = selectedShelf,
+                       let group = customGroups.first(where: { $0.id == id }) {
+                        activeCustomShelfBanner(groupName: group.name, count: count)
+                    }
+                } sort: {
+                    if showsHeaderSort {
+                        shelfSortMenu {
+                            BookshelfStandardHeaderIconLabel(systemImage: "arrow.up.arrow.down", iconSize: 15)
+                        }
+                    }
+                } selection: {
+                    shelfSelectionTrigger {
+                        BookshelfStandardHeaderIconLabel(systemImage: "checkmark.circle", iconSize: 15)
+                    }
+                } display: {
+                    shelfDisplayTrigger { mode in
+                        BookshelfStandardHeaderIconLabel(
+                            systemImage: mode == .cover ? "list.bullet" : "square.grid.2x2",
+                            iconSize: 15
+                        )
+                    }
+                }
             }
-            .foregroundStyle(InkPaper.inkSecondary)
-            .padding(.horizontal, masthead ? 16 : AppSpacing.small)
         }
     }
 
-    @ViewBuilder private var shelfSelectionButton: some View {
+    @ViewBuilder
+    private func shelfImportMenu<MenuLabel: View>(
+        @ViewBuilder label: () -> MenuLabel
+    ) -> some View {
+        if let importActions {
+            Menu {
+                HomeImportMenuItems(actions: importActions)
+            } label: {
+                label()
+            }
+            .accessibilityLabel("导入与书源管理")
+            .accessibilityIdentifier("root.siteManager.button")
+        }
+    }
+
+    private func shelfSortMenu<MenuLabel: View>(
+        @ViewBuilder label: () -> MenuLabel
+    ) -> some View {
+        Menu {
+            ForEach(BookshelfSortMode.allCases) { mode in
+                Button { bookshelfSortTypeRaw = mode.rawValue } label: {
+                    if mode == sortMode { Label(mode.title, systemImage: "checkmark") }
+                    else { Text(mode.title) }
+                }
+            }
+        } label: {
+            label()
+        }
+        .accessibilityLabel("书架排序")
+        .accessibilityValue(Text(sortMode.title))
+        .accessibilityIdentifier("bookshelf.sort")
+    }
+
+    @ViewBuilder
+    private func shelfSelectionTrigger<Label: View>(
+        @ViewBuilder label: () -> Label
+    ) -> some View {
         if !isEditing, !filteredBooks.isEmpty || !filteredLocalBooks.isEmpty {
-            AppTopBarIconButton(
-                systemImage: "checkmark.circle",
-                accessibilityLabel: String(localized: "多选书籍"),
-                accessibilityIdentifier: "bookshelf.selection.start",
-                tint: InkPaper.inkSecondary,
-                iconSize: 15
-            ) {
-                isEditing = true
+            Button { isEditing = true } label: {
+                label()
             }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel(String(localized: "多选书籍"))
+            .accessibilityIdentifier("bookshelf.selection.start")
         }
     }
 
-    @ViewBuilder private var shelfDisplayButton: some View {
+    @ViewBuilder
+    private func shelfDisplayTrigger<Label: View>(
+        @ViewBuilder label: (_ mode: BookshelfDisplayMode) -> Label
+    ) -> some View {
         if let onToggleDisplayMode {
-            AppTopBarIconButton(
-                systemImage: displayMode == .cover ? "list.bullet" : "square.grid.2x2",
-                accessibilityLabel: displayMode == .cover ? String(localized: "切换为列表") : String(localized: "切换为书封"),
-                accessibilityIdentifier: "bookshelf.display.toggle",
-                tint: InkPaper.inkSecondary,
-                iconSize: 15,
-                action: onToggleDisplayMode
-            )
+            Button(action: onToggleDisplayMode) {
+                label(displayMode)
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel(displayMode == .cover ? String(localized: "切换为列表") : String(localized: "切换为书封"))
+            .accessibilityIdentifier("bookshelf.display.toggle")
+        }
+    }
+
+    @ViewBuilder
+    private func primaryShelfReturnTrigger<Label: View>(
+        @ViewBuilder label: () -> Label
+    ) -> some View {
+        if let onShowPrimaryShelf {
+            Button(action: onShowPrimaryShelf) {
+                label()
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(String(localized: "默认书架"))
         }
     }
 
@@ -628,11 +726,10 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                 .appFont(size: 13)
                 .foregroundStyle(InkPaper.secondaryStyle)
             Spacer(minLength: 8)
-            if let onShowPrimaryShelf {
-                Button(String(localized: "默认书架"), action: onShowPrimaryShelf)
+            primaryShelfReturnTrigger {
+                Text(String(localized: "默认书架"))
                     .appFont(size: 13, weight: .medium)
                     .foregroundStyle(isInk ? InkPaper.accent : AppPalette.navigationTint)
-                    .buttonStyle(.plain)
             }
         }
         .padding(.horizontal, AppSpacing.standard)

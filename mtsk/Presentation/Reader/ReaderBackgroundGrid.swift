@@ -194,14 +194,14 @@ struct ReaderBackgroundGrid: View {
                     ReaderWallpaperBadge(isRequired: option.requiresProWallpaper)
                 }
                 .overlay(RoundedRectangle(cornerRadius: 12.5, style: .continuous)
-                    .strokeBorder(on ? InkPaper.accent : .clear, lineWidth: 2))
+                    .strokeBorder(on ? ReaderSettingsStyle.accent : .clear, lineWidth: 2))
                 .overlay(alignment: .topTrailing) {
                     if on {
                         Image(systemName: "checkmark")
                             .appChromeFont(size: 9, weight: .heavy)
                             .foregroundStyle(.white)
                             .frame(width: 18, height: 18)
-                            .background(Circle().fill(InkPaper.accent))
+                            .background(Circle().fill(ReaderSettingsStyle.accent))
                             .offset(x: -6, y: 6)
                     }
                 }

@@ -548,6 +548,50 @@ final class BackupImportCompatibilityTests: XCTestCase {
     }
 
     @MainActor
+    func testFullBackupNormalizesLegacyDiscoverPrefersCuratedAndValidatesTriStatePreferences() throws {
+        // 旧 bool 键归一化为三态字符串键
+        let legacyValidated = try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "discover.prefersCurated", kind: .bool, value: "true")
+        ])
+        XCTAssertEqual(legacyValidated, [
+            BackupSettingRecord(key: "discover.displayMode", kind: .string, value: "curated")
+        ])
+
+        // 新旧并存时以规范键为准
+        let precedenceValidated = try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "discover.prefersCurated", kind: .bool, value: "true"),
+            BackupSettingRecord(key: "discover.displayMode", kind: .string, value: "list")
+        ])
+        XCTAssertEqual(precedenceValidated, [
+            BackupSettingRecord(key: "discover.displayMode", kind: .string, value: "list")
+        ])
+
+        // 非法三态值或非法旧 bool 值必须拒绝
+        XCTAssertThrowsError(try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "discover.displayMode", kind: .string, value: "unexpected")
+        ]))
+        XCTAssertThrowsError(try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "bookshelf.resumeCardMode", kind: .string, value: "unexpected")
+        ]))
+        XCTAssertThrowsError(try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "discover.prefersCurated", kind: .bool, value: "maybe")
+        ]))
+
+        // applyBackupSettings 写入规范键时应移除遗留旧键
+        let suite = "BackupLegacyDiscover.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "discover.prefersCurated")
+        _ = try MeViewModel.applyBackupSettings([
+            BackupSettingRecord(key: "discover.displayMode", kind: .string, value: "followTheme"),
+            BackupSettingRecord(key: "bookshelf.resumeCardMode", kind: .string, value: "show")
+        ], userDefaults: defaults)
+        XCTAssertEqual(defaults.string(forKey: "discover.displayMode"), "followTheme")
+        XCTAssertEqual(defaults.string(forKey: "bookshelf.resumeCardMode"), "show")
+        XCTAssertNil(defaults.object(forKey: "discover.prefersCurated"))
+    }
+
+    @MainActor
     func testBackupRoundTripsFollowsSystemReduceMotionAndLegacyDefaultsToTrue() throws {
         let key = ReaderPreferencesStore.followsSystemReduceMotionKey
         let sourceSuite = "BackupReduceMotion.source.\(UUID().uuidString)"

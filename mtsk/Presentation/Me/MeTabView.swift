@@ -24,6 +24,10 @@ struct MeTabView: View {
     @ObservedObject private var ttsProfiles = TTSProfileStore.shared
     @AppStorage("bs_autoAddOnRead") private var autoAddOnRead = false
     @AppStorage("bs_sortType") private var sortTypeRaw = BookshelfSortMode.mixed.rawValue
+    @AppStorage(DiscoverDisplayModePreference.discoverModeStorageKey)
+    private var discoverDisplayModeRaw = DiscoverDisplayModePreference.followTheme.rawValue
+    @AppStorage(BookshelfResumeCardPreference.resumeCardStorageKey)
+    private var resumeCardModeRaw = BookshelfResumeCardPreference.followTheme.rawValue
     @AppStorage("bs_updateType") private var updateTypeRaw = BookshelfUpdatePolicy.everyHalfHour.rawValue
 
     @AppStorage("autoRead") private var autoRead = false
@@ -54,6 +58,18 @@ struct MeTabView: View {
                             Text(mode.title).tag(mode.rawValue)
                         }
                     }
+                    Picker("发现页展示模式", selection: $discoverDisplayModeRaw) {
+                        ForEach(DiscoverDisplayModePreference.allCases) { mode in
+                            Text(mode.title).tag(mode.rawValue)
+                        }
+                    }
+                    .accessibilityIdentifier("settings.discover.displayMode")
+                    Picker("书架顶部续读卡", selection: $resumeCardModeRaw) {
+                        ForEach(BookshelfResumeCardPreference.allCases) { mode in
+                            Text(mode.title).tag(mode.rawValue)
+                        }
+                    }
+                    .accessibilityIdentifier("settings.bookshelf.resumeCardMode")
                     Picker("书架更新策略", selection: $updateTypeRaw) {
                         ForEach(BookshelfUpdatePolicy.allCases) { policy in
                             Text(policy.title).tag(policy.rawValue)
@@ -541,6 +557,8 @@ private struct BookshelfSettingsPage: View {
     @AppStorage("bs_autoAddOnRead") private var autoAddOnRead = false
     @AppStorage("autoRead") private var autoRead = false
     @AppStorage("bs_sortType") private var sortTypeRaw = BookshelfSortMode.mixed.rawValue
+    @AppStorage(BookshelfResumeCardPreference.resumeCardStorageKey)
+    private var resumeCardModeRaw = BookshelfResumeCardPreference.followTheme.rawValue
     @AppStorage("bs_updateType") private var updateTypeRaw = BookshelfUpdatePolicy.everyHalfHour.rawValue
     @AppStorage("bs_notifyOnUpdate") private var notifyOnUpdate = false
 
@@ -553,6 +571,12 @@ private struct BookshelfSettingsPage: View {
                         Text(mode.title).tag(mode.rawValue)
                     }
                 }
+                Picker("书架顶部续读卡", selection: $resumeCardModeRaw) {
+                    ForEach(BookshelfResumeCardPreference.allCases) { mode in
+                        Text(mode.title).tag(mode.rawValue)
+                    }
+                }
+                .accessibilityIdentifier("settings.bookshelf.resumeCardMode")
                 Picker("书架更新策略", selection: $updateTypeRaw) {
                     ForEach(BookshelfUpdatePolicy.allCases) { policy in
                         Text(policy.title).tag(policy.rawValue)
@@ -2380,8 +2404,15 @@ struct AboutPage: View {
     @State private var diagnosticExcludedCategories: Set<LogCategory> = []
     @State private var diagnosticExcludingSensitive = false
     @State private var isBuildingPreview = false
+    @State private var isResetRuntimeLogsConfirmPresented = false
+    @State private var isResettingRuntimeLogs = false
     @State private var isXProfileActionPresented = false
     @State private var didCopyXProfileLink = false
+
+    private var isLogOperationBusy: Bool {
+        isBuildingPreview || isResettingRuntimeLogs || sharePresenter.isBusy
+            || diagnosticPreview != nil || pendingDiagnosticShareURL != nil
+    }
 
     private let contactGroupURL = URL(string: "https://qm.qq.com/q/hnQ9sXO6Uo")!
     private let developerGroupURL = URL(string: "https://qm.qq.com/q/izSWsOvSv0")!
@@ -2474,6 +2505,19 @@ struct AboutPage: View {
                 .accessibilityIdentifier("about.developerGroup")
             actionRow("联系我们", subtitle: String(localized: "点击链接加入群聊【红笺墨语】"))
             actionRow("发送日志", subtitle: String(localized: "预览确认后导出最近日志与书源回放记录"))
+                .disabled(isLogOperationBusy)
+            actionRow("重置运行日志", subtitle: String(localized: "清空本机运行记录，从现在开始重新记录"))
+                .accessibilityIdentifier("about.resetRuntimeLogs")
+                .disabled(isLogOperationBusy)
+                .alert("重置运行日志？", isPresented: $isResetRuntimeLogsConfirmPresented) {
+                    Button("取消", role: .cancel) {}
+                    Button("确认重置", role: .destructive) {
+                        confirmResetRuntimeLogs()
+                    }
+                    .disabled(isLogOperationBusy)
+                } message: {
+                    Text("将清空本机运行日志并立即重新记录。书架、书源、阅读进度、下载内容和登录状态不受影响。已有导出文件、书源回放和系统崩溃记录会保留。")
+                }
             actionRow("分享 App")
             actionRow("隐私政策")
             actionRow("用户协议")
@@ -2558,8 +2602,7 @@ struct AboutPage: View {
 
     private func actionRow(_ title: String, subtitle: String? = nil, subtitleLineLimit: Int = 1) -> some View {
         Button {
-            guard !isBuildingPreview, !sharePresenter.isBusy,
-                  diagnosticPreview == nil, pendingDiagnosticShareURL == nil else { return }
+            guard !isLogOperationBusy else { return }
             handleAction(title)
         } label: {
             HStack {
@@ -2611,6 +2654,8 @@ struct AboutPage: View {
             isDisclaimerPresented = true
         case "发送日志":
             buildDiagnosticPreview()
+        case "重置运行日志":
+            isResetRuntimeLogsConfirmPresented = true
         case "版本更新":
             openURL(AppAnnouncements.officialWebsiteURL)
         case "分享 App":
@@ -2625,7 +2670,7 @@ struct AboutPage: View {
 
     /// 先搭预览快照再弹确认页；快照构建在后台线程，不卡 UI。
     private func buildDiagnosticPreview() {
-        guard !isBuildingPreview else { return }
+        guard !isLogOperationBusy else { return }
         isBuildingPreview = true
         diagnosticExcludedCategories = []
         diagnosticExcludingSensitive = false
@@ -2641,6 +2686,24 @@ struct AboutPage: View {
                 } else {
                     diagnosticPreview = preview
                 }
+            }
+        }
+    }
+
+    private func confirmResetRuntimeLogs() {
+        guard !isLogOperationBusy else { return }
+        isResettingRuntimeLogs = true
+        let logger = container.logger
+        Task { @MainActor in
+            defer { isResettingRuntimeLogs = false }
+            do {
+                try await logger.resetRuntimeLogs()
+                diagnosticPreview = nil
+                diagnosticExcludedCategories = []
+                diagnosticExcludingSensitive = false
+                shareErrorMessage = String(localized: "运行日志已重置，正在记录新日志")
+            } catch {
+                shareErrorMessage = String(localized: "运行日志未完全清空，请重试")
             }
         }
     }
@@ -2799,7 +2862,7 @@ private struct AppearanceSettingsSection: View {
                 Text(applyError ?? "")
             }
 
-            if store.theme.id == AppTheme.yelanID {
+            if store.theme.presetID == AppTheme.yelanID {
                 YelanAppearanceSettings()
             }
 
@@ -2807,7 +2870,7 @@ private struct AppearanceSettingsSection: View {
                 ThemeManagerView(store: store)
             } label: {
                 HStack(spacing: 12) {
-                    Text("管理与导入主题")
+                    Text("主题广场")
                     Spacer(minLength: 8)
                     if store.isReadingImport {
                         ProgressView()
@@ -2840,7 +2903,7 @@ private struct AppearanceSettingsSection: View {
                         .foregroundStyle(.orange)
                 }
                 if !brokenThemes.isEmpty {
-                    Text("有 \(brokenThemes.count) 个导入的主题无法使用，可在「管理与导入主题」里查看原因或删除。")
+                    Text("有 \(brokenThemes.count) 个主题无法使用，可在「主题广场」里查看原因或删除。")
                 }
             }
         }

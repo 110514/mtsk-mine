@@ -10,6 +10,8 @@ import SwiftUI
 
 struct BookshelfPreferencesView: View {
     @AppStorage("bs_sortType") private var sortTypeRaw = BookshelfSortMode.mixed.rawValue
+    @AppStorage(BookshelfResumeCardPreference.resumeCardStorageKey)
+    private var resumeCardModeRaw = BookshelfResumeCardPreference.followTheme.rawValue
     @AppStorage("bs_updateType") private var updateTypeRaw = BookshelfUpdatePolicy.everyHalfHour.rawValue
     @AppStorage("autoRead") private var autoRead = false
     @AppStorage("bs_tapCoverOpensDetail") private var tapCoverOpensDetail = false
@@ -24,6 +26,12 @@ struct BookshelfPreferencesView: View {
                         Text(mode.title).tag(mode.rawValue)
                     }
                 }
+                Picker("书架顶部续读卡", selection: $resumeCardModeRaw) {
+                    ForEach(BookshelfResumeCardPreference.allCases) { mode in
+                        Text(mode.title).tag(mode.rawValue)
+                    }
+                }
+                .accessibilityIdentifier("settings.bookshelf.resumeCardMode")
             } footer: {
                 Text("控制书架上书籍的默认排列顺序")
             }

@@ -163,27 +163,38 @@ struct CatalogPageView: View {
         currentIndex: Int?,
         resolvedCurrentID: String?
     ) -> some View {
+        let appearance = CatalogAppearanceKind.active
+        let hasChapters = !rows.isEmpty
         VStack(spacing: 0) {
-            switch CatalogAppearanceKind.active {
-            case .dengxia: dengxiaHeader
-            case .ink: inkHeader
-            case .classic: header
-            }
-            if showsCatalogList && (searchExpanded || CatalogAppearanceKind.active == .classic) {
-                searchField
+            switch appearance {
+            case .dengxia:
+                dengxiaHeader
+                if showsCatalogList && searchExpanded {
+                    searchField
+                }
+            case .ink:
+                inkHeader
+                if showsCatalogList && searchExpanded {
+                    searchField
+                }
+            case .classic:
+                classicHeader(hasChapters: hasChapters)
+                if showsCatalogList {
+                    classicSearchAndActionBar(hasChapters: hasChapters)
+                }
             }
             content(rows: rows, currentIndex: currentIndex, resolvedCurrentID: resolvedCurrentID)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .safeAreaInset(edge: .bottom) {
-                    if showsCatalogList && (!rows.isEmpty || refreshAction != nil || onSwitchSource != nil) {
+                    if appearance.usesInkLayout && showsCatalogList && (hasChapters || refreshAction != nil || onSwitchSource != nil) {
                         if #available(iOS 16, *) {
                             ViewThatFits(in: .horizontal) {
-                                catalogControls(hasChapters: !rows.isEmpty).fixedSize(horizontal: true, vertical: false)
-                                scrollableControls(hasChapters: !rows.isEmpty)
+                                catalogControls(hasChapters: hasChapters).fixedSize(horizontal: true, vertical: false)
+                                scrollableControls(hasChapters: hasChapters)
                             }
                             .frame(maxWidth: .infinity)
                         } else {
-                            scrollableControls(hasChapters: !rows.isEmpty)
+                            scrollableControls(hasChapters: hasChapters)
                         }
                     }
                 }
@@ -214,7 +225,7 @@ struct CatalogPageView: View {
         }
     }
 
-    private var header: some View {
+    private func classicHeader(hasChapters: Bool) -> some View {
         AppTopBar(
             showsBottomDivider: true,
             leading: {
@@ -238,8 +249,116 @@ struct CatalogPageView: View {
                         .foregroundStyle(Color.primary)
                 }
             },
-            trailing: { EmptyView() }
+            trailing: {
+                if showsCatalogList {
+                    catalogScrollEdgeButton(hasChapters: hasChapters) { goesToTop in
+                        CatalogClassicHeaderTextLabel(
+                            title: goesToTop ? String(localized: "到顶部") : String(localized: "到底部")
+                        )
+                    }
+                }
+            }
         )
+    }
+
+    private func classicSearchAndActionBar(hasChapters: Bool) -> some View {
+        CatalogClassicSearchActionBar(background: headerBackground) {
+            AppSearchBar(
+                text: $searchText,
+                placeholder: "搜索章节",
+                style: .compact,
+                clearAccessibilityLabel: "清除搜索"
+            )
+        } refresh: {
+            catalogRefreshButton { _ in
+                CatalogClassicRefreshLabel()
+            }
+        } switchSource: {
+            catalogSwitchSourceButton {
+                CatalogClassicHeaderTextLabel(title: String(localized: "换源"))
+            }
+        } reverse: {
+            catalogReverseButton(hasChapters: hasChapters) { _ in
+                CatalogClassicReverseLabel()
+            }
+        }
+    }
+
+    // MARK: - Shared Action Triggers
+
+    @ViewBuilder
+    private func catalogScrollEdgeButton<Label: View>(
+        hasChapters: Bool,
+        @ViewBuilder label: (_ goesToTop: Bool) -> Label
+    ) -> some View {
+        if hasChapters {
+            Button {
+                AppHaptics.light()
+                if edgeTargetIsTop {
+                    scrollController.scrollToTop(animated: !reduceMotion)
+                } else {
+                    scrollController.scrollToBottom(animated: !reduceMotion)
+                }
+            } label: {
+                label(edgeTargetIsTop)
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel(edgeTargetIsTop ? "到顶部" : "到底部")
+            .accessibilityIdentifier("catalog.scroll.toggle.button")
+        }
+    }
+
+    @ViewBuilder
+    private func catalogReverseButton<Label: View>(
+        hasChapters: Bool,
+        @ViewBuilder label: (_ isReversed: Bool) -> Label
+    ) -> some View {
+        if hasChapters {
+            Button {
+                AppHaptics.light()
+                isReversed.toggle()
+            } label: {
+                label(isReversed)
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel(isReversed ? "正序" : "倒序")
+            .accessibilityIdentifier("catalog.reverse.button")
+        }
+    }
+
+    @ViewBuilder
+    private func catalogRefreshButton<Label: View>(
+        @ViewBuilder label: (_ isLoading: Bool) -> Label
+    ) -> some View {
+        if let onRefresh = refreshAction {
+            Button {
+                AppHaptics.light()
+                onRefresh()
+            } label: {
+                label(isLoading)
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .disabled(isLoading)
+            .accessibilityLabel("刷新目录")
+            .accessibilityIdentifier("catalog.refresh.button")
+        }
+    }
+
+    @ViewBuilder
+    private func catalogSwitchSourceButton<Label: View>(
+        @ViewBuilder label: () -> Label
+    ) -> some View {
+        if let onSwitchSource {
+            Button {
+                AppHaptics.light()
+                onSwitchSource()
+            } label: {
+                label()
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel("换源")
+            .accessibilityIdentifier("catalog.sourceSwitch.button")
+        }
     }
 
     // MARK: - Search Field
@@ -786,58 +905,44 @@ struct CatalogPageView: View {
     }
 
     private func catalogControls(hasChapters: Bool) -> some View {
-        HStack(spacing: 10) {
-            if hasChapters {
-                inkFloatingPill(edgeTargetIsTop ? "arrow.up.to.line" : "arrow.down.to.line",
-                                edgeTargetIsTop ? "去顶部" : "去底部",
-                                identifier: "catalog.scroll.toggle.button") {
-                    if edgeTargetIsTop {
-                        scrollController.scrollToTop(animated: !reduceMotion)
-                    } else {
-                        scrollController.scrollToBottom(animated: !reduceMotion)
-                    }
-                }
-                inkFloatingPill("arrow.up.arrow.down", isReversed ? "正序" : "倒序",
-                                identifier: "catalog.reverse.button") {
-                    isReversed.toggle()
-                }
+        let appearance = CatalogAppearanceKind.active
+        return CatalogInkFloatingControlsBar {
+            catalogScrollEdgeButton(hasChapters: hasChapters) { goesToTop in
+                CatalogFloatingPillLabel(
+                    systemImage: goesToTop ? "arrow.up.to.line" : "arrow.down.to.line",
+                    title: goesToTop ? String(localized: "去顶部") : String(localized: "去底部"),
+                    outline: appearance.floatingControlOutline,
+                    shadowOpacity: appearance.floatingControlShadowOpacity
+                )
             }
-            if let onRefresh = refreshAction {
-                inkFloatingPill("arrow.clockwise", isLoading ? "刷新中" : "刷新",
-                                identifier: "catalog.refresh.button", action: onRefresh)
-                    .accessibilityLabel("刷新目录")
-                    .disabled(isLoading)
+        } reverse: {
+            catalogReverseButton(hasChapters: hasChapters) { reversed in
+                CatalogFloatingPillLabel(
+                    systemImage: "arrow.up.arrow.down",
+                    title: reversed ? String(localized: "正序") : String(localized: "倒序"),
+                    outline: appearance.floatingControlOutline,
+                    shadowOpacity: appearance.floatingControlShadowOpacity
+                )
             }
-            if let onSwitchSource {
-                inkFloatingPill("arrow.triangle.2.circlepath", "换源",
-                                identifier: "catalog.sourceSwitch.button", action: onSwitchSource)
+        } refresh: {
+            catalogRefreshButton { loading in
+                CatalogFloatingPillLabel(
+                    systemImage: "arrow.clockwise",
+                    title: loading ? String(localized: "刷新中") : String(localized: "刷新"),
+                    outline: appearance.floatingControlOutline,
+                    shadowOpacity: appearance.floatingControlShadowOpacity
+                )
+            }
+        } switchSource: {
+            catalogSwitchSourceButton {
+                CatalogFloatingPillLabel(
+                    systemImage: "arrow.triangle.2.circlepath",
+                    title: String(localized: "换源"),
+                    outline: appearance.floatingControlOutline,
+                    shadowOpacity: appearance.floatingControlShadowOpacity
+                )
             }
         }
-        .padding(.top, 6)
-        .padding(.bottom, 8)
-    }
-
-    private func inkFloatingPill(_ systemImage: String, _ title: String, identifier: String,
-                                 action: @escaping () -> Void) -> some View {
-        Button {
-            AppHaptics.light()
-            action()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: systemImage).font(.system(size: 12, weight: .bold))
-                Text(title).appFont(size: 14, weight: .medium)
-            }
-            .foregroundStyle(InkPaper.ink)
-            .padding(.horizontal, 16)
-            .frame(height: 38)
-            .background(Capsule(style: .continuous).fill(InkPaper.surface))
-            .overlay(Capsule(style: .continuous).strokeBorder(
-                CatalogAppearanceKind.active.floatingControlOutline, lineWidth: 0.5))
-            .shadow(color: .black.opacity(CatalogAppearanceKind.active.floatingControlShadowOpacity), radius: 10, x: 0, y: 3)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(AppPressableButtonStyle())
-        .accessibilityIdentifier(identifier)
     }
 
     /// 目录里有没有卷（有卷时章节缩进一级）。遇到第一个卷就停。

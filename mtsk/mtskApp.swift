@@ -64,6 +64,7 @@ struct mtskApp: App {
         }
         #endif
         ReaderPopGestureMode.migrateComicPopGestureIfNeeded()
+        DiscoverDisplayModePreference.migrateLegacyIfNeeded()
         let enableWidgets = (!isUITesting && processInfo.environment["XCTestConfigurationFilePath"] == nil)
             || processInfo.arguments.contains("-ui-test-widgets")
         let widgets = enableWidgets ? ReadingWidgetPublisher() : nil
