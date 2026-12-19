@@ -10,6 +10,7 @@ import SwiftUI
 struct DiscoverView<Detail: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @EnvironmentObject private var container: DependencyContainer
     @EnvironmentObject private var authCoordinator: SourceAuthenticationCoordinator
     @ObservedObject var viewModel: DiscoverViewModel
     @State private var activeLoadTask: Task<Void, Never>?
@@ -22,7 +23,8 @@ struct DiscoverView<Detail: View>: View {
     @State private var pendingExploreControl: ExploreControlSelection?
     @State private var sourceSheetAlias: String?
     @State private var sourceSheetUsesDiscoverResume = false
-    @AppStorage("discover.prefersCurated") private var prefersCurated = false
+    @AppStorage(DiscoverDisplayModePreference.discoverModeStorageKey)
+    private var discoverDisplayModeRaw = DiscoverDisplayModePreference.followTheme.rawValue
     let bottomSafeAreaInset: CGFloat
     let onManageSources: () -> Void
     let onOpenSourceSettings: (String) -> Void
@@ -143,8 +145,24 @@ struct DiscoverView<Detail: View>: View {
                                  actionTitle: String(localized: "管理书源"), action: onManageSources)
                     .padding(.top, 28)
             } else if prefersCurated && canBrowseCollections {
-                DiscoverCollections(viewModel: viewModel, sourceName: currentSourceName,
-                                    detailFactory: detailFactory, reloadKey: viewModel.curatedReloadRevision)
+                DiscoverCollections(
+                    viewModel: viewModel,
+                    sourceName: currentSourceName,
+                    detailFactory: detailFactory,
+                    reloadKey: viewModel.curatedReloadRevision
+                ) {
+                    if placesActionsInlineInCollections {
+                        DiscoverCollectionTrailingActions {
+                            discoverSettingsTrigger {
+                                DiscoverDengxiaSettingsLabel()
+                            }
+                        } controls: {
+                            discoverControlsTrigger { _, activeSummary in
+                                DiscoverDengxiaControlsLabel(activeSummary: activeSummary)
+                            }
+                        }
+                    }
+                }
             } else {
                 topTabBar
                 if !viewModel.activeEntries.isEmpty {
@@ -158,6 +176,45 @@ struct DiscoverView<Detail: View>: View {
 
     private var canBrowseCollections: Bool {
         !viewModel.categoryEntries.isEmpty || !viewModel.rankingEntries.isEmpty
+    }
+
+    private var resolvedDiscoverDisplayMode: DiscoverDisplayMode {
+        if UserDefaults.standard.object(forKey: DiscoverDisplayModePreference.discoverModeStorageKey) != nil {
+            return DiscoverDisplayModePreference.fromRaw(discoverDisplayModeRaw)
+                .resolved(themeDefault: ThemePresentationDefaults.active.discoverDisplayMode)
+        }
+        return DiscoverDisplayModePreference.resolved(
+            in: .standard,
+            themeDefault: ThemePresentationDefaults.active.discoverDisplayMode
+        )
+    }
+
+    private var prefersCurated: Bool {
+        resolvedDiscoverDisplayMode == .curated
+    }
+
+    private var discoverSourceIdentifier: String {
+        guard let alias = viewModel.selectedSource?.alias, !alias.isEmpty else {
+            return "discover.source.none"
+        }
+        return "discover.source.\(alias)"
+    }
+
+    private var placesSettingsInlineWithTabs: Bool {
+        appearance != .dengxia
+            && !(prefersCurated && canBrowseCollections)
+            && viewModel.exploreControls.isEmpty
+            && !resolveTopTabs().isEmpty
+    }
+
+    private var placesActionsInlineInCollections: Bool {
+        appearance != .dengxia
+            && prefersCurated
+            && canBrowseCollections
+            && DiscoverCollectionsLayout.hasMultipleTabs(
+                categoryEntries: viewModel.categoryEntries,
+                rankingEntries: viewModel.rankingEntries
+            )
     }
 
     private var bookFeed: some View {
@@ -182,59 +239,124 @@ struct DiscoverView<Detail: View>: View {
 
     @ViewBuilder
     private var sourceActionBar: some View {
-        if let source = viewModel.selectedSource {
-            HStack(spacing: AppSpacing.small) {
-                if canBrowseCollections {
-                    Picker("发现模式", selection: $prefersCurated) {
-                        Text("列表").tag(false)
-                        Text("精选").tag(true)
+        switch appearance {
+        case .dengxia:
+            DiscoverDengxiaSourceRow {
+                discoverSourceSwitchTrigger {
+                    DiscoverDengxiaSourceTitleLabel(title: currentSourceName)
+                }
+            } login: {
+                discoverLoginTrigger { source in
+                    DiscoverDengxiaLoginCapsule {
+                        SourceLoginStatusLabel(source: source, compact: true)
                     }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 160)
-                    .accessibilityIdentifier("discover.mode")
                 }
-                Spacer(minLength: 0)
-                if !viewModel.exploreControls.isEmpty {
-                    Button {
-                        AppHaptics.selection()
-                        isControlsSheetPresented = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "slider.horizontal.3")
-                            Text(controlsSummary).lineLimit(1)
-                        }
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("筛选")
-                    .accessibilityIdentifier("discover.source.controls")
+            } settings: {
+                discoverSettingsTrigger {
+                    DiscoverDengxiaSettingsLabel()
                 }
-                Button {
-                    viewModel.beginSettingsRoundTrip(for: source)
-                    onOpenSourceSettings(source.alias)
-                } label: {
-                    Image(systemName: "gearshape").frame(width: 44, height: 44)
+            } controls: {
+                discoverControlsTrigger { _, activeSummary in
+                    DiscoverDengxiaControlsLabel(activeSummary: activeSummary)
                 }
-                .accessibilityLabel("书源设置")
-                .accessibilityIdentifier("discover.source.settings")
             }
-            .appFont(size: 14, weight: .medium)
-            .foregroundStyle(accent)
-            .buttonStyle(AppPressableButtonStyle())
-            .padding(.horizontal, AppSpacing.standard)
-            Divider()
+        case .classic, .ink, .yelan:
+            if viewModel.selectedSource != nil,
+               !placesActionsInlineInCollections,
+               !viewModel.exploreControls.isEmpty {
+                DiscoverStandardSourceActionBar(
+                    accent: accent,
+                    showsDivider: !(prefersCurated && canBrowseCollections)
+                ) {
+                    discoverControlsTrigger { summary, _ in
+                        DiscoverStandardControlsLabel(summary: summary)
+                    }
+                } settings: {
+                    discoverSettingsTrigger {
+                        DiscoverStandardSettingsLabel()
+                    }
+                }
+            }
         }
     }
 
-    /// 入口上显示当前已选条件，例如「男频 · 小说 · 聚合搜索」；没有可摘要的值就只显示「筛选」。
-    private var controlsSummary: String {
+    private func discoverSourceSwitchTrigger<Label: View>(
+        @ViewBuilder label: () -> Label
+    ) -> some View {
+        Button {
+            viewModel.isSourceSheetPresented = true
+        } label: {
+            label()
+        }
+        .buttonStyle(AppPressableButtonStyle())
+        .accessibilityLabel("当前书源\(currentSourceName)，切换书源")
+        .accessibilityIdentifier(discoverSourceIdentifier)
+    }
+
+    private func discoverLoginTrigger<Label: View>(
+        @ViewBuilder label: @escaping (StoredSource) -> Label
+    ) -> some View {
+        DiscoverSourceLoginButton(
+            source: viewModel.selectedSource,
+            container: container,
+            viewModel: viewModel,
+            authCoordinator: authCoordinator
+        ) { source in
+            label(source)
+        }
+    }
+
+    @ViewBuilder
+    private func discoverControlsTrigger<Label: View>(
+        @ViewBuilder label: (_ summary: String, _ activeSummary: String?) -> Label
+    ) -> some View {
+        if !viewModel.exploreControls.isEmpty {
+            let activeSummary = activeControlsSummary
+            let summary = activeSummary ?? String(localized: "筛选")
+            Button {
+                AppHaptics.selection()
+                isControlsSheetPresented = true
+            } label: {
+                label(summary, activeSummary)
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel("筛选")
+            .accessibilityValue(Text(summary))
+            .accessibilityIdentifier("discover.source.controls")
+        }
+    }
+
+    @ViewBuilder
+    private func discoverSettingsTrigger<Label: View>(
+        @ViewBuilder label: () -> Label
+    ) -> some View {
+        if let source = viewModel.selectedSource {
+            Button {
+                viewModel.beginSettingsRoundTrip(for: source)
+                onOpenSourceSettings(source.alias)
+            } label: {
+                label()
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel("书源设置")
+            .accessibilityIdentifier("discover.source.settings")
+        }
+    }
+
+    /// 当前已选条件的简短摘要，例如「男频 · 小说 · 聚合搜索」；没有可摘要的值时为 nil。
+    private var activeControlsSummary: String? {
         let values = viewModel.exploreControls
             .filter { $0.kind == .select || $0.kind == .toggle }
             .compactMap { $0.displayValue(infoMap: viewModel.exploreInfo) }
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        guard !values.isEmpty else { return String(localized: "筛选") }
+        guard !values.isEmpty else { return nil }
         return values.prefix(3).joined(separator: " · ")
+    }
+
+    /// 入口上显示当前已选条件；没有可摘要的值就只显示「筛选」。
+    private var controlsSummary: String {
+        activeControlsSummary ?? String(localized: "筛选")
     }
 
     /// 书源自带的控件（搜索、刷新、登录、各类下拉）放在底部弹窗里，页面本身只留列表。
@@ -302,43 +424,62 @@ struct DiscoverView<Detail: View>: View {
     @ViewBuilder
     private var topTabBar: some View {
         let tabs = resolveTopTabs()
-        if !tabs.isEmpty, appearance.tabBarStyle != .classicUnderline {
-            inkTopTabBar(tabs)
-        } else if !tabs.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 26) {
-                    ForEach(tabs) { tab in
-                        Button {
-                            AppHaptics.selection()
-                            tab.action()
-                        } label: {
-                            VStack(spacing: 6) {
-                                Text(tab.title)
-                                    .appFont(size: 16)
-                                    .foregroundStyle(tab.isSelected ? accent : Color.primary)
-                                    .animation(AppMotion.fast, value: tab.isSelected)
-
-                                // 香色频道指示条：短粗红橙条
-                                Capsule()
-                                    .fill(accent)
-                                    .frame(width: 13, height: 3)
-                                    .opacity(tab.isSelected ? 1 : 0)
-                                    .scaleEffect(x: tab.isSelected ? 1 : 0.2, y: 1)
-                                    .animation(AppMotion.standard, value: tab.isSelected)
-                            }
-                            .frame(minHeight: 36)
-                            .contentShape(Rectangle())
+        if !tabs.isEmpty {
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    if appearance.tabBarStyle != .classicUnderline {
+                        inkTopTabBar(tabs)
+                    } else {
+                        classicTopTabBar(tabs)
+                    }
+                    if placesSettingsInlineWithTabs {
+                        discoverSettingsTrigger {
+                            DiscoverStandardSettingsLabel()
+                                .foregroundStyle(accent)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(tab.isSelected ? .isSelected : [])
-                        .accessibilityIdentifier("discover.\(tab.id)")
+                        .padding(.trailing, AppSpacing.small)
                     }
                 }
-                .padding(.horizontal, AppSpacing.standard)
-                .padding(.top, 6)
+                if appearance.tabBarStyle == .classicUnderline {
+                    Divider()
+                        .overlay(Color(.separator).opacity(0.35))
+                }
             }
-            Divider()
-                .overlay(Color(.separator).opacity(0.35))
+        }
+    }
+
+    private func classicTopTabBar(_ tabs: [DiscoverTopTabItem]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 26) {
+                ForEach(tabs) { tab in
+                    Button {
+                        AppHaptics.selection()
+                        tab.action()
+                    } label: {
+                        VStack(spacing: 6) {
+                            Text(tab.title)
+                                .appFont(size: 16)
+                                .foregroundStyle(tab.isSelected ? accent : Color.primary)
+                                .animation(AppMotion.fast, value: tab.isSelected)
+
+                            // 香色频道指示条：短粗红橙条
+                            Capsule()
+                                .fill(accent)
+                                .frame(width: 13, height: 3)
+                                .opacity(tab.isSelected ? 1 : 0)
+                                .scaleEffect(x: tab.isSelected ? 1 : 0.2, y: 1)
+                                .animation(AppMotion.standard, value: tab.isSelected)
+                        }
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(tab.isSelected ? .isSelected : [])
+                    .accessibilityIdentifier("discover.\(tab.id)")
+                }
+            }
+            .padding(.horizontal, AppSpacing.standard)
+            .padding(.top, 6)
         }
     }
 

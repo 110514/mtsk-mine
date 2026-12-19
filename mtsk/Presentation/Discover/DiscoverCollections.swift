@@ -70,7 +70,21 @@ final class DiscoverCollectionStore: ObservableObject {
     }
 }
 
-struct DiscoverCollections<Detail: View>: View {
+enum DiscoverCollectionsLayout {
+    static func hasMultipleTabs(
+        categoryEntries: [DiscoverFilterEntry],
+        rankingEntries: [DiscoverFilterEntry]
+    ) -> Bool {
+        let categories = categoryEntries.filter { !$0.label.contains("榜") }
+        let rankings = rankingEntries + categoryEntries.filter { $0.label.contains("榜") }
+        var count = 1
+        if !categories.isEmpty { count += 1 }
+        if !rankings.isEmpty { count += 1 }
+        return count > 1
+    }
+}
+
+struct DiscoverCollections<Detail: View, TrailingActions: View>: View {
     enum Tab: String, CaseIterable, Identifiable {
         case featured = "精选", categories = "分类", rankings = "榜单"
         var id: String { rawValue }
@@ -89,6 +103,21 @@ struct DiscoverCollections<Detail: View>: View {
     let detailFactory: (SearchBookItem) -> Detail
     /// 外部要求重新取数（下拉刷新、登录完成）时变化。
     var reloadKey = 0
+    private let trailingActions: TrailingActions
+
+    init(
+        viewModel: DiscoverViewModel,
+        sourceName: String,
+        detailFactory: @escaping (SearchBookItem) -> Detail,
+        reloadKey: Int = 0,
+        @ViewBuilder trailingActions: () -> TrailingActions
+    ) {
+        self.viewModel = viewModel
+        self.sourceName = sourceName
+        self.detailFactory = detailFactory
+        self.reloadKey = reloadKey
+        self.trailingActions = trailingActions()
+    }
 
     @StateObject private var store = DiscoverCollectionStore()
     @State private var tab: Tab = .featured
@@ -172,8 +201,11 @@ struct DiscoverCollections<Detail: View>: View {
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("discover.collection.tab.\(item.rawValue)")
             }
+            Spacer(minLength: 0)
+            trailingActions
         }
-        .padding(.horizontal, 24)
+        .padding(.leading, 24)
+        .padding(.trailing, 14)
     }
 
     private var emptyState: some View {
@@ -630,7 +662,7 @@ struct DiscoverCollectionListPage<Detail: View>: View {
                              author: item.author, width: 74, height: 104, cornerRadius: 7)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(item.bookName).dengxiaSerif(size: 18, bold: true).foregroundStyle(InkPaper.ink).lineLimit(1)
-                    if let meta = DiscoverCollections<Detail>.meta(item, includeWordCount: true) {
+                    if let meta = DiscoverCollections<Detail, EmptyView>.meta(item, includeWordCount: true) {
                         Text(meta).appFont(size: 12).foregroundStyle(InkPaper.inkSecondary).lineLimit(1)
                     }
                     if let desc = item.desc?.nonEmptySingleLine {
@@ -696,5 +728,22 @@ struct DiscoverCollectionListPage<Detail: View>: View {
         } catch {
             failed = true
         }
+    }
+}
+
+extension DiscoverCollections where TrailingActions == EmptyView {
+    init(
+        viewModel: DiscoverViewModel,
+        sourceName: String,
+        detailFactory: @escaping (SearchBookItem) -> Detail,
+        reloadKey: Int = 0
+    ) {
+        self.init(
+            viewModel: viewModel,
+            sourceName: sourceName,
+            detailFactory: detailFactory,
+            reloadKey: reloadKey,
+            trailingActions: { EmptyView() }
+        )
     }
 }

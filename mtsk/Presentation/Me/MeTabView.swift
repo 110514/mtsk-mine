@@ -24,6 +24,10 @@ struct MeTabView: View {
     @ObservedObject private var ttsProfiles = TTSProfileStore.shared
     @AppStorage("bs_autoAddOnRead") private var autoAddOnRead = false
     @AppStorage("bs_sortType") private var sortTypeRaw = BookshelfSortMode.mixed.rawValue
+    @AppStorage(DiscoverDisplayModePreference.discoverModeStorageKey)
+    private var discoverDisplayModeRaw = DiscoverDisplayModePreference.followTheme.rawValue
+    @AppStorage(BookshelfResumeCardPreference.resumeCardStorageKey)
+    private var resumeCardModeRaw = BookshelfResumeCardPreference.followTheme.rawValue
     @AppStorage("bs_updateType") private var updateTypeRaw = BookshelfUpdatePolicy.everyHalfHour.rawValue
 
     @AppStorage("autoRead") private var autoRead = false
@@ -54,6 +58,18 @@ struct MeTabView: View {
                             Text(mode.title).tag(mode.rawValue)
                         }
                     }
+                    Picker("发现页展示模式", selection: $discoverDisplayModeRaw) {
+                        ForEach(DiscoverDisplayModePreference.allCases) { mode in
+                            Text(mode.title).tag(mode.rawValue)
+                        }
+                    }
+                    .accessibilityIdentifier("settings.discover.displayMode")
+                    Picker("书架顶部续读卡", selection: $resumeCardModeRaw) {
+                        ForEach(BookshelfResumeCardPreference.allCases) { mode in
+                            Text(mode.title).tag(mode.rawValue)
+                        }
+                    }
+                    .accessibilityIdentifier("settings.bookshelf.resumeCardMode")
                     Picker("书架更新策略", selection: $updateTypeRaw) {
                         ForEach(BookshelfUpdatePolicy.allCases) { policy in
                             Text(policy.title).tag(policy.rawValue)
@@ -535,6 +551,8 @@ private struct BookshelfSettingsPage: View {
     @AppStorage("bs_autoAddOnRead") private var autoAddOnRead = false
     @AppStorage("autoRead") private var autoRead = false
     @AppStorage("bs_sortType") private var sortTypeRaw = BookshelfSortMode.mixed.rawValue
+    @AppStorage(BookshelfResumeCardPreference.resumeCardStorageKey)
+    private var resumeCardModeRaw = BookshelfResumeCardPreference.followTheme.rawValue
     @AppStorage("bs_updateType") private var updateTypeRaw = BookshelfUpdatePolicy.everyHalfHour.rawValue
     @AppStorage("bs_notifyOnUpdate") private var notifyOnUpdate = false
 
@@ -547,6 +565,12 @@ private struct BookshelfSettingsPage: View {
                         Text(mode.title).tag(mode.rawValue)
                     }
                 }
+                Picker("书架顶部续读卡", selection: $resumeCardModeRaw) {
+                    ForEach(BookshelfResumeCardPreference.allCases) { mode in
+                        Text(mode.title).tag(mode.rawValue)
+                    }
+                }
+                .accessibilityIdentifier("settings.bookshelf.resumeCardMode")
                 Picker("书架更新策略", selection: $updateTypeRaw) {
                     ForEach(BookshelfUpdatePolicy.allCases) { policy in
                         Text(policy.title).tag(policy.rawValue)
@@ -2832,7 +2856,7 @@ private struct AppearanceSettingsSection: View {
                 Text(applyError ?? "")
             }
 
-            if store.theme.id == AppTheme.yelanID {
+            if store.theme.presetID == AppTheme.yelanID {
                 YelanAppearanceSettings()
             }
 
@@ -2840,7 +2864,7 @@ private struct AppearanceSettingsSection: View {
                 ThemeManagerView(store: store)
             } label: {
                 HStack(spacing: 12) {
-                    Text("管理与导入主题")
+                    Text("主题广场")
                     Spacer(minLength: 8)
                     if store.isReadingImport {
                         ProgressView()
@@ -2873,7 +2897,7 @@ private struct AppearanceSettingsSection: View {
                         .foregroundStyle(.orange)
                 }
                 if !brokenThemes.isEmpty {
-                    Text("有 \(brokenThemes.count) 个导入的主题无法使用，可在「管理与导入主题」里查看原因或删除。")
+                    Text("有 \(brokenThemes.count) 个主题无法使用，可在「主题广场」里查看原因或删除。")
                 }
             }
         }

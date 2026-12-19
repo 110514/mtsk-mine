@@ -66,7 +66,7 @@ struct ThemeSwatchView: View {
 }
 
 /// 确认页顶部的大预览：同一个主题的浅色 / 深色两张小屏。
-private struct ThemePreviewPair: View {
+struct ThemePreviewPair: View {
     let theme: AppTheme
     let radius: CGFloat
 
@@ -196,7 +196,7 @@ struct ThemeImportPreviewView: View {
                 infoRow("ID", summary.id, monospaced: true)
             } footer: {
                 if replacing {
-                    Label("已安装同 ID 的主题，安装会替换它。", systemImage: "arrow.triangle.2.circlepath")
+                    Label(store.theme.id == summary.id ? "正在使用此 ID 的主题，替换后会立即应用。" : "已安装同 ID 的主题，安装会替换它。", systemImage: "arrow.triangle.2.circlepath")
                 }
             }
 
@@ -226,11 +226,22 @@ struct ThemeImportPreviewView: View {
                 .controlSize(.large)
                 .accessibilityIdentifier("theme.import.installAndApply")
 
-                Button(replacing ? "仅替换，暂不使用" : "仅安装，暂不使用") {
-                    install(candidate, activate: false)
+                if store.theme.id != summary.id {
+                    Button(replacing ? "仅替换，暂不使用" : "仅安装，暂不使用") {
+                        install(candidate, activate: false)
+                    }
+                    .font(.subheadline)
+                    .accessibilityIdentifier("theme.import.install")
                 }
-                .font(.subheadline)
-                .accessibilityIdentifier("theme.import.install")
+                if replacing {
+                    Button("保留原件，安装为副本") {
+                        do {
+                            let copy = try ThemeDraft(data: candidate.manifestData, copy: true)
+                            install(try copy.candidate(), activate: false)
+                        } catch { installError = error.localizedDescription }
+                    }
+                    .font(.subheadline)
+                }
             }
             .padding(.horizontal, 20)
             .padding(.top, 12)
@@ -379,6 +390,20 @@ struct ThemeManagerView: View {
     @State private var paywallFeature: PremiumFeature?
     /// 被付费拦下的主题：在付费页解锁后直接切过去。
     @State private var blockedThemeID: String?
+    @State private var draft: ThemeDraft?
+    @State private var search = ""
+    @State private var favoritesOnly = false
+    @AppStorage("app.theme.favorites") private var favoriteIDs = ""
+    @StateObject private var sharePresenter = SystemSharePresenter()
+
+    private var favorites: Set<String> {
+        Set(favoriteIDs.split(separator: "\n").map(String.init))
+    }
+
+    private func matches(_ id: String, _ text: String) -> Bool {
+        (!favoritesOnly || favorites.contains(id)) &&
+            (search.isEmpty || text.localizedCaseInsensitiveContains(search))
+    }
 
     private func switchTheme(to themeID: String) {
         guard !isSwitching else { return }
@@ -415,42 +440,32 @@ struct ThemeManagerView: View {
     var body: some View {
         List {
             Section {
-                ForEach(AppTheme.builtins, id: \.id) { theme in
-                    themeRow(theme: theme, subtitle: Self.builtinSubtitle(theme))
+                Button { edit(store.theme, copy: true) } label: {
+                    Label("以当前主题创作", systemImage: "paintpalette")
                 }
-            } header: {
-                Text("内置")
-            }
-
-            Section {
-                ForEach(store.installed) { entry in
-                    if entry.isUsable, let theme = store.installedTheme(id: entry.id) {
-                        themeRow(theme: theme, subtitle: subtitle(entry))
-                            .swipeActions { deleteButton(entry) }
-                            .contextMenu { deleteButton(entry) }
-                    } else {
-                        brokenRow(entry)
-                            .swipeActions { deleteButton(entry) }
-                            .contextMenu { deleteButton(entry) }
-                    }
+                .accessibilityIdentifier("theme.gallery.create")
+                Toggle(isOn: $favoritesOnly) {
+                    Label("只看收藏", systemImage: "heart")
                 }
-            } header: {
-                Text("已导入")
             } footer: {
-                Text(store.installed.isEmpty
-                     ? "点右上角 ＋ 导入 .mtsktheme 主题包或 theme.json 文件。主题可以用 AI 按规则生成。"
-                     : "左滑可删除。点右上角 ＋ 导入更多主题。")
+                Text("作品保存在本机。点主题切换，点右侧菜单编辑或分享。电脑上可用 AI 修改 JSON，再从右上角导入。")
             }
+            gallerySections
         }
         .listStyle(.insetGrouped)
-        .disabled(isSwitching)
-        .navigationTitle("界面主题")
+        .disabled(isSwitching || sharePresenter.isBusy)
+        .navigationTitle("主题广场")
+        .searchable(text: $search, prompt: "搜索主题或作者")
+        .background(SystemShareAnchor(presenter: sharePresenter).frame(width: 0, height: 0))
+        .sheet(item: $draft) { item in
+            ThemeWorkshopView(store: store, draft: item)
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 if store.isReadingImport {
                     ProgressView()
                 } else {
-                    Button { showsImporter = true } label: { Image(systemName: "plus") }
+                    Button { showsImporter = true } label: { Label("导入", systemImage: "square.and.arrow.down") }
                         .accessibilityLabel("导入主题")
                         .accessibilityIdentifier("theme.manager.import")
                 }
@@ -475,7 +490,10 @@ struct ThemeManagerView: View {
             Button("删除", role: .destructive) {
                 guard let entry = pendingDeletion else { return }
                 pendingDeletion = nil
-                do { try store.remove(id: entry.id) } catch { errorMessage = error.localizedDescription }
+                do {
+                    try store.remove(id: entry.id)
+                    favoriteIDs = favorites.subtracting([entry.id]).sorted().joined(separator: "\n")
+                } catch { errorMessage = error.localizedDescription }
             }
         } message: {
             if pendingDeletion?.id == store.theme.id {
@@ -494,6 +512,95 @@ struct ThemeManagerView: View {
         } message: {
             Text(errorMessage ?? "")
         }
+    }
+
+    @ViewBuilder
+    private var gallerySections: some View {
+        let installed = store.installed.filter { matches($0.id, $0.title + " " + ($0.summary?.author ?? "")) }
+        let builtins = AppTheme.builtins.filter { matches($0.id, $0.title + Self.builtinSubtitle($0)) }
+        let samples = ThemeGallerySample.allCases.filter { !favoritesOnly && matches($0.rawValue, $0.title) }
+        if installed.isEmpty && builtins.isEmpty && samples.isEmpty {
+            Text(favoritesOnly ? "没有符合条件的收藏" : "没有找到主题").foregroundStyle(.secondary)
+        }
+        if !installed.isEmpty {
+            Section("我的主题") {
+                ForEach(installed) { entry in
+                    if entry.isUsable, let theme = store.installedTheme(id: entry.id) {
+                        galleryRow(theme, subtitle: subtitle(entry), entry: entry)
+                            .swipeActions { deleteButton(entry) }
+                    } else {
+                        brokenRow(entry)
+                            .swipeActions { deleteButton(entry) }
+                            .contextMenu { deleteButton(entry) }
+                    }
+                }
+            }
+        }
+        if !samples.isEmpty {
+            Section("精选配色 · 点开试改") {
+                ForEach(samples, id: \.rawValue) { sample in
+                    Button {
+                        do { draft = try sample.makeDraft() }
+                        catch { errorMessage = error.localizedDescription }
+                    } label: {
+                        ThemeGallerySampleRow(sample: sample)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        if !builtins.isEmpty {
+            Section("内置模板") {
+                ForEach(builtins, id: \.id) { theme in
+                    galleryRow(theme, subtitle: Self.builtinSubtitle(theme))
+                }
+            }
+        }
+    }
+
+    private func galleryRow(_ theme: AppTheme, subtitle: String, entry: ThemeLibrary.Entry? = nil) -> some View {
+        let favorite = favorites.contains(theme.id)
+        return HStack(spacing: 8) {
+            themeRow(theme: theme, subtitle: subtitle)
+            Menu {
+                if !theme.isBuiltin {
+                    Button { edit(theme, copy: false) } label: { Label("编辑主题", systemImage: "pencil") }
+                }
+                Button { edit(theme, copy: true) } label: { Label("复制并编辑", systemImage: "doc.on.doc") }
+                Button {
+                    var ids = favorites
+                    if favorite { ids.remove(theme.id) } else { ids.insert(theme.id) }
+                    favoriteIDs = ids.sorted().joined(separator: "\n")
+                } label: {
+                    Label(favorite ? "取消收藏" : "收藏", systemImage: favorite ? "heart.slash" : "heart")
+                }
+                Divider()
+                Button { share(theme, archive: true) } label: { Label("分享主题包", systemImage: "square.and.arrow.up") }
+                Button { share(theme, archive: false) } label: { Label("导出 JSON · 电脑编辑", systemImage: "doc.text") }
+                if let entry { deleteButton(entry) }
+            } label: {
+                Image(systemName: favorite ? "heart.circle.fill" : "ellipsis.circle")
+                    .font(.title3).frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("\(theme.title)的主题操作")
+            .accessibilityIdentifier("theme.actions.\(theme.id)")
+        }
+    }
+
+    private func edit(_ theme: AppTheme, copy: Bool) {
+        do { draft = try ThemeDraft(data: store.sourceManifest(for: theme), copy: copy) }
+        catch { errorMessage = error.localizedDescription }
+    }
+
+    private func share(_ theme: AppTheme, archive: Bool) {
+        guard !sharePresenter.isBusy else { return }
+        do {
+            let url = try ThemePackage.exportFile(manifest: store.sourceManifest(for: theme), archive: archive)
+            sharePresenter.present(items: [url]) { result in
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                if case .unavailable = result { errorMessage = "无法打开系统分享，请重试。" }
+            }
+        } catch { errorMessage = error.localizedDescription }
     }
 
     private func themeRow(theme: AppTheme, subtitle: String) -> some View {

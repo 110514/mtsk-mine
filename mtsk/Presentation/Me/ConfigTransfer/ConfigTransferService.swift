@@ -331,6 +331,14 @@ enum ConfigTransferService {
             guard let object = defaults.object(forKey: item.key),
                   let value = ConfigTransferValue(rawObject: object),
                   value.kind == item.kind else {
+                if item.key == DiscoverDisplayModePreference.discoverModeStorageKey,
+                   defaults.object(forKey: item.key) == nil,
+                   let legacy = DiscoverDisplayModePreference.legacyBoolValue(in: defaults) {
+                    return ConfigTransferEntry(
+                        switchKey: item.key,
+                        value: .string(legacy ? DiscoverDisplayModePreference.curated.rawValue : DiscoverDisplayModePreference.list.rawValue)
+                    )
+                }
                 return nil
             }
             // 设备绑定的值（如本机自定义背景的负数索引）在别的设备上没有意义，不导出。
@@ -372,8 +380,30 @@ enum ConfigTransferService {
         var accepted: [(item: ConfigTransferSwitch, value: ConfigTransferValue)] = []
         var ignored: [String] = []
         var seen = Set<String>()
+        let hasCanonicalDiscoverMode = package.entries.contains {
+            $0.key == DiscoverDisplayModePreference.discoverModeStorageKey
+        }
 
         for entry in package.entries {
+            if entry.key == DiscoverDisplayModePreference.legacyBoolKey {
+                if hasCanonicalDiscoverMode { continue }
+                guard let item = ConfigTransferCatalog.switchesByKey[DiscoverDisplayModePreference.discoverModeStorageKey] else {
+                    ignored.append(entry.key)
+                    continue
+                }
+                guard seen.insert(entry.key).inserted else { continue }
+                guard entry.kind == .bool,
+                      case .bool(let prefersCurated) = entry.decodedValue() else {
+                    throw ConfigTransferError.invalidValue(key: entry.key, title: item.title)
+                }
+                let normalized: ConfigTransferValue = .string(
+                    prefersCurated ? DiscoverDisplayModePreference.curated.rawValue : DiscoverDisplayModePreference.list.rawValue
+                )
+                if seen.insert(item.key).inserted {
+                    accepted.append((item, normalized))
+                }
+                continue
+            }
             // 同一键重复出现时以第一条为准，避免文件里靠重复项覆盖。
             guard seen.insert(entry.key).inserted else { continue }
             guard let item = ConfigTransferCatalog.switchesByKey[entry.key] else {
@@ -461,12 +491,28 @@ enum ConfigTransferService {
         var skipped = 0
         for entry in targets {
             let current = defaults.object(forKey: entry.item.key).flatMap(ConfigTransferValue.init(rawObject:))
+            let isDiscoverMode = entry.item.key == DiscoverDisplayModePreference.discoverModeStorageKey
+            let legacyKey = DiscoverDisplayModePreference.legacyBoolKey
+            let hasLegacy = isDiscoverMode && defaults.object(forKey: legacyKey) != nil
+            let currentLegacy = hasLegacy
+                ? defaults.object(forKey: legacyKey).flatMap(ConfigTransferValue.init(rawObject:))
+                : nil
             if current == entry.value {
-                skipped += 1
+                if hasLegacy {
+                    if let currentLegacy { undo[legacyKey] = currentLegacy }
+                    defaults.removeObject(forKey: legacyKey)
+                    written += 1
+                } else {
+                    skipped += 1
+                }
                 continue
             }
             undo[entry.item.key] = current
             entry.value.write(to: defaults, forKey: entry.item.key)
+            if hasLegacy {
+                if let currentLegacy { undo[legacyKey] = currentLegacy }
+                defaults.removeObject(forKey: legacyKey)
+            }
             written += 1
         }
         defaults.synchronize()
@@ -506,6 +552,10 @@ enum ConfigTransferService {
         for item in ConfigTransferCatalog.switches {
             guard defaults.object(forKey: item.key) != nil else { continue }
             defaults.removeObject(forKey: item.key)
+            removed += 1
+        }
+        if defaults.object(forKey: DiscoverDisplayModePreference.legacyBoolKey) != nil {
+            defaults.removeObject(forKey: DiscoverDisplayModePreference.legacyBoolKey)
             removed += 1
         }
         defaults.synchronize()
