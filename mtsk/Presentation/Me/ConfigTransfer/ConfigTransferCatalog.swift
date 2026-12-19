@@ -463,6 +463,7 @@ enum ConfigTransferCatalog {
         "rss.articles",                      // RSS 文章内容
         "reader.bookmarks",                  // 书签
         "bs_pinnedBookIDs",                  // 书架置顶的书（属于书架内容）
+        "app.theme.favorites",               // 主题广场本机收藏的主题 ID（可能含本地导入主题）
         // 诊断、额度与实验开关。
         "com.mtsk.speech.official_listening_quota.v1",
         "com.mtsk.speech.role-analysis.v1",
