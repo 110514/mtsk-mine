@@ -89,6 +89,7 @@ final class DiscoverViewModel: ObservableObject {
     private let onInvalidateResponseCache: ((StoredSource) -> Void)?
     private let cookieManager: CookieManager
     private let exploreInfoStore: ExploreInfoStore
+    private let fetchSourceForSync: (@Sendable (String) async throws -> StoredSource?)?
     private var settingsRoundTripBaseline: SourceRoundTripBaseline?
     private var authSheetBaseline: SourceRoundTripBaseline?
     private var failedLoginFormTransitionsBySource: [String: [SourceFailedLoginFormTransition]] = [:]
@@ -107,6 +108,7 @@ final class DiscoverViewModel: ObservableObject {
     }
 
     private struct SourceRoundTripBaseline {
+        let id = UUID()
         let source: StoredSource
         let runtimeSettings: SourceRuntimeSettingsSnapshot
     }
@@ -131,7 +133,8 @@ final class DiscoverViewModel: ObservableObject {
         appLogger: AppLogger? = nil,
         onInvalidateResponseCache: ((StoredSource) -> Void)? = nil,
         cookieManager: CookieManager = .shared,
-        exploreInfoStore: ExploreInfoStore = .shared
+        exploreInfoStore: ExploreInfoStore = .shared,
+        fetchSourceForSync: (@Sendable (String) async throws -> StoredSource?)? = nil
     ) {
         self.sourceRepository = sourceRepository
         self.fetchSourceBookWorldUseCase = fetchSourceBookWorldUseCase
@@ -141,6 +144,7 @@ final class DiscoverViewModel: ObservableObject {
         self.onInvalidateResponseCache = onInvalidateResponseCache
         self.cookieManager = cookieManager
         self.exploreInfoStore = exploreInfoStore
+        self.fetchSourceForSync = fetchSourceForSync
         self.hiddenEmptyEntryTimesBySource = Self.restoreHiddenEmptyEntryTimes(from: userDefaults)
         MemoryPressureCoordinator.shared.register(self)
     }
@@ -258,21 +262,35 @@ final class DiscoverViewModel: ObservableObject {
     }
 
     func activateAndSyncAfterAppear() async {
+        activate()
         guard let current = selectedSource else {
             settingsRoundTripBaseline = nil
-            await activateAndLoadIfNeeded()
+            await loadIfNeeded()
             return
         }
         let currentAlias = current.alias
         if let roundTrip = settingsRoundTripBaseline, roundTrip.source.alias == currentAlias {
             let liveSource: StoredSource?
             do {
-                liveSource = try await sourceRepository.fetchSource(alias: currentAlias)
+                if let fetchSourceForSync {
+                    liveSource = try await fetchSourceForSync(currentAlias)
+                } else {
+                    liveSource = try await sourceRepository.fetchSource(alias: currentAlias)
+                }
             } catch is CancellationError {
+                if selectedSource?.alias != currentAlias,
+                   settingsRoundTripBaseline?.id == roundTrip.id {
+                    settingsRoundTripBaseline = nil
+                }
                 return
             } catch {
-                guard !Task.isCancelled, selectedSource?.alias == currentAlias else { return }
-                activate()
+                if selectedSource?.alias != currentAlias || settingsRoundTripBaseline?.id != roundTrip.id {
+                    if settingsRoundTripBaseline?.id == roundTrip.id {
+                        settingsRoundTripBaseline = nil
+                    }
+                    return
+                }
+                guard !Task.isCancelled, !isDeactivated else { return }
                 errorMessage = error.localizedDescription
                 appLogger?.log(
                     "discover source refresh check failed: sourceID=\(currentAlias) error=\(error.localizedDescription)",
@@ -281,19 +299,21 @@ final class DiscoverViewModel: ObservableObject {
                 )
                 return
             }
-            guard !Task.isCancelled, selectedSource?.alias == currentAlias else { return }
-            if settingsRoundTripBaseline?.source.alias == currentAlias {
-                settingsRoundTripBaseline = nil
+            if selectedSource?.alias != currentAlias || settingsRoundTripBaseline?.id != roundTrip.id {
+                if settingsRoundTripBaseline?.id == roundTrip.id {
+                    settingsRoundTripBaseline = nil
+                }
+                return
             }
+            guard !Task.isCancelled, !isDeactivated else { return }
+            settingsRoundTripBaseline = nil
             let hasPendingAuthChange = pendingAuthChangedAliases.remove(currentAlias) != nil
             let failedTransitions = failedLoginFormTransitionsBySource.removeValue(forKey: currentAlias) ?? []
             guard let live = liveSource,
                   live.alias == currentAlias,
                   SourceSummary(live).isDiscoverEligible else {
-                guard !Task.isCancelled else { return }
                 await refreshSourceCatalog()
-                guard !Task.isCancelled else { return }
-                activate()
+                guard !Task.isCancelled, !isDeactivated else { return }
                 if let replacement = selectedSource,
                    replacement.alias != currentAlias,
                    SourceSummary(replacement).isDiscoverEligible {
@@ -308,24 +328,22 @@ final class DiscoverViewModel: ObservableObject {
                 failedLoginTransitions: failedTransitions
             )
             if ruleChanged || stateChanged || hasPendingAuthChange {
-                activate()
                 if ruleChanged {
                     selectedSource = live
                 }
                 await refreshCurrentSource()
                 return
             }
-            await activateAndLoadIfNeeded()
+            await loadIfNeeded()
             return
         }
         settingsRoundTripBaseline = nil
         if pendingAuthChangedAliases.remove(currentAlias) != nil {
             failedLoginFormTransitionsBySource.removeValue(forKey: currentAlias)
-            activate()
             await refreshCurrentSource()
             return
         }
-        await activateAndLoadIfNeeded()
+        await loadIfNeeded()
     }
 
     private func runtimeSettingsSnapshot(for source: StoredSource) -> SourceRuntimeSettingsSnapshot {
@@ -500,7 +518,7 @@ final class DiscoverViewModel: ObservableObject {
                 }
                 return
             }
-            cancelActiveLoads()
+            invalidateInFlightLoads()
             let preferred = restorePreferredSourceAlias().flatMap { alias in
                 discoverSources.first(where: { $0.alias == alias })
             }
@@ -532,6 +550,10 @@ final class DiscoverViewModel: ObservableObject {
 
     func cancelActiveLoads() {
         isDeactivated = true
+        invalidateInFlightLoads()
+    }
+
+    private func invalidateInFlightLoads() {
         let cancellationToken = UUID()
         activeLoadToken = cancellationToken
         activeBookWorldTask?.cancel()
