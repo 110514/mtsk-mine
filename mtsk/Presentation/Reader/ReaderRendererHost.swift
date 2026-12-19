@@ -39,6 +39,7 @@ struct ReaderRendererHost: View {
     var typesetStyle: ReaderTypesetStyle = .classic
     var dialogueHighlight = ReaderDialogueHighlightSettings()
     let pageTurnAnimationEnabled: Bool
+    var followsSystemReduceMotion: Bool = true
     /// 页内信息可见性（章节标题 / 章节页进度 / 全书百分比 / 时间 / 电池 / 电量）。
     /// 由 SwiftUI 表层一路传进 UIKit 阅读内核，避免内核自己另画一套。
     let pageInfoVisibility: ReaderPageInfoVisibility
@@ -132,6 +133,7 @@ struct ReaderRendererHost: View {
             typesetStyle: typesetStyle,
             dialogueHighlight: dialogueHighlight,
             pageTurnAnimationEnabled: pageTurnAnimationEnabled,
+            followsSystemReduceMotion: followsSystemReduceMotion,
             isDoubleColumnOnPad: useDoubleColumnOnPad,
             horizontalPadding: horizontalPadding,
             verticalPadding: verticalPadding,

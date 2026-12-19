@@ -357,4 +357,122 @@ final class ReaderPageTurnPolicyTests: XCTestCase {
             )
         )
     }
+
+    // MARK: - Reader motion policy matrix
+
+    func testMotionPolicyCombinations() {
+        for systemReduce in [false, true] {
+            for followSystem in [false, true] {
+                for animationEnabled in [false, true] {
+                    let policy = ReaderPageTurnPolicy.MotionPolicy(
+                        pageTurnAnimationEnabled: animationEnabled,
+                        followsSystemReduceMotion: followSystem,
+                        systemReduceMotionEnabled: systemReduce
+                    )
+                    let expectedReduce = systemReduce && followSystem
+                    XCTAssertEqual(policy.effectiveReduceMotion, expectedReduce)
+                    XCTAssertEqual(policy.animatesSwipes, !expectedReduce)
+                    XCTAssertEqual(policy.animatesTapAndProgrammatic, animationEnabled && !expectedReduce)
+                    XCTAssertEqual(policy.resolvesAnimated(true, isAppActive: true), !expectedReduce)
+                    XCTAssertFalse(policy.resolvesAnimated(false, isAppActive: true))
+                    XCTAssertFalse(policy.resolvesAnimated(true, isAppActive: false))
+                }
+            }
+        }
+    }
+
+    // MARK: - Non-animated reduced-motion swipe policy
+
+    func testReducedMotionSwipeDistanceThresholdScalesAndClamps() {
+        XCTAssertEqual(ReaderPageTurnPolicy.ReducedMotionSwipe.distanceThreshold(axisLength: 0), 32, accuracy: 0.001)
+        XCTAssertEqual(ReaderPageTurnPolicy.ReducedMotionSwipe.distanceThreshold(axisLength: 150), 32, accuracy: 0.001)
+        XCTAssertEqual(ReaderPageTurnPolicy.ReducedMotionSwipe.distanceThreshold(axisLength: 375), 56.25, accuracy: 0.001)
+        XCTAssertEqual(ReaderPageTurnPolicy.ReducedMotionSwipe.distanceThreshold(axisLength: 390), 58.5, accuracy: 0.001)
+        XCTAssertEqual(ReaderPageTurnPolicy.ReducedMotionSwipe.distanceThreshold(axisLength: 430), 64.5, accuracy: 0.001)
+        XCTAssertEqual(ReaderPageTurnPolicy.ReducedMotionSwipe.distanceThreshold(axisLength: 768), 72, accuracy: 0.001)
+        XCTAssertEqual(ReaderPageTurnPolicy.ReducedMotionSwipe.distanceThreshold(axisLength: .nan), 32, accuracy: 0.001)
+    }
+
+    func testReducedMotionSwipeDistanceAndVelocityDecisions() {
+        let swipe = ReaderPageTurnPolicy.ReducedMotionSwipe.self
+        // 慢滑：390pt 宽度阈值为 58.5pt
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: -70, y: 0), velocity: .zero, axisLength: 390, isVerticalPaging: false), .next)
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: 70, y: 0), velocity: .zero, axisLength: 390, isVerticalPaging: false), .previous)
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: -58.5, y: 0), velocity: .zero, axisLength: 390, isVerticalPaging: false), .next)
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: -58, y: 0), velocity: .zero, axisLength: 390, isVerticalPaging: false), .none)
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: -5, y: 0), velocity: .zero, axisLength: 390, isVerticalPaging: false), .none)
+
+        // 快滑：速度 >= 450 pt/s、位移 >= 12 pt、同向
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: -40, y: 0), velocity: CGPoint(x: -450, y: 0), axisLength: 390, isVerticalPaging: false), .next)
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: 25, y: 0), velocity: CGPoint(x: 600, y: 0), axisLength: 390, isVerticalPaging: false), .previous)
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: -12, y: 0), velocity: CGPoint(x: -450, y: 0), axisLength: 390, isVerticalPaging: false), .next)
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: -11, y: 0), velocity: CGPoint(x: -800, y: 0), axisLength: 390, isVerticalPaging: false), .none)
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: -40, y: 0), velocity: CGPoint(x: -449, y: 0), axisLength: 390, isVerticalPaging: false), .none)
+    }
+
+    func testReducedMotionSwipeAxisDominanceAndVerticalPaging() {
+        let swipe = ReaderPageTurnPolicy.ReducedMotionSwipe.self
+        // 横向 1.2x 比例
+        XCTAssertTrue(swipe.shouldBegin(translation: .zero, velocity: CGPoint(x: -120, y: 100), isVerticalPaging: false))
+        XCTAssertFalse(swipe.shouldBegin(translation: .zero, velocity: CGPoint(x: -119, y: 100), isVerticalPaging: false))
+        // 零速度时回落到位移比例
+        XCTAssertTrue(swipe.shouldBegin(translation: CGPoint(x: 24, y: 20), velocity: .zero, isVerticalPaging: false))
+        XCTAssertFalse(swipe.shouldBegin(translation: CGPoint(x: 20, y: 20), velocity: .zero, isVerticalPaging: false))
+        // 纵向翻页模式（844pt 钳制阈值为 72pt）
+        XCTAssertTrue(swipe.shouldBegin(translation: .zero, velocity: CGPoint(x: 100, y: -120), isVerticalPaging: true))
+        XCTAssertFalse(swipe.shouldBegin(translation: .zero, velocity: CGPoint(x: 100, y: -119), isVerticalPaging: true))
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: 10, y: -70), velocity: .zero, axisLength: 844, isVerticalPaging: true), .none)
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: 10, y: -72), velocity: .zero, axisLength: 844, isVerticalPaging: true), .next)
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: 10, y: 72), velocity: .zero, axisLength: 844, isVerticalPaging: true), .previous)
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: 10, y: -80), velocity: .zero, axisLength: 844, isVerticalPaging: true), .next)
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: 70, y: -80), velocity: .zero, axisLength: 844, isVerticalPaging: true), .none)
+        XCTAssertEqual(swipe.decide(translation: CGPoint(x: 10, y: 40), velocity: CGPoint(x: 0, y: 500), axisLength: 844, isVerticalPaging: true), .previous)
+    }
+
+    func testReducedMotionSwipeTrackerPreventsReversePullbackAndDoubleTrigger() {
+        var tracker = ReaderPageTurnPolicy.ReducedMotionSwipe.Tracker()
+
+        // 向左拉远后明确回拖抬手 -> 取消
+        tracker.begin(translation: CGPoint(x: -20, y: 0), isVerticalPaging: false)
+        tracker.update(translation: CGPoint(x: -120, y: 0), isVerticalPaging: false)
+        XCTAssertEqual(
+            tracker.finish(translation: CGPoint(x: -65, y: 0), velocity: CGPoint(x: 300, y: 0), axisLength: 390, isVerticalPaging: false),
+            .none
+        )
+
+        // 同一手势未重新 begin，再次 finish 不可重复翻页
+        XCTAssertEqual(
+            tracker.finish(translation: CGPoint(x: -120, y: 0), velocity: CGPoint(x: -600, y: 0), axisLength: 390, isVerticalPaging: false),
+            .none
+        )
+
+        // 慢滑停住抬手带微小反向抖动 -> 仍正常翻页
+        tracker.begin(translation: CGPoint(x: -10, y: 0), isVerticalPaging: false)
+        XCTAssertEqual(
+            tracker.finish(translation: CGPoint(x: -70, y: 0), velocity: CGPoint(x: 25, y: 0), axisLength: 390, isVerticalPaging: false),
+            .next
+        )
+
+        // 先向左拉远再甩过原点到右侧 -> 阻止反向快滑误翻
+        tracker.begin(translation: CGPoint(x: -10, y: 0), isVerticalPaging: false)
+        tracker.update(translation: CGPoint(x: -120, y: 0), isVerticalPaging: false)
+        XCTAssertEqual(
+            tracker.finish(translation: CGPoint(x: 15, y: 0), velocity: CGPoint(x: 600, y: 0), axisLength: 390, isVerticalPaging: false),
+            .none
+        )
+
+        // 起始轻微反向抖动（< 24pt）不影响正常反向快滑
+        tracker.begin(translation: CGPoint(x: 6, y: 0), isVerticalPaging: false)
+        XCTAssertEqual(
+            tracker.finish(translation: CGPoint(x: -35, y: 0), velocity: CGPoint(x: -600, y: 0), axisLength: 390, isVerticalPaging: false),
+            .next
+        )
+
+        // 取消/重置后状态干净
+        tracker.begin(translation: CGPoint(x: -120, y: 0), isVerticalPaging: false)
+        tracker.reset()
+        XCTAssertEqual(tracker.maxPositiveExcursion, 0)
+        XCTAssertEqual(tracker.maxNegativeExcursion, 0)
+        XCTAssertFalse(tracker.hasTriggered)
+    }
 }

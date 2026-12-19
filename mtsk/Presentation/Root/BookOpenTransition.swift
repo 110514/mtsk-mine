@@ -1168,11 +1168,33 @@ final class BookOpenAnimator {
         let theme = library.readingTheme(for: preferences, systemScheme: systemScheme)
         page.backgroundColor = UIColor(theme.fallbackBackgroundColor)
         if let image = library.image(for: theme) {
-            if (theme.backgroundStyle ?? (theme.shouldTileImage ? .tile : .fill)) == .tile {
-                page.backgroundColor = UIColor(patternImage: image)
+            let style = theme.backgroundStyle ?? (theme.shouldTileImage ? .tile : .fill)
+            if style == .tile, frame.width > 0, frame.height > 0, image.size.width > 0, image.size.height > 0 {
+                let format = UIGraphicsImageRendererFormat()
+                let rawScale = window.screen.scale
+                format.scale = rawScale > 0 ? rawScale : UIScreen.main.scale
+                format.opaque = true
+                let baseColor = UIColor(theme.fallbackBackgroundColor)
+                let tiled = UIGraphicsImageRenderer(size: frame.size, format: format).image { context in
+                    baseColor.setFill()
+                    context.fill(CGRect(origin: .zero, size: frame.size))
+                    let tileW = image.size.width
+                    let tileH = image.size.height
+                    var y: CGFloat = 0
+                    while y < frame.height {
+                        var x: CGFloat = 0
+                        while x < frame.width {
+                            image.draw(at: CGPoint(x: x, y: y))
+                            x += tileW
+                        }
+                        y += tileH
+                    }
+                }
+                page.layer.contents = tiled.cgImage
+                page.layer.contentsGravity = .resize
             } else {
                 page.layer.contents = image.cgImage
-                page.layer.contentsGravity = .resizeAspectFill
+                page.layer.contentsGravity = style == .stretch ? .resize : .resizeAspectFill
             }
         }
         page.layer.cornerCurve = .continuous
