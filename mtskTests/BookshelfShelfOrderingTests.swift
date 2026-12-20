@@ -91,7 +91,7 @@ struct BookshelfShelfOrderingTests {
     }
 
     @Test func togglePinMovesBookToFrontAndRemovesExisting() {
-        #expect(BookshelfPinStore.toggle("b", in: ["a", "b"]) == ["b", "a"])
+        #expect(BookshelfPinStore.toggle("b", in: ["a", "b"]) == ["a"])
         #expect(BookshelfPinStore.toggle("c", in: ["a", "b"]) == ["c", "a", "b"])
         #expect(BookshelfPinStore.toggle("a", in: ["a"]) == [])
     }

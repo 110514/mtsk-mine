@@ -29,6 +29,7 @@ struct MeTabView: View {
     @AppStorage("autoRead") private var autoRead = false
     @AppStorage("bs_tapCoverOpensDetail") private var tapCoverOpensDetail = false
     @AppStorage("bs_showUpdateBadge") private var showsUpdateBadge = true
+    @AppStorage("bs_showResumeCard") private var showsResumeCard = true
     @AppStorage("sourceCheck.showBanner") private var showSourceCheckBanner = false
     @AppStorage(BookOpenAnimationPreference.key) private var bookOpenAnimation = true
 
@@ -49,11 +50,7 @@ struct MeTabView: View {
 
             Section {
                 Group {
-                    Picker("书架排序方式", selection: $sortTypeRaw) {
-                        ForEach(BookshelfSortMode.allCases) { mode in
-                            Text(mode.title).tag(mode.rawValue)
-                        }
-                    }
+                    BookshelfSortModeMenuRow(selectionRaw: $sortTypeRaw)
                     Picker("书架更新策略", selection: $updateTypeRaw) {
                         ForEach(BookshelfUpdatePolicy.allCases) { policy in
                             Text(policy.title).tag(policy.rawValue)
@@ -62,6 +59,12 @@ struct MeTabView: View {
                     .onChangeCompat(of: updateTypeRaw) { _ in
                         BookshelfBackgroundRefreshScheduler.shared.scheduleFromCurrentSettings()
                     }
+                    NavigationLink {
+                        BookshelfCustomizationView()
+                    } label: {
+                        Text("书架自定义")
+                    }
+                    .accessibilityIdentifier("settings.bookshelf.customization")
                     Toggle("新章节通知", isOn: $notifyOnUpdate)
                         .accessibilityIdentifier("settings.bookshelf.notifyOnUpdate")
                         .onChangeCompat(of: notifyOnUpdate) { enabled in
@@ -71,6 +74,8 @@ struct MeTabView: View {
                         .accessibilityIdentifier("settings.home.readingStatsTab")
                     Toggle("显示书架更新标记", isOn: $showsUpdateBadge)
                         .accessibilityIdentifier("settings.bookshelf.updateBadge")
+                    Toggle("书架顶部显示阅读进度", isOn: $showsResumeCard)
+                        .accessibilityIdentifier("settings.bookshelf.resumeCard")
                     Toggle("启动后继续上次阅读", isOn: $autoRead)
                 }
                 Group {
@@ -85,6 +90,7 @@ struct MeTabView: View {
                 Text("书架与首页")
             } footer: {
                 Text("关闭「显示书源检测进度条」时，书架顶部不显示“快速检测中”，检测完成后仅提示结果。")
+                Text("关闭「书架顶部显示阅读进度」时，书架顶部不显示「阅读进度 / 继续阅读」卡片，封面与列表中的进度文字不受影响。")
             }
 
             Section {
@@ -212,6 +218,8 @@ struct MeTabView: View {
                 SearchSettingsPage()
             case .bookshelfSettings:
                 BookshelfSettingsPage()
+            case .shelfCustomization:
+                BookshelfCustomizationView()
             case .comicReaderSettings:
                 ComicReaderSettingsPage()
             case .rssSubscriptions:
@@ -255,6 +263,7 @@ private struct ReaderSettingsPage: View {
     @AppStorage("changLiang") private var keepScreenOn = false
     @AppStorage("tr_autoHomeIndicator") private var autoHideHomeIndicator = true
     @AppStorage("reader.page.turn.animation") private var pageTurnAnimationEnabled = true
+    @AppStorage(ReaderPreferencesStore.followsSystemReduceMotionKey) private var followsSystemReduceMotion = true
     @AppStorage(ReaderPrefetchPolicy.forwardCountKey) private var prefetchForwardCount = ReaderPrefetchPolicy.normalForwardCount
 
     private var currentWindowSafeAreaInsets: UIEdgeInsets {
@@ -423,6 +432,11 @@ private struct ReaderSettingsPage: View {
                 Text("关闭后，轻点直接翻页，手指滑动仍跟手翻页。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Toggle("跟随系统减弱动态效果", isOn: $followsSystemReduceMotion)
+                    .accessibilityIdentifier("reader.settings.followSystemReduceMotion")
+                Text("开启时在系统减弱动态效果下改用无动画滑动和点击翻页；关闭后仍按所选方式播放阅读器翻页动画。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Picker("小说自动预缓存", selection: $prefetchForwardCount) {
                     ForEach(ReaderPrefetchPolicy.forwardCountChoices, id: \.self) { count in
                         Text("后续 \(count) 章").tag(count)
@@ -542,11 +556,7 @@ private struct BookshelfSettingsPage: View {
         Form {
             Section {
                 Toggle("开始阅读自动加入书架", isOn: $autoAddOnRead)
-                Picker("书架排序方式", selection: $sortTypeRaw) {
-                    ForEach(BookshelfSortMode.allCases) { mode in
-                        Text(mode.title).tag(mode.rawValue)
-                    }
-                }
+                BookshelfSortModeMenuRow(selectionRaw: $sortTypeRaw)
                 Picker("书架更新策略", selection: $updateTypeRaw) {
                     ForEach(BookshelfUpdatePolicy.allCases) { policy in
                         Text(policy.title).tag(policy.rawValue)
@@ -564,7 +574,7 @@ private struct BookshelfSettingsPage: View {
             } header: {
                 Text("书架界面")
             } footer: {
-                Text("列表模式书架可左滑置顶以达到手动排序功能\n‘按更新排’需站点规则中的‘最后一章节更新时间’配合\n新章节通知：按上面的更新策略检查到新章节时发系统通知，点击直达该书")
+                Text("列表模式书架可左滑置顶以达到手动排序功能\n‘按更新时间’需站点规则中的‘最后一章节更新时间’配合\n新章节通知：按上面的更新策略检查到新章节时发系统通知，点击直达该书")
             }
         }
         .appReadableListWidth()
@@ -1563,7 +1573,7 @@ struct CloudBackupPage: View {
             .disabled(viewModel.isSyncingBackup)
         Section {
             NavigationLink {
-                ConfigTransferView()
+                ConfigTransferView(onResetAllData: { try await AppDataReset.perform(using: container) })
             } label: {
                 Label("配置管理", systemImage: "arrow.up.arrow.down.circle")
             }

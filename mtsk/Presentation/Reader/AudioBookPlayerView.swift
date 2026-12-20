@@ -112,9 +112,7 @@ struct AudioBookPlayerView: View {
         .onDisappear {
             AudioBookSessionStore.shared.playerDidDisappear(viewModel)
         }
-        .sheet(isPresented: $isChapterListPresented) {
-            chapterListSheet
-        }
+        .playerCatalogSheet(isPresented: $isChapterListPresented) { chapterListSheet }
         .confirmationDialog("定时停止播放", isPresented: $isShowingTimerDialog, titleVisibility: .visible) {
             ForEach(Self.timerOptions, id: \.option) { item in
                 Button {
@@ -304,6 +302,7 @@ struct AudioBookPlayerView: View {
                 chapterListSegment = 0
                 isChapterListPresented = true
             }
+            .catalogZoomSource()
             .accessibilityLabel("章节目录")
             .accessibilityIdentifier("audio.chapterList")
         }

@@ -3,7 +3,7 @@ import SwiftUI
 /// 面板退出动画结束后才恢复进度行，避免面板和底栏在退场时互相挤压。
 extension ReaderPanelTransitionState {
     var bottomBarLayout: ReaderBottomBarLayout {
-        ReaderBottomBarLayout(showsProgress: active == nil && rendered == nil)
+        ReaderBottomBarLayout(showsProgress: usesCatalogZoom || (active == nil && rendered == nil))
     }
 }
 
@@ -89,6 +89,7 @@ struct ReaderBottomBar: View {
                         isSelected: item.isSelected,
                         action: item.action
                     )
+                    .catalogZoomSource(enabled: item.id == "catalog")
                 }
             }
         } else {

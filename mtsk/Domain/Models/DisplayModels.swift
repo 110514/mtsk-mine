@@ -246,6 +246,8 @@ struct BookshelfItemViewData: Codable, Hashable, Identifiable {
     /// 摘要取自的缓存行版本（地址 + 抓取时间）。重载时只有版本相同才沿用已补上的完整目录。
     var cachedCatalogRevision: String? = nil
     var groupID: String? = nil
+    /// 整书阅读进度（0…1），由阅读位置和章数折算；仅用于可定制的列表百分比字段。
+    var storedWholeBookProgress: Double? = nil
 
     var id: String { bookID }
 
@@ -381,6 +383,52 @@ struct BookDetailModel: Codable, Hashable, Sendable {
             url: url,
             infoHtml: nil,
             tocHtml: nil
+        )
+    }
+
+    /// 展示时用用户保存的简介覆盖书源简介；原始详情仍用于缓存和换源。
+    func replacingDescription(_ description: String?) -> BookDetailModel {
+        BookDetailModel(
+            sourceID: sourceID,
+            sourceName: sourceName,
+            title: title,
+            bookName: bookName,
+            author: author,
+            cover: cover,
+            desc: description,
+            category: category,
+            status: status,
+            lastChapterTitle: lastChapterTitle,
+            updateTime: updateTime,
+            chapterListUrl: chapterListUrl,
+            url: url,
+            infoHtml: infoHtml,
+            tocHtml: tocHtml
+        )
+    }
+
+    /// 沿用列表已显示的封面地址：同一个书源下，发现/搜索列表已经显示了封面时，
+    /// 详情接口即便返回另一个地址（聚合源常见：签名参数、CDN 主机或尺寸不同）也不再切换，
+    /// 直接命中已缓存/正在显示的那张图，避免进入详情页后再次加载封面。
+    func keepingListCover(_ listCover: String?, sourceID listSourceID: String) -> BookDetailModel {
+        let trimmed = listCover?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard sourceID == listSourceID, !trimmed.isEmpty, cover != trimmed else { return self }
+        return BookDetailModel(
+            sourceID: sourceID,
+            sourceName: sourceName,
+            title: title,
+            bookName: bookName,
+            author: author,
+            cover: trimmed,
+            desc: desc,
+            category: category,
+            status: status,
+            lastChapterTitle: lastChapterTitle,
+            updateTime: updateTime,
+            chapterListUrl: chapterListUrl,
+            url: url,
+            infoHtml: infoHtml,
+            tocHtml: tocHtml
         )
     }
 

@@ -29,9 +29,8 @@ struct CatalogPageView: View {
     var onSelectAnnotation: ((BookAnnotationEntry) -> Void)? = nil
     var onDeleteAnnotation: ((BookAnnotationEntry) -> Void)? = nil
     var onDeleteBookmark: ((BookmarkEntry) -> Void)? = nil
-    /// 划线导出 PR3：非空时在「笔记」分段顶部显示导出按钮；为 nil 时不显示（两种阅读器都已接入，
-    /// 不存在"没有导出能力"的场景，这里仍留 nil 默认值方便未来别处复用这个组件时按需开启）。
-    var onExportAnnotations: (() -> Void)? = nil
+    var annotationAuthor: String? = nil
+    var onAnnotationExportMessage: ((String) -> Void)? = nil
 
     private var showsCatalogList: Bool {
         selectedSegment == 0 || (selectedSegment == 1 && !showsBookmarks) || (selectedSegment == 2 && !showsAnnotations)
@@ -523,21 +522,10 @@ struct CatalogPageView: View {
                 .appFont(size: 12)
                 .foregroundStyle(secondaryText)
             Spacer(minLength: 8)
-            if let onExportAnnotations {
-                Button(action: onExportAnnotations) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 13, weight: .medium))
-                        Text("导出")
-                            .appFont(size: 13, weight: .medium)
-                    }
+            if let onAnnotationExportMessage {
+                CatalogAnnotationExportButton(bookTitle: bookTitle, author: annotationAuthor,
+                                              entries: annotations, onMessage: onAnnotationExportMessage)
                     .foregroundStyle(readingColor)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("catalog.annotations.export.button")
             }
         }
         .padding(.horizontal, AppSpacing.standard)
@@ -674,7 +662,7 @@ struct CatalogPageView: View {
         }
     }
 
-    /// 灯下头部：宋体「目录 · 书签」文字切换 + 章数，右侧搜索与收起。不画轨道和胶囊。
+    /// 灯下头部：系统字体「目录 · 书签」文字切换 + 章数，右侧搜索与收起。不画轨道和胶囊。
     private var dengxiaHeader: some View {
         HStack(alignment: .center, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 18) {
@@ -729,7 +717,7 @@ struct CatalogPageView: View {
             withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) { action() }
         } label: {
             Text(title)
-                .dengxiaSerif(size: isSelected ? 20 : 16, bold: isSelected)
+                .dengxiaTitle(size: isSelected ? 20 : 16, bold: isSelected)
                 .foregroundStyle(isSelected ? InkPaper.ink : InkPaper.inkTertiary)
                 .frame(minHeight: 40)
                 .contentShape(Rectangle())

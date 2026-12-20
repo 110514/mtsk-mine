@@ -1,6 +1,5 @@
 import SwiftUI
 import PDFKit
-import UniformTypeIdentifiers
 import WebKit
 
 struct LocalBookmarkNavigationTarget: Equatable {
@@ -298,10 +297,8 @@ struct LocalBookReaderView: View {
     @State private var speechResumeProgress: ReadAloudProgressEntry?
     /// “跳到听书进度”的异步定位任务；重复点击或离场时取消旧任务。
     @State private var speechJumpTask: Task<Void, Never>?
-    /// 划线导出 PR3：本地书阅读器没有现成的 .fileExporter，单独开一套（在线阅读器复用的是
-    /// 整本导出已有的 readerExportDocument / isReaderExporterPresented）。
-    @State private var annotationExportDocument: ReaderExportDocument?
-    @State private var isAnnotationExporterPresented = false
+    /// 等目录缩回按钮后再展示不在 EPUB 正文中的资源。
+    @State private var pendingCatalogPreview: String?
 
     private struct OriginalLinkOrigin {
         let chapter: Int
@@ -433,7 +430,7 @@ struct LocalBookReaderView: View {
         GeometryReader { geometry in
             let safeTop = geometry.safeAreaInsets.top
             let safeBottom = geometry.safeAreaInsets.bottom
-            let chromeVisible = barsVisible && renderedPanel != .contents
+            let chromeVisible = panelState.usesCatalogZoom || (barsVisible && renderedPanel != .contents)
             let floatingVisible = chromeVisible && panel == nil
             let topBarHeight = safeTop + ReadingChromeStyle.topBarHeight
             let bottomLayout = panelState.bottomBarLayout
@@ -567,7 +564,7 @@ struct LocalBookReaderView: View {
                 }
                 if let renderedPanel {
                     if renderedPanel == .contents {
-                        if isPanelVisible {
+                        if panelState.isOverlayVisible {
                             ReaderCatalogSwipeDismissContainer(
                                 isEnabled: panel == .contents,
                                 onDismissCompleted: finishInteractiveCatalogDismissToReading
@@ -637,9 +634,9 @@ struct LocalBookReaderView: View {
                 previousIdleTimer = UIApplication.shared.isIdleTimerDisabled
             }
             UIApplication.shared.isIdleTimerDisabled = preferences.keepScreenOn || autoReadSession.phase.isAdvancing
+            if !isReaderVisible { LocalReaderPresentationState.shared.begin() }
             isReaderVisible = true
             brightnessController.activate(scenePhase: scenePhase)
-            LocalReaderPresentationState.shared.begin()
             syncLocalReadingSession()
         }
         .onChangeCompat(of: book.id) { _ in
@@ -739,12 +736,8 @@ struct LocalBookReaderView: View {
             ReaderBookAppearanceEditor(draft: draft, preferences: preferences, appearance: appearance)
                 .preferredColorScheme(theme.isDark ? .dark : .light)
         }
-        .sheet(isPresented: $showsChapterEditor) {
-            LocalTXTChapterEditor(book: book, library: library) {
-                catalogWasRebuilt = true
-                dismiss()
-            }
-            .preferredColorScheme(theme.isDark ? .dark : .light)
+        .sheet(isPresented: panelState.usesCatalogZoom ? .constant(false) : $showsChapterEditor) {
+            chapterEditor
         }
         .sheet(isPresented: $originalPresented, onDismiss: { originalResourcePath = nil; originalPDFPageIndex = nil; webError = nil }) {
             CompatibleNavigationRoot {
@@ -924,7 +917,18 @@ struct LocalBookReaderView: View {
 
     var body: some View {
         readerWithContentSheets
+        .readerCatalogCover(isPresented: $panelState.isZoomCatalogPresented, onDismiss: finishCatalogZoom) {
+            catalog
+                .environmentObject(container)
+                .preferredColorScheme(theme.isDark ? .dark : .light)
+                .appToast(message: readerToast, bottomPadding: 36)
+                .sheet(isPresented: $showsChapterEditor, onDismiss: {
+                    if catalogWasRebuilt { closeCatalogToReading() }
+                }) { chapterEditor }
+        }
         .onDisappear {
+            // 目录覆盖正文期间仍由当前阅读器持有播放页和阅读会话。
+            guard !panelState.usesCatalogZoom else { return }
             // 全屏排版编辑器弹出时会触发底层阅读页的 onDisappear，此时暂停计时但不终止阅读态或取消任务（自动阅读已在 openTypographyEditor 中暂停）。
             guard typographyEditorSession == nil else {
                 pauseLocalReadingSession()
@@ -1069,20 +1073,6 @@ struct LocalBookReaderView: View {
                 onCancel: { showsFanjianDialog = false }
             )
             .preferredColorScheme(theme.isDark ? .dark : .light)
-        }
-        .fileExporter(
-            isPresented: $isAnnotationExporterPresented,
-            document: annotationExportDocument,
-            contentType: annotationExportDocument?.contentType ?? .plainText,
-            defaultFilename: annotationExportDocument?.suggestedFilename ?? "reader-export.md"
-        ) { result in
-            switch result {
-            case .success:
-                showReaderToast("导出完成")
-            case .failure(let error):
-                showReaderToast("导出失败：\(error.localizedDescription)")
-            }
-            annotationExportDocument = nil
         }
         .sheet(item: $annotationController.activeNoteDraft) { draft in
             ReaderNoteEditorSheet(
@@ -1342,7 +1332,7 @@ struct LocalBookReaderView: View {
             (id == "catalog" && panel == .contents) || (id == "settings" && isSettingsPanelSelected)
         }) { id in
             switch id {
-            case "catalog": open(.contents)
+            case "catalog": open(.contents, presentation: .catalog(fromVisibleButton: barsVisible))
             case "settings":
                 if panel == .settings { closePanel() } else { open(.settings) }
             default: break
@@ -1476,7 +1466,7 @@ struct LocalBookReaderView: View {
         }
         withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) { barsVisible = visible }
     }
-    private func open(_ target: Panel, returningToParent: Bool = false) {
+    private func open(_ target: Panel, returningToParent: Bool = false, presentation: ReaderPanelPresentation = .overlay) {
         autoReadSession.pause()
         updateSwipeGestureHint(nil)
         if target == .contents {
@@ -1486,6 +1476,10 @@ struct LocalBookReaderView: View {
         }
         panelContentDirection = panelNavigation.open(
             target, asDetail: returningToParent || (target.isSettingsDetail && panel != nil))
+        if target == .contents, presentation == .catalogZoom {
+            panelState.applyOpen(target, presentation: .catalogZoom)
+            return
+        }
         let animation = panelState.openingAnimation(reduceMotion: reduceMotion)
         withAnimation(animation) {
             panelState.applyOpen(target)
@@ -1510,7 +1504,23 @@ struct LocalBookReaderView: View {
             barsVisible = false
         }
     }
+    private func finishCatalogZoom() {
+        guard panelState.finishCatalogZoom() else { return }
+        panelNavigation.clear()
+        setBars(false)
+        if catalogWasRebuilt {
+            dismiss()
+        } else if let resource = pendingCatalogPreview {
+            pendingCatalogPreview = nil
+            originalResourcePath = resource
+            originalPresented = true
+        }
+    }
     private func closePanel(hideBars: Bool = false) {
+        if panelState.usesCatalogZoom {
+            panelState.isZoomCatalogPresented = false
+            return
+        }
         // 只先收起，让 .appMove 的退出过渡有对象可演；卡片真的卸掉放在动画之后。
         withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) {
             panelState.applyClose()
@@ -1608,7 +1618,8 @@ struct LocalBookReaderView: View {
                 titleFontSizeOffset: preferences.titleFontSizeOffset, titleAlignmentRaw: preferences.titleAlignmentRaw),
             typesetStyle: preferences.typesetStyle,
             dialogueHighlight: preferences.effectiveDialogueHighlight(for: annotationBookID, allowed: allowsDialogueHighlight),
-            pageTurnAnimationEnabled: preferences.pageTurnAnimationEnabled && !reduceMotion,
+            pageTurnAnimationEnabled: preferences.pageTurnAnimationEnabled,
+            followsSystemReduceMotion: preferences.followsSystemReduceMotion,
             pageInfoVisibility: preferences.pageInfoVisibility,
             pageInfoSnapshot: .init(clockText: ReaderPageInfoText.clock(date),
                 batteryLevel: UIDevice.current.batteryLevel >= 0 ? UIDevice.current.batteryLevel : nil),
@@ -2193,9 +2204,12 @@ struct LocalBookReaderView: View {
             ReaderPagingPanel(progress: usesPageControls ? bookProgress : progression,
                 totalPages: usesPageControls ? chapterCount : visiblePageCount,
                 currentPage: usesPageControls ? chapter : visiblePage,
-                turnPageType: preferences.turnPageType, pageTurnAnimationEnabled: preferences.pageTurnAnimationEnabled,
+                turnPageType: preferences.turnPageType,
+                pageTurnAnimationEnabled: preferences.pageTurnAnimationEnabled,
+                followsSystemReduceMotion: preferences.followsSystemReduceMotion,
                 onTurnPageTypeChange: { preferences.turnPageType = $0 },
                 onPageTurnAnimationChange: { preferences.pageTurnAnimationEnabled = $0 },
+                onFollowsSystemReduceMotionChange: { preferences.followsSystemReduceMotion = $0 },
                 onProgressChange: seek, onPreviousChapter: { changeChapter(-1) }, onNextChapter: { changeChapter(1) },
                 onShowTutorial: { tutorialPresented = true })
         case .interaction: interactionPanel
@@ -2375,27 +2389,8 @@ struct LocalBookReaderView: View {
             onDeleteBookmark: supportsLocalBookmarks ? { bookmark in
                 deleteLocalBookmark(bookmark)
             } : nil,
-            onExportAnnotations: exportAnnotations)
+            annotationAuthor: book.author, onAnnotationExportMessage: showReaderToast)
         }
-    }
-
-    /// 划线导出 PR3：本地书用独立的一套 .fileExporter（见上方 annotationExportDocument）。
-    private func exportAnnotations() {
-        let entries = annotationController.annotations
-        guard !entries.isEmpty else {
-            showReaderToast("暂无划线或笔记")
-            return
-        }
-        let markdown = BookAnnotationExportFormatter.markdown(
-            bookTitle: book.title, author: book.author, entries: entries
-        )
-        guard let data = markdown.data(using: .utf8) else { return }
-        annotationExportDocument = ReaderExportDocument(
-            data: data,
-            suggestedFilename: BookAnnotationExportFormatter.suggestedFilename(bookTitle: book.title),
-            contentType: UTType(filenameExtension: "md") ?? .plainText
-        )
-        isAnnotationExporterPresented = true
     }
 
     private func showReaderToast(_ message: String) {
@@ -2434,12 +2429,21 @@ struct LocalBookReaderView: View {
             goToChapter(targetIndex, offset: entry.utf16Location)
         }
         catalogSearch = ""
-        closePanel()
-        setBars(false)
+        closeCatalogToReading()
+    }
+    private var chapterEditor: some View {
+        LocalTXTChapterEditor(book: book, library: library) {
+            catalogWasRebuilt = true
+            // 从全屏目录打开时，先等编辑器和目录依次收起，再退出阅读器。
+            if !panelState.usesCatalogZoom { dismiss() }
+        }
+        .preferredColorScheme(theme.isDark ? .dark : .light)
     }
     private func openChapterEditor() {
+        let transition = panelState.transitionID
         Task {
             await library.saveProgress(id: book.id, chapter: chapter, progression: progression, resourcePath: resourcePath, textOffset: textOffset)
+            guard panelState.transitionID == transition else { return }
             showsChapterEditor = true
         }
     }
@@ -2475,7 +2479,8 @@ struct LocalBookReaderView: View {
         enterSpeechBrowsing()
         if book.format == .pdf || book.format == .txt { goToChapter(item.index) }
         else if !openBookResource(item.url) { return }
-        catalogSearch = ""; closePanel(); setBars(false)
+        catalogSearch = ""
+        closeCatalogToReading()
     }
 
     private func followOriginalLink(_ path: String) {
@@ -2535,12 +2540,20 @@ struct LocalBookReaderView: View {
                 goToChapter(index, path: path)
             case .resource:
                 webError = nil
-                originalResourcePath = path
-                originalPresented = true
+                if panelState.usesCatalogZoom {
+                    pendingCatalogPreview = path
+                } else {
+                    originalResourcePath = path
+                    originalPresented = true
+                }
             }
             return true
         } catch {
-            webError = error.localizedDescription
+            if panelState.usesCatalogZoom {
+                showReaderToast(error.localizedDescription)
+            } else {
+                webError = error.localizedDescription
+            }
             return false
         }
     }

@@ -553,6 +553,14 @@ private struct ReaderScreen: View {
 
     var body: some View {
         readerDialogs
+            .readerCatalogCover(isPresented: $panelState.isZoomCatalogPresented, onDismiss: finishCatalogZoom) {
+                catalogFullScreenOverlay
+                    .environmentObject(container)
+                    .preferredColorScheme(readerPreferredColorScheme)
+                    .overlay {
+                        if let message = uiStore.cacheToast { toastOverlay(message: message) }
+                    }
+            }
             .premiumPaywallSheet(feature: $wallpaperPaywallFeature)
             .background(
                 Color.clear
@@ -940,8 +948,8 @@ private struct ReaderScreen: View {
             await updateConvertedPageWindowCandidates()
         }
         .onDisappear {
-            // 全屏排版编辑器弹出时会触发底层阅读页的 onDisappear，此时不终止阅读态或取消任务（自动阅读已在 openTypographyEditor 中暂停）。
-            guard typographyEditorSession == nil else { return }
+            // 全屏目录和排版编辑器会遮住正文，阅读会话和目录跳章仍要继续。
+            guard !panelState.usesCatalogZoom, typographyEditorSession == nil else { return }
             autoReadSession.end()
             wallpaperActionTask?.cancel()
             exportTask?.cancel()
@@ -1306,6 +1314,7 @@ private struct ReaderScreen: View {
                         dialogueHighlight: readerPreferences.effectiveDialogueHighlight(
                             for: viewModel.bookID, allowed: allowsDialogueHighlight),
                         pageTurnAnimationEnabled: readerPreferences.pageTurnAnimationEnabled,
+                        followsSystemReduceMotion: readerPreferences.followsSystemReduceMotion,
                         pageInfoVisibility: pageInfoVisibility,
                         pageInfoSnapshot: pageInfoSnapshot,
                         useDoubleColumnOnPad: iPadDoubleCol,
@@ -1422,7 +1431,7 @@ private struct ReaderScreen: View {
         let topHeight = readerSafeAreaTopInset + ReadingChromeStyle.topBarHeight
         let bottomHeight = readerSafeAreaBottomInset + readerBottomChromeHeight
         let showsFloatingActions = !barsHidden && activePanel == nil
-        let barsYield = barsHidden || activePanel == .catalog || renderedPanel == .catalog
+        let barsYield = !panelState.usesCatalogZoom && (barsHidden || activePanel == .catalog || renderedPanel == .catalog)
         // Before the renderer is ready there is no center-tap handler to reveal
         // chrome. Offer a quiet exit on the reading background while it loads.
         let isRendererReady = viewModel.content.map { isDisplayedContentReady(for: $0) } ?? false
@@ -1733,7 +1742,7 @@ private struct ReaderScreen: View {
             },
             action: { id in
                 switch id {
-                case "catalog": togglePanel(.catalog)
+                case "catalog": togglePanel(.catalog, presentation: .catalog(fromVisibleButton: !barsHidden))
                 case "cache": togglePanel(.cache)
                 case "settings": togglePanel(.settings)
                 case "sourceSwitch": togglePanel(.sourceSwitch)
@@ -1948,7 +1957,7 @@ private struct ReaderScreen: View {
         if let renderedPanel {
             switch renderedPanel {
             case .catalog:
-                if isRenderedPanelVisible {
+                if panelState.isOverlayVisible {
                     ReaderCatalogSwipeDismissContainer(
                         isEnabled: activePanel == .catalog,
                         onDismissCompleted: finishInteractiveCatalogDismissToReading
@@ -2161,7 +2170,7 @@ private struct ReaderScreen: View {
         case .settings:
             return ReaderSettingsPanelMetrics.settingsIdealHeight
         case .paging:
-            return 278
+            return 360
         case .fonts:
             return 348
         case .theme:
@@ -2230,12 +2239,16 @@ private struct ReaderScreen: View {
             currentPage: currentPage,
             turnPageType: readerPreferences.turnPageType,
             pageTurnAnimationEnabled: readerPreferences.pageTurnAnimationEnabled,
+            followsSystemReduceMotion: readerPreferences.followsSystemReduceMotion,
             onBack: nil,
             onTurnPageTypeChange: { newType in
                 readerPreferences.turnPageType = newType
             },
             onPageTurnAnimationChange: { enabled in
                 readerPreferences.pageTurnAnimationEnabled = enabled
+            },
+            onFollowsSystemReduceMotionChange: { enabled in
+                readerPreferences.followsSystemReduceMotion = enabled
             },
             onProgressChange: { value in
                 guard let page = ReaderPaginationController.pageIndex(forProgress: value, totalPages: totalPages) else { return }
@@ -2723,7 +2736,8 @@ private struct ReaderScreen: View {
             onDeleteBookmark: { bookmark in
                 deleteBookmark(bookmark)
             },
-            onExportAnnotations: exportAnnotations
+            annotationAuthor: viewModel.bookAuthor,
+            onAnnotationExportMessage: { message in Task { await showToast(message) } }
         )
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let catalogJumpTitle {
@@ -3878,26 +3892,6 @@ private struct ReaderScreen: View {
         isReaderExporterPresented = true
     }
 
-    /// 划线导出 PR3：复用整本导出已有的 `.fileExporter`（readerExportDocument / isReaderExporterPresented），
-    /// 不需要新的状态或新的 modifier——导出目标只是把当前已加载的划线/笔记渲成 Markdown。
-    private func exportAnnotations() {
-        let entries = annotationController.annotations
-        guard !entries.isEmpty else {
-            Task { await showToast("暂无划线或笔记") }
-            return
-        }
-        let markdown = BookAnnotationExportFormatter.markdown(
-            bookTitle: viewModel.bookTitle, author: viewModel.bookAuthor, entries: entries
-        )
-        guard let data = markdown.data(using: .utf8) else { return }
-        readerExportDocument = ReaderExportDocument(
-            data: data,
-            suggestedFilename: BookAnnotationExportFormatter.suggestedFilename(bookTitle: viewModel.bookTitle),
-            contentType: UTType(filenameExtension: "md") ?? .plainText
-        )
-        isReaderExporterPresented = true
-    }
-
     private func dismissRecap() {
         recapTask?.cancel()
         recapTask = nil
@@ -4914,8 +4908,10 @@ private struct ReaderScreen: View {
 
     private func closeCatalogToReading() {
         cancelCatalogJump()
-        ReaderPerformance.event("PanelClose")
-        readerPreferences.setTypographyEditing(false)
+        if !panelState.usesCatalogZoom {
+            ReaderPerformance.event("PanelClose")
+            readerPreferences.setTypographyEditing(false)
+        }
         closeChrome()
     }
 
@@ -4932,11 +4928,28 @@ private struct ReaderScreen: View {
         }
     }
 
+    private func finishCatalogZoom() {
+        guard panelState.finishCatalogZoom() else { return }
+        ReaderPerformance.event("PanelClose")
+        cancelCatalogJump()
+        panelNavigation.clear()
+        readerPreferences.setTypographyEditing(false)
+        withAnimation(readerChromeAnimation) { barsHidden = true }
+    }
+
     private func closeChrome() {
+        if panelState.usesCatalogZoom {
+            panelState.isZoomCatalogPresented = false
+            return
+        }
         withAnimation(readerChromeAnimation) {
             panelState.applyClose()
             barsHidden = true
         }
+        schedulePanelRetire()
+    }
+
+    private func schedulePanelRetire() {
         let transition = panelState.transitionID
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: ReaderPanelTransitionState<ReaderPanel>.cleanupDelayNanoseconds(reduceMotion: reduceMotion))
@@ -4946,7 +4959,7 @@ private struct ReaderScreen: View {
         }
     }
 
-    private func openPanel(_ panel: ReaderPanel, returningToParent: Bool = false) {
+    private func openPanel(_ panel: ReaderPanel, returningToParent: Bool = false, presentation: ReaderPanelPresentation = .overlay) {
         autoReadSession.pause()
         showTutorialNudge = false
         updateSwipeGestureHint(nil)
@@ -4962,33 +4975,35 @@ private struct ReaderScreen: View {
         panelContentDirection = panelNavigation.open(panel, asDetail: returningToParent || (panel.isSettingsDetail && activePanel != nil))
         let animation = panelState.openingAnimation(reduceMotion: reduceMotion)
         ReaderPerformance.event("PanelOpen")
+        if panel == .catalog, presentation == .catalogZoom {
+            panelState.applyOpen(panel, presentation: .catalogZoom)
+            return
+        }
         withAnimation(animation) {
             panelState.applyOpen(panel)
             barsHidden = false
         }
     }
 
-    private func togglePanel(_ panel: ReaderPanel) {
+    private func togglePanel(_ panel: ReaderPanel, presentation: ReaderPanelPresentation = .overlay) {
         if activePanel == panel {
             closeActivePanel()
         } else {
-            openPanel(panel)
+            openPanel(panel, presentation: presentation)
         }
     }
 
     private func closeActivePanel() {
+        if panelState.usesCatalogZoom {
+            closeCatalogToReading()
+            return
+        }
         ReaderPerformance.event("PanelClose")
         readerPreferences.setTypographyEditing(false)
         withAnimation(readerChromeAnimation) {
             panelState.applyClose()
         }
-        let transition = panelState.transitionID
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: ReaderPanelTransitionState<ReaderPanel>.cleanupDelayNanoseconds(reduceMotion: reduceMotion))
-            guard panelState.shouldRetireRendered(token: transition) else { return }
-            panelState.retireRendered()
-            panelNavigation.clear()
-        }
+        schedulePanelRetire()
     }
 
     private func openTypographyEditor() {
@@ -5821,9 +5836,11 @@ struct ReaderPagingPanel: View {
     let currentPage: Int
     let turnPageType: Int
     let pageTurnAnimationEnabled: Bool
+    var followsSystemReduceMotion: Bool = true
     var onBack: (() -> Void)? = nil
     let onTurnPageTypeChange: (Int) -> Void
     let onPageTurnAnimationChange: (Bool) -> Void
+    var onFollowsSystemReduceMotionChange: (Bool) -> Void = { _ in }
     let onProgressChange: (Double) -> Void
     let onPreviousChapter: () -> Void
     let onNextChapter: () -> Void
@@ -5938,6 +5955,31 @@ struct ReaderPagingPanel: View {
                 )
                 .labelsHidden()
                 .tint(.orange)
+            }
+            .padding(.horizontal, AppSpacing.large)
+            .padding(.vertical, 10)
+
+            ReaderSettingsDivider()
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Label("跟随系统减弱动态效果", systemImage: "figure.walk.motion")
+                        .foregroundStyle(ReadingChromeStyle.onChrome(0.82))
+                    Spacer()
+                    Toggle(
+                        "跟随系统减弱动态效果",
+                        isOn: Binding(
+                            get: { followsSystemReduceMotion },
+                            set: onFollowsSystemReduceMotionChange
+                        )
+                    )
+                    .labelsHidden()
+                    .tint(.orange)
+                    .accessibilityIdentifier("reader.paging.followSystemReduceMotion")
+                }
+                Text("关闭后，即使系统开启减弱动态效果，阅读器仍播放所选翻页动画。")
+                    .appChromeFont(size: 12, weight: .regular)
+                    .foregroundStyle(ReadingChromeStyle.onChrome(0.46))
             }
             .padding(.horizontal, AppSpacing.large)
             .padding(.vertical, 10)

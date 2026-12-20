@@ -182,7 +182,7 @@ struct ReaderBackgroundGrid: View {
                     ReaderThemeTextureView(theme: option, isThumbnail: true)
                         .opacity(option.effectiveImageOpacity)
                     Text("文")
-                        .dengxiaChromeSerif(size: 20, bold: true)
+                        .dengxiaChromeTitle(size: 20, bold: true)
                         .foregroundStyle(option.textColor)
                 }
                 .aspectRatio(3 / 4, contentMode: .fit)

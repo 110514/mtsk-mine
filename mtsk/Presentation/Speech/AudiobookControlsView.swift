@@ -341,6 +341,7 @@ struct ListeningToolbar: View {
             button(symbol: "moon.zzz", title: timerTitle, active: session.sleepTimerOption != .off, action: onShowTimer)
                 .accessibilityLabel("定时关闭")
             button(symbol: "list.bullet", title: "目录", active: false, action: onShowDirectory)
+                .catalogZoomSource()
                 .accessibilityLabel("章节目录")
             button(symbol: "slider.horizontal.3", title: "设置", active: false, action: onShowSettings)
                 .accessibilityLabel("朗读设置")

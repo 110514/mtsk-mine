@@ -282,6 +282,7 @@ enum ConfigTransferCatalog {
         ConfigTransferSwitch("tr_turnPageType", .int, "翻页方式", .reader,
                              validator: intIn(Bounds.turnPage)),
         ConfigTransferSwitch("reader.page.turn.animation", .bool, "翻页动画", .reader),
+        ConfigTransferSwitch(ReaderPreferencesStore.followsSystemReduceMotionKey, .bool, "跟随系统减弱动态效果", .reader),
         ConfigTransferSwitch("tr_iPadDoubleCol", .bool, "iPad 双栏显示", .reader),
         ConfigTransferSwitch("tr_autoDarkModel", .bool, "自动切换日夜间模式", .reader),
         ConfigTransferSwitch("tr_autoHomeIndicator", .bool, "自动隐藏 Home 指示条", .reader),
@@ -370,6 +371,12 @@ enum ConfigTransferCatalog {
         ConfigTransferSwitch("bs_updateType", .string, "书架更新策略", .bookshelf),
         ConfigTransferSwitch("bs_notifyOnUpdate", .bool, "新章节通知", .bookshelf),
         ConfigTransferSwitch("bs_showUpdateBadge", .bool, "显示更新标记", .bookshelf),
+        ConfigTransferSwitch("bs_showResumeCard", .bool, "顶部显示阅读进度", .bookshelf),
+        ConfigTransferSwitch(BookshelfRowCustomizationStore.storageKey, .string, "书架自定义", .bookshelf,
+                             validator: { value in
+                                 guard case .string(let raw) = value else { return false }
+                                 return BookshelfRowCustomizationStore.isValidImportRecord(raw)
+                             }),
         ConfigTransferSwitch("bs_tapCoverOpensDetail", .bool, "点击封面进入详情", .bookshelf),
         ConfigTransferSwitch("bs_shiDu", .bool, "屏幕遮罩保护", .bookshelf),
         ConfigTransferSwitch("bookshelf.display.mode", .string, "书架展示方式", .bookshelf),

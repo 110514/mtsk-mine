@@ -1059,6 +1059,17 @@ struct KeychainWebDAVSecretBackend: WebDAVSecretBackend {
         SecItemDelete(baseQuery(account: accountKey) as CFDictionary)
     }
 
+    /// 全量重置删除所有 WebDAV 密码，不影响购买权益使用的钥匙串服务。
+    @discardableResult
+    static func removeAll() -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
     private func baseQuery(account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,

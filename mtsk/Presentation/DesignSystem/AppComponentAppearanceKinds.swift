@@ -63,8 +63,8 @@ enum AppBookFeedRowAppearanceKind: Equatable {
     /// 来源、多源标签用细描边（纸墨、灯下）；经典用灰底胶囊。
     var usesOutlinedBadges: Bool { self != .classic }
 
-    /// 书名用宋体（灯下）。
-    var usesSerifTitle: Bool { self == .dengxia }
+    /// 书名使用灯下的系统字体样式。
+    var usesDengxiaTitleStyle: Bool { self == .dengxia }
 
     /// 简介、最新章节的文字颜色：灯下取纸墨次级 / 三级文字，其余用系统层级色。
     var descriptionColor: Color { self == .dengxia ? InkPaper.inkSecondary : Color(.secondaryLabel) }
@@ -165,7 +165,7 @@ enum BookDetailAppearanceKind: Equatable {
     /// 纸墨结构的详情页（封面、主按钮、卡片）；经典是香色的分节列表。
     var usesInkLayout: Bool { self != .classic }
 
-    /// 平纸、发丝线、宋体，不铺卡片、不画色雾和彩色投影（灯下）。
+    /// 平纸、发丝线、系统字体，不铺卡片、不画色雾和彩色投影（灯下）。
     var usesFlatPaper: Bool { self == .dengxia }
 
     /// 整本封面立在页面正中，代替「左封面右书名」的头部和操作行（灯下）。
@@ -207,7 +207,7 @@ enum BookDetailAppearanceKind: Equatable {
 
     var usesPlainHeroTags: Bool { self == .dengxia }
 
-    var usesSerifTitle: Bool { self == .dengxia }
+    var usesDengxiaTitleStyle: Bool { self == .dengxia }
 
     // MARK: 操作行（开始阅读 + 书架 + 目录）
 
@@ -267,7 +267,7 @@ enum CatalogAppearanceKind: Equatable {
     /// 纸墨结构：大标题头部、底部浮动控件、自适应行高的章节行、纸色表格底。
     var usesInkLayout: Bool { self != .classic }
 
-    /// 宋体平纸行、目录卡片不铺底（灯下）。
+    /// 系统字体平纸行、目录卡片不铺底（灯下）。
     var usesFlatPaper: Bool { self == .dengxia }
 
     /// 底部浮动控件的描边与投影。
@@ -294,7 +294,7 @@ enum ShelfCoverAppearanceKind: Equatable {
     enum HeaderStyle: Equatable {
         /// 普通书架顶部（自定义分组横幅等）。
         case standard
-        /// 宋体刊头（灯下）。
+        /// 刊头（灯下）。
         case masthead
     }
 
@@ -327,8 +327,8 @@ enum ShelfCoverAppearanceKind: Equatable {
     /// 「有更新」用纸墨的朱砂柔光点；经典用香色红点。
     var usesInkUpdateDot: Bool { self != .classic }
 
-    /// 书名用宋体（灯下）；其余按纸墨 / 经典取字重。
-    var usesSerifTitle: Bool { self == .dengxia }
+    /// 书名使用灯下的系统字体样式；其余按纸墨 / 经典取字重。
+    var usesDengxiaTitleStyle: Bool { self == .dengxia }
     var titleWeight: Font.Weight { self == .classic ? .medium : .semibold }
 }
 
@@ -356,8 +356,8 @@ enum ShelfListAppearanceKind: Equatable {
     /// 「停更」「N 章未读」只留文字，不铺胶囊底（灯下）。
     var usesPlainTags: Bool { self == .dengxia }
 
-    /// 书名用宋体（灯下）。
-    var usesSerifTitle: Bool { self == .dengxia }
+    /// 书名使用灯下的系统字体样式。
+    var usesDengxiaTitleStyle: Bool { self == .dengxia }
 }
 
 // MARK: - 首页顶部 homeHeader（PR-T9）
@@ -376,23 +376,12 @@ enum HomeHeaderAppearanceKind: Equatable {
 
     static var active: HomeHeaderAppearanceKind { HomeHeaderAppearanceKind(AppSkinLayout.active.homeHeader) }
 
-    enum HeaderStyle: Equatable { case standard, dengxia }
-
-    var headerStyle: HeaderStyle {
-        switch self {
-        case .classic, .ink: return .standard
-        case .dengxia: return .dengxia
-        }
-    }
-
-    /// 「书架 / 发现」切换和发现页头用纸墨控件；经典用系统分段控件。
+    /// 发现页头用纸墨控件；经典用系统文字按钮样式。
     var usesInkControls: Bool { self != .classic }
 
     /// 山水底铺满整屏，书架和发现页本身透明（灯下）。
     var usesPaperBackdrop: Bool { self == .dengxia }
     var hasTransparentPageBackground: Bool { self == .dengxia }
-
-    var showsHeaderDivider: Bool { self != .dengxia }
 
     /// 顶栏按钮底色：灯下不铺底，只留图标和字。
     var headerButtonFill: Color { self == .dengxia ? .clear : InkPaper.fill }
@@ -400,8 +389,8 @@ enum HomeHeaderAppearanceKind: Equatable {
     /// 书架页左上角打开抽屉的图标。
     var drawerButtonSymbol: String { self == .dengxia ? "line.3.horizontal" : "folder" }
 
-    /// 发现页顶栏书源名用宋体（灯下）。
-    var usesSerifDiscoverTitle: Bool { self == .dengxia }
+    /// 发现页顶栏书源名使用灯下的系统字体样式。
+    var usesDengxiaDiscoverTitleStyle: Bool { self == .dengxia }
 }
 
 // MARK: - 阅读器外框 readerChrome（PR-T10）
@@ -452,7 +441,4 @@ enum ReaderChromeAppearanceKind: Equatable {
     // MARK: 正文背景
 
     var themePanelHeight: CGFloat { 420 }
-
-    /// 正文用系统字体时，章首标题换成宋体（灯下，已下载才用）。
-    var usesSerifChapterTitle: Bool { self == .dengxia }
 }

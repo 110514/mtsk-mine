@@ -2,12 +2,12 @@
 //  ComicCatalogSheet.swift
 //  mtsk
 //
-//  漫画目录：复用文字阅读器同款 CatalogPageView（全屏左滑 Report，与 sheet 形态统一）。
+//  漫画目录：复用文字阅读器的 CatalogPageView。
 //
 
 import SwiftUI
 
-/// 漫画目录面板（present/dismiss 由调用方经 AppMotion 动画，与文字目录同转场）。
+/// 漫画目录的内容由全屏缩放和旧版覆盖层共用。
 struct ComicCatalogPanel: View {
     let chapters: [ComicChapterDescriptor]
     let sourceID: String

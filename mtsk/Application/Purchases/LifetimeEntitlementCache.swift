@@ -76,10 +76,12 @@ final class LifetimeEntitlementCache {
         self.logger = logger
     }
 
+    static let installationIdentifierFileName = "storekit-installation-id"
+
     // Keep the identifier in the app container, outside preferences and backups.
     // A stale Keychain payload alone must never unlock a new installation.
     static func installationIdentifier(in directory: URL) -> UUID? {
-        let file = directory.appendingPathComponent("storekit-installation-id")
+        let file = directory.appendingPathComponent(installationIdentifierFileName)
         do {
             let id: UUID
             if FileManager.default.fileExists(atPath: file.path) {

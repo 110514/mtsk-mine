@@ -112,4 +112,24 @@ final class ThemeIndependenceTests: XCTestCase {
             XCTAssertEqual(preferences.themeIndex, 20)
         }
     }
+
+    func testSkinSwitchPreservesReaderMotionPreferences() throws {
+        let suite = "ThemeMotionPrefs.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let previous = AppTheme.current
+        defer {
+            AppTheme.current = previous
+            InkPaperAppearance.apply()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        defaults.set(false, forKey: "reader.page.turn.animation")
+        defaults.set(false, forKey: ReaderPreferencesStore.followsSystemReduceMotionKey)
+
+        let store = AppSkinStore(defaults: defaults, notifications: NotificationCenter())
+        for theme in AppTheme.builtins {
+            try store.apply(themeID: theme.id)
+            XCTAssertEqual(defaults.object(forKey: "reader.page.turn.animation") as? Bool, false, theme.id)
+            XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.followsSystemReduceMotionKey) as? Bool, false, theme.id)
+        }
+    }
 }

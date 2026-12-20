@@ -492,6 +492,9 @@ struct BackupPackage: Codable, Sendable {
             if setting.key == BookReadingModeOverrideStore.storageKey {
                 return BookReadingModeOverrideStore.isValidBackupJSON(setting.value)
             }
+            if setting.key == BookshelfRowCustomizationStore.storageKey {
+                return BookshelfRowCustomizationStore.isValidImportRecord(setting.value)
+            }
             return true
         case .bool:
             return setting.value == "true" || setting.value == "false"
@@ -683,6 +686,7 @@ enum BackupConstants {
         ReaderSwipeGestureConfiguration.hintEnabledStorageKey: .bool,
         ReaderTapZoneConfiguration.key: .string,
         "reader.page.turn.animation": .bool,
+        ReaderPreferencesStore.followsSystemReduceMotionKey: .bool,
         "tr_showTime": .bool,
         "tr_showBatView": .bool,
         "tr_showBatLabel": .bool,
@@ -699,8 +703,10 @@ enum BackupConstants {
         "bs_shiDu": .bool,
         "autoRead": .bool,
         "bs_sortType": .string,
+        BookshelfRowCustomizationStore.storageKey: .string,
         "bs_updateType": .string,
         "bs_showUpdateBadge": .bool,
+        "bs_showResumeCard": .bool,
         ReadingStatsHomePreference.key: .bool,
         "bs_notifyOnUpdate": .bool,
         "bookshelf.display.mode": .string,
@@ -724,6 +730,7 @@ enum MeDestination: String, CaseIterable, Identifiable, Hashable, Codable, Senda
     case readerSettings
     case searchSettings
     case bookshelfSettings
+    case shelfCustomization
     case comicReaderSettings
     case rssSubscriptions
     case sourceDebugger
@@ -743,6 +750,8 @@ enum MeDestination: String, CaseIterable, Identifiable, Hashable, Codable, Senda
             return String(localized: "书本搜索界面设置")
         case .bookshelfSettings:
             return String(localized: "书架界面设置")
+        case .shelfCustomization:
+            return String(localized: "书架自定义")
         case .comicReaderSettings:
             return String(localized: "漫画阅读界面设置")
         case .rssSubscriptions:
@@ -768,6 +777,8 @@ enum MeDestination: String, CaseIterable, Identifiable, Hashable, Codable, Senda
             return String(localized: "搜索历史、热词与过滤方式")
         case .bookshelfSettings:
             return String(localized: "排序、更新策略与启动续读")
+        case .shelfCustomization:
+            return String(localized: "列表行字段、位置、字体与分隔样式")
         case .comicReaderSettings:
             return String(localized: "预留漫画阅读器设置入口")
         case .rssSubscriptions:
@@ -793,6 +804,8 @@ enum MeDestination: String, CaseIterable, Identifiable, Hashable, Codable, Senda
             return "magnifyingglass"
         case .bookshelfSettings:
             return "books.vertical"
+        case .shelfCustomization:
+            return "textformat.size"
         case .comicReaderSettings:
             return "photo.on.rectangle"
         case .rssSubscriptions:

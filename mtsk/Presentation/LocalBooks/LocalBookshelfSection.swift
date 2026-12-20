@@ -13,17 +13,19 @@ struct LocalBookshelfSection: View {
     let displayMode: BookshelfDisplayMode
     let viewportWidth: CGFloat
     @Binding var requestedOpenBookID: String?
-    var selectedShelf: BookshelfShelfSelection = .primary
     var customGroups: [BookshelfCustomGroup] = []
     var onToast: ((String) -> Void)? = nil
     var onCreateGroupAndMove: ((String) -> Void)? = nil
     @AppStorage("bs_tapCoverOpensDetail") private var tapCoverOpensDetail = false
+    @ObservedObject private var rowCustomization = BookshelfRowCustomizationStore.shared
+    @Environment(\.dynamicTypeSize) private var rowTypeSize
     let selectedBookIDs: Set<String>
     let canChangeSelection: Bool
     let onSelectBook: (String) -> Void
     let onRemoveBook: (LocalBook) async -> Bool
     /// 与在线书架共用同一个展开会话：同一时间整个书架只展开一行，也共用抽屉手势门禁。
     let swipeSession: BookshelfSwipeSession
+    let detailZoomNamespace: Namespace.ID
     let pinnedBookIDs: [String]
     let onTogglePin: (String) -> Void
     @State private var readingBook: LocalBook?
@@ -141,7 +143,7 @@ struct LocalBookshelfSection: View {
     }
 
     private var listColumns: [GridItem] {
-        [GridItem(.adaptive(minimum: 360), spacing: 0, alignment: .top)]
+        ShelfCustomRowMetrics.columns(for: viewportWidth)
     }
 
     private var displayedBooks: [LocalBook] {
@@ -153,16 +155,6 @@ struct LocalBookshelfSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if library.isImporting, selectedShelf == .primary {
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("正在导入本地书籍…")
-                        .appFont(size: 13)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(AppSpacing.standard)
-            }
             if !entries.isEmpty {
                 if displayMode == .cover {
                     coverEntries
@@ -180,6 +172,7 @@ struct LocalBookshelfSection: View {
             LocalBookDetailRoute(book: book, library: library) { openedBook, chapter in
                 openFromDetail(openedBook, chapter: chapter)
             }
+            .appZoomDestination(id: BookshelfShelfEntry.local(book).id, in: detailZoomNamespace)
         }
         .fullScreenCover(item: $readingBook) { book in
             // 纯图片 EPUB 按漫画打开（竖向滚动，轻点显示返回栏），其余走正文阅读器。
@@ -249,12 +242,16 @@ struct LocalBookshelfSection: View {
     private func localListCell(_ book: LocalBook) -> some View {
         let swipeID = BookshelfPinStore.localKey(book.id)
         let identifier = "bookshelf.local.\(book.id)"
+        let presentation = ShelfCustomRowMetrics.presentation(
+            viewportWidth: viewportWidth, editing: isEditing, size: rowTypeSize,
+            configuration: rowCustomization.configuration, values: ShelfCustomRowValues(local: book)
+        )
         if isEditing {
-            localBookCell(book) { localListRow(book) }
+            localBookCell(book) { localListRow(book, presentation: presentation) }
         } else {
             BookshelfSwipeRow(
                 session: swipeSession,
-                rowHeight: 84 + 2 * 12,
+                rowHeight: presentation.rowHeight,
                 isPinned: pinnedBookIDs.contains(swipeID),
                 onPin: { onTogglePin(swipeID) },
                 onDetail: { detailBook = book },
@@ -262,7 +259,7 @@ struct LocalBookshelfSection: View {
                 onTap: { open(book) },
                 onTapCover: tapCoverOpensDetail ? { detailBook = book } : nil
             ) { coverAction in
-                localListRow(book, coverAction: coverAction)
+                localListRow(book, presentation: presentation, coverAction: coverAction)
                     .contextMenu { localBookshelfContextMenu(book) }
                     .accessibilityElement(children: coverAction == nil ? .combine : .contain)
                     .accessibilityAddTraits(.isButton)
@@ -277,7 +274,7 @@ struct LocalBookshelfSection: View {
         if ShelfListAppearanceKind.active.usesInkLayout {
             LazyVGrid(columns: listColumns, alignment: .leading, spacing: 0) {
                 ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                    listEntry(entry)
+                    detailZoomable(entry) { listEntry(entry) }
                         .inkStaggeredAppear(index: index, enabled: staggerEnabled)
                 }
             }
@@ -287,7 +284,7 @@ struct LocalBookshelfSection: View {
         } else {
             LazyVGrid(columns: listColumns, alignment: .leading, spacing: 0) {
                 ForEach(entries) { entry in
-                    listEntry(entry)
+                    detailZoomable(entry) { listEntry(entry) }
                 }
             }
             .background(Color(.systemBackground))
@@ -302,14 +299,26 @@ struct LocalBookshelfSection: View {
         BookshelfCoverGrid(viewportWidth: viewportWidth) { preset in
             if fullColor {
                 ForEach(entries) { entry in
-                    coverEntry(entry, preset: preset)
+                    detailZoomable(entry) { coverEntry(entry, preset: preset) }
                 }
             } else {
                 ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                    coverEntry(entry, preset: preset)
+                    detailZoomable(entry) { coverEntry(entry, preset: preset) }
                         .inkStaggeredAppear(index: index, enabled: staggerEnabled)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func detailZoomable<Content: View>(
+        _ entry: BookshelfShelfEntry,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        if isEditing {
+            content()
+        } else {
+            content().appZoomSource(id: entry.id, in: detailZoomNamespace)
         }
     }
 
@@ -354,30 +363,13 @@ struct LocalBookshelfSection: View {
         Button(role: .destructive) { deletingBook = book } label: { Label("删除本地书籍", systemImage: "trash") }
     }
 
-    private func localListRow(_ book: LocalBook, coverAction: (() -> Void)? = nil) -> some View {
-        HStack(alignment: .top, spacing: 16) {
+    @ViewBuilder
+    private func localListRow(
+        _ book: LocalBook, presentation: ShelfRowPresentation, coverAction: (() -> Void)? = nil
+    ) -> some View {
+        ShelfCustomListRow(presentation: presentation) {
             localListCover(book, action: coverAction)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(book.title)
-                    .appFont(size: 18)
-                    .foregroundStyle(InkPaper.primaryStyle)
-                    .lineLimit(1)
-                    .padding(.top, 3)
-                Spacer(minLength: 6)
-                Text(book.author.isEmpty ? book.format.rawValue.uppercased() : book.author)
-                    .appFont(size: 15)
-                    .foregroundStyle(InkPaper.secondaryStyle)
-                    .lineLimit(1)
-                localStatusLine(book)
-                    .padding(.top, 3)
-            }
-            .frame(height: 84, alignment: .topLeading)
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
     }
 
     @ViewBuilder
@@ -429,25 +421,6 @@ struct LocalBookshelfSection: View {
         .bookCoverAnchor(Self.anchorID(book))
     }
 
-    /// 新版：未读的书用一枚朱砂「离线」小标，读过的显示进度；经典保持原来的一行灰字。
-    @ViewBuilder
-    private func localStatusLine(_ book: LocalBook) -> some View {
-        if AppSkinLayout.active.localShelf.isInk, book.lastReadAt == nil {
-            HStack(spacing: 6) {
-                InkChip(text: "未读", emphasized: true)
-                Text("离线可读")
-                    .appFont(size: 15)
-                    .foregroundStyle(InkPaper.inkSecondary)
-                    .lineLimit(1)
-            }
-        } else {
-            Text(book.lastReadAt == nil ? "未读 · 离线可读" : progressText(book))
-                .appFont(size: 15)
-                .foregroundStyle(InkPaper.secondaryStyle)
-                .lineLimit(1)
-        }
-    }
-
     private func progressText(_ book: LocalBook) -> String {
         if book.format == .pdf { return "读到第 \(book.chapterIndex + 1) 页 · PDF" }
         let title = book.chapters.indices.contains(book.chapterIndex) ? book.chapters[book.chapterIndex].title : "继续阅读"
@@ -474,6 +447,7 @@ struct LocalBookCover: View {
     var width: CGFloat = 60
     var height: CGFloat = 84
     @State private var image: UIImage?
+    @State private var placeholderSince: TimeInterval?
 
     init(book: LocalBook, width: CGFloat = 60, height: CGFloat = 84) {
         self.book = book
@@ -499,6 +473,7 @@ struct LocalBookCover: View {
                         .frame(width: width, height: height)
                         .clipped()
                         .overlay(InkBookSpine(coverWidth: width))
+                        .transition(.opacity)
                 } else if AppBookCoverAppearanceKind.active.usesBundledInkCoverFallback {
                     // 夜阑：没有封面时用内置的水墨封面，同一本书永远挑到同一张。
                     YelanDefaultCoverView(seed: "\(book.id)" + book.title, width: width,
@@ -529,6 +504,7 @@ struct LocalBookCover: View {
                     Image(uiImage: image).resizable().scaledToFill()
                         .frame(width: width, height: height)
                         .clipped()
+                        .transition(.opacity)
                 }
                 else {
                     VStack(spacing: AppSpacing.small) {
@@ -541,6 +517,7 @@ struct LocalBookCover: View {
         .task(id: book.effectiveCoverPath) {
             guard let path = book.effectiveCoverPath else {
                 image = nil
+                placeholderSince = nil
                 return
             }
             let key = Self.cacheKey(path: path, width: width, height: height)
@@ -548,9 +525,11 @@ struct LocalBookCover: View {
             // 不再先清空成占位图再异步读盘，避免整行（封面位）闪烁。
             if let cached = RecentCoverImages.cache.object(forKey: key) {
                 image = cached
+                placeholderSince = nil
                 return
             }
             image = nil
+            placeholderSince = ProcessInfo.processInfo.systemUptime
             let bookID = book.id
             let maxPixelSize = Int(height * 3)
             let thumbnail = await Task.detached(priority: .utility) {
@@ -562,8 +541,11 @@ struct LocalBookCover: View {
             guard !Task.isCancelled else { return }
             if let thumbnail {
                 RecentCoverImages.store(thumbnail, forKey: key as String)
+                CoverImageFadeIn.apply(placeholderSince: placeholderSince) { image = thumbnail }
+            } else {
+                image = nil
             }
-            image = thumbnail
+            placeholderSince = nil
         }
     }
 }

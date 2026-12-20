@@ -126,6 +126,7 @@ struct ComicReaderBootstrapView: View {
     @State private var downloadTask: Task<Void, Never>?
     @State private var downloadPollTask: Task<Void, Never>?
     @State private var isCatalogPresented = false
+    @State private var switchAfterCatalogDismiss = false
     @State private var catalogNavigationTask: Task<Void, Never>?
     @State private var catalogNavigationError: String?
     /// 会话代次：换源开始时递增，旧代次的异步续体与进度上报一律丢弃，
@@ -140,6 +141,11 @@ struct ComicReaderBootstrapView: View {
     @State private var sourceToastScopeKey: String?
     /// 书架状态未查清前按「已在书架」处理，避免误弹试看退出提示。
     @State private var isInBookshelf = true
+
+    /// 漫画阅读器的目录入口只在底栏可见时出现；原生全屏目录覆盖正文期间保留会话。
+    private var catalogPresentation: ReaderPanelPresentation { .catalog(fromVisibleButton: true) }
+    private var usesCatalogZoom: Bool { catalogPresentation == .catalogZoom }
+    private var isCoveredByCatalog: Bool { isCatalogPresented && usesCatalogZoom }
 
     var bookshelfItem: BookshelfItemViewData?
     var onOpenCatalog: (() -> Void)?
@@ -194,35 +200,20 @@ struct ComicReaderBootstrapView: View {
                     }
                 )
                 .overlay {
-                    if isCatalogPresented {
-                        ComicCatalogPanel(
-                            chapters: chapters,
-                            sourceID: context.sourceID,
-                            bookURL: context.bookURL,
-                            bookTitle: context.title,
-                            currentChapterIndex: viewModel.currentChapterIndex,
-                            onSelectChapter: { index in
-                                selectCatalogChapter(index, in: viewModel)
-                            },
-                            onRequestSourceSwitch: { requestSourceSwitch() },
-                            onClose: dismissCatalog
-                        )
-                        .transition(.appMove(edge: .leading))
+                    if isCatalogPresented && !usesCatalogZoom {
+                        catalogPanel(for: viewModel)
+                            .transition(.appMove(edge: .leading))
                     }
                 }
-                .alert("切换章节失败", isPresented: Binding(
-                    get: { catalogNavigationError != nil },
-                    set: { if !$0 { catalogNavigationError = nil } }
-                )) {
-                    Button("好", role: .cancel) { catalogNavigationError = nil }
-                } message: {
-                    Text(catalogNavigationError ?? "章节暂时无法打开，请重试。")
+                .readerCatalogCover(isPresented: $isCatalogPresented, onDismiss: finishCatalogZoom) {
+                    catalogPanel(for: viewModel)
                 }
                 .onAppear {
                     isComicReaderVisible = true
                     syncComicReadingSession()
                 }
                 .onDisappear {
+                    guard !isCoveredByCatalog else { return }
                     isComicReaderVisible = false
                     endComicReadingSession()
                     catalogNavigationTask?.cancel()
@@ -305,9 +296,9 @@ struct ComicReaderBootstrapView: View {
             // 不再另起 Task —— 两次同代次 bootstrap 会竞争发布 VM。
             isComicReaderVisible = false
             endComicReadingSession()
-            catalogNavigationTask?.cancel()
-            catalogNavigationTask = nil
-            catalogNavigationError = nil
+            switchAfterCatalogDismiss = false
+            isCatalogPresented = false
+            cancelCatalogNavigation()
             viewModel = nil
             autosave = nil
             chapters = []
@@ -320,6 +311,7 @@ struct ComicReaderBootstrapView: View {
             await refreshSourceToastScope(for: context.sourceID)
         }
         .onDisappear {
+            guard !isCoveredByCatalog else { return }
             isComicReaderVisible = false
             endComicReadingSession()
             endSourceToastScope()
@@ -347,19 +339,65 @@ struct ComicReaderBootstrapView: View {
         return viewModel != nil && loadFailure == nil
     }
 
-    private func presentCatalog() {
-        AppHaptics.light()
-        withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) {
-            isCatalogPresented = true
+    private func catalogPanel(for session: ComicReaderViewModel) -> some View {
+        ComicCatalogPanel(
+            chapters: chapters,
+            sourceID: context.sourceID,
+            bookURL: context.bookURL,
+            bookTitle: context.title,
+            currentChapterIndex: session.currentChapterIndex,
+            onSelectChapter: { selectCatalogChapter($0, in: session) },
+            onRequestSourceSwitch: {
+                if usesCatalogZoom {
+                    // 等系统退场后再走换源准备，避免两个全屏页面争用同一个呈现层。
+                    switchAfterCatalogDismiss = true
+                    dismissCatalog()
+                } else {
+                    requestSourceSwitch()
+                }
+            },
+            onClose: dismissCatalog
+        )
+        .alert("切换章节失败", isPresented: Binding(
+            get: { catalogNavigationError != nil },
+            set: { if !$0 { catalogNavigationError = nil } }
+        )) {
+            Button("好", role: .cancel) { catalogNavigationError = nil }
+        } message: {
+            Text(catalogNavigationError ?? "章节暂时无法打开，请重试。")
         }
     }
 
-    private func dismissCatalog() {
+    private func setCatalogPresented(_ presented: Bool) {
+        if usesCatalogZoom {
+            isCatalogPresented = presented
+        } else {
+            withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) { isCatalogPresented = presented }
+        }
+    }
+
+    private func presentCatalog() {
+        AppHaptics.light()
+        setCatalogPresented(true)
+    }
+
+    private func cancelCatalogNavigation() {
         catalogNavigationTask?.cancel()
         catalogNavigationTask = nil
         catalogNavigationError = nil
-        withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) {
-            isCatalogPresented = false
+    }
+
+    private func dismissCatalog() {
+        cancelCatalogNavigation()
+        setCatalogPresented(false)
+    }
+
+    private func finishCatalogZoom() {
+        guard !isCatalogPresented else { return }
+        cancelCatalogNavigation()
+        if switchAfterCatalogDismiss {
+            switchAfterCatalogDismiss = false
+            requestSourceSwitch()
         }
     }
 

@@ -8,6 +8,7 @@
 //  开关被批量覆盖是"小事但烦人"，预览能避免误操作。
 //
 
+import Darwin
 import Foundation
 import SwiftUI
 import UIKit
@@ -112,7 +113,12 @@ struct ConfigTransferView: View {
     private let defaults: UserDefaults
     /// 从「文件」App 用本 App 打开配置文件时，进入页面直接预载这份文件。
     private let initialFileURL: URL?
+    /// 生产环境清除全部本机数据；预览未注入时退回清配置开关。
+    private let onResetAllData: (@MainActor () async throws -> Void)?
     @State private var didLoadInitialFile = false
+    @State private var isResetting = false
+    @State private var didFinishReset = false
+    @State private var resetProgressTitle = ""
 
     @State private var exportDocument: ConfigTransferDocument?
     @State private var isExporterPresented = false
@@ -126,9 +132,14 @@ struct ConfigTransferView: View {
     @State private var activeAlert: ConfigTransferAlert?
     @State private var showOnlyChanges = true
 
-    init(defaults: UserDefaults = .standard, initialFileURL: URL? = nil) {
+    init(
+        defaults: UserDefaults = .standard,
+        initialFileURL: URL? = nil,
+        onResetAllData: (@MainActor () async throws -> Void)? = nil
+    ) {
         self.defaults = defaults
         self.initialFileURL = initialFileURL
+        self.onResetAllData = onResetAllData
     }
 
     private var usesInkSurface: Bool { AppSkinLayout.active.listSurface.isInk }
@@ -144,6 +155,7 @@ struct ConfigTransferView: View {
                 previewSection(preview).inkListRowSurface()
             }
             undoSection.inkListRowSurface()
+            settingsResetSection.inkListRowSurface()
             resetSection.inkListRowSurface()
         }
         .appReadableListWidth()
@@ -194,19 +206,60 @@ struct ConfigTransferView: View {
             switch alert {
             case .error:
                 Button(String(localized: "好"), role: .cancel) { activeAlert = nil }
+            case .resetFailed:
+                Button(String(localized: "退出 App"), role: .destructive) { exit(EXIT_SUCCESS) }
+            case .settingsResetConfirmation:
+                Button(String(localized: "取消"), role: .cancel) { activeAlert = nil }
+                Button(String(localized: "确认"), role: .destructive) {
+                    activeAlert = nil
+                    resetAllSettings()
+                }
             case .resetConfirmation:
                 Button(String(localized: "取消"), role: .cancel) { activeAlert = nil }
-                Button(String(localized: "恢复默认"), role: .destructive) {
+                Button(String(localized: "确认"), role: .destructive) {
                     activeAlert = nil
-                    resetToDefaults()
+                    resetAllData()
                 }
             }
         } message: { alert in
             switch alert {
-            case .error(let message):
+            case .error(let message), .resetFailed(let message):
                 Text(message)
+            case .settingsResetConfirmation:
+                Text(String(localized: "将把 App 内所有设置与界面偏好恢复为初始默认值，并清除全部自定义配置。不会删除书籍、书源、阅读进度、书签、RSS 订阅、登录密码/Token 或已导入的文件。此操作无法撤销，完成后 App 会自动退出，请重新打开。"))
             case .resetConfirmation:
-                Text(String(localized: "将把 App 内所有功能开关与界面偏好恢复为初始默认值（包括 WebDAV 地址与用户名、朗读接口、书架自定义分组），当前配置会被清除且无法撤销。不会删除书籍、书源、阅读进度、书签、RSS 订阅或登录密码/Token。建议先导出配置备份。"))
+                Text(String(localized: "将删除本机上的书籍、本地文件、书源、阅读进度、书签、RSS、缓存、导入的主题与字体、语音包、自定义设置和登录凭据，并恢复到 App 初始默认状态。此操作无法撤销，完成后 App 会自动退出，已购买的 Pro 权益不受影响。建议先返回上一页导出完整备份。"))
+            }
+        }
+        .disabled(isResetting)
+        .overlay {
+            if isResetting {
+                ZStack {
+                    Color.black.opacity(0.22).ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        if didFinishReset {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 32))
+                                .foregroundStyle(.green)
+                            Text("重置完成")
+                                .font(.headline)
+                            Text("正在退出，请重新打开 App。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ProgressView()
+                            Text(resetProgressTitle)
+                                .font(.headline)
+                            Text("请不要关闭 App。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 20)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                }
+                .accessibilityElement(children: .combine)
             }
         }
     }
@@ -409,14 +462,38 @@ struct ConfigTransferView: View {
         }
     }
 
-    // MARK: 恢复默认
+    // MARK: 重置所有设置（保留书籍、书源等数据）
+
+    private var settingsResetSection: some View {
+        Section {
+            Button {
+                activeAlert = .settingsResetConfirmation
+            } label: {
+                Label("重置所有设置", systemImage: "arrow.counterclockwise")
+            }
+            .accessibilityIdentifier("configTransfer.resetSettings")
+
+            if let resetResultMessage {
+                Text(resetResultMessage)
+                    .font(.footnote)
+                    .foregroundStyle(secondaryText)
+            }
+        } header: {
+            Text("重置所有设置").foregroundStyle(secondaryText)
+        } footer: {
+            Text("清除本页所列功能开关与界面偏好的自定义值，恢复APP默认设置。")
+                .foregroundStyle(secondaryText)
+        }
+    }
+
+    // MARK: 重置所有功能（删除全部本机数据）
 
     private var resetSection: some View {
         Section {
             Button {
                 activeAlert = .resetConfirmation
             } label: {
-                Label("恢复默认配置", systemImage: "arrow.counterclockwise")
+                Label("重置所有功能", systemImage: "arrow.counterclockwise")
             }
             .accessibilityIdentifier("configTransfer.reset")
 
@@ -426,9 +503,9 @@ struct ConfigTransferView: View {
                     .foregroundStyle(secondaryText)
             }
         } header: {
-            Text("恢复默认").foregroundStyle(secondaryText)
+            Text("重置功能").foregroundStyle(secondaryText)
         } footer: {
-            Text("清除本页所列功能开关与界面偏好的自定义值，恢复为 App 初始默认值。")
+            Text("重置自定义设置和导入的所有内容，恢复到APP初始默认状态。")
                 .foregroundStyle(secondaryText)
         }
     }
@@ -531,6 +608,49 @@ struct ConfigTransferView: View {
         }
     }
 
+    private func resetAllSettings() {
+        guard !isResetting else { return }
+        guard onResetAllData != nil else {
+            resetToDefaults()
+            return
+        }
+        isResetting = true
+        didFinishReset = false
+        resetProgressTitle = String(localized: "正在重置所有设置…")
+        Task { @MainActor in
+            await Task.yield()
+            _ = ConfigTransferService.resetAllSettingsToInstallDefaults(in: defaults)
+            didFinishReset = true
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            // 等待界面退出期间可能有旧内存状态回写，退出前再清一次，确保下次启动是全新默认设置。
+            _ = ConfigTransferService.resetAllSettingsToInstallDefaults(in: defaults)
+            exit(EXIT_SUCCESS)
+        }
+    }
+
+    private func resetAllData() {
+        guard !isResetting else { return }
+        guard let onResetAllData else {
+            resetToDefaults()
+            return
+        }
+        isResetting = true
+        didFinishReset = false
+        resetProgressTitle = String(localized: "正在重置所有功能…")
+        Task { @MainActor in
+            do {
+                try await onResetAllData()
+                didFinishReset = true
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                exit(EXIT_SUCCESS)
+            } catch {
+                didFinishReset = false
+                isResetting = false
+                activeAlert = .resetFailed(String(localized: "部分数据可能已经清除，请退出并重新打开 App。\n原因：\(error.localizedDescription)"))
+            }
+        }
+    }
+
     private func resetToDefaults() {
         let removed = ConfigTransferService.resetToDefaults(in: defaults)
         preview = nil
@@ -539,8 +659,8 @@ struct ConfigTransferView: View {
         undoSnapshot = nil
         lastResultMessage = nil
         resetResultMessage = removed > 0
-            ? String(localized: "已恢复默认配置，清除了 \(removed) 项自定义设置。")
-            : String(localized: "当前已经是默认配置，没有需要清除的自定义设置。")
+            ? String(localized: "已重置所有设置，清除了 \(removed) 项自定义设置。")
+            : String(localized: "当前已经是默认设置，没有需要清除的自定义设置。")
     }
 
     private func discardPreview(keepMessage: Bool = false) {
@@ -553,11 +673,15 @@ struct ConfigTransferView: View {
 
 private enum ConfigTransferAlert: Identifiable {
     case error(String)
+    case resetFailed(String)
+    case settingsResetConfirmation
     case resetConfirmation
 
     var id: String {
         switch self {
         case .error(let message): return "error:\(message)"
+        case .resetFailed(let message): return "resetFailed:\(message)"
+        case .settingsResetConfirmation: return "settingsResetConfirmation"
         case .resetConfirmation: return "resetConfirmation"
         }
     }
@@ -566,8 +690,12 @@ private enum ConfigTransferAlert: Identifiable {
         switch self {
         case .error:
             return String(localized: "配置管理")
+        case .resetFailed:
+            return String(localized: "重置未完成")
+        case .settingsResetConfirmation:
+            return String(localized: "重置所有设置")
         case .resetConfirmation:
-            return String(localized: "恢复默认配置")
+            return String(localized: "重置所有功能")
         }
     }
 }

@@ -80,6 +80,63 @@ struct ReaderPanelTransitionStateTests {
         #expect(!state.shouldRetireRendered(token: token))
     }
 
+    @Test func catalogZoomRequiresSystemSupportAndVisibleSource() {
+        #expect(ReaderPanelPresentation.catalog(fromVisibleButton: true, zoomSupported: true) == .catalogZoom)
+        #expect(ReaderPanelPresentation.catalog(fromVisibleButton: false, zoomSupported: true) == .overlay)
+        #expect(ReaderPanelPresentation.catalog(fromVisibleButton: true, zoomSupported: false) == .overlay)
+        #expect(ReaderPanelPresentation.catalog(fromVisibleButton: false, zoomSupported: false) == .overlay)
+    }
+
+    @Test @MainActor func zoomKeepsSourceUntilSystemDismisses() {
+        var state = ReaderPanelTransitionState<String>()
+        state.applyOpen("catalog", presentation: .catalogZoom)
+        #expect(state.isZoomCatalogPresented)
+        #expect(state.bottomBarLayout.showsProgress)
+        // 交互取消时仍在展示，不能清掉目录。
+        let cancelled = state.finishCatalogZoom()
+        #expect(!cancelled)
+        #expect(state.active == "catalog")
+
+        state.isZoomCatalogPresented = false
+        #expect(!state.isZoomCatalogPresented)
+        #expect(state.usesCatalogZoom)
+        #expect(state.rendered == "catalog")
+        #expect(!state.shouldRetireRendered(token: state.transitionID))
+        let finished = state.finishCatalogZoom()
+        #expect(finished)
+        #expect(!state.usesCatalogZoom)
+        #expect(state.rendered == nil)
+    }
+
+    @Test func cancelledZoomRestoresCatalogWithoutAffectingOverlay() {
+        var state = ReaderPanelTransitionState<String>()
+        state.applyOpen("catalog", presentation: .catalogZoom)
+        state.isZoomCatalogPresented = false
+        state.isZoomCatalogPresented = true
+        let finished = state.finishCatalogZoom()
+        #expect(!finished)
+        #expect(state.active == "catalog")
+        #expect(state.isZoomCatalogPresented)
+
+        state.applyOpen("catalog")
+        state.isZoomCatalogPresented = false
+        #expect(!state.usesCatalogZoom)
+        #expect(state.isVisible)
+        #expect(state.active == "catalog")
+    }
+
+    @Test func delayedZoomDismissalLeavesNextPanelIntact() {
+        var state = ReaderPanelTransitionState<String>()
+        state.applyOpen("catalog", presentation: .catalogZoom)
+        state.applyClose()
+        state.applyOpen("settings")
+        state.isZoomCatalogPresented = false
+        let finished = state.finishCatalogZoom()
+        #expect(!finished)
+        #expect(state.active == "settings")
+        #expect(state.isVisible)
+    }
+
     @Test func cleanupDelayShrinksWithReduceMotion() {
         #expect(ReaderPanelTransitionState<String>.cleanupDelayNanoseconds(reduceMotion: false) == 320_000_000)
         #expect(ReaderPanelTransitionState<String>.cleanupDelayNanoseconds(reduceMotion: true) == 120_000_000)

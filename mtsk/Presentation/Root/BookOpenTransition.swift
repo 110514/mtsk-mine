@@ -180,7 +180,8 @@ final class BookCoverAnchorRegistry {
     }
 
     /// 封面在其窗口中的矩形；不在屏幕上（或尺寸异常）时返回 nil。
-    func location(of bookID: String) -> (rect: CGRect, window: UIWindow)? {
+    /// `isFullyVisible` 为 false 时封面被滚动容器等祖先裁掉一部分，不能直接用作转场截图。
+    func location(of bookID: String) -> (rect: CGRect, window: UIWindow, isFullyVisible: Bool)? {
         guard let view = views.object(forKey: bookID as NSString),
               let window = view.window,
               !view.isHidden else { return nil }
@@ -188,7 +189,21 @@ final class BookCoverAnchorRegistry {
         guard rect.width >= 8, rect.height >= 8,
               rect.minX.isFinite, rect.minY.isFinite,
               window.bounds.intersects(rect) else { return nil }
-        return (rect, window)
+        var visible = window.bounds
+        var ancestor = view.superview
+        while let current = ancestor, current !== window {
+            if current.isHidden || current.alpha <= 0.01 {
+                visible = .null
+                break
+            }
+            if current.clipsToBounds || current.layer.masksToBounds {
+                visible = visible.intersection(current.convert(current.bounds, to: window))
+            }
+            ancestor = current.superview
+        }
+        // 留 1pt 容差吸收像素取整，避免完整封面因亚像素边界被误判为裁切。
+        let fullyVisible = !visible.isNull && visible.insetBy(dx: -1, dy: -1).contains(rect)
+        return (rect, window, fullyVisible)
     }
 }
 
@@ -488,7 +503,8 @@ final class BookOpenAnimator {
     @discardableResult
     func open(bookID: String, push: @escaping () -> Void, onFinish: (() -> Void)? = nil) -> Bool {
         guard canAnimate, overlay == nil,
-              let (rect, window) = BookCoverAnchorRegistry.shared.location(of: bookID),
+              let (rect, window, isFullyVisible) = BookCoverAnchorRegistry.shared.location(of: bookID),
+              isFullyVisible,
               let snapshot = window.resizableSnapshotView(
                   from: rect, afterScreenUpdates: true, withCapInsets: .zero
               ) else { return false }
@@ -699,7 +715,8 @@ final class BookOpenAnimator {
     /// Other entry points can continue with a native pop when no anchor exists.
     func prepareCover(bookID: String) {
         guard canAnimate, overlay == nil,
-              let (rect, window) = BookCoverAnchorRegistry.shared.location(of: bookID),
+              let (rect, window, isFullyVisible) = BookCoverAnchorRegistry.shared.location(of: bookID),
+              isFullyVisible,
               let snapshot = window.resizableSnapshotView(from: rect, afterScreenUpdates: true, withCapInsets: .zero)
         else { return }
         retainedCover = RetainedCover(
@@ -1168,11 +1185,33 @@ final class BookOpenAnimator {
         let theme = library.readingTheme(for: preferences, systemScheme: systemScheme)
         page.backgroundColor = UIColor(theme.fallbackBackgroundColor)
         if let image = library.image(for: theme) {
-            if (theme.backgroundStyle ?? (theme.shouldTileImage ? .tile : .fill)) == .tile {
-                page.backgroundColor = UIColor(patternImage: image)
+            let style = theme.backgroundStyle ?? (theme.shouldTileImage ? .tile : .fill)
+            if style == .tile, frame.width > 0, frame.height > 0, image.size.width > 0, image.size.height > 0 {
+                let format = UIGraphicsImageRendererFormat()
+                let rawScale = window.screen.scale
+                format.scale = rawScale > 0 ? rawScale : UIScreen.main.scale
+                format.opaque = true
+                let baseColor = UIColor(theme.fallbackBackgroundColor)
+                let tiled = UIGraphicsImageRenderer(size: frame.size, format: format).image { context in
+                    baseColor.setFill()
+                    context.fill(CGRect(origin: .zero, size: frame.size))
+                    let tileW = image.size.width
+                    let tileH = image.size.height
+                    var y: CGFloat = 0
+                    while y < frame.height {
+                        var x: CGFloat = 0
+                        while x < frame.width {
+                            image.draw(at: CGPoint(x: x, y: y))
+                            x += tileW
+                        }
+                        y += tileH
+                    }
+                }
+                page.layer.contents = tiled.cgImage
+                page.layer.contentsGravity = .resize
             } else {
                 page.layer.contents = image.cgImage
-                page.layer.contentsGravity = .resizeAspectFill
+                page.layer.contentsGravity = style == .stretch ? .resize : .resizeAspectFill
             }
         }
         page.layer.cornerCurve = .continuous

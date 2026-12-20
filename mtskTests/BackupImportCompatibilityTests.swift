@@ -546,4 +546,40 @@ final class BackupImportCompatibilityTests: XCTestCase {
         XCTAssertTrue(mixedMsg.contains("已恢复本地书籍笔记 1 条"))
         XCTAssertTrue(mixedMsg.contains("跳过 1 条本地笔记"))
     }
+
+    @MainActor
+    func testBackupRoundTripsFollowsSystemReduceMotionAndLegacyDefaultsToTrue() throws {
+        let key = ReaderPreferencesStore.followsSystemReduceMotionKey
+        let sourceSuite = "BackupReduceMotion.source.\(UUID().uuidString)"
+        let sourceDefaults = try XCTUnwrap(UserDefaults(suiteName: sourceSuite))
+        defer { sourceDefaults.removePersistentDomain(forName: sourceSuite) }
+
+        // 旧备份缺失该键时默认开启（跟随系统减弱动态效果），且不污染 UserDefaults
+        let freshStore = ReaderPreferencesStore(defaults: sourceDefaults, premiumGate: nil)
+        XCTAssertTrue(freshStore.followsSystemReduceMotion)
+        XCTAssertNil(sourceDefaults.object(forKey: key))
+
+        sourceDefaults.set(false, forKey: key)
+        let collected = try MeViewModel.collectBackupSettings(userDefaults: sourceDefaults)
+        let record = try XCTUnwrap(collected.first(where: { $0.key == key }))
+        XCTAssertEqual(record.kind, .bool)
+        XCTAssertEqual(record.value, "false")
+
+        let validated = try BackupPackage.validatedSettings([record])
+        XCTAssertEqual(validated, [record])
+
+        let targetSuite = "BackupReduceMotion.target.\(UUID().uuidString)"
+        let targetDefaults = try XCTUnwrap(UserDefaults(suiteName: targetSuite))
+        defer { targetDefaults.removePersistentDomain(forName: targetSuite) }
+        let liveStore = ReaderPreferencesStore(defaults: targetDefaults, premiumGate: nil)
+        XCTAssertTrue(liveStore.followsSystemReduceMotion)
+
+        _ = try MeViewModel.applyBackupSettings(
+            validated,
+            userDefaults: targetDefaults,
+            migrationSafeArea: .zero
+        )
+        XCTAssertEqual(targetDefaults.object(forKey: key) as? Bool, false)
+        XCTAssertFalse(liveStore.followsSystemReduceMotion)
+    }
 }

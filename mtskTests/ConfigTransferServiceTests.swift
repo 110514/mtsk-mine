@@ -388,6 +388,53 @@ final class ConfigTransferServiceTests: XCTestCase {
         XCTAssertFalse(counter.value, "没有自定义配置时不应触发后台任务重排")
     }
 
+    func testCurrentInstallResetRestoresNewDefaultsAndConfigImportCanOverrideThem() throws {
+        _ = AppInstallDefaults.applyIfNeeded(defaults: defaults, legacyInstallExists: false)
+        let exportedKeys = Set(ConfigTransferService.collectCurrent(from: defaults).map(\.key))
+        XCTAssertTrue(Set(AppInstallDefaults.currentValues.keys).isSubset(of: exportedKeys))
+        let package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: "bs_tapCoverOpensDetail", kind: .bool, value: "false"),
+            ConfigTransferEntry(key: ReaderStatusBarVisibility.defaultsKey, kind: .int, value: "0"),
+            ConfigTransferEntry(key: ReaderSwipeDirection.up.storageKey, kind: .string, value: "none"),
+            ConfigTransferEntry(key: "tr_showFProgress", kind: .bool, value: "false")
+        ])
+
+        let imported = try ConfigTransferService.apply(package, to: defaults)
+
+        XCTAssertFalse(defaults.bool(forKey: "bs_tapCoverOpensDetail"))
+        XCTAssertEqual(defaults.integer(forKey: ReaderStatusBarVisibility.defaultsKey), ReaderStatusBarVisibility.hidden.rawValue)
+        XCTAssertEqual(defaults.string(forKey: ReaderSwipeDirection.up.storageKey), "none")
+        XCTAssertFalse(defaults.bool(forKey: "tr_showFProgress"))
+        XCTAssertTrue(defaults.bool(forKey: "cr_showFProgress"))
+
+        ConfigTransferService.revert(undoSnapshot: imported.undoSnapshot, in: defaults)
+        XCTAssertTrue(defaults.bool(forKey: "bs_tapCoverOpensDetail"))
+        XCTAssertEqual(defaults.integer(forKey: ReaderStatusBarVisibility.defaultsKey), ReaderStatusBarVisibility.menu.rawValue)
+
+        _ = try ConfigTransferService.apply(package, to: defaults)
+        XCTAssertFalse(defaults.bool(forKey: "bs_tapCoverOpensDetail"))
+        _ = ConfigTransferService.resetToDefaults(in: defaults)
+
+        XCTAssertTrue(defaults.bool(forKey: "bs_tapCoverOpensDetail"))
+        XCTAssertEqual(defaults.integer(forKey: ReaderStatusBarVisibility.defaultsKey), ReaderStatusBarVisibility.menu.rawValue)
+        XCTAssertEqual(defaults.string(forKey: ReaderSwipeDirection.up.storageKey), ReaderSwipeGestureAction.exitReader.rawValue)
+        XCTAssertEqual(defaults.string(forKey: ReaderSwipeDirection.down.storageKey), ReaderSwipeGestureAction.toggleBookmark.rawValue)
+        XCTAssertTrue(defaults.bool(forKey: "tr_showFProgress"))
+    }
+
+    func testLegacyInstallResetAppliesCurrentDefaultsWithoutChangingProfile() {
+        _ = AppInstallDefaults.applyIfNeeded(defaults: defaults, legacyInstallExists: true)
+        defaults.set(false, forKey: "bs_tapCoverOpensDetail")
+        defaults.set(ReaderStatusBarVisibility.hidden.rawValue, forKey: ReaderStatusBarVisibility.defaultsKey)
+
+        _ = ConfigTransferService.resetToDefaults(in: defaults)
+
+        XCTAssertTrue(defaults.bool(forKey: "bs_tapCoverOpensDetail"))
+        XCTAssertEqual(defaults.integer(forKey: ReaderStatusBarVisibility.defaultsKey), ReaderStatusBarVisibility.menu.rawValue)
+        XCTAssertEqual(defaults.string(forKey: ReaderSwipeDirection.down.storageKey), ReaderSwipeGestureAction.toggleBookmark.rawValue)
+        XCTAssertEqual(AppInstallDefaults.profile(in: defaults), .legacy)
+    }
+
     // MARK: 完整性
 
     // MARK: 文件往返兼容
@@ -490,6 +537,85 @@ final class ConfigTransferServiceTests: XCTestCase {
                 "分组「\(group.title)」没有任何开关"
             )
         }
+    }
+
+    func testFollowsSystemReduceMotionTransfersRevertsAndResets() throws {
+        let key = ReaderPreferencesStore.followsSystemReduceMotionKey
+        XCTAssertTrue(ConfigTransferService.collectCurrent(from: defaults).isEmpty)
+
+        defaults.set(false, forKey: key)
+        let package = try ConfigTransferService.makePackage(from: defaults)
+        let decoded = try ConfigTransferPackage.decode(from: try package.encodedData())
+        XCTAssertEqual(decoded.entries, [ConfigTransferEntry(key: key, kind: .bool, value: "false")])
+
+        let targetSuite = "config.transfer.reduceMotion.\(UUID().uuidString)"
+        let target = try XCTUnwrap(UserDefaults(suiteName: targetSuite))
+        defer { target.removePersistentDomain(forName: targetSuite) }
+
+        let result = try ConfigTransferService.apply(decoded, to: target)
+        XCTAssertEqual(target.object(forKey: key) as? Bool, false)
+
+        ConfigTransferService.revert(undoSnapshot: result.undoSnapshot, in: target)
+        XCTAssertNil(target.object(forKey: key))
+
+        let removed = ConfigTransferService.resetToDefaults(in: defaults)
+        XCTAssertEqual(removed, 1)
+        XCTAssertNil(defaults.object(forKey: key))
+    }
+
+    @MainActor
+    func testConfigTransferSyncsLiveReaderPreferencesStoreOnImportRevertAndReset() throws {
+        let animKey = "reader.page.turn.animation"
+        let followKey = ReaderPreferencesStore.followsSystemReduceMotionKey
+        let targetSuite = "config.transfer.live.\(UUID().uuidString)"
+        let otherSuite = "config.transfer.other.\(UUID().uuidString)"
+        let target = try XCTUnwrap(UserDefaults(suiteName: targetSuite))
+        let other = try XCTUnwrap(UserDefaults(suiteName: otherSuite))
+        target.removePersistentDomain(forName: targetSuite)
+        other.removePersistentDomain(forName: otherSuite)
+        defer {
+            target.removePersistentDomain(forName: targetSuite)
+            other.removePersistentDomain(forName: otherSuite)
+        }
+
+        let liveStore = ReaderPreferencesStore(defaults: target, premiumGate: nil)
+        XCTAssertTrue(liveStore.pageTurnAnimationEnabled)
+        XCTAssertTrue(liveStore.followsSystemReduceMotion)
+
+        let disablePackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: animKey, kind: .bool, value: "false"),
+            ConfigTransferEntry(key: followKey, kind: .bool, value: "false")
+        ])
+        let importResult = try ConfigTransferService.apply(disablePackage, to: target)
+        XCTAssertFalse(liveStore.pageTurnAnimationEnabled)
+        XCTAssertFalse(liveStore.followsSystemReduceMotion)
+
+        // 导入其他 UserDefaults 不得干扰当前存活实例
+        let enablePackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: animKey, kind: .bool, value: "true"),
+            ConfigTransferEntry(key: followKey, kind: .bool, value: "true")
+        ])
+        _ = try ConfigTransferService.apply(enablePackage, to: other)
+        XCTAssertFalse(liveStore.pageTurnAnimationEnabled)
+        XCTAssertFalse(liveStore.followsSystemReduceMotion)
+
+        // 撤销导入后应回到默认值，且不得反向把默认值写回 UserDefaults
+        ConfigTransferService.revert(undoSnapshot: importResult.undoSnapshot, in: target)
+        XCTAssertTrue(liveStore.pageTurnAnimationEnabled)
+        XCTAssertTrue(liveStore.followsSystemReduceMotion)
+        XCTAssertNil(target.object(forKey: animKey))
+        XCTAssertNil(target.object(forKey: followKey))
+
+        // 再次导入并恢复默认
+        _ = try ConfigTransferService.apply(disablePackage, to: target)
+        XCTAssertFalse(liveStore.pageTurnAnimationEnabled)
+        XCTAssertFalse(liveStore.followsSystemReduceMotion)
+
+        _ = ConfigTransferService.resetToDefaults(in: target)
+        XCTAssertTrue(liveStore.pageTurnAnimationEnabled)
+        XCTAssertTrue(liveStore.followsSystemReduceMotion)
+        XCTAssertNil(target.object(forKey: animKey))
+        XCTAssertNil(target.object(forKey: followKey))
     }
 }
 

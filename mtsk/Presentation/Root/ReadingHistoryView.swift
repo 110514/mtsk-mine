@@ -14,6 +14,7 @@ struct ReadingHistoryView: View {
     let onOpenDetail: (ReadingHistoryItem) -> Void
     var onOpenStats: (() -> Void)? = nil
     var refreshRevision: Int = 0
+    let detailZoomNamespace: Namespace.ID
     @State private var showsClearConfirmation = false
     @State private var hasAppearedOnce = false
 
@@ -222,7 +223,17 @@ struct ReadingHistoryView: View {
         }
     }
 
+    @ViewBuilder
     private func row(for item: ReadingHistoryItem) -> some View {
+        if item.onlineBookID != nil {
+            rowContent(for: item)
+                .appZoomSource(id: item.id, in: detailZoomNamespace)
+        } else {
+            rowContent(for: item)
+        }
+    }
+
+    private func rowContent(for item: ReadingHistoryItem) -> some View {
         let sourceID: String = {
             if case .online(_, let id, _, _, _, _, _) = item.origin { return id }
             return "local"

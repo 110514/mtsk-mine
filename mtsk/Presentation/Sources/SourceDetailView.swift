@@ -15,6 +15,7 @@ struct SourceDetailView: View {
     @State private var sharesScriptCache = false
     @State private var sharesReadingPreferences = false
     @State private var sharesCopyCache = false
+    @State private var selectedBook: SearchBookItem?
 
     private var discoverEntries: [DiscoverKeywordItem] {
         viewModel.activeEntries.map(DiscoverKeywordItem.init(entry:))
@@ -52,7 +53,6 @@ struct SourceDetailView: View {
                         : "当前分类还没有可展示的书籍。",
                     isLoadingMore: viewModel.isLoadingMore,
                     canLoadMore: viewModel.canLoadMore,
-                    detailFactory: makeDetailView,
                     onLoadMore: {
                         await viewModel.loadMore()
                     },
@@ -67,7 +67,8 @@ struct SourceDetailView: View {
                         }
                     },
                     secondaryActionTitle: nil,
-                    onSecondaryAction: nil
+                    onSecondaryAction: nil,
+                    onSelectBook: { selectedBook = $0 }
                 )
             }
             .padding(.top, AppSpacing.small)
@@ -100,6 +101,18 @@ struct SourceDetailView: View {
         .pageLifecycleLog("SourceDetailView") {
             "source=\(viewModel.source.alias) items=\(viewModel.items.count) loading=\(viewModel.isLoading)"
         }
+        .sheet(item: $selectedBook) { item in
+            bookDetailSheet(item)
+        }
+    }
+
+    /// 使用系统悬浮卡片从底部升起；目录留在卡片导航中，阅读器则以全屏模态展开。
+    private func bookDetailSheet(_ item: SearchBookItem) -> some View {
+        CompatibleNavigationRoot {
+            makeDetailView(item: item)
+        }
+        .environmentObject(container)
+        .environmentObject(authCoordinator)
     }
 
     private var sourceOverview: some View {
@@ -342,7 +355,10 @@ struct SourceDetailView: View {
             ),
             authorSearchFactory: { author in
                 AnyView(makeAuthorSearchView(author: author))
-            }
+            },
+            // 书目或相关搜索都由本页在栈内推入；卡片详情打开阅读器时改用全屏呈现。
+            allowsRootFullScreenBack: true,
+            presentsReadersFullScreen: true
         )
     }
 

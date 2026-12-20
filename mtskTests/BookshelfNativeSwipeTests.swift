@@ -162,6 +162,47 @@ final class BookshelfNativeSwipeTests: XCTestCase {
         session.tap { XCTFail("展开时点击应只收起操作按钮") }
         XCTAssertFalse(BookshelfSwipeGate.isBlockingDrawer)
     }
+
+    @MainActor
+    func testOnlyVerticalOuterPanClosesOpenRow() {
+        XCTAssertFalse(BookshelfSwipeSession.shouldCloseForOuterPan(velocity: CGPoint(x: 260, y: 18)))
+        XCTAssertFalse(BookshelfSwipeSession.shouldCloseForOuterPan(velocity: CGPoint(x: -240, y: 12)))
+        XCTAssertFalse(BookshelfSwipeSession.shouldCloseForOuterPan(velocity: .zero))
+        XCTAssertTrue(BookshelfSwipeSession.shouldCloseForOuterPan(velocity: CGPoint(x: 16, y: 180)))
+        XCTAssertTrue(BookshelfSwipeSession.shouldCloseForOuterPan(velocity: CGPoint(x: -20, y: -160)))
+    }
+
+    @MainActor
+    func testOutsideTapDismissOnlyForNonRowArea() {
+        let scroll = UIScrollView()
+        let table = UITableView()
+        let host = UIView()
+        let blank = UIView()
+        scroll.addSubview(table)
+        scroll.addSubview(blank)
+        table.addSubview(host)
+        XCTAssertFalse(BookshelfSwipeSession.canDismissOnTap(host))
+        XCTAssertFalse(BookshelfSwipeSession.canDismissOnTap(table))
+        XCTAssertTrue(BookshelfSwipeSession.canDismissOnTap(blank))
+        XCTAssertTrue(BookshelfSwipeSession.canDismissOnTap(scroll))
+        XCTAssertTrue(BookshelfSwipeSession.canDismissOnTap(nil))
+    }
+
+    @MainActor
+    func testOutsideTapRecognizerIsRemovedWhenSwipeEnds() {
+        let scroll = UIScrollView()
+        let wrapper = UIView()
+        let table = UITableView()
+        scroll.addSubview(wrapper)
+        wrapper.addSubview(table)
+        let session = BookshelfSwipeSession()
+        let initialCount = scroll.gestureRecognizers?.count ?? 0
+        session.begin(table)
+        defer { session.end(table) }
+        XCTAssertEqual(scroll.gestureRecognizers?.count ?? 0, initialCount + 1)
+        session.end(table)
+        XCTAssertEqual(scroll.gestureRecognizers?.count ?? 0, initialCount)
+    }
 }
 
 /// 只替换测试会话的网络响应，保留书源解析、缓存和解码逻辑。

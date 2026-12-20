@@ -3,9 +3,10 @@ import UIKit
 
 /// 每个书架只允许一行展开。外层 ScrollView 开始滚动时，结束当前行的系统编辑状态。
 @MainActor
-final class BookshelfSwipeSession: NSObject, ObservableObject {
+final class BookshelfSwipeSession: NSObject, ObservableObject, UIGestureRecognizerDelegate {
     private weak var activeTable: UITableView?
     private weak var outerPan: UIPanGestureRecognizer?
+    private weak var dismissTap: UITapGestureRecognizer?
 
     func begin(_ table: UITableView) {
         guard table !== activeTable else { return }
@@ -17,19 +18,54 @@ final class BookshelfSwipeSession: NSObject, ObservableObject {
             if let scroll = view as? UIScrollView {
                 outerPan = scroll.panGestureRecognizer
                 outerPan?.addTarget(self, action: #selector(scrollBegan(_:)))
+                let tap = UITapGestureRecognizer(target: self, action: #selector(handleDismissTap(_:)))
+                tap.delegate = self
+                tap.cancelsTouchesInView = true
+                scroll.addGestureRecognizer(tap)
+                dismissTap = tap
                 break
             }
             ancestor = view.superview
         }
     }
 
+    @objc private func handleDismissTap(_ gesture: UITapGestureRecognizer) {
+        close(animated: true)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        Self.canDismissOnTap(touch.view)
+    }
+
+    /// 行表格里的点击继续交给各行和原生操作按钮；表格之外的空白区域才由会话直接收起。
+    static func canDismissOnTap(_ view: UIView?) -> Bool {
+        var current = view
+        while let candidate = current {
+            if candidate is UITableView { return false }
+            current = candidate.superview
+        }
+        return true
+    }
+
     @objc private func scrollBegan(_ gesture: UIPanGestureRecognizer) {
-        if gesture.state == .began { close(animated: true) }
+        guard gesture.state == .began,
+              Self.shouldCloseForOuterPan(velocity: gesture.velocity(in: gesture.view)) else { return }
+        close(animated: true)
+    }
+
+    /// 右滑收起操作时外层 pan 也可能刚进入 began；只允许纵向滚动主动结束编辑态，
+    /// 横向收起交给 UIKit 原生动画，避免重复调用 setEditing(false) 打断整行。
+    static func shouldCloseForOuterPan(velocity: CGPoint) -> Bool {
+        abs(velocity.y) > abs(velocity.x)
     }
 
     func end(_ table: UITableView) {
         // 前一行的关闭动画可能在下一行展开后才结束。
         guard table === activeTable else { return }
+        if let dismissTap {
+            dismissTap.view?.removeGestureRecognizer(dismissTap)
+            self.dismissTap = nil
+        }
         outerPan?.removeTarget(self, action: #selector(scrollBegan(_:)))
         outerPan = nil
         activeTable = nil

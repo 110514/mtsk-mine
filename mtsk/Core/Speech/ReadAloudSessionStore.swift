@@ -132,6 +132,13 @@ final class ReadAloudSessionStore: ObservableObject {
 
     @Published private(set) var currentTime: TimeInterval = 0.0
     @Published private(set) var totalDuration: TimeInterval = 0.0
+
+    /// The visible cue samples the actual audio clock between published progress ticks.
+    var cueHighlightPlaybackTime: TimeInterval? {
+        guard totalDuration > 0, playbackController.hasSeekableAudio else { return nil }
+        if phase == .paused { return currentTime }
+        return phase == .playing ? playbackController.currentTime : nil
+    }
     @Published private(set) var errorMessage: String?
 
     // MARK: - Playback Phase Machine (PR-A)
@@ -1175,6 +1182,9 @@ final class ReadAloudSessionStore: ObservableObject {
 
     private func setPhase(_ newPhase: ReadAloudPhase) {
         let wasPlaying = (self.phase == .playing)
+        if wasPlaying, newPhase == .paused, playbackController.hasSeekableAudio {
+            currentTime = playbackController.currentTime
+        }
         if wasPlaying && newPhase != .playing {
             settleOfficialQuotaBilling(persistImmediately: true)
             lastOfficialBillingUptime = nil
@@ -2481,6 +2491,11 @@ final class ReadAloudSessionStore: ObservableObject {
         haltPlayback()
     }
 
+    /// 全量重置前直接丢弃当前会话，不排队保存或同步进度。
+    func discardForAppReset() {
+        haltPlayback(clearingContent: true)
+    }
+
     /// 播放 halt：停播放器、取消异步工作、回到 idle。
     /// stop() 与 abandonResume() 共用；halt 本身不产生任何保存（快照由调用方先行入队）。
     /// 仅删除已删书籍时清空内容（clearingContent），stop 保留 segments 历史契约。
@@ -2974,6 +2989,7 @@ final class ReadAloudSessionStore: ObservableObject {
                         self.currentTime = cue.startTime ?? 0
                         self.currentCue = cue
                     } else {
+                        self.currentTime = self.playbackController.currentTime
                         self.currentCue = self.segments[self.currentSegmentIndex].cues.first
                     }
                     if self.pauseAfterLoad {
