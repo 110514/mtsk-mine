@@ -20,7 +20,7 @@ struct ShelfLayoutLibraryView: View {
         NavigationView {
             List {
                 Section {
-                    TextField("样式名称（留空保存为“自定义”）", text: $name)
+                    TextField("样式名称（留空自动命名）", text: $name)
                         .foregroundStyle(ShelfCustomizationTheme.text)
                         .onChangeCompat(of: name) { value in
                             if value.count > ShelfLayoutLibrary.nameLimit {
@@ -40,7 +40,7 @@ struct ShelfLayoutLibraryView: View {
                 } header: {
                     Text("另存样式").foregroundStyle(ShelfCustomizationTheme.secondaryText)
                 } footer: {
-                    Text("不填写名称保存为「自定义」。保存当前字段排列和每个字段的样式；同名样式会提示是否更新，最多保存 \(ShelfLayoutLibrary.maxSavedCount) 个。")
+                    Text("不填写名称保存为「自定义」，同名时自动编号；显式输入同名样式会提示是否更新。保存当前字段排列和每个字段的样式，最多保存 \(ShelfLayoutLibrary.maxSavedCount) 个。")
                         .foregroundStyle(ShelfCustomizationTheme.secondaryText)
                 }
 
@@ -151,11 +151,20 @@ struct ShelfLayoutLibraryView: View {
     }
 
     private func saveCurrent() {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            appendStyle(named: ShelfLayoutLibrary.unnamedStyleName(existing: working.saved))
+            return
+        }
         let title = ShelfLayoutLibrary.cleanedName(name)
         if let existing = working.saved.first(where: { $0.name == title }) {
             overwriteTarget = existing
             return
         }
+        appendStyle(named: title)
+    }
+
+    private func appendStyle(named title: String) {
         guard working.saved.count < ShelfLayoutLibrary.maxSavedCount else {
             message = String(localized: "最多保存 \(ShelfLayoutLibrary.maxSavedCount) 个样式，请先删除不需要的样式。")
             return

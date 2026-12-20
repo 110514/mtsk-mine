@@ -81,6 +81,7 @@ struct BookshelfCustomizationView: View {
                 }
             case .library:
                 ShelfLayoutLibraryView(library: draft) { updated in
+                    BookshelfRowCustomizationStore.shared.persistSavedStyles(updated.saved)
                     edit(feedback: false, animated: false) { $0 = updated }
                     selected = nil
                     syncStyleSelectionID()
@@ -136,7 +137,10 @@ struct BookshelfCustomizationView: View {
     }
 
     private func presets(availableWidth: CGFloat) -> some View {
-        let cardWidth = max(84, floor((availableWidth - 18) / 3))
+        // 存在已保存样式时缩小卡片并露出第 4 张边缘，提示右侧还有可滑动内容。
+        let hasMoreThanThreeStyles = styleChoices.count > 3
+        let occupiedWidth: CGFloat = hasMoreThanThreeStyles ? 49 : 18
+        let cardWidth = max(78, floor((availableWidth - occupiedWidth) / 3))
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("选个样式").font(.headline).foregroundStyle(ShelfCustomizationTheme.text)
@@ -166,14 +170,39 @@ struct BookshelfCustomizationView: View {
                     }
                 }
                 .accessibilityIdentifier("bookshelf.customization.styleStrip")
+                .onAppear {
+                    scrollStyleIntoView(resolvedStyleSelectionID, proxy: reader, animated: false)
+                }
+                .onChangeCompat(of: resolvedStyleSelectionID) { id in
+                    scrollStyleIntoView(id, proxy: reader, animated: true)
+                }
                 .onChangeCompat(of: draft.saved.count) { newCount in
                     let didAdd = newCount > previousSavedStyleCount
                     previousSavedStyleCount = newCount
                     guard didAdd, let last = draft.saved.last else { return }
-                    withAnimation(AppMotion.standard) {
-                        reader.scrollTo("saved.\(last.id.uuidString)", anchor: .trailing)
-                    }
+                    scrollStyleIntoView("saved.\(last.id.uuidString)", proxy: reader, animated: true,
+                                        anchor: .trailing)
                 }
+            }
+            if isCurrentStyleModified {
+                Text("修改已自动保存，点击右上角「应用」后生效。")
+                    .font(.caption)
+                    .foregroundStyle(ShelfCustomizationTheme.secondaryText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("bookshelf.customization.draft.hint")
+            }
+        }
+    }
+
+    private func scrollStyleIntoView(_ id: String, proxy: ScrollViewProxy, animated: Bool,
+                                     anchor: UnitPoint = .center) {
+        DispatchQueue.main.async {
+            if animated {
+                withAnimation(AppMotion.standard) {
+                    proxy.scrollTo(id, anchor: anchor)
+                }
+            } else {
+                proxy.scrollTo(id, anchor: anchor)
             }
         }
     }

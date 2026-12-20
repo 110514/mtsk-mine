@@ -49,19 +49,38 @@ final class BookshelfRowCustomizationStore: ObservableObject {
         return decode(raw)
     }
 
-    /// 编辑页进入时优先恢复实时保存的草稿；没有草稿则使用已应用的样式。
+    /// 编辑页进入时恢复实时保存的当前编辑配置；个人样式库以已保存的 `library.saved` 为准。
     func editingLibrary() -> ShelfLayoutLibrary {
-        Self.loadDraft(from: defaults) ?? library
+        var result = library
+        if let draft = Self.loadDraft(from: defaults) {
+            result.current = draft.current
+        }
+        return result
     }
 
-    /// 编辑状态自动保存；只写草稿，不改变书架正在使用的 `library`。
+    /// 编辑状态自动保存；只写当前编辑配置（草稿），不改变书架正在使用的 `library.current`。
     func saveDraft(_ value: ShelfLayoutLibrary) {
-        var normalized = value
-        normalized.normalize()
-        guard let encoded = Self.encode(normalized) else { return }
+        var draft = value
+        draft.saved = library.saved
+        draft.normalize()
+        guard let encoded = Self.encode(draft) else { return }
         if defaults.string(forKey: Self.draftStorageKey) != encoded {
             defaults.set(encoded, forKey: Self.draftStorageKey)
         }
+    }
+
+    /// 保存、重命名、复制或删除个人样式后立即写入已保存样式库并落盘，不等待「应用」；
+    /// 书架使用的 `library.current` 保持不变。
+    @discardableResult
+    func persistSavedStyles(_ saved: [ShelfLayoutEntry]) -> Bool {
+        var next = library
+        next.saved = saved
+        next.normalize()
+        guard next != library else { return true }
+        guard let encoded = Self.encode(next) else { return false }
+        library = next
+        defaults.set(encoded, forKey: Self.storageKey)
+        return true
     }
 
     nonisolated static func decode(_ raw: String) -> ShelfLayoutLibrary? {

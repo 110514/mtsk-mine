@@ -809,9 +809,17 @@ final class BookshelfRowCustomizationTests: XCTestCase {
                                 for: .title)
         edited.saved.append(ShelfLayoutEntry(name: "我的样式", configuration: edited.current))
         store.saveDraft(edited)
-
         XCTAssertEqual(store.library.current, applied.current)
+        XCTAssertTrue(store.library.saved.isEmpty)
         XCTAssertEqual(BookshelfRowCustomizationStore.load(from: defaults).current, applied.current)
+
+        // 个人样式保存后立即进入已保存样式库和存储，不等待“应用”；书架当前样式保持旧值。
+        store.persistSavedStyles(edited.saved)
+        XCTAssertEqual(store.library.current, applied.current)
+        XCTAssertEqual(store.library.saved.map(\.name), ["我的样式"])
+        XCTAssertEqual(BookshelfRowCustomizationStore.load(from: defaults).current, applied.current)
+        XCTAssertEqual(BookshelfRowCustomizationStore.load(from: defaults).saved.map(\.name), ["我的样式"])
+
         let reopened = BookshelfRowCustomizationStore(defaults: defaults)
         XCTAssertEqual(reopened.editingLibrary().current.lines, ShelfLayoutPreset.compact.lines)
         XCTAssertEqual(reopened.editingLibrary().saved.map(\.name), ["我的样式"])
@@ -821,5 +829,16 @@ final class BookshelfRowCustomizationTests: XCTestCase {
         let afterApply = BookshelfRowCustomizationStore(defaults: defaults)
         XCTAssertEqual(afterApply.library.current.lines, ShelfLayoutPreset.compact.lines)
         XCTAssertEqual(afterApply.library.saved.map(\.name), ["我的样式"])
+    }
+
+    func testUnnamedStyleNameAutoNumbers() {
+        let config = BookshelfRowCustomizationConfiguration()
+        let first = ShelfLayoutEntry(name: "自定义", configuration: config)
+        let second = ShelfLayoutEntry(name: "自定义 2", configuration: config)
+        let other = ShelfLayoutEntry(name: "日常", configuration: config)
+        XCTAssertEqual(ShelfLayoutLibrary.unnamedStyleName(existing: []), "自定义")
+        XCTAssertEqual(ShelfLayoutLibrary.unnamedStyleName(existing: [first]), "自定义 2")
+        XCTAssertEqual(ShelfLayoutLibrary.unnamedStyleName(existing: [first, second]), "自定义 3")
+        XCTAssertEqual(ShelfLayoutLibrary.unnamedStyleName(existing: [other]), "自定义")
     }
 }

@@ -109,6 +109,16 @@ struct ShelfLayoutLibrary: Codable, Equatable, Sendable {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? String(localized: "自定义") : String(trimmed.prefix(nameLimit))
     }
+
+    /// 未填写名称时优先使用「自定义」，已有同名样式时自动追加序号，避免无谓的覆盖确认。
+    static func unnamedStyleName(existing: [ShelfLayoutEntry]) -> String {
+        let base = String(localized: "自定义")
+        let names = Set(existing.map(\.name))
+        guard names.contains(base) else { return base }
+        var suffix = 2
+        while names.contains("\(base) \(suffix)") { suffix += 1 }
+        return String("\(base) \(suffix)".prefix(nameLimit))
+    }
 }
 
 /// 兼容旧版「3 列 × 4 行槽位 + 四向吸附」配置：按原行列顺序折叠成行，保留启用字段和字体样式。
