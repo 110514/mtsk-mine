@@ -364,6 +364,117 @@ final class BookReadingModeOverrideStoreTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testDetailViewModelStaleAutoResolutionDoesNotOverwriteLaterManualMode() async throws {
+        let filename = "detail-reading-mode-race-\(UUID().uuidString).sqlite"
+        let directory = try XCTUnwrap(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first)
+            .appendingPathComponent("mtsk")
+        let suiteName = "detail-reading-mode-race-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            for suffix in ["", "-wal", "-shm"] {
+                try? FileManager.default.removeItem(at: directory.appendingPathComponent(filename + suffix))
+            }
+        }
+
+        let container = DependencyContainer(databaseFilename: filename)
+        let overrideStore = BookReadingModeOverrideStore(defaults: defaults)
+        let confirmedStore = ConfirmedBookContentKindStore(defaults: defaults)
+        let runtimeStore = BookRuntimeKindStore(
+            defaults: defaults,
+            overrideStore: overrideStore,
+            confirmedStore: confirmedStore
+        )
+        let lookup = DelayedSourceTypeLookup()
+
+        let sourceID = "race-source"
+        overrideStore.set(.video, sourceID: sourceID)
+
+        let item = SearchBookItem(
+            sourceID: sourceID,
+            sourceName: "竞态测试源",
+            sourceType: "text",
+            weight: 1,
+            bookName: "测试作品",
+            author: "作者",
+            detailUrl: "https://example.com/book/1#bookWorld-1",
+            url: "https://example.com/book/1#bookWorld-1",
+            cover: nil,
+            desc: nil,
+            category: nil,
+            status: nil,
+            lastChapterTitle: nil,
+            wordCount: nil
+        )
+
+        let viewModel = BookDetailViewModel(
+            item: item,
+            searchBooksUseCase: container.searchBooksUseCase,
+            fetchBookDetailUseCase: container.fetchBookDetailUseCase,
+            fetchChapterListUseCase: container.fetchChapterListUseCase,
+            fetchChapterContentUseCase: container.fetchChapterContentUseCase,
+            saveReadingProgressUseCase: container.saveReadingProgressUseCase,
+            progressRepository: container.progressRepository,
+            bookExtraRepository: container.bookExtraRepository,
+            removeBookFromBookshelfUseCase: container.removeBookFromBookshelfUseCase,
+            sourceRepository: container.sourceRepository,
+            switchBookSourceUseCase: container.switchBookSourceUseCase,
+            commitPreparedSourceSwitchUseCase: container.commitPreparedSourceSwitchUseCase,
+            readingModeOverrideStore: overrideStore,
+            runtimeKindStore: runtimeStore,
+            sourceDefaultTypeLookup: { sourceID in
+                await lookup.fetchDefaultSourceType(sourceID: sourceID)
+            }
+        )
+
+        await viewModel.load()
+        XCTAssertNotNil(viewModel.detail)
+        XCTAssertEqual(viewModel.readingModeOverride, .video)
+        XCTAssertEqual(viewModel.currentSourceType, "video")
+        XCTAssertNil(viewModel.chapterListViewModel)
+
+        // 场景 A：syncReadingModeOverrideFromStore 收到 `.auto` 并挂起查询，期间收到 `.comic`，释放旧查询后不得回退为文本。
+        overrideStore.set(.auto, sourceID: sourceID)
+        let autoSyncTask = Task {
+            await viewModel.syncReadingModeOverrideFromStore()
+        }
+        await lookup.waitForPendingFetch()
+
+        overrideStore.set(.comic, sourceID: sourceID)
+        await viewModel.syncReadingModeOverrideFromStore()
+        XCTAssertEqual(viewModel.readingModeOverride, .comic)
+        XCTAssertEqual(viewModel.currentSourceType, "comic")
+        XCTAssertNil(viewModel.chapterListViewModel)
+
+        await lookup.resumePendingFetch(returning: "text")
+        await autoSyncTask.value
+
+        XCTAssertEqual(viewModel.readingModeOverride, .comic)
+        XCTAssertEqual(viewModel.currentSourceType, "comic")
+        XCTAssertTrue(viewModel.supportsComicReader)
+        XCTAssertNil(viewModel.chapterListViewModel)
+
+        // 场景 B：setReadingModeOverride(.auto) 与 setReadingModeOverride(.video) 共用版本保护。
+        let setAutoTask = Task {
+            await viewModel.setReadingModeOverride(.auto)
+        }
+        await lookup.waitForPendingFetch()
+
+        await viewModel.setReadingModeOverride(.video)
+        XCTAssertEqual(viewModel.readingModeOverride, .video)
+        XCTAssertEqual(viewModel.currentSourceType, "video")
+        XCTAssertNil(viewModel.chapterListViewModel)
+
+        await lookup.resumePendingFetch(returning: "text")
+        await setAutoTask.value
+
+        XCTAssertEqual(viewModel.readingModeOverride, .video)
+        XCTAssertEqual(viewModel.currentSourceType, "video")
+        XCTAssertTrue(viewModel.supportsVideoReader)
+        XCTAssertNil(viewModel.chapterListViewModel)
+    }
+
     func testUserFacingMessageSanitizerFiltersDebugReportsAndPreservesNecessaryNotices() {
         XCTAssertTrue(SourceUserFacingMessage.isTechnicalDiagnostic("pages=1"))
         XCTAssertTrue(SourceUserFacingMessage.isTechnicalDiagnostic("legado.search page=1 items=20"))
@@ -390,5 +501,31 @@ final class BookReadingModeOverrideStoreTests: XCTestCase {
             SourceUserFacingMessage.sanitize(networkNotice, fallback: "加载失败"),
             networkNotice
         )
+    }
+}
+
+private actor DelayedSourceTypeLookup {
+    private var fetchContinuation: CheckedContinuation<String?, Never>?
+    private var readyWaiter: CheckedContinuation<Void, Never>?
+
+    func fetchDefaultSourceType(sourceID: String) async -> String? {
+        await withCheckedContinuation { continuation in
+            fetchContinuation = continuation
+            readyWaiter?.resume()
+            readyWaiter = nil
+        }
+    }
+
+    func waitForPendingFetch() async {
+        if fetchContinuation != nil { return }
+        await withCheckedContinuation { continuation in
+            readyWaiter = continuation
+        }
+    }
+
+    func resumePendingFetch(returning value: String?) {
+        let continuation = fetchContinuation
+        fetchContinuation = nil
+        continuation?.resume(returning: value)
     }
 }
