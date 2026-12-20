@@ -135,7 +135,7 @@ struct ThemeImportPreviewView: View {
     @State private var blockedInstall: (candidate: ThemePackage.Candidate, activate: Bool)?
 
     var body: some View {
-        NavigationView {
+        CompatibleNavigationRoot {
             Group {
                 switch request.result {
                 case let .success(candidate):
@@ -147,18 +147,13 @@ struct ThemeImportPreviewView: View {
             .disabled(isInstalling)
             .navigationTitle("导入主题")
             .navigationBarTitleDisplayMode(.inline)
-            .alert("安装失败", isPresented: Binding(get: { installError != nil }, set: { if !$0 { installError = nil } })) {
-                Button("好", role: .cancel) { installError = nil }
-            } message: {
-                Text(installError ?? "")
-            }
+            .appErrorAlert("安装失败", message: $installError)
             .premiumPaywallSheet(feature: $paywallFeature) { _ in
                 guard let blocked = blockedInstall else { return }
                 blockedInstall = nil
                 install(blocked.candidate, activate: blocked.activate)
             }
         }
-        .navigationViewStyle(.stack)
         .accessibilityIdentifier("theme.import.preview")
         .onDisappear {
             installTask?.cancel()
@@ -313,7 +308,7 @@ struct ThemeImportPreviewView: View {
                     UIPasteboard.general.string = "导入主题时 theme.json 校验失败，请逐条修改：\n"
                         + error.issues.map { "- \($0.description)" }.joined(separator: "\n")
                     AppHaptics.success()
-                    withAnimation(.easeOut(duration: 0.2)) { didCopy = true }
+                    withAnimation(AppMotion.fast) { didCopy = true }
                 } label: {
                     Label(didCopy ? "已复制" : "复制问题清单", systemImage: didCopy ? "checkmark" : "doc.on.doc")
                         .font(.body.weight(.semibold))
@@ -448,7 +443,7 @@ struct ThemeManagerView: View {
                     Label("只看收藏", systemImage: "heart")
                 }
             } footer: {
-                Text("作品保存在本机。点主题切换，点右侧菜单编辑或分享。电脑上可用 AI 修改 JSON，再从右上角导入。")
+                Text("作品保存在本机。点主题切换，左滑我的主题可编辑、收藏或删除，点右侧菜单可复制或导出。电脑上可用 AI 修改 JSON，再从右上角导入。")
             }
             gallerySections
         }
@@ -507,11 +502,7 @@ struct ThemeManagerView: View {
         } message: {
             Text((brokenDetail?.issues ?? []).prefix(6).map(\.description).joined(separator: "\n"))
         }
-        .alert("操作失败", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
-            Button("好", role: .cancel) { errorMessage = nil }
-        } message: {
-            Text(errorMessage ?? "")
-        }
+        .appErrorAlert("操作失败", message: $errorMessage)
     }
 
     @ViewBuilder
@@ -526,11 +517,29 @@ struct ThemeManagerView: View {
             Section("我的主题") {
                 ForEach(installed) { entry in
                     if entry.isUsable, let theme = store.installedTheme(id: entry.id) {
+                        let favorite = favorites.contains(theme.id)
+                        let swipeSet = Set(ThemeGalleryRowActionPartition.trailingSwipeActions(isCustomTheme: true))
                         galleryRow(theme, subtitle: subtitle(entry), entry: entry)
-                            .swipeActions { deleteButton(entry) }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                if swipeSet.contains(.delete) {
+                                    deleteButton(entry)
+                                }
+                                if swipeSet.contains(.edit) {
+                                    Button { edit(theme, copy: false) } label: {
+                                        Label("编辑", systemImage: "pencil")
+                                    }
+                                    .tint(Color(uiColor: AppRowActionColor.share))
+                                }
+                                if swipeSet.contains(.toggleFavorite) {
+                                    Button { toggleFavorite(for: theme.id) } label: {
+                                        Label(favorite ? "取消收藏" : "收藏", systemImage: favorite ? "heart.slash" : "heart")
+                                    }
+                                    .tint(Color(uiColor: AppRowActionColor.pin))
+                                }
+                            }
                     } else {
                         brokenRow(entry)
-                            .swipeActions { deleteButton(entry) }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) { deleteButton(entry) }
                             .contextMenu { deleteButton(entry) }
                     }
                 }
@@ -559,25 +568,35 @@ struct ThemeManagerView: View {
     }
 
     private func galleryRow(_ theme: AppTheme, subtitle: String, entry: ThemeLibrary.Entry? = nil) -> some View {
+        let isCustomTheme = entry != nil
         let favorite = favorites.contains(theme.id)
+        let menuSet = Set(ThemeGalleryRowActionPartition.menuActions(isCustomTheme: isCustomTheme))
         return HStack(spacing: 8) {
             themeRow(theme: theme, subtitle: subtitle)
             Menu {
-                if !theme.isBuiltin {
+                if menuSet.contains(.edit) {
                     Button { edit(theme, copy: false) } label: { Label("编辑主题", systemImage: "pencil") }
                 }
-                Button { edit(theme, copy: true) } label: { Label("复制并编辑", systemImage: "doc.on.doc") }
-                Button {
-                    var ids = favorites
-                    if favorite { ids.remove(theme.id) } else { ids.insert(theme.id) }
-                    favoriteIDs = ids.sorted().joined(separator: "\n")
-                } label: {
-                    Label(favorite ? "取消收藏" : "收藏", systemImage: favorite ? "heart.slash" : "heart")
+                if menuSet.contains(.duplicateAndEdit) {
+                    Button { edit(theme, copy: true) } label: { Label("复制并编辑", systemImage: "doc.on.doc") }
                 }
-                Divider()
-                Button { share(theme, archive: true) } label: { Label("分享主题包", systemImage: "square.and.arrow.up") }
-                Button { share(theme, archive: false) } label: { Label("导出 JSON · 电脑编辑", systemImage: "doc.text") }
-                if let entry { deleteButton(entry) }
+                if menuSet.contains(.toggleFavorite) {
+                    Button { toggleFavorite(for: theme.id) } label: {
+                        Label(favorite ? "取消收藏" : "收藏", systemImage: favorite ? "heart.slash" : "heart")
+                    }
+                }
+                if menuSet.contains(.sharePackage) || menuSet.contains(.exportJSON) {
+                    Divider()
+                }
+                if menuSet.contains(.sharePackage) {
+                    Button { share(theme, archive: true) } label: { Label("分享主题包", systemImage: "square.and.arrow.up") }
+                }
+                if menuSet.contains(.exportJSON) {
+                    Button { share(theme, archive: false) } label: { Label("导出 JSON · 电脑编辑", systemImage: "doc.text") }
+                }
+                if menuSet.contains(.delete), let entry {
+                    deleteButton(entry)
+                }
             } label: {
                 Image(systemName: favorite ? "heart.circle.fill" : "ellipsis.circle")
                     .font(.title3).frame(width: 44, height: 44).contentShape(Rectangle())
@@ -585,6 +604,12 @@ struct ThemeManagerView: View {
             .accessibilityLabel("\(theme.title)的主题操作")
             .accessibilityIdentifier("theme.actions.\(theme.id)")
         }
+    }
+
+    private func toggleFavorite(for themeID: String) {
+        var ids = favorites
+        if ids.contains(themeID) { ids.remove(themeID) } else { ids.insert(themeID) }
+        favoriteIDs = ids.sorted().joined(separator: "\n")
     }
 
     private func edit(_ theme: AppTheme, copy: Bool) {
@@ -678,4 +703,25 @@ struct ThemeManagerView: View {
             .compactMap { $0 }.joined(separator: " · ")
     }
 
+}
+
+enum ThemeGalleryRowAction: Hashable, CaseIterable {
+    case edit
+    case duplicateAndEdit
+    case toggleFavorite
+    case sharePackage
+    case exportJSON
+    case delete
+}
+
+enum ThemeGalleryRowActionPartition {
+    static func trailingSwipeActions(isCustomTheme: Bool) -> [ThemeGalleryRowAction] {
+        isCustomTheme ? [.delete, .edit, .toggleFavorite] : []
+    }
+
+    static func menuActions(isCustomTheme: Bool) -> [ThemeGalleryRowAction] {
+        isCustomTheme
+            ? [.duplicateAndEdit, .sharePackage, .exportJSON]
+            : [.duplicateAndEdit, .toggleFavorite, .sharePackage, .exportJSON]
+    }
 }

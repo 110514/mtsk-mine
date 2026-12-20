@@ -96,4 +96,18 @@ final class ThemeWorkshopTests: XCTestCase {
         }
         XCTAssertTrue(AppTheme.current === active)
     }
+
+    func testThemeGalleryRowActionPartitionHasNoOverlapAndCoversAllActions() {
+        let customSwipe = ThemeGalleryRowActionPartition.trailingSwipeActions(isCustomTheme: true)
+        let customMenu = ThemeGalleryRowActionPartition.menuActions(isCustomTheme: true)
+        XCTAssertEqual(customSwipe, [.delete, .edit, .toggleFavorite])
+        XCTAssertEqual(customMenu, [.duplicateAndEdit, .sharePackage, .exportJSON])
+        XCTAssertTrue(Set(customSwipe).isDisjoint(with: Set(customMenu)))
+        XCTAssertEqual(Set(customSwipe).union(Set(customMenu)), Set(ThemeGalleryRowAction.allCases))
+
+        let builtinSwipe = ThemeGalleryRowActionPartition.trailingSwipeActions(isCustomTheme: false)
+        let builtinMenu = ThemeGalleryRowActionPartition.menuActions(isCustomTheme: false)
+        XCTAssertTrue(builtinSwipe.isEmpty)
+        XCTAssertEqual(builtinMenu, [.duplicateAndEdit, .toggleFavorite, .sharePackage, .exportJSON])
+    }
 }

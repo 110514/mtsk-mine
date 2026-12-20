@@ -185,7 +185,7 @@ struct DiscoverCollections<Detail: View, TrailingActions: View>: View {
             ForEach(tabs) { item in
                 let selected = item == tab
                 Button {
-                    withAnimation(.easeOut(duration: 0.2)) { tab = item }
+                    withAnimation(AppMotion.standard) { tab = item }
                 } label: {
                     Text(item.title)
                         .dengxiaSerif(size: selected ? 18 : 16, bold: selected)
@@ -287,7 +287,7 @@ struct DiscoverCollections<Detail: View, TrailingActions: View>: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.top, 0)
-            .animation(.easeOut(duration: 0.2), value: heroPage)
+            .animation(AppMotion.standard, value: heroPage)
             .accessibilityHidden(true)
         }
     }
