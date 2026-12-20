@@ -164,14 +164,14 @@ struct CatalogDisplayProjectionTests {
         )
         #expect(!tracker.isCollapsed)
 
-        // Cross row activation offset (effectiveY = 55) then scroll +15pt (< 22pt): still expanded
+        // Cross row activation offset (effectiveY = 55, +7pt from 48) then scroll +13pt (total +20pt < 22pt): still expanded
         _ = tracker.update(
             contentOffsetY: -topInset + 55, topInset: topInset, bottomInset: 0,
             contentHeight: contentHeight, viewportHeight: viewportHeight,
             isUserScroll: true, isPaused: false, forceExpand: false
         )
         _ = tracker.update(
-            contentOffsetY: -topInset + 70, topInset: topInset, bottomInset: 0,
+            contentOffsetY: -topInset + 68, topInset: topInset, bottomInset: 0,
             contentHeight: contentHeight, viewportHeight: viewportHeight,
             isUserScroll: true, isPaused: false, forceExpand: false
         )
