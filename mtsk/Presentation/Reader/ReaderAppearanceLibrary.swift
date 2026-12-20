@@ -1016,3 +1016,38 @@ final class ReaderAppearanceLibrary: ObservableObject {
         return try PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0)
     }
 }
+
+extension ReaderAppearanceLibrary {
+    /// 以实色打底并按原图点尺寸平铺生成不透明位图（供阅读器宿主与开书过渡共享）。
+    static func makeTiledBackgroundImage(
+        tile image: UIImage,
+        size: CGSize,
+        scale: CGFloat,
+        baseColor: UIColor
+    ) -> UIImage? {
+        guard size.width > 0, size.height > 0,
+              image.size.width > 0, image.size.height > 0,
+              size.width.isFinite, size.height.isFinite,
+              image.size.width.isFinite, image.size.height.isFinite else {
+            return nil
+        }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = (scale.isFinite && scale > 0) ? scale : 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: size, format: format).image { context in
+            baseColor.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            let tileW = image.size.width
+            let tileH = image.size.height
+            var y: CGFloat = 0
+            while y < size.height {
+                var x: CGFloat = 0
+                while x < size.width {
+                    image.draw(at: CGPoint(x: x, y: y))
+                    x += tileW
+                }
+                y += tileH
+            }
+        }
+    }
+}

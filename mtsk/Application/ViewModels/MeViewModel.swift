@@ -431,18 +431,34 @@ struct BackupPackage: Codable, Sendable {
         }
 
         var totalValueBytes = 0
+        let hasCanonicalDiscoverMode = settings.contains { $0.key == "discover.displayMode" }
         return try settings.compactMap { setting in
-            // 未知设置键（如来自其他版本或已下线的开关）安全跳过，不写入 UserDefaults，避免整包恢复失败。
-            guard let expectedKind = BackupConstants.settingKinds[setting.key] else {
-                return nil
-            }
             let normalizedSetting: BackupSettingRecord
-            if setting.kind == expectedKind {
-                normalizedSetting = setting
-            } else if expectedKind == .double, setting.kind == .int, Double(setting.value)?.isFinite == true {
-                normalizedSetting = BackupSettingRecord(key: setting.key, kind: .double, value: setting.value)
+            if setting.key == "discover.prefersCurated" {
+                guard !hasCanonicalDiscoverMode else { return nil }
+                guard setting.kind == .bool else {
+                    throw ReaderError.storageFailure(String(localized: "备份包含未授权或无效的设置项：\(setting.key)"))
+                }
+                switch setting.value {
+                case "true", "1":
+                    normalizedSetting = BackupSettingRecord(key: "discover.displayMode", kind: .string, value: "curated")
+                case "false", "0":
+                    normalizedSetting = BackupSettingRecord(key: "discover.displayMode", kind: .string, value: "list")
+                default:
+                    throw ReaderError.storageFailure(String(localized: "备份包含未授权或无效的设置项：\(setting.key)"))
+                }
             } else {
-                throw ReaderError.storageFailure(String(localized: "备份包含未授权或无效的设置项：\(setting.key)"))
+                // 未知设置键（如来自其他版本或已下线的开关）安全跳过，不写入 UserDefaults，避免整包恢复失败。
+                guard let expectedKind = BackupConstants.settingKinds[setting.key] else {
+                    return nil
+                }
+                if setting.kind == expectedKind {
+                    normalizedSetting = setting
+                } else if expectedKind == .double, setting.kind == .int, Double(setting.value)?.isFinite == true {
+                    normalizedSetting = BackupSettingRecord(key: setting.key, kind: .double, value: setting.value)
+                } else {
+                    throw ReaderError.storageFailure(String(localized: "备份包含未授权或无效的设置项：\(setting.key)"))
+                }
             }
             let valueBytes = normalizedSetting.value.utf8.count
             let perValueLimit = normalizedSetting.key == BackupConstants.rssArticlesKey
@@ -494,6 +510,12 @@ struct BackupPackage: Codable, Sendable {
             }
             if setting.key == BookshelfRowCustomizationStore.storageKey {
                 return BookshelfRowCustomizationStore.isValidImportRecord(setting.value)
+            }
+            if setting.key == "discover.displayMode" {
+                return ["followTheme", "list", "curated"].contains(setting.value)
+            }
+            if setting.key == "bookshelf.resumeCardMode" {
+                return ["followTheme", "show", "hide"].contains(setting.value)
             }
             return true
         case .bool:
@@ -706,10 +728,11 @@ enum BackupConstants {
         BookshelfRowCustomizationStore.storageKey: .string,
         "bs_updateType": .string,
         "bs_showUpdateBadge": .bool,
-        "bs_showResumeCard": .bool,
         ReadingStatsHomePreference.key: .bool,
         "bs_notifyOnUpdate": .bool,
         "bookshelf.display.mode": .string,
+        "bookshelf.resumeCardMode": .string,
+        "discover.displayMode": .string,
         "bookshelf.customGroups": .string,
         "bookshelf.filter.finishedOnly": .bool,
         "autoCloud": .bool,
@@ -778,7 +801,7 @@ enum MeDestination: String, CaseIterable, Identifiable, Hashable, Codable, Senda
         case .bookshelfSettings:
             return String(localized: "排序、更新策略与启动续读")
         case .shelfCustomization:
-            return String(localized: "列表行字段、位置、字体与分隔样式")
+            return String(localized: "列表行字段、位置、字体与样式")
         case .comicReaderSettings:
             return String(localized: "预留漫画阅读器设置入口")
         case .rssSubscriptions:
@@ -2719,6 +2742,9 @@ final class MeViewModel: ObservableObject {
         )
         let ordinarySettings = settings.filter {
             $0.key != BackupConstants.rssSubscriptionsKey && $0.key != BackupConstants.rssArticlesKey
+        }
+        if ordinarySettings.contains(where: { $0.key == "discover.displayMode" }) {
+            userDefaults.removeObject(forKey: "discover.prefersCurated")
         }
         if ordinarySettings.contains(where: { $0.key == "webdav.endpoint" || $0.key == "webdav.username" }) {
             WebDAVCredentialStore.rememberLegacyScope(in: userDefaults)

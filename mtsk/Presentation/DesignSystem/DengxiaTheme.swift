@@ -18,6 +18,7 @@ extension AppTheme {
     static let dengxia = AppTheme(
         id: dengxiaID, title: String(localized: "灯下"), base: .refined,
         palette: .dengxia, layout: .dengxia, behavior: .dengxia, tokens: .dengxia,
+        presentationDefaults: .dengxia,
         requiredFeature: .premiumThemes
     )
 }

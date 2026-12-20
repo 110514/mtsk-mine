@@ -135,7 +135,6 @@ struct ReaderBottomToolbar: View {
                     action: item.action,
                     accessibilityID: item.accessibilityID
                 )
-                .catalogZoomSource(enabled: item.id == "catalog")
             }
         }
         .frame(height: ReadingChromeStyle.toolbarHeight)

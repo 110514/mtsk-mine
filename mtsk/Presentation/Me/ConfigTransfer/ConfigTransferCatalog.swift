@@ -368,15 +368,16 @@ enum ConfigTransferCatalog {
 
     private static let bookshelfSwitches: [ConfigTransferSwitch] = [
         ConfigTransferSwitch("bs_sortType", .string, "书架排序方式", .bookshelf),
+        ConfigTransferSwitch("bookshelf.resumeCardMode", .string, "书架顶部续读卡", .bookshelf,
+                             validator: stringIn(["followTheme", "show", "hide"])),
         ConfigTransferSwitch("bs_updateType", .string, "书架更新策略", .bookshelf),
-        ConfigTransferSwitch("bs_notifyOnUpdate", .bool, "新章节通知", .bookshelf),
-        ConfigTransferSwitch("bs_showUpdateBadge", .bool, "显示更新标记", .bookshelf),
-        ConfigTransferSwitch("bs_showResumeCard", .bool, "顶部显示阅读进度", .bookshelf),
         ConfigTransferSwitch(BookshelfRowCustomizationStore.storageKey, .string, "书架自定义", .bookshelf,
                              validator: { value in
                                  guard case .string(let raw) = value else { return false }
                                  return BookshelfRowCustomizationStore.isValidImportRecord(raw)
                              }),
+        ConfigTransferSwitch("bs_notifyOnUpdate", .bool, "新章节通知", .bookshelf),
+        ConfigTransferSwitch("bs_showUpdateBadge", .bool, "显示更新标记", .bookshelf),
         ConfigTransferSwitch("bs_tapCoverOpensDetail", .bool, "点击封面进入详情", .bookshelf),
         ConfigTransferSwitch("bs_shiDu", .bool, "屏幕遮罩保护", .bookshelf),
         ConfigTransferSwitch("bookshelf.display.mode", .string, "书架展示方式", .bookshelf),
@@ -443,7 +444,8 @@ enum ConfigTransferCatalog {
     private static let interfaceSwitches: [ConfigTransferSwitch] = [
         ConfigTransferSwitch("home.showReadingStatsTab", .bool, "首页显示阅读统计", .interface),
         ConfigTransferSwitch("sourceCheck.showBanner", .bool, "显示书源检测横幅", .interface),
-        ConfigTransferSwitch("discover.prefersCurated", .bool, "发现页优先显示精选", .interface),
+        ConfigTransferSwitch("discover.displayMode", .string, "发现页展示模式", .interface,
+                             validator: stringIn(["followTheme", "list", "curated"])),
         ConfigTransferSwitch("dengxia.discover.listGrid", .bool, "发现页列表/网格", .interface)
     ]
 
@@ -467,6 +469,8 @@ enum ConfigTransferCatalog {
         "rss.articles",                      // RSS 文章内容
         "reader.bookmarks",                  // 书签
         "bs_pinnedBookIDs",                  // 书架置顶的书（属于书架内容）
+        "app.theme.favorites",               // 主题广场本机收藏的主题 ID（可能含本地导入主题）
+        ReaderCatalogDismissDirectionPreference.storageKey, // 各主题本机目录返回方向（第一阶段仅限本机，不随配置/主题包迁移）
         // 诊断、额度与实验开关。
         "com.mtsk.speech.official_listening_quota.v1",
         "com.mtsk.speech.role-analysis.v1",
@@ -490,6 +494,13 @@ enum ConfigTransferCatalog {
         { value in
             guard case .double(let number) = value else { return false }
             return number.isFinite && range.contains(number)
+        }
+    }
+
+    private static func stringIn(_ allowed: Set<String>) -> @Sendable (ConfigTransferValue) -> Bool {
+        { value in
+            guard case .string(let text) = value else { return false }
+            return allowed.contains(text)
         }
     }
 

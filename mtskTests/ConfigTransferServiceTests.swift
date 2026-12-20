@@ -33,14 +33,64 @@ final class ConfigTransferServiceTests: XCTestCase {
         XCTAssertTrue(ConfigTransferService.collectCurrent(from: defaults).isEmpty)
         defaults.set(false, forKey: ICloudBackupController.includeBooksKey)
         defaults.set(12, forKey: ICloudBackupController.intervalKey)
-        defaults.set(true, forKey: "discover.prefersCurated")
+        defaults.set(DiscoverDisplayModePreference.curated.rawValue, forKey: DiscoverDisplayModePreference.discoverModeStorageKey)
+        defaults.set(BookshelfResumeCardPreference.show.rawValue, forKey: BookshelfResumeCardPreference.resumeCardStorageKey)
         defaults.set(false, forKey: "reader.swipeGesture.showHint")
         XCTAssertFalse(ICloudBackupController.includesLocalBooks(in: defaults))
         XCTAssertEqual(ICloudBackupController.intervalHours(in: defaults), 12)
         XCTAssertEqual(Set(ConfigTransferService.collectCurrent(from: defaults).map(\.key)), [
             ICloudBackupController.includeBooksKey, ICloudBackupController.intervalKey,
-            "discover.prefersCurated", "reader.swipeGesture.showHint"
+            DiscoverDisplayModePreference.discoverModeStorageKey,
+            BookshelfResumeCardPreference.resumeCardStorageKey,
+            "reader.swipeGesture.showHint"
         ])
+    }
+
+    func testLegacyDiscoverPrefersCuratedTransfersAndResetsAsTriState() throws {
+        // 1. 仅存在旧布尔键时，导出为规范三态键
+        defaults.set(true, forKey: DiscoverDisplayModePreference.legacyBoolKey)
+        let exported = ConfigTransferService.collectCurrent(from: defaults)
+        XCTAssertEqual(exported, [
+            ConfigTransferEntry(key: DiscoverDisplayModePreference.discoverModeStorageKey, kind: .string, value: "curated")
+        ])
+
+        // 2. 导入旧布尔包 -> 规范化写入并移除旧键；撤销后还原
+        let legacyPackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: DiscoverDisplayModePreference.legacyBoolKey, kind: .bool, value: "false")
+        ])
+        let targetSuite = "config.transfer.legacy.\(UUID().uuidString)"
+        let targetDefaults = try XCTUnwrap(UserDefaults(suiteName: targetSuite))
+        defer { targetDefaults.removePersistentDomain(forName: targetSuite) }
+        targetDefaults.set(true, forKey: DiscoverDisplayModePreference.legacyBoolKey)
+
+        let result = try ConfigTransferService.apply(legacyPackage, to: targetDefaults)
+        XCTAssertEqual(targetDefaults.string(forKey: DiscoverDisplayModePreference.discoverModeStorageKey), "list")
+        XCTAssertNil(targetDefaults.object(forKey: DiscoverDisplayModePreference.legacyBoolKey))
+
+        ConfigTransferService.revert(undoSnapshot: result.undoSnapshot, in: targetDefaults)
+        XCTAssertNil(targetDefaults.object(forKey: DiscoverDisplayModePreference.discoverModeStorageKey))
+        XCTAssertEqual(targetDefaults.object(forKey: DiscoverDisplayModePreference.legacyBoolKey) as? Bool, true)
+
+        // 3. 新旧并存时规范键优先
+        let precedencePackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: DiscoverDisplayModePreference.legacyBoolKey, kind: .bool, value: "true"),
+            ConfigTransferEntry(key: DiscoverDisplayModePreference.discoverModeStorageKey, kind: .string, value: "list")
+        ])
+        let validated = try ConfigTransferService.validate(precedencePackage)
+        XCTAssertEqual(validated.entries.count, 1)
+        XCTAssertEqual(validated.entries.first?.item.key, DiscoverDisplayModePreference.discoverModeStorageKey)
+        XCTAssertEqual(validated.entries.first?.value, .string("list"))
+
+        // 4. 非法三态值必须拒绝
+        let invalidPackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: DiscoverDisplayModePreference.discoverModeStorageKey, kind: .string, value: "invalid")
+        ])
+        XCTAssertThrowsError(try ConfigTransferService.validate(invalidPackage))
+
+        // 5. resetToDefaults 同时清理旧键
+        let removed = ConfigTransferService.resetToDefaults(in: defaults)
+        XCTAssertEqual(removed, 1)
+        XCTAssertNil(defaults.object(forKey: DiscoverDisplayModePreference.legacyBoolKey))
     }
 
     // MARK: 导出

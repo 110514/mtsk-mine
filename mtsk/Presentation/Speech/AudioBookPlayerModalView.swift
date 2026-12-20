@@ -93,7 +93,7 @@ struct AudioBookPlayerModalView: View {
                 TTSConfigSettingsView()
             }
         }
-        .playerCatalogSheet(isPresented: $isShowingDirectory) {
+        .sheet(isPresented: $isShowingDirectory) {
             AudiobookChapterDirectorySheet(session: sessionStore, isPresented: $isShowingDirectory)
         }
         .listeningSetup($listeningRequest)

@@ -62,7 +62,7 @@ struct ReaderPanelShell<Content: View>: View {
             .clipped()
         }
         .ignoresSafeArea(edges: .bottom)
-        .transition(reduceMotion ? .opacity : .offset(y: idealContentHeight + 44))
+        .transition(reduceMotion ? .opacity : .offset(y: idealContentHeight + 44 + bottomOffset + safeBottomInset + 32))
     }
 
     private func movingPanel<PanelContent: View>(height: CGFloat, @ViewBuilder content: () -> PanelContent) -> some View {

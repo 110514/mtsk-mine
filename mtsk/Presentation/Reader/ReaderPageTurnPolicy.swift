@@ -30,6 +30,62 @@ enum ReaderPageTurnPolicy {
     static func commitThreshold(containerWidth: CGFloat) -> CGFloat {
         max(24, max(containerWidth, 1) * 0.5)
     }
+
+    // MARK: - Ordinary chapter boundary pan decision (普通章界手势请求判断)
+
+    enum BoundaryChapterRequest: Equatable, Sendable {
+        case none
+        case previousChapter
+        case nextChapter
+    }
+
+    /// 普通章界拖动手势（`boundaryPanGesture`）的最小主轴位移阈值。
+    static let boundaryPanMinDistance: CGFloat = 32
+    /// 普通章界请求的最小冷却间隔（严格大于 0.8 秒）。
+    static let boundaryRequestCooldown: TimeInterval = 0.8
+
+    /// 普通章界拖动是否允许开始识别（等价保留开始阶段按缓存条目是否为 nil 的判断）。
+    static func shouldBeginBoundaryPan(
+        currentPage: Int,
+        pageCount: Int,
+        hasPreviousAdjacentEntry: Bool,
+        hasNextAdjacentEntry: Bool
+    ) -> Bool {
+        guard pageCount > 0 else { return false }
+        if currentPage <= 0 && !hasPreviousAdjacentEntry {
+            return true
+        }
+        if currentPage >= pageCount - 1 && !hasNextAdjacentEntry {
+            return true
+        }
+        return false
+    }
+
+    /// 普通章界拖动结束时的章界请求判断（保留原数值与比较符：主轴严格大于副轴且 >= 32 pt）。
+    static func boundaryChapterRequest(
+        translation: CGPoint,
+        isVerticalPaging: Bool,
+        currentPage: Int,
+        pageCount: Int,
+        hasPreviousChapterPages: Bool,
+        hasNextChapterPages: Bool
+    ) -> BoundaryChapterRequest {
+        guard pageCount > 0, translation.x.isFinite, translation.y.isFinite else {
+            return .none
+        }
+        let axis = isVerticalPaging ? translation.y : translation.x
+        let crossAxis = isVerticalPaging ? translation.x : translation.y
+        guard abs(axis) > abs(crossAxis), abs(axis) >= boundaryPanMinDistance else {
+            return .none
+        }
+        if axis < 0, currentPage >= pageCount - 1, !hasNextChapterPages {
+            return .nextChapter
+        }
+        if axis > 0, currentPage <= 0, !hasPreviousChapterPages {
+            return .previousChapter
+        }
+        return .none
+    }
     /// Overscroll rubber-banding when nothing can turn that way.
     static let resistanceFactor: CGFloat = 0.25
     static let resistanceCap: CGFloat = 48

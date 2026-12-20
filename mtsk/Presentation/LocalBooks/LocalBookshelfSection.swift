@@ -244,7 +244,8 @@ struct LocalBookshelfSection: View {
         let identifier = "bookshelf.local.\(book.id)"
         let presentation = ShelfCustomRowMetrics.presentation(
             viewportWidth: viewportWidth, editing: isEditing, size: rowTypeSize,
-            configuration: rowCustomization.configuration, values: ShelfCustomRowValues(local: book)
+            configuration: rowCustomization.configuration,
+            values: ShelfCustomRowValues(local: book)
         )
         if isEditing {
             localBookCell(book) { localListRow(book, presentation: presentation) }

@@ -209,43 +209,16 @@ enum BookDetailAppearanceKind: Equatable {
 
     var usesDengxiaTitleStyle: Bool { self == .dengxia }
 
-    // MARK: 操作行（开始阅读 + 书架 + 目录）
+    // MARK: 详情强调色（操作按钮形状与布局见 BookDetailActionLayouts.swift）
 
     var primaryActionColor: Color {
         switch self {
-        case .yelan: return YelanStyle.buttonFill
+        case .classic: return XiangseStyle.readerAccent
+        case .ink: return Color(red: 0.19, green: 0.37, blue: 0.31)
         case .dengxia: return InkPaper.accent
-        case .classic, .ink: return Color(red: 0.19, green: 0.37, blue: 0.31)
+        case .yelan: return YelanStyle.buttonFill
         }
     }
-
-    var primaryActionTextColor: Color {
-        switch self {
-        case .yelan: return YelanStyle.buttonText
-        case .classic, .ink, .dengxia: return .white
-        }
-    }
-
-    /// 主按钮带同色柔光（纸墨）。
-    var primaryActionGlows: Bool { self != .dengxia && self != .yelan }
-
-    var actionButtonHeight: CGFloat {
-        switch self {
-        case .yelan: return 52
-        case .dengxia: return 50
-        case .classic, .ink: return 54
-        }
-    }
-    var actionButtonRadius: CGFloat {
-        switch self {
-        case .yelan: return 26
-        case .dengxia: return 12
-        case .classic, .ink: return 18
-        }
-    }
-
-    var mediaCatalogButtonSize: CGFloat { self == .yelan ? 52 : (self == .dengxia ? 50 : 54) }
-    var mediaCatalogButtonRadius: CGFloat { self == .yelan ? 26 : (self == .dengxia ? 12 : 18) }
 }
 
 // MARK: - 目录 catalog（PR-T7）

@@ -108,7 +108,7 @@ struct SearchView<Detail: View>: View {
                                 systemImage: "magnifyingglass",
                                 actionTitle: String(localized: "重新搜索"),
                                 action: {
-                                    startSearch()
+                                    startSearch(immediately: true)
                                 },
                                 surfaceStyle: .card
                             )
@@ -392,7 +392,7 @@ struct SearchView<Detail: View>: View {
                 textFieldAccessibilityIdentifier: "search.keyword.field",
                 clearAccessibilityLabel: String(localized: "清空搜索关键词"),
                 onSubmit: {
-                    startSearch()
+                    startSearch(immediately: true)
                 },
                 onClear: {
                     localKeyword = ""
@@ -563,7 +563,7 @@ struct SearchView<Detail: View>: View {
             isKeywordFocused = false
             localKeyword = keyword
             viewModel.keyword = keyword
-            startSearch()
+            startSearch(immediately: true)
         } label: {
             Text(keyword)
                 .appFont(size: 14)
@@ -589,7 +589,6 @@ struct SearchView<Detail: View>: View {
                                 showsSourceName: !viewModel.isScopedToSource,
                                 isInBookshelf: viewModel.isInBookshelf(item),
                                 showsDescription: true,
-                                loadsCover: !viewModel.isSearching,
                                 onSelectOrigins: { originItem in
                                     selectedOriginsBook = originItem
                                 }
@@ -704,7 +703,7 @@ struct SearchView<Detail: View>: View {
         viewModel.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func startSearch() {
+    private func startSearch(immediately: Bool = false) {
         viewModel.keyword = localKeyword
         relatedWordTask?.cancel()
         relatedWords = []
@@ -714,15 +713,17 @@ struct SearchView<Detail: View>: View {
         isKeywordFocused = false
         viewModel.cancelSearch()
         searchTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            if !immediately {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
             guard !Task.isCancelled else { return }
             guard generation == searchGeneration else { return }
-            await performSearch()
+            await performSearch(force: immediately)
         }
     }
 
-    private func performSearch() async {
-        await viewModel.search()
+    private func performSearch(force: Bool) async {
+        await viewModel.search(force: force)
     }
 
     private func cancelDebounceTask() {

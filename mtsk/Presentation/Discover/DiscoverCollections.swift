@@ -70,8 +70,22 @@ final class DiscoverCollectionStore: ObservableObject {
     }
 }
 
-struct DiscoverCollections: View {
-    enum Tab: String, CaseIterable, Identifiable {
+enum DiscoverCollectionsLayout {
+    static func hasMultipleTabs(
+        categoryEntries: [DiscoverFilterEntry],
+        rankingEntries: [DiscoverFilterEntry]
+    ) -> Bool {
+        let categories = categoryEntries.filter { !$0.label.contains("榜") }
+        let rankings = rankingEntries + categoryEntries.filter { $0.label.contains("榜") }
+        var count = 1
+        if !categories.isEmpty { count += 1 }
+        if !rankings.isEmpty { count += 1 }
+        return count > 1
+    }
+}
+
+struct DiscoverCollections<TrailingActions: View>: View {
+    enum Tab: String, CaseIterable, Identifiable, Hashable {
         case featured = "精选", categories = "分类", rankings = "榜单"
         var id: String { rawValue }
 
@@ -89,13 +103,28 @@ struct DiscoverCollections: View {
     let onSelectBook: (SearchBookItem) -> Void
     /// 外部要求重新取数（下拉刷新、登录完成）时变化。
     var reloadKey = 0
+    private let trailingActions: TrailingActions
+
+    init(
+        viewModel: DiscoverViewModel,
+        sourceName: String,
+        onSelectBook: @escaping (SearchBookItem) -> Void,
+        reloadKey: Int = 0,
+        @ViewBuilder trailingActions: () -> TrailingActions
+    ) {
+        self.viewModel = viewModel
+        self.sourceName = sourceName
+        self.onSelectBook = onSelectBook
+        self.reloadKey = reloadKey
+        self.trailingActions = trailingActions()
+    }
 
     @StateObject private var store = DiscoverCollectionStore()
     @State private var tab: Tab = .featured
     @State private var rankingEntryID: String?
     @State private var heroPage = 0
-    /// 推进的完整列表页。不用懒加载容器里的 NavigationLink：横排、轮播滚出屏幕后
-    /// 链接被回收，推进去的列表页会被立刻退回。
+    /// 推进的详情页 / 列表页。不用懒加载容器里的 NavigationLink：横排、轮播滚出屏幕后
+    /// 链接被回收，推进去的详情页里再推阅读器会被立刻退回。
     @State private var pushedEntry: DiscoverFilterEntry?
 
     private var scope: String {
@@ -154,7 +183,7 @@ struct DiscoverCollections: View {
             ForEach(tabs) { item in
                 let selected = item == tab
                 Button {
-                    withAnimation(.easeOut(duration: 0.2)) { tab = item }
+                    withAnimation(AppMotion.standard) { tab = item }
                 } label: {
                     Text(item.title)
                         .dengxiaTitle(size: selected ? 18 : 16, bold: selected)
@@ -170,8 +199,11 @@ struct DiscoverCollections: View {
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("discover.collection.tab.\(item.rawValue)")
             }
+            Spacer(minLength: 0)
+            trailingActions
         }
-        .padding(.horizontal, 24)
+        .padding(.leading, 24)
+        .padding(.trailing, 14)
     }
 
     private var emptyState: some View {
@@ -253,7 +285,7 @@ struct DiscoverCollections: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.top, 0)
-            .animation(.easeOut(duration: 0.2), value: heroPage)
+            .animation(AppMotion.standard, value: heroPage)
             .accessibilityHidden(true)
         }
     }
@@ -266,23 +298,19 @@ struct DiscoverCollections: View {
                     let kicker = [entry.label, item.category?.nonEmptySingleLine].compactMap { $0 }.joined(separator: " · ")
                     let subtitle = Self.meta(item, includeWordCount: false)
                     let blurb = item.desc?.nonEmptySingleLine
-                    Button {
-                        onSelectBook(item)
-                    } label: {
-                        Group {
-                            if usesSpreadHeroCard {
-                                YelanDiscoverHeroCard(
-                                    sourceID: item.sourceID, coverURL: item.cover, title: item.bookName,
-                                    kicker: kicker, buttonTitle: String(localized: "查看书籍"),
-                                    subtitle: subtitle, blurb: blurb, cardWidth: max(1, pageWidth - 48)
-                                )
-                            } else {
-                                DengxiaHeroCard(
-                                    sourceID: item.sourceID, coverURL: item.cover, title: item.bookName,
-                                    author: item.author, kicker: kicker, subtitle: subtitle, blurb: blurb,
-                                    buttonTitle: String(localized: "查看书籍"), coverWidth: 136
-                                )
-                            }
+                    Button { onSelectBook(item) } label: {
+                        if usesSpreadHeroCard {
+                            YelanDiscoverHeroCard(
+                                sourceID: item.sourceID, coverURL: item.cover, title: item.bookName,
+                                kicker: kicker, buttonTitle: String(localized: "查看书籍"),
+                                subtitle: subtitle, blurb: blurb, cardWidth: max(1, pageWidth - 48)
+                            )
+                        } else {
+                            DengxiaHeroCard(
+                                sourceID: item.sourceID, coverURL: item.cover, title: item.bookName,
+                                author: item.author, kicker: kicker, subtitle: subtitle, blurb: blurb,
+                                buttonTitle: String(localized: "查看书籍"), coverWidth: 136
+                            )
                         }
                     }
                     .buttonStyle(AppPressableButtonStyle())
@@ -353,9 +381,7 @@ struct DiscoverCollections: View {
     }
 
     private func bookTile(_ item: SearchBookItem, width: CGFloat) -> some View {
-        Button {
-            onSelectBook(item)
-        } label: {
+        Button { onSelectBook(item) } label: {
             VStack(alignment: .leading, spacing: 7) {
                 DengxiaCover(sourceID: item.sourceID, coverURL: item.cover, title: item.bookName,
                              author: item.author, width: width, height: (width * 1.42).rounded())
@@ -465,9 +491,7 @@ struct DiscoverCollections: View {
             if items.count > 3 {
                 VStack(spacing: 0) {
                     ForEach(Array(items.dropFirst(3).enumerated()), id: \.element.id) { offset, item in
-                        Button {
-                            onSelectBook(item)
-                        } label: {
+                        Button { onSelectBook(item) } label: {
                             HStack(spacing: 14) {
                                 Text("\(offset + 4)")
                                     .dengxiaTitle(size: 17, bold: true)
@@ -511,9 +535,7 @@ struct DiscoverCollections: View {
 
     private func podiumItem(_ item: SearchBookItem, rank: Int) -> some View {
         let width: CGFloat = rank == 1 ? 112 : 92
-        return Button {
-            onSelectBook(item)
-        } label: {
+        return Button { onSelectBook(item) } label: {
             VStack(spacing: 6) {
                 Text("\(rank)")
                     .dengxiaTitle(size: rank == 1 ? 26 : 20, bold: true)
@@ -611,9 +633,7 @@ struct DiscoverCollectionListPage: View {
     private var grid: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14, alignment: .top), count: 3), spacing: 20) {
             ForEach(items) { item in
-                Button {
-                    onSelectBook(item)
-                } label: {
+                Button { onSelectBook(item) } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         GeometryReader { proxy in
                             DengxiaCover(sourceID: item.sourceID, coverURL: item.cover, title: item.bookName,
@@ -632,15 +652,13 @@ struct DiscoverCollectionListPage: View {
     }
 
     private func row(_ item: SearchBookItem) -> some View {
-        Button {
-            onSelectBook(item)
-        } label: {
+        Button { onSelectBook(item) } label: {
             HStack(alignment: .top, spacing: 14) {
                 DengxiaCover(sourceID: item.sourceID, coverURL: item.cover, title: item.bookName,
                              author: item.author, width: 74, height: 104, cornerRadius: 7)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(item.bookName).dengxiaTitle(size: 18, bold: true).foregroundStyle(InkPaper.ink).lineLimit(1)
-                    if let meta = DiscoverCollections.meta(item, includeWordCount: true) {
+                    if let meta = DiscoverCollections<EmptyView>.meta(item, includeWordCount: true) {
                         Text(meta).appFont(size: 12).foregroundStyle(InkPaper.inkSecondary).lineLimit(1)
                     }
                     if let desc = item.desc?.nonEmptySingleLine {
@@ -706,5 +724,22 @@ struct DiscoverCollectionListPage: View {
         } catch {
             failed = true
         }
+    }
+}
+
+extension DiscoverCollections where TrailingActions == EmptyView {
+    init(
+        viewModel: DiscoverViewModel,
+        sourceName: String,
+        onSelectBook: @escaping (SearchBookItem) -> Void,
+        reloadKey: Int = 0
+    ) {
+        self.init(
+            viewModel: viewModel,
+            sourceName: sourceName,
+            onSelectBook: onSelectBook,
+            reloadKey: reloadKey,
+            trailingActions: { EmptyView() }
+        )
     }
 }

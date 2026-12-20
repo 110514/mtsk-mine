@@ -212,6 +212,20 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         return viewControllers?.compactMap { $0 as? MTSKReadPageViewController }.first
     }
 
+    #if DEBUG
+    // 只在独立的 UI 测试进程中覆盖翻页策略，不更改设备的辅助功能设置。
+    private static let pageTurnTestMotion: Bool? = {
+        let process = ProcessInfo.processInfo
+        guard process.arguments.contains("-ui-testing"),
+              process.arguments.contains("-ui-test-reading-fixture") else { return nil }
+        switch process.environment["MTSK_UI_PAGE_TURN_REDUCE_MOTION"] {
+        case "1": return true
+        case "0": return false
+        default: return nil
+        }
+    }()
+    #endif
+
     // MARK: - 工厂方法
 
     public static func create(turnPageType: Int) -> MTSKReadPageContainer {
@@ -241,6 +255,9 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
             options: options
         )
         container.turnPageType = turnPageType
+        #if DEBUG
+        container.systemReduceMotionOverride = pageTurnTestMotion
+        #endif
 
         if turnPageType == 1 {
             container.isDoubleSided = true // 仿真翻页必须开启双面渲染
@@ -412,7 +429,12 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
     public override func didMove(toParent parent: UIViewController?) {
         super.didMove(toParent: parent)
-        if parent == nil, slide != nil || slideTarget.distance != 0 { cancelSlide() }
+        if parent == nil {
+            disarmTransitionWatchdog()
+            if slide != nil || slideTarget.distance != 0 { cancelSlide() }
+            clearActiveTransitionVisualEffects(in: horizontalScrollView)
+            return
+        }
         updatePageTurnInteraction()
     }
 
@@ -588,16 +610,14 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         }
         if gestureRecognizer == boundaryPanGesture {
             guard !isChromeVisible,
-                  !(currentVisiblePageVC?.isSelectionGestureActive ?? false),
-                  !currentChapterPageModels.isEmpty else { return false }
-            // 若存在相邻章节的预排版缓存，由 UIPageViewController 原生手势处理，边界手势不应拦截
-            if currentPageIndex <= 0 && adjacentChapterPageModels[currentChapterIndex - 1] == nil {
-                return true
-            }
-            if currentPageIndex >= currentChapterPageModels.count - 1 && adjacentChapterPageModels[currentChapterIndex + 1] == nil {
-                return true
-            }
-            return false
+                  !(currentVisiblePageVC?.isSelectionGestureActive ?? false) else { return false }
+            // 若存在相邻章节的预排版缓存条目（nil vs 非 nil），由 UIPageViewController 原生手势处理，边界手势不应拦截
+            return ReaderPageTurnPolicy.shouldBeginBoundaryPan(
+                currentPage: currentPageIndex,
+                pageCount: currentChapterPageModels.count,
+                hasPreviousAdjacentEntry: adjacentChapterPageModels[currentChapterIndex - 1] != nil,
+                hasNextAdjacentEntry: adjacentChapterPageModels[currentChapterIndex + 1] != nil
+            )
         }
         if gestureRecognizer == pageTurnPanGesture {
             guard !motionPolicy.animatesSwipes,
@@ -633,23 +653,27 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         guard !currentChapterPageModels.isEmpty else { return }
 
         let now = Date()
-        guard now.timeIntervalSince(lastBoundaryRequestTime) > 0.8 else { return }
+        guard now.timeIntervalSince(lastBoundaryRequestTime) > ReaderPageTurnPolicy.boundaryRequestCooldown else { return }
 
-        let translation = gesture.translation(in: view)
-
-        let axis = turnPageType == 2 ? translation.y : translation.x
-        let crossAxis = turnPageType == 2 ? translation.x : translation.y
-        guard abs(axis) > abs(crossAxis), abs(axis) >= 32 else { return }
-        if axis < 0, currentPageIndex >= currentChapterPageModels.count - 1,
-           adjacentChapterPageModels[currentChapterIndex + 1]?.isEmpty != false {
+        let request = ReaderPageTurnPolicy.boundaryChapterRequest(
+            translation: gesture.translation(in: view),
+            isVerticalPaging: turnPageType == 2,
+            currentPage: currentPageIndex,
+            pageCount: currentChapterPageModels.count,
+            hasPreviousChapterPages: adjacentChapterPageModels[currentChapterIndex - 1]?.isEmpty == false,
+            hasNextChapterPages: adjacentChapterPageModels[currentChapterIndex + 1]?.isEmpty == false
+        )
+        switch request {
+        case .nextChapter:
             lastBoundaryRequestTime = now
             pageDelegate?.pageContainerDidBeginUserNavigation(self)
             pageDelegate?.pageContainerDidRequestNextChapter(self)
-        } else if axis > 0, currentPageIndex <= 0,
-                  adjacentChapterPageModels[currentChapterIndex - 1]?.isEmpty != false {
+        case .previousChapter:
             lastBoundaryRequestTime = now
             pageDelegate?.pageContainerDidBeginUserNavigation(self)
             pageDelegate?.pageContainerDidRequestPreviousChapter(self)
+        case .none:
+            break
         }
     }
 
@@ -774,10 +798,10 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
         // 适时回收未挂载的过量缓存实例，保持内存轻量
         if idlePageVCPool.count > 6 {
-            idlePageVCPool.removeAll(where: { $0.parent == nil && $0.viewIfLoaded?.superview == nil })
+            idlePageVCPool.removeAll(where: Self.isDetachedIdleController)
         }
         if idleBgVCPool.count > 4 {
-            idleBgVCPool.removeAll(where: { $0.parent == nil && $0.viewIfLoaded?.superview == nil })
+            idleBgVCPool.removeAll(where: Self.isDetachedIdleController)
         }
 
         guard !models.isEmpty, targetIndex < models.count else { return }
@@ -1064,10 +1088,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         transitionID &+= 1
         isAnimatingTransition = false
         programmaticTransition = false
-        waterRipple?.reset()
-        if turnPageType == Self.lightWipeTurnPageType {
-            lightWipeCoordinator.resetAll(in: horizontalScrollView)
-        }
+        clearActiveTransitionVisualEffects(in: horizontalScrollView)
         // UIKit 可能已经换上了新页、只是没回调：以屏幕上实际那一页为准。
         if let model = currentVisiblePageVC?.pageModel,
            model.chapterIndex != currentChapterIndex || model.pageIndex != currentPageIndex {
@@ -1347,12 +1368,10 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
                 return
             }
             defer {
-                self.waterRipple?.reset()
-                if self.turnPageType == Self.lightWipeTurnPageType {
-                    self.lightWipeCoordinator.resetAll(in: self.horizontalScrollView)
-                    if let scrollView = self.horizontalScrollView {
-                        self.applyScrollEffect(in: scrollView)
-                    }
+                self.clearActiveTransitionVisualEffects(in: self.horizontalScrollView)
+                if self.turnPageType == Self.lightWipeTurnPageType,
+                   let scrollView = self.horizontalScrollView {
+                    self.applyScrollEffect(in: scrollView)
                 }
                 self.finishProgrammaticTransition(id)
             }
@@ -1379,15 +1398,24 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     // 核心安全原则：仅当 vc.parent == nil 且 vc.viewIfLoaded?.superview == nil 时，
     // 且非当前参与查询/展示的控制器时，才允许取出复用。严禁复用正在参与转场或当前页面！
 
-    private func dequeueIdlePageVC(excluding: UIViewController? = nil) -> MTSKReadPageViewController {
+    private static func isDetachedIdleController(_ controller: UIViewController) -> Bool {
+        controller.parent == nil && controller.viewIfLoaded?.superview == nil
+    }
+
+    private func firstIdleController<T: UIViewController>(
+        in pool: [T],
+        excluding: UIViewController?
+    ) -> T? {
         let activeVCs: Set<UIViewController> = {
             var set = Set(viewControllers ?? [])
             if let excluding { set.insert(excluding) }
             return set
         }()
-        if let idle = idlePageVCPool.first(where: {
-            !activeVCs.contains($0) && $0.parent == nil && $0.viewIfLoaded?.superview == nil
-        }) {
+        return pool.first { !activeVCs.contains($0) && Self.isDetachedIdleController($0) }
+    }
+
+    private func dequeueIdlePageVC(excluding: UIViewController? = nil) -> MTSKReadPageViewController {
+        if let idle = firstIdleController(in: idlePageVCPool, excluding: excluding) {
             return idle
         }
 
@@ -1399,14 +1427,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     }
 
     private func dequeueIdleBgVC(excluding: UIViewController? = nil) -> MTSKReadPageContainerBg {
-        let activeVCs: Set<UIViewController> = {
-            var set = Set(viewControllers ?? [])
-            if let excluding { set.insert(excluding) }
-            return set
-        }()
-        if let idle = idleBgVCPool.first(where: {
-            !activeVCs.contains($0) && $0.parent == nil && $0.viewIfLoaded?.superview == nil
-        }) {
+        if let idle = firstIdleController(in: idleBgVCPool, excluding: excluding) {
             return idle
         }
 
@@ -1449,6 +1470,15 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         vc.totalChapterCount = totalChapterCount
         vc.isDoubleColumn = model.isDoubleColumnSpread
         vc.pageModel = model
+        #if DEBUG
+        if Self.pageTurnTestMotion != nil {
+            // 将测试坐标绑定在实际正文视图上，翻页复用时随该页模型更新。保留原文标签。
+            let policy = motionPolicy
+            let swipe = policy.animatesSwipes ? "native" : "reduced"
+            let tap = policy.animatesTapAndProgrammatic ? "animated" : "instant"
+            vc.textViewL.accessibilityValue = "page|\(turnPageType)|\(swipe)|\(tap)|\(model.chapterIndex)|\(model.pageIndex)|\(model.totalPages)|\(model.sourceUTF16Range.location)"
+        }
+        #endif
         applyAnnotations(to: vc)
         if pendingSpeakingPageIndex == model.pageIndex {
             vc.updateSpeakingRanges(left: pendingSpeakingLeftRange, right: pendingSpeakingRightRange)
@@ -1646,12 +1676,10 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     ) {
         guard !programmaticTransition else { return }
         defer {
-            waterRipple?.reset()
-            if turnPageType == Self.lightWipeTurnPageType {
-                lightWipeCoordinator.resetAll(in: horizontalScrollView)
-                if let scrollView = horizontalScrollView {
-                    applyScrollEffect(in: scrollView)
-                }
+            clearActiveTransitionVisualEffects(in: horizontalScrollView)
+            if turnPageType == Self.lightWipeTurnPageType,
+               let scrollView = horizontalScrollView {
+                applyScrollEffect(in: scrollView)
             }
             isAnimatingTransition = false
             disarmTransitionWatchdog()

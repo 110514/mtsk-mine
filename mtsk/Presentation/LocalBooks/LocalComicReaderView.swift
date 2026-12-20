@@ -276,7 +276,13 @@ struct LocalComicReaderView: View {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 17, weight: .semibold))
                     .frame(width: 40, height: 40)
-                    .appGlass(in: Circle(), fallback: Color.black.opacity(0.5), interactive: true)
+                    .appGlass(
+                        in: Circle(),
+                        fallback: Color.black.opacity(0.5),
+                        interactive: true,
+                        opaqueFallback: Color(white: 0.14)
+                    )
+                    .appExpandedHitArea(visibleSize: 40)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("返回书架")

@@ -801,16 +801,7 @@ struct BookDetailView: View {
                     minWidth: AppControlMetrics.minimumTouchTarget,
                     minHeight: AppControlMetrics.minimumTouchTarget
                 )
-                .background {
-                    if glassmorphic {
-                        Circle()
-                            .fill(InkPaper.surface.opacity(0.6))
-                            .background {
-                                Circle()
-                                    .fill(.ultraThinMaterial)
-                            }
-                    }
-                }
+                .appCircularTopBarButtonBackground(enabled: glassmorphic, interactive: true)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("更多")
@@ -880,82 +871,125 @@ struct BookDetailView: View {
         return status
     }
 
-    /// 所有详情布局共用同一组操作，外观只决定位置、颜色与尺寸。
+    /// 共享操作触发器：统一维护行为、禁用条件、长按菜单、导航与无障碍标识；外观由独立布局/标签组件提供。
+    private func readingButton<Label: View>(
+        @ViewBuilder label: (_ state: DetailReadingActionState) -> Label
+    ) -> some View {
+        let state = DetailReadingActionState(
+            title: readTitle,
+            canRead: canRead,
+            isAudio: viewModel.supportsAudioPlayer
+        )
+        return Button {
+            startReading()
+        } label: {
+            label(state)
+        }
+        .disabled(isOpeningReader || viewModel.detail == nil)
+        .accessibilityLabel(Text(state.title))
+        .accessibilityIdentifier("detail.startReading.button")
+    }
+
+    @ViewBuilder
+    private func bookshelfButton<Label: View>(
+        @ViewBuilder label: (_ state: DetailBookshelfActionState) -> Label
+    ) -> some View {
+        if !isLocalBook {
+            let state = DetailBookshelfActionState(
+                isInBookshelf: viewModel.isInBookshelf,
+                title: bookshelfActionTitle
+            )
+            Button(action: toggleBookshelf) {
+                label(state)
+            }
+            .disabled(viewModel.isBookshelfActionRunning || viewModel.detail == nil)
+            .contextMenu { bookshelfDestinationActions }
+            .accessibilityLabel(state.title)
+            .accessibilityIdentifier(
+                state.isInBookshelf
+                    ? "detail.removeFromBookshelf.button"
+                    : "detail.addToBookshelf.button"
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func heroCatalogButton<Label: View>(
+        @ViewBuilder label: @escaping () -> Label
+    ) -> some View {
+        if let chapterListViewModel = viewModel.chapterListViewModel,
+           viewModel.supportsTextReader || viewModel.supportsAudioPlayer {
+            catalogLink(chapterListViewModel, cornerRadius: 12) {
+                label()
+            }
+            .disabled(waitingForPDFCatalog)
+            .accessibilityLabel("目录")
+            .accessibilityIdentifier("detail.hero.catalog.button")
+        } else if viewModel.detail != nil, viewModel.supportsComicReader || viewModel.supportsVideoReader {
+            mediaCatalogButton(.inkButton, cornerRadius: 12) {
+                label()
+            }
+            .accessibilityLabel("目录")
+            .accessibilityIdentifier("detail.hero.catalog.button")
+        }
+    }
+
+    /// 所有详情布局共用同一组触发器，各变体独立决定按钮外形、排列和位置。
+    @ViewBuilder
     private var detailActions: some View {
-        let buttonHeight: CGFloat = appearance.actionButtonHeight
-        let radius: CGFloat = appearance.actionButtonRadius
-        return HStack(spacing: 12) {
-            Button { startReading() } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: viewModel.supportsAudioPlayer ? "headphones" : "book.pages")
-                        .font(.system(size: 17, weight: .semibold))
-                    Text(readTitle)
-                        .appFont(size: 17, weight: .bold)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+        switch appearance {
+        case .classic:
+            BookDetailClassicActionBar(order: AppTheme.current.detailActionOrder) {
+                bookshelfButton { state in
+                    BookDetailClassicBookshelfLabel(state: state)
                 }
-                .foregroundStyle(appearance.primaryActionTextColor)
-                .frame(maxWidth: .infinity)
-                .frame(height: buttonHeight)
-                .background(
-                    RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .fill(canRead ? Self.inkGreen : Color(.systemGray4))
-                )
-                .shadow(color: Self.inkGreen.opacity(canRead && appearance.primaryActionGlows ? 0.28 : 0), radius: 12, x: 0, y: 6)
-                .contentShape(Rectangle())
+            } reading: {
+                readingButton { state in
+                    BookDetailClassicReadingLabel(state: state)
+                }
+            }
+            .buttonStyle(.plain)
+        case .ink:
+            BookDetailInkActionRow(order: AppTheme.current.detailActionOrder) {
+                readingButton { state in
+                    BookDetailInkReadingLabel(state: state, accent: Self.inkGreen)
+                }
+            } bookshelf: {
+                bookshelfButton { state in
+                    BookDetailInkBookshelfLabel(state: state, accent: Self.inkGreen)
+                }
+            } catalog: {
+                heroCatalogButton {
+                    BookDetailInkCatalogLabel()
+                }
             }
             .buttonStyle(AppPressableButtonStyle())
-            .disabled(isOpeningReader || viewModel.detail == nil)
-            .accessibilityIdentifier("detail.startReading.button")
-
-            if !isLocalBook {
-                Button(action: toggleBookshelf) {
-                    Image(systemName: viewModel.isInBookshelf ? "checkmark" : "plus")
-                        .font(.system(size: 19, weight: flat ? .light : .semibold))
-                        .foregroundStyle(viewModel.isInBookshelf ? Self.inkGreen : InkPaper.ink)
-                        .frame(width: buttonHeight, height: buttonHeight)
-                        .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(flat ? Color.clear : InkPaper.surface))
-                        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(flat ? InkPaper.outline : InkPaper.hairline, lineWidth: 0.6))
-                        .contentShape(Rectangle())
+        case .dengxia:
+            BookDetailDengxiaActionRow(order: AppTheme.current.detailActionOrder) {
+                readingButton { state in
+                    BookDetailDengxiaReadingLabel(state: state)
                 }
-                .buttonStyle(AppPressableButtonStyle())
-                .disabled(viewModel.isBookshelfActionRunning || viewModel.detail == nil)
-                .contextMenu { bookshelfDestinationActions }
-                .accessibilityLabel(bookshelfActionTitle)
-                .accessibilityIdentifier(
-                    viewModel.isInBookshelf
-                        ? "detail.removeFromBookshelf.button"
-                        : "detail.addToBookshelf.button"
-                )
+            } bookshelf: {
+                bookshelfButton { state in
+                    BookDetailDengxiaBookshelfLabel(state: state)
+                }
             }
-
-            if let chapterListViewModel = viewModel.chapterListViewModel,
-               viewModel.supportsTextReader || viewModel.supportsAudioPlayer {
-                catalogLink(chapterListViewModel, cornerRadius: radius) {
-                    Image(systemName: "list.bullet.indent")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(InkPaper.ink)
-                        .frame(width: buttonHeight, height: buttonHeight)
-                        .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(flat ? Color.clear : InkPaper.surface))
-                        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(flat ? InkPaper.outline : InkPaper.hairline, lineWidth: 0.6))
+            .buttonStyle(AppPressableButtonStyle())
+        case .yelan:
+            BookDetailYelanActionRow(order: AppTheme.current.detailActionOrder) {
+                readingButton { state in
+                    BookDetailYelanReadingLabel(state: state)
                 }
-                .buttonStyle(AppPressableButtonStyle())
-                .disabled(waitingForPDFCatalog)
-                .accessibilityLabel("目录")
-                .accessibilityIdentifier("detail.hero.catalog.button")
-            } else if viewModel.detail != nil, viewModel.supportsComicReader || viewModel.supportsVideoReader {
-                mediaCatalogButton(.inkButton, cornerRadius: appearance.mediaCatalogButtonRadius) {
-                    Image(systemName: "list.bullet.indent")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(InkPaper.ink)
-                        .frame(width: appearance.mediaCatalogButtonSize, height: appearance.mediaCatalogButtonSize)
-                        .background(RoundedRectangle(cornerRadius: appearance.mediaCatalogButtonRadius, style: .continuous).fill(flat ? Color.clear : InkPaper.surface))
-                        .overlay(RoundedRectangle(cornerRadius: appearance.mediaCatalogButtonRadius, style: .continuous).strokeBorder(flat ? InkPaper.outline : InkPaper.hairline, lineWidth: 0.6))
+            } bookshelf: {
+                bookshelfButton { state in
+                    BookDetailYelanBookshelfLabel(state: state)
                 }
-                .buttonStyle(AppPressableButtonStyle())
-                .accessibilityLabel("目录")
-                .accessibilityIdentifier("detail.hero.catalog.button")
+            } catalog: {
+                heroCatalogButton {
+                    BookDetailYelanCatalogLabel()
+                }
             }
+            .buttonStyle(AppPressableButtonStyle())
         }
     }
 
@@ -1477,9 +1511,6 @@ struct BookDetailView: View {
 
     private var bottomActionBar: some View {
         detailActions
-            .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
     }
 
     @ViewBuilder

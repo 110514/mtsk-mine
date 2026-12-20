@@ -105,7 +105,7 @@ final class AppSkinStore: ObservableObject {
                     }
                     if library.contains(id: id) {
                         // 文件还在但读不出来（例如被手动改坏）：保留选择，修好后下次启动还能用。
-                        reason = String(localized: "上次使用的主题现在无法读取，已暂时改用\(fallback.title)。可在「管理与导入主题」里查看原因。")
+                        reason = String(localized: "上次使用的主题现在无法读取，已暂时改用\(fallback.title)。可在「主题广场」里查看原因。")
                     } else {
                         // 主题已经被删掉：改回内置皮肤，只提示这一次。
                         defaults.set(fallback.id, forKey: Self.themeDefaultsKey)
@@ -161,7 +161,9 @@ final class AppSkinStore: ObservableObject {
                 throw error
             }
             do {
-                apply(theme: try library.load(id: themeID).theme)
+                let installed = try library.load(id: themeID).theme
+                if let feature = installed.requiredFeature { try premiumGate?.require(feature) }
+                apply(theme: installed)
             } catch {
                 let issues = (error as? ThemeManifest.LoadError)?.issues ?? []
                 log("apply failed id=\(themeID) issues=\(issues.count) first=\(issues.first?.description ?? error.localizedDescription)", .error)
@@ -237,6 +239,11 @@ final class AppSkinStore: ObservableObject {
 
     /// 预览只读已加载的快照，SwiftUI 更新时不重复读取磁盘。
     func installedTheme(id: String) -> AppTheme? { installedThemes[id] }
+
+    func sourceManifest(for theme: AppTheme) throws -> Data {
+        if theme.isBuiltin { return try ThemeDraft.builtinManifest(theme) }
+        return try library.manifestData(id: theme.id)
+    }
 
     /// 读取用户选的主题文件（最大 20 MB 的 zip，放到后台读），读完弹出确认页。
     func beginImport(from url: URL) {
@@ -321,6 +328,7 @@ final class AppSkinStore: ObservableObject {
     func install(_ candidate: ThemePackage.Candidate, activate: Bool) throws {
         if activate || candidate.summary.id == theme.id {
             try premiumGate?.require(.themeImport)
+            if let feature = candidate.theme.requiredFeature { try premiumGate?.require(feature) }
         }
         let id = candidate.summary.id
         let replacing = library.contains(id: id)
@@ -372,7 +380,7 @@ final class AppSkinStore: ObservableObject {
         apply(theme.base)
     }
 
-    /// 失去权益时：正在用付费的内置主题（灯下）就换回它的基础皮肤（纸墨）。
+    /// 原生模板权益失效时，内置主题与其衍生作品都退回基础皮肤。
     func revertPremiumBuiltinThemeAfterDowngrade(locked: Set<PremiumFeature>) {
         guard let feature = theme.requiredFeature, locked.contains(feature) else { return }
         log("downgrade revert id=\(theme.id) to=\(theme.base.rawValue)", .warning)

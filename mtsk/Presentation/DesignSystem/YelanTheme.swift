@@ -18,6 +18,7 @@ extension AppTheme {
     static let yelan = AppTheme(
         id: yelanID, title: String(localized: "夜阑"), base: .refined,
         palette: .yelan, layout: .yelan, behavior: .yelan, tokens: .yelan,
+        presentationDefaults: .yelan,
         requiredFeature: .premiumThemes
     )
 }

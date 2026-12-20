@@ -218,8 +218,7 @@ private struct ReaderScreen: View {
 
     @State private var typographyEditorSession: TypographyEditorSession?
     @State private var showsSelectionMenuEditor = false
-    @State private var swipeGestureHint: ReaderSwipeGestureHintState?
-    @State private var didFireSwipeThresholdHaptic = false
+    @State private var swipeGestureFeedback = ReaderSwipeGestureFeedbackState()
     @State private var showsBookFanjianDialog = false
     @AppStorage(ReaderLongPressSelectionPreference.storageKey) private var longPressSelectText = true
     /// 听书进度与当前阅读位置不在同一章时，让用户选从哪里听（参照 Kindle/Audible 的 Whispersync 做法）。
@@ -273,6 +272,8 @@ private struct ReaderScreen: View {
     @State private var slideLoad = ReaderPageTurnPolicy.SlideChapterLoad()
     @AppStorage(SourceSwitchPreferences.relaxAuthorMatchKey) private var relaxSourceAuthorMatch = false
     @State private var sourceSwitchTask: Task<Void, Never>?
+    @State private var sourceSearchLaunchTask: Task<Void, Never>?
+    @State private var isPreparingSourceSwitchSearch = false
     @State private var sourceSwitchingSourceID: String?
     @State private var sourceSwitchCancellationMessage = "已取消换源"
     @State private var sourceToastScope: UUID?
@@ -316,8 +317,42 @@ private struct ReaderScreen: View {
     @State private var chapterCacheReport: ReaderChapterCacheReport?
     @State private var confirmsRemainingCache = false
     @State private var showsCacheFailures = false
+    private struct CatalogJumpTarget: Equatable {
+        let generation: Int
+        let bookID: String
+        let sourceID: String
+        let chapter: ChapterItem
+        let textOffset: Int?
+        let anchor: BookmarkContentAnchor?
+        let legacyBookmark: BookmarkEntry?
+        let predictedCached: Bool
+        let openedFromCatalog: Bool
+    }
+
+    private struct CatalogJumpSourceSwitchContext: Equatable {
+        let originalBookID: String
+        let originalSourceID: String
+        let targetChapter: ChapterItem
+        let targetTextOffset: Int?
+        let targetAnchor: BookmarkContentAnchor?
+        let targetLegacyBookmark: BookmarkEntry?
+        let failureMessage: String?
+    }
+
+    @State private var toastTask: Task<Void, Never>?
     @State private var catalogJumpTask: Task<Void, Never>?
-    @State private var catalogJumpTitle: String?
+    @State private var catalogJumpChromeRevealTask: Task<Void, Never>?
+    @State private var catalogJumpSafetyTimeoutTask: Task<Void, Never>?
+    @State private var catalogJumpGeneration = 0
+    @State private var activeCatalogJump: CatalogJumpTarget?
+    @State private var catalogJumpPhase: ReaderCatalogJumpOverlayPhase?
+    @State private var pendingCatalogJumpSourceSwitch: CatalogJumpSourceSwitchContext?
+    @State private var lastVisiblePageSelection: ReaderVisiblePageSelection?
+    @State private var frozenCatalogChapterID: String?
+
+    private var catalogJumpTitle: String? {
+        catalogJumpPhase?.title
+    }
     @State private var showsBookSearch = false
     @State private var bookSearchInitialQuery = ""
     private struct SelectionFilterDraft: Identifiable {
@@ -329,6 +364,7 @@ private struct ReaderScreen: View {
     @State private var visibleChapterContext: ReaderVisibleChapterContext?
     @State private var pageWindowRecenterTask: Task<Void, Never>?
     @State private var pendingBookmarkJump: BookmarkEntry?
+    @State private var pendingBookmarkShouldMaterialize = true
     @State private var pendingEdgeRecenter: ReaderEdgeRecenterRequest?
     @State private var lastVisiblePageSelectionKey = ""
     @State private var panelNavigation = ReaderPanelNavigation<ReaderPanel>()
@@ -336,6 +372,8 @@ private struct ReaderScreen: View {
     /// 面板三段状态走共用状态机（`ReaderPanelTransitionState`，与本地阅读器同一份）：
     /// 逻辑打开的面板、实际渲染的面板、是否展示，及退场清理代次都在里面。
     @State private var panelState = ReaderPanelTransitionState<ReaderPanel>()
+    @State private var catalogSession = ReaderCatalogTransitionSession()
+    @State private var isCatalogInteractiveDismissing = false
     /// speech-resume：本书上次听到的位置（有则主入口显示“继续听”）。
     @State private var readAloudResumeProgress: ReadAloudProgressEntry?
     /// 换源会换掉 bookID；记住上一个 bookID，才能把听书进度和正在播的会话一起迁到新书上。
@@ -553,14 +591,6 @@ private struct ReaderScreen: View {
 
     var body: some View {
         readerDialogs
-            .readerCatalogCover(isPresented: $panelState.isZoomCatalogPresented, onDismiss: finishCatalogZoom) {
-                catalogFullScreenOverlay
-                    .environmentObject(container)
-                    .preferredColorScheme(readerPreferredColorScheme)
-                    .overlay {
-                        if let message = uiStore.cacheToast { toastOverlay(message: message) }
-                    }
-            }
             .premiumPaywallSheet(feature: $wallpaperPaywallFeature)
             .background(
                 Color.clear
@@ -609,12 +639,12 @@ private struct ReaderScreen: View {
             AnyView(readerBody)
                 .zIndex(0)
                 .overlay(alignment: .top) {
-                    if viewModel.isLoading && viewModel.content != nil && barsHidden && activePanel == nil && renderedPanel == nil {
+                    if catalogJumpTitle == nil && viewModel.isLoading && viewModel.content != nil && barsHidden && activePanel == nil && renderedPanel == nil {
                         readerInlineLoadingOverlay
                     }
                 }
 
-            if !barsHidden && activePanel == nil && blockingIssue == nil {
+            if !barsHidden && activePanel == nil && blockingIssue == nil && catalogJumpPhase == nil {
                 TextReaderChromeSurface(
                     allowsRightSwipeExit: canHandleChromeExitSwipe,
                     onHideChrome: closeChrome,
@@ -677,23 +707,60 @@ private struct ReaderScreen: View {
                     .zIndex(5)
             }
 
-            if let renderedPanel {
-                if renderedPanel != .catalog {
+            Group {
+                let showsJumpLayer = catalogJumpPhase != nil
+                    && (activePanel == nil || (renderedPanel == .sourceSwitch && isSwitchingSourceFromCatalogJump))
+                if let jumpPhase = catalogJumpPhase, showsJumpLayer {
+                    let failureIssue = catalogJumpFailureIssue
+                    let recoveryActions = ReaderCatalogJumpRecoveryPolicy.actions(
+                        for: failureIssue,
+                        canSwitchSource: canOfferCatalogJumpSourceSwitch
+                    )
+                    let actionDescriptors = catalogJumpFailureActionDescriptors(for: recoveryActions)
+                    ReaderCatalogJumpLoadingPage(
+                        phase: jumpPhase,
+                        theme: readerTheme,
+                        textColor: readerSubTextColor,
+                        backgroundColor: readerBackgroundColor,
+                        failureIssue: failureIssue,
+                        recoveryActions: recoveryActions,
+                        failureActionDescriptors: actionDescriptors,
+                        hidesFailureCard: renderedPanel == .sourceSwitch && isSwitchingSourceFromCatalogJump,
+                        onCancel: cancelCatalogJumpByUser,
+                        onAction: handleCatalogJumpIssueAction
+                    )
+                    // 铺上时立即不透明（目录正在其上退场），首帧真正落页后再按约 130 ms 淡出。
+                    .transition(.asymmetric(insertion: .identity, removal: .opacity))
+                }
+            }
+            .animation(
+                reduceMotion ? .easeOut(duration: 0.08) : .easeOut(duration: 0.13),
+                value: catalogJumpPhase != nil
+                    && (activePanel == nil || (renderedPanel == .sourceSwitch && isSwitchingSourceFromCatalogJump))
+            )
+            .zIndex(6)
+
+            let showsPanelBackdrop = renderedPanel != nil && renderedPanel != .catalog
+            Group {
+                if let panel = renderedPanel, showsPanelBackdrop {
                     ReaderDimmedBackdrop(
                         isVisible: isRenderedPanelVisible,
-                        opacity: readerBackdropOpacity(for: renderedPanel),
+                        opacity: readerBackdropOpacity(for: panel),
                         onTap: closeActivePanel
                     )
-                    .zIndex(renderedPanel == .tutorial ? 22 : 7)
                 }
+            }
+            .animation(readerChromeAnimation, value: showsPanelBackdrop && isRenderedPanelVisible)
+            .zIndex(renderedPanel == .tutorial ? 22 : 7)
 
+            if let renderedPanel {
                 activePanelOverlay
                     .zIndex(renderedPanel == .catalog || renderedPanel == .tutorial ? 25 : 8)
             }
 
-            // 错误页上点「换源 / 目录」会打开面板；面板打开期间让出整屏错误页，
-            // 否则面板压在错误页下面，看起来点了没反应。关掉面板错误页再回来。
-            if let blockingIssue, renderedPanel == nil {
+            // 错误页上点「换源 / 目录」会打开面板；面板打开期间或目录跳转等待/失败页在场时让出整屏错误页，
+            // 否则面板或等待页被压在错误页下面，看起来点了没反应。
+            if let blockingIssue, renderedPanel == nil, catalogJumpPhase == nil {
                 blockingIssueOverlay(issue: blockingIssue)
                     .zIndex(30)
             }
@@ -704,12 +771,12 @@ private struct ReaderScreen: View {
             }
 
             ReaderSwipeGestureHintOverlay(
-                hint: swipeGestureHint,
+                hint: swipeGestureFeedback.hint,
                 context: currentSwipeActionContext,
                 topInset: readerSafeAreaTopInset,
                 isDarkTheme: readerTheme.isDark,
                 onThresholdHaptic: {
-                    didFireSwipeThresholdHaptic = true
+                    swipeGestureFeedback.recordThresholdHaptic()
                 }
             )
             .zIndex(45)
@@ -896,13 +963,11 @@ private struct ReaderScreen: View {
             ReaderNoteEditorSheet(
                 draft: draft,
                 onSave: { updated in
-                    Task {
-                        await annotationController.saveDraft(
-                            updated,
-                            repository: container.bookAnnotationRepository,
-                            onToast: { msg in Task { await showToast(msg) } }
-                        )
-                    }
+                    await annotationController.saveDraft(
+                        updated,
+                        repository: container.bookAnnotationRepository,
+                        onToast: { msg in Task { await showToast(msg) } }
+                    )
                 },
                 onDelete: { id in
                     Task {
@@ -948,8 +1013,8 @@ private struct ReaderScreen: View {
             await updateConvertedPageWindowCandidates()
         }
         .onDisappear {
-            // 全屏目录和排版编辑器会遮住正文，阅读会话和目录跳章仍要继续。
-            guard !panelState.usesCatalogZoom, typographyEditorSession == nil else { return }
+            // 全屏排版编辑器弹出时会触发底层阅读页的 onDisappear，此时不终止阅读态或取消任务（自动阅读已在 openTypographyEditor 中暂停）。
+            guard typographyEditorSession == nil else { return }
             autoReadSession.end()
             wallpaperActionTask?.cancel()
             exportTask?.cancel()
@@ -966,12 +1031,21 @@ private struct ReaderScreen: View {
             }
             pageWindowRecenterTask?.cancel()
             pageWindowRecenterTask = nil
+            toastTask?.cancel()
+            toastTask = nil
             cancelCatalogJump()
+            pendingCatalogJumpSourceSwitch = nil
+            catalogSession.invalidate()
+            isCatalogInteractiveDismissing = false
             textNavigation.cancel()
             pendingBookmarkJump = nil
+            pendingBookmarkShouldMaterialize = true
             pendingEdgeRecenter = nil
             sourceSwitchTask?.cancel()
             sourceSwitchTask = nil
+            sourceSearchLaunchTask?.cancel()
+            sourceSearchLaunchTask = nil
+            isPreparingSourceSwitchSearch = false
             sourceSwitchingSourceID = nil
             speechFollowTask?.cancel()
             speechFollowTask = nil
@@ -986,15 +1060,11 @@ private struct ReaderScreen: View {
             UIDevice.current.isBatteryMonitoringEnabled = false
             #endif
         }
-        .readerOnChange(of: keepScreenOn) { value in
-            #if canImport(UIKit)
-            UIApplication.shared.isIdleTimerDisabled = value || autoReadSession.phase.isAdvancing
-            #endif
-        }
-        .readerOnChange(of: autoReadSession.phase.isAdvancing) { advancing in
-            UIApplication.shared.isIdleTimerDisabled = keepScreenOn || advancing
-        }
-        .readerOnChange(of: readerPreferences.turnPageType) { autoReadSession.readingModeChanged(to: $0) }
+        .readerAutoReadLifecycle(
+            session: autoReadSession,
+            keepScreenOn: keepScreenOn,
+            turnPageType: readerPreferences.turnPageType
+        )
         .readerOnChange(of: viewModel.bookID) { newBookID in
             clearChapterCacheBatch()
             let oldBookID = readAloudTrackedBookID ?? ""
@@ -1023,6 +1093,7 @@ private struct ReaderScreen: View {
             if let bookmark = pendingBookmarkJump,
                normalizedChapterURLMatchText(bookmark.chapterURL) != normalizedChapterURLMatchText(viewModel.currentChapter.url) {
                 pendingBookmarkJump = nil
+                pendingBookmarkShouldMaterialize = true
             }
             resetReaderPageStateForChapter()
             currentPageLocation = .initial
@@ -1054,7 +1125,6 @@ private struct ReaderScreen: View {
         }
         .readerOnChange(of: scenePhase) { phase in
             brightnessController.handleScenePhaseChange(phase)
-            if phase != .active { autoReadSession.pause() }
             if phase == .active {
                 viewModel.resumeAutomaticChapterWork()
                 if let handle = readingSessionHandle { ReadingSessionTracker.shared.resume(handle) }
@@ -1159,17 +1229,17 @@ private struct ReaderScreen: View {
         ) { conflict in
             Button("打开现有书籍") {
                 Task {
-                    await viewModel.openExistingTargetBook(conflict)
-                    closeChrome()
-                    await showToast("已打开已有书籍")
+                    let opened = await viewModel.openExistingTargetBook(conflict)
+                    if opened {
+                        handleCatalogJumpSourceSwitchCompleted(toastMessage: "已打开已有书籍")
+                    }
                 }
             }
             Button("覆盖现有书籍", role: .destructive) {
                 Task {
                     do {
                         let message = try await viewModel.forceSwitchToSource(conflict)
-                        closeChrome()
-                        await showToast(message)
+                        handleCatalogJumpSourceSwitchCompleted(toastMessage: message)
                     } catch {
                         await showToast("覆盖失败：\(error.localizedDescription)")
                     }
@@ -1201,9 +1271,19 @@ private struct ReaderScreen: View {
             case .success:
                 Task { await showToast("导出完成") }
             case .failure(let error):
-                Task { await showToast("导出失败：\(error.localizedDescription)") }
+                let nsError = error as NSError
+                let isCancelled = (error as? CocoaError)?.code == .userCancelled
+                    || (nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError)
+                if !isCancelled {
+                    Task { await showToast("导出失败：\(error.localizedDescription)") }
+                }
             }
             readerExportDocument = nil
+        }
+        .onChangeCompat(of: isReaderExporterPresented) { presented in
+            if !presented {
+                readerExportDocument = nil
+            }
         }
         .sheet(isPresented: Binding(get: { recapState != nil }, set: { if !$0 { dismissRecap() } })) {
             if let state = recapState {
@@ -1374,10 +1454,7 @@ private struct ReaderScreen: View {
                         allowsSwipeUpExit: false,
                         onSwipeUpExit: {},
                         allowsCustomSwipeGestures: allowsCustomReaderSwipeGestures,
-                        onCustomSwipeGesture: { direction, action in
-                            guard allowsCustomReaderSwipeGestures else { return }
-                            handleCustomSwipeGesture(direction, action: action)
-                        },
+                        onCustomSwipeGesture: handleCustomSwipeGesture,
                         onSwipeHintChange: updateSwipeGestureHint,
                         onReadFromSelection: startReadAloudFromSelection,
                         annotations: annotationController.annotations,
@@ -1430,13 +1507,13 @@ private struct ReaderScreen: View {
     private var readerChrome: some View {
         let topHeight = readerSafeAreaTopInset + ReadingChromeStyle.topBarHeight
         let bottomHeight = readerSafeAreaBottomInset + readerBottomChromeHeight
-        let showsFloatingActions = !barsHidden && activePanel == nil
-        let barsYield = !panelState.usesCatalogZoom && (barsHidden || activePanel == .catalog || renderedPanel == .catalog)
+        let showsFloatingActions = !barsHidden && activePanel == nil && catalogJumpPhase == nil
+        let barsYield = barsHidden || activePanel == .catalog || renderedPanel == .catalog || catalogJumpPhase != nil
         // Before the renderer is ready there is no center-tap handler to reveal
         // chrome. Offer a quiet exit on the reading background while it loads.
         let isRendererReady = viewModel.content.map { isDisplayedContentReady(for: $0) } ?? false
         let showsLoadingExit = barsHidden && activePanel == nil && renderedPanel == nil && blockingIssue == nil
-            && !isRendererReady
+            && catalogJumpPhase == nil && !isRendererReady
 
         return ZStack {
             topOverlay
@@ -1636,10 +1713,10 @@ private struct ReaderScreen: View {
     }
 
     private func handleChromeRightSwipeExit() {
-        guard !barsHidden, canHandleChromeExitSwipe else { return }
-        let alreadyBuzzed = didFireSwipeThresholdHaptic
-        didFireSwipeThresholdHaptic = false
-        exitReader(reason: "chromeRightSwipe", emitHaptic: !alreadyBuzzed)
+        guard let decision = swipeGestureFeedback.resolveChromeRightSwipeExit(
+            isAllowed: !barsHidden && canHandleChromeExitSwipe
+        ) else { return }
+        exitReader(reason: "chromeRightSwipe", emitHaptic: decision.shouldEmitHaptic)
     }
 
     private var currentSwipeActionContext: ReaderSwipeActionContext {
@@ -1653,22 +1730,19 @@ private struct ReaderScreen: View {
     }
 
     private func updateSwipeGestureHint(_ state: ReaderSwipeGestureHintState?) {
-        if swipeGestureHint == nil && state != nil {
-            didFireSwipeThresholdHaptic = false
-        }
-        if swipeGestureHint != state {
-            swipeGestureHint = state
-        }
+        swipeGestureFeedback.updateHint(state)
     }
 
     private func handleCustomSwipeGesture(_ direction: ReaderSwipeDirection, action: ReaderSwipeGestureAction) {
-        guard action != .none else { return }
-        let alreadyBuzzed = didFireSwipeThresholdHaptic
-        didFireSwipeThresholdHaptic = false
-        if !alreadyBuzzed {
+        guard let decision = swipeGestureFeedback.resolveExecution(
+            action: action,
+            isAllowed: allowsCustomReaderSwipeGestures,
+            supportedActions: ReaderSwipeGestureConfiguration.onlineSupportedActions
+        ) else { return }
+        if decision.shouldEmitHaptic {
             AppHaptics.light()
         }
-        switch action {
+        switch decision.action {
         case .none:
             break
         case .exitReader:
@@ -1684,7 +1758,7 @@ private struct ReaderScreen: View {
         case .toggleReadAloud:
             chooseListeningMode { startReadAloudDefault(); openPanel(.speech) }
         case .toggleMenu:
-            toggleChrome()
+            toggleChrome(emitHaptic: false)
         }
     }
 
@@ -1742,7 +1816,7 @@ private struct ReaderScreen: View {
             },
             action: { id in
                 switch id {
-                case "catalog": togglePanel(.catalog, presentation: .catalog(fromVisibleButton: !barsHidden))
+                case "catalog": togglePanel(.catalog)
                 case "cache": togglePanel(.cache)
                 case "settings": togglePanel(.settings)
                 case "sourceSwitch": togglePanel(.sourceSwitch)
@@ -1952,24 +2026,67 @@ private struct ReaderScreen: View {
         .transition(.appMoveFade(edge: .bottom))
     }
 
+    private var isCatalogGesturePaused: Bool {
+        annotationController.activeNoteDraft != nil
+            || annotationController.activeSharePayload != nil
+            || isReaderExporterPresented
+            || showsBookSearch
+            || selectionFilterDraft != nil
+            || exportPrompt != nil
+            || confirmsRemainingCache
+            || showsCacheFailures
+            || showsContentFilter
+            || showsTapZoneEditor
+            || showsSelectionMenuEditor
+            || showsBookFanjianDialog
+            || showsBookReviews
+            || showsReviewSources
+            || pendingPaymentPayload != nil
+            || recapState != nil
+            || viewModel.sourceSwitchConflict != nil
+            || bookshelfSaveError != nil
+            || typographyEditorSession != nil
+            || appearanceManagerMode != nil
+            || bookAppearanceDraft != nil
+            || wallpaperPaywallFeature != nil
+            || isShowingTTSConfigSheet
+            || listeningRequest != nil
+            || readAloudPositionChoice != nil
+    }
+
     @ViewBuilder
     private var activePanelOverlay: some View {
         if let renderedPanel {
             switch renderedPanel {
             case .catalog:
-                if panelState.isOverlayVisible {
-                    ReaderCatalogSwipeDismissContainer(
-                        isEnabled: activePanel == .catalog,
-                        onDismissCompleted: finishInteractiveCatalogDismissToReading
-                    ) {
-                        catalogFullScreenOverlay
+                ReaderCatalogSwipeDismissContainer(
+                    session: catalogSession,
+                    isGesturePaused: isCatalogGesturePaused,
+                    paperColor: readerBackgroundColor,
+                    onInteractiveDismissActiveChanged: { isCatalogInteractiveDismissing = $0 },
+                    onOpenCompleted: { sessionID, endpoint in
+                        _ = catalogSession.completeOpen(sessionID: sessionID, endpoint: endpoint)
+                    },
+                    onInteractiveDismissBegan: { sessionID in
+                        catalogSession.beginInteractiveDismiss(sessionID: sessionID)
+                    },
+                    onInteractiveDismissCancelled: { sessionID, endpoint in
+                        _ = catalogSession.cancelInteractiveDismiss(sessionID: sessionID, endpoint: endpoint)
+                    },
+                    onInteractiveDismissCommit: { _ in
+                        commitInteractiveCatalogDismissToReading()
+                    },
+                    onExitCompleted: { sessionID, closeToken, endpoint in
+                        completeCatalogExitFromAnimator(
+                            sessionID: sessionID,
+                            closeToken: closeToken,
+                            endpoint: endpoint
+                        )
                     }
-                    .transition(AppSkinBehavior.active.readerCatalogSlidesUp ? .appMove(edge: .bottom) : .appMove(edge: .leading))
-                    // 下拉关闭：内容在顶部时向下拖动即可收起目录，与系统 sheet 手感一致。
-                    .panelDismissDrag(isActive: isRenderedPanelVisible) {
-                        cancelCatalogJump()
-                        closeActivePanel()
-                    }
+                ) {
+                    catalogFullScreenOverlay
+                        .environmentObject(container)
+                        .environmentObject(authCoordinator)
                 }
             case .tutorial:
                 tutorialPanelOverlay
@@ -2071,7 +2188,8 @@ private struct ReaderScreen: View {
     /// One shell for every secondary route. Only the content region scrolls;
     /// the complete foreground chrome and home indicator are reserved once.
     private func toolbarExtensionOverlay(for panel: ReaderPanel) -> some View {
-        ReaderPanelShell(
+        let hidesGhostToolbar = panel == .sourceSwitch && barsHidden
+        return ReaderPanelShell(
             title: panel.title,
             backTitle: panelNavigation.parent?.title,
             onBack: panelNavigation.parent.map { parent in { openPanel(parent, returningToParent: true) } },
@@ -2084,8 +2202,8 @@ private struct ReaderScreen: View {
             reduceMotion: reduceMotion,
             horizontalInsets: viewportSafeAreaInsets,
             safeBottomInset: readerSafeAreaBottomInset,
-            toolbarHeight: readerBottomChromeHeight,
-            bottomOffset: readerToolbarPanelBottomOffset,
+            toolbarHeight: hidesGhostToolbar ? 0 : readerBottomChromeHeight,
+            bottomOffset: hidesGhostToolbar ? readerSafeAreaBottomInset : readerToolbarPanelBottomOffset,
             animation: readerChromeAnimation
         ) {
             toolbarExtensionPanelContent(for: panel)
@@ -2237,19 +2355,10 @@ private struct ReaderScreen: View {
             progress: currentToolbarProgress,
             totalPages: totalPages,
             currentPage: currentPage,
-            turnPageType: readerPreferences.turnPageType,
-            pageTurnAnimationEnabled: readerPreferences.pageTurnAnimationEnabled,
-            followsSystemReduceMotion: readerPreferences.followsSystemReduceMotion,
+            turnPageType: preferenceBinding(\.turnPageType),
+            pageTurnAnimationEnabled: preferenceBinding(\.pageTurnAnimationEnabled),
+            followsSystemReduceMotion: preferenceBinding(\.followsSystemReduceMotion),
             onBack: nil,
-            onTurnPageTypeChange: { newType in
-                readerPreferences.turnPageType = newType
-            },
-            onPageTurnAnimationChange: { enabled in
-                readerPreferences.pageTurnAnimationEnabled = enabled
-            },
-            onFollowsSystemReduceMotionChange: { enabled in
-                readerPreferences.followsSystemReduceMotion = enabled
-            },
             onProgressChange: { value in
                 guard let page = ReaderPaginationController.pageIndex(forProgress: value, totalPages: totalPages) else { return }
                 currentPage = page
@@ -2671,6 +2780,14 @@ private struct ReaderScreen: View {
         ReaderToolbarTextButton(title: title, isSelected: isSelected, action: action)
     }
 
+    private var currentCatalogChapterID: String? {
+        CatalogReadingPosition.chapterID(
+            visibleChapterID: visibleChapterID, bookID: viewModel.bookID,
+            sourceID: viewModel.currentChapter.sourceID,
+            speech: readAloudSession.activeChapterPosition, followsSpeech: speechFollowMode == .following,
+            chapters: viewModel.chapters, snapshot: viewModel.catalogSnapshot)
+    }
+
     private var catalogFullScreenOverlay: some View {
         let original = viewModel.catalogSnapshot
         let bookScope = viewModel.readerFilterBookScope
@@ -2683,16 +2800,12 @@ private struct ReaderScreen: View {
         return CatalogPageView(
             bookTitle: viewModel.bookTitle,
             chapters: viewModel.chapters,
-            currentChapterID: CatalogReadingPosition.chapterID(
-                visibleChapterID: visibleChapterID, bookID: viewModel.bookID,
-                sourceID: viewModel.currentChapter.sourceID,
-                speech: readAloudSession.activeChapterPosition, followsSpeech: speechFollowMode == .following,
-                chapters: viewModel.chapters, snapshot: viewModel.catalogSnapshot),
+            currentChapterID: frozenCatalogChapterID ?? currentCatalogChapterID,
             cachedChapterIDs: cachedChapterIDs,
             bookmarks: bookmarks,
             showsBookmarks: true,
             isLoading: viewModel.isRefreshingCatalog || (viewModel.isLoading && viewModel.chapters.isEmpty),
-            errorMessage: nil,
+            errorMessage: viewModel.chapters.isEmpty ? viewModel.errorMessage : nil,
             continuationTitle: nil,
             isReversed: $catalogReversed,
             selectedSegment: $catalogSegmentSelection,
@@ -2724,10 +2837,16 @@ private struct ReaderScreen: View {
                 jumpToAnnotation(entry)
             },
             onDeleteAnnotation: { entry in
+                let targetID = entry.id
+                let bookID = viewModel.bookID
+                guard annotationController.annotations.contains(where: { $0.id == targetID && $0.bookID == bookID }) else {
+                    Task { await showToast("笔记已不存在") }
+                    return
+                }
                 Task {
                     await annotationController.delete(
-                        id: entry.id,
-                        bookID: viewModel.bookID,
+                        id: targetID,
+                        bookID: bookID,
                         repository: container.bookAnnotationRepository,
                         onToast: { msg in Task { await showToast(msg) } }
                     )
@@ -2736,27 +2855,18 @@ private struct ReaderScreen: View {
             onDeleteBookmark: { bookmark in
                 deleteBookmark(bookmark)
             },
-            annotationAuthor: viewModel.bookAuthor,
-            onAnnotationExportMessage: { message in Task { await showToast(message) } }
-        )
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let catalogJumpTitle {
-                HStack(spacing: AppSpacing.compact) {
-                    ProgressView()
-                    Text("正在加载《\(catalogJumpTitle)》")
-                        .font(.callout)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    Button("取消", action: cancelCatalogJump)
-                        .accessibilityIdentifier("reader.catalog.jump.cancel")
-                }
-                .padding(.horizontal, AppSpacing.standard)
-                .padding(.vertical, AppSpacing.compact)
-                .background(InkPaper.pageCanvas)
-                .accessibilityIdentifier("reader.catalog.jump.loading")
+            onExportAnnotations: exportAnnotations,
+            presentationContext: .readerFullscreen,
+            isInteractiveDismissing: isCatalogInteractiveDismissing,
+            closeButtonSystemImage: nil,
+            onEditChapters: nil,
+            onEditAnnotation: { entry in
+                editAnnotation(id: entry.id)
+            },
+            onExportAnnotation: { entry in
+                exportAnnotation(id: entry.id)
             }
-        }
-        .onDisappear(perform: cancelCatalogJump)
+        )
         .modifier(CatalogCacheMarks(
             snapshot: viewModel.catalogSnapshot, bookID: viewModel.bookID,
             sourceID: viewModel.currentChapter.sourceID.isEmpty ? (viewModel.chapters.first?.sourceID ?? "") : viewModel.currentChapter.sourceID,
@@ -2820,6 +2930,8 @@ private struct ReaderScreen: View {
     }
 
     private func jumpToAnnotation(_ entry: BookAnnotationEntry) {
+        let openedFromCatalog = activePanel == .catalog || renderedPanel == .catalog
+        if openedFromCatalog && catalogSession.isExiting { return }
         let currentMatches = BookAnnotationAnchorResolver.belongs(
             entry,
             toChapterID: viewModel.currentChapter.id,
@@ -2828,10 +2940,17 @@ private struct ReaderScreen: View {
             sourceID: viewModel.currentChapter.sourceID
         )
         if currentMatches {
+            if openedFromCatalog {
+                let frozenID = currentCatalogChapterID
+                guard closeCatalogToReadingForJump() else { return }
+                frozenCatalogChapterID = frozenID
+            } else {
+                closeChrome()
+            }
+            AppHaptics.selection()
             let resolved = BookAnnotationAnchorResolver.resolveRange(for: entry, in: speechText)?.location ?? entry.utf16Location
             seekVisibleChapter(to: resolved)
             catalogSearchText = ""
-            closeChrome()
             return
         }
         guard let targetChapter = (!entry.chapterURL.isEmpty
@@ -2843,11 +2962,18 @@ private struct ReaderScreen: View {
             return
         }
         pendingJumpToLastPage = false
-        jumpFromCatalogOverlay(targetChapter, textOffset: entry.utf16Location)
+        let annotationAnchor = BookmarkContentAnchor(
+            utf16Offset: entry.utf16Location,
+            quote: entry.quoteText,
+            prefix: entry.prefixContext,
+            suffix: entry.suffixContext
+        )
+        jumpFromCatalogOverlay(targetChapter, textOffset: entry.utf16Location, anchor: annotationAnchor)
     }
 
     private func seekVisibleChapter(to offset: Int) {
         pendingBookmarkJump = nil
+        pendingBookmarkShouldMaterialize = true
         textNavigation.begin(chapterID: viewModel.currentChapter.id, offset: offset)
     }
 
@@ -2869,19 +2995,29 @@ private struct ReaderScreen: View {
     }
 
     private func jumpToBookmark(_ bookmark: BookmarkEntry) {
+        let openedFromCatalog = activePanel == .catalog || renderedPanel == .catalog
+        if openedFromCatalog && catalogSession.isExiting { return }
         pendingJumpToLastPage = false
         let key = normalizedChapterURLMatchText(bookmark.chapterURL)
         if key == normalizedChapterURLMatchText(viewModel.currentChapter.url),
            key == normalizedChapterURLMatchText(currentVisibleChapterContext.chapterURL) {
+            if openedFromCatalog {
+                let frozenID = currentCatalogChapterID
+                guard closeCatalogToReadingForJump() else { return }
+                frozenCatalogChapterID = frozenID
+            } else {
+                closeChrome()
+            }
+            AppHaptics.selection()
             cancelCatalogJump()
             handleUserPageNavigation()
             catalogSearchText = ""
-            closeChrome()
             if readerDisplayKey == readerTextUpdateKey,
                let offset = ReaderBookmarkController.textOffset(for: bookmark.anchor, in: readerDisplayText) {
                 seekVisibleChapter(to: offset)
             } else {
                 pendingBookmarkJump = bookmark
+                pendingBookmarkShouldMaterialize = true
                 applyPendingBookmarkJump()
             }
             return
@@ -2900,8 +3036,12 @@ private struct ReaderScreen: View {
     // 加载完成和分页回调可能先后到达。目标章节就绪后只消费一次，避免再次排版时把用户拉回。
     private func applyPendingBookmarkJump() {
         guard let bookmark = pendingBookmarkJump, let destination = bookmarkDestination(bookmark) else { return }
+        let shouldMaterialize = pendingBookmarkShouldMaterialize
         pendingBookmarkJump = nil
-        materializeBookmarkAnchorIfNeeded(bookmark, destination: destination, text: readerDisplayText)
+        pendingBookmarkShouldMaterialize = true
+        if shouldMaterialize {
+            materializeBookmarkAnchorIfNeeded(bookmark, destination: destination, text: readerDisplayText)
+        }
         seekVisibleChapter(to: destination.offset)
     }
 
@@ -2939,44 +3079,586 @@ private struct ReaderScreen: View {
         }
     }
 
+    private var canOfferCatalogJumpSourceSwitch: Bool {
+        !viewModel.bookTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !viewModel.currentChapter.sourceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func isTargetChapterAlreadyVisiblyRendered(_ chapter: ChapterItem) -> Bool {
+        guard viewModel.content != nil,
+              viewModel.issue == nil,
+              viewModel.currentChapter.id == chapter.id,
+              readerDisplayKey == readerTextUpdateKey,
+              currentPageLocationChapterID == chapter.id,
+              let visible = visibleChapterContext,
+              visible.chapterID == chapter.id,
+              visible.sourceID == chapter.sourceID else {
+            return false
+        }
+        return true
+    }
+
+    private func isCatalogJumpTargetVisible(
+        _ target: CatalogJumpTarget,
+        selection: ReaderVisiblePageSelection
+    ) -> Bool {
+        selection.bookID == target.bookID
+            && selection.chapterID == target.chapter.id
+            && selection.sourceID == target.sourceID
+            && viewModel.bookID == target.bookID
+            && viewModel.currentChapter.id == target.chapter.id
+            && viewModel.content != nil
+            && viewModel.issue == nil
+    }
+
+    private func completeCatalogJumpIfVisible(selection: ReaderVisiblePageSelection?) {
+        guard let target = activeCatalogJump,
+              let phase = catalogJumpPhase,
+              let selection else { return }
+        switch phase {
+        case .loading, .waitingForFirstFrame:
+            guard isCatalogJumpTargetVisible(target, selection: selection) else { return }
+            finishCatalogJumpReveal(generation: target.generation)
+        case .failed:
+            break
+        }
+    }
+
+    private func finishCatalogJumpReveal(generation: Int) {
+        guard activeCatalogJump?.generation == generation else { return }
+        catalogJumpChromeRevealTask?.cancel()
+        catalogJumpChromeRevealTask = nil
+        catalogJumpSafetyTimeoutTask?.cancel()
+        catalogJumpSafetyTimeoutTask = nil
+        activeCatalogJump = nil
+        catalogJumpPhase = nil
+    }
+
     private func jumpFromCatalogOverlay(
-        _ chapter: ChapterItem, textOffset: Int? = nil, anchor: BookmarkContentAnchor? = nil,
-        legacyBookmark: BookmarkEntry? = nil
+        _ chapter: ChapterItem,
+        textOffset: Int? = nil,
+        anchor: BookmarkContentAnchor? = nil,
+        legacyBookmark: BookmarkEntry? = nil,
+        explicitRetry: Bool = false,
+        materializesLegacyBookmark: Bool = true
     ) {
         guard !chapter.isVolume else { return }
+        let openedFromCatalog = activePanel == .catalog || renderedPanel == .catalog
+        // 单次意图锁（C2.5）：目录已进入退场阶段时，快速连点直接丢弃，绝不覆盖首次有效跳转或二次退场。
+        if openedFromCatalog {
+            guard !catalogSession.isExiting else { return }
+            let frozenID = currentCatalogChapterID
+            guard closeCatalogToReadingForJump() else { return }
+            frozenCatalogChapterID = frozenID
+        } else if !barsHidden || activePanel != nil {
+            closeChrome()
+        }
+        AppHaptics.selection()
+        let alreadyVisible = !explicitRetry && isTargetChapterAlreadyVisiblyRendered(chapter)
         cancelCatalogJump()
+        pendingCatalogJumpSourceSwitch = nil
+        let generation = catalogJumpGeneration
         slideLoad.pending = nil
         handleUserPageNavigation()
         if let textOffset {
             textNavigation.begin(chapterID: chapter.id, offset: textOffset, anchor: anchor)
         }
-        catalogJumpTitle = chapter.title
+        pendingBookmarkJump = legacyBookmark
+        pendingBookmarkShouldMaterialize = materializesLegacyBookmark
+
+        if alreadyVisible {
+            if let textOffset {
+                seekVisibleChapter(to: textOffset)
+            } else if legacyBookmark != nil {
+                applyPendingBookmarkJump()
+            }
+            return
+        }
+
+        // 缓存标记只作预测：目标尚未可见时一律在目录下方铺实底同款纸张，避免旧正文闪现。
+        // 显式重试不走缓存预测，立即展示加载态与取消/换源控件。
+        let predictedCached = !explicitRetry && cachedChapterIDs.contains(chapter.id)
+        let target = CatalogJumpTarget(
+            generation: generation,
+            bookID: viewModel.bookID,
+            sourceID: chapter.sourceID.isEmpty ? viewModel.currentChapter.sourceID : chapter.sourceID,
+            chapter: chapter,
+            textOffset: textOffset,
+            anchor: anchor,
+            legacyBookmark: legacyBookmark,
+            predictedCached: predictedCached,
+            openedFromCatalog: openedFromCatalog
+        )
+        activeCatalogJump = target
+        catalogJumpPhase = .loading(title: chapter.title, showsChrome: !predictedCached)
+
+        if predictedCached {
+            // 缓存命中若排版很快完成则直接淡出空白纸面；超过 120ms 仍未落页时展示章节名、进度、换源与取消。
+            catalogJumpChromeRevealTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled, activeCatalogJump?.generation == generation else { return }
+                switch catalogJumpPhase {
+                case .loading(let title, false):
+                    catalogJumpPhase = .loading(title: title, showsChrome: true)
+                case .waitingForFirstFrame(let title, false):
+                    catalogJumpPhase = .waitingForFirstFrame(title: title, showsChrome: true)
+                default:
+                    break
+                }
+            }
+        }
+
         catalogJumpTask = Task {
             await persistCurrentReaderProgress()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == catalogJumpGeneration else { return }
             pendingJumpToLastPage = false
-            let success = await viewModel.jumpToChapter(chapter)
-            guard !Task.isCancelled, !didRequestReaderExit else { return }
+            let success = explicitRetry
+                ? await viewModel.retryChapterJump(chapter, bookID: target.bookID)
+                : await viewModel.jumpToChapter(chapter)
+            guard !Task.isCancelled, generation == catalogJumpGeneration, !didRequestReaderExit else { return }
             catalogJumpTask = nil
-            catalogJumpTitle = nil
-            catalogSearchText = ""
             if success {
-                closeChrome()
-                pendingBookmarkJump = legacyBookmark
+                let resolvedChapter = viewModel.currentChapter
+                if resolvedChapter.id != target.chapter.id {
+                    activeCatalogJump = CatalogJumpTarget(
+                        generation: generation,
+                        bookID: target.bookID,
+                        sourceID: resolvedChapter.sourceID.isEmpty ? target.sourceID : resolvedChapter.sourceID,
+                        chapter: resolvedChapter,
+                        textOffset: target.textOffset,
+                        anchor: target.anchor,
+                        legacyBookmark: target.legacyBookmark,
+                        predictedCached: target.predictedCached,
+                        openedFromCatalog: target.openedFromCatalog
+                    )
+                    if let textOffset = target.textOffset {
+                        textNavigation.begin(chapterID: resolvedChapter.id, offset: textOffset, anchor: target.anchor)
+                    }
+                }
                 applyPendingBookmarkJump()
+                let currentlyShowingChrome: Bool = {
+                    switch catalogJumpPhase {
+                    case .loading(_, let shows), .waitingForFirstFrame(_, let shows): return shows
+                    case .failed, .none: return true
+                    }
+                }()
+                catalogJumpPhase = .waitingForFirstFrame(title: resolvedChapter.title, showsChrome: currentlyShowingChrome)
+                completeCatalogJumpIfVisible(selection: lastVisiblePageSelection)
+                if activeCatalogJump?.generation == generation {
+                    // 安全兜底：极端空章节若未触发新的页码选择回调，确保正文已绑定后不会永久卡在等待纸面。
+                    catalogJumpSafetyTimeoutTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        guard !Task.isCancelled, activeCatalogJump?.generation == generation else { return }
+                        if viewModel.bookID == target.bookID,
+                           viewModel.currentChapter.id == resolvedChapter.id,
+                           viewModel.content != nil,
+                           viewModel.issue == nil {
+                            finishCatalogJumpReveal(generation: generation)
+                        }
+                    }
+                }
             } else {
+                pendingBookmarkJump = nil
+                pendingBookmarkShouldMaterialize = true
                 textNavigation.cancel()
-                catalogSegmentSelection = 0
-                await showToast("《\(chapter.title)》暂时无法打开")
+                catalogJumpChromeRevealTask?.cancel()
+                catalogJumpChromeRevealTask = nil
+                catalogJumpSafetyTimeoutTask?.cancel()
+                catalogJumpSafetyTimeoutTask = nil
+                let failureMessage: String = {
+                    if let issueMessage = viewModel.issue?.message.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !issueMessage.isEmpty {
+                        return issueMessage
+                    }
+                    if let errorMessage = viewModel.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !errorMessage.isEmpty {
+                        return errorMessage
+                    }
+                    return "《\(chapter.title)》暂时无法打开"
+                }()
+                catalogJumpPhase = .failed(title: chapter.title, message: failureMessage)
             }
         }
     }
 
     private func cancelCatalogJump() {
-        if catalogJumpTask != nil { textNavigation.cancel() }
+        catalogJumpGeneration += 1
+        if catalogJumpTask != nil || activeCatalogJump != nil {
+            pendingBookmarkJump = nil
+            pendingBookmarkShouldMaterialize = true
+            textNavigation.cancel()
+        }
         catalogJumpTask?.cancel()
         catalogJumpTask = nil
-        catalogJumpTitle = nil
+        catalogJumpChromeRevealTask?.cancel()
+        catalogJumpChromeRevealTask = nil
+        catalogJumpSafetyTimeoutTask?.cancel()
+        catalogJumpSafetyTimeoutTask = nil
+        activeCatalogJump = nil
+        catalogJumpPhase = nil
+    }
+
+    private func cancelCatalogJumpByUser() {
+        let shouldReturnToCatalog = viewModel.content == nil
+        cancelCatalogJump()
+        viewModel.cancelReaderLoads()
+        if shouldReturnToCatalog {
+            openPanel(.catalog)
+        }
+    }
+
+    private func retryCatalogJump() {
+        guard let target = activeCatalogJump else { return }
+        guard target.bookID == viewModel.bookID else {
+            cancelCatalogJump()
+            return
+        }
+        jumpFromCatalogOverlay(
+            target.chapter,
+            textOffset: target.textOffset,
+            anchor: target.anchor,
+            legacyBookmark: target.legacyBookmark,
+            explicitRetry: true,
+            materializesLegacyBookmark: target.legacyBookmark.map {
+                $0.bookID == viewModel.bookID
+                    && normalizedChapterURLMatchText($0.chapterURL) == normalizedChapterURLMatchText(target.chapter.url)
+            } ?? true
+        )
+    }
+
+    private var catalogJumpFailureIssue: ReaderIssue? {
+        guard case .failed = catalogJumpPhase, let issue = viewModel.issue else { return nil }
+        guard let target = activeCatalogJump else { return issue }
+        guard target.bookID == viewModel.bookID else { return nil }
+        if let failedID = issue.failedChapterID, failedID == target.chapter.id {
+            return issue
+        }
+        if let failedURL = issue.failedChapterURL, chapterURLMatches(failedURL, target.chapter.url) {
+            return issue
+        }
+        return issue.failedChapterID == nil && issue.failedChapterURL == nil ? issue : nil
+    }
+
+    private func handleCatalogJumpIssueAction(_ action: ReaderRecoveryAction) {
+        switch action {
+        case .retryFailedLoad:
+            retryCatalogJump()
+        case .switchSource:
+            switchSourceFromCatalogJump()
+        case .openCatalog:
+            returnToCatalogFromJumpFailure()
+        case .openLogin:
+            presentLoginFlow()
+        case .openPayment:
+            presentPaymentConfirmation()
+        case .reloadCatalog:
+            Task { @MainActor in
+                let ok = await viewModel.reloadCatalog()
+                if ok, viewModel.issue == nil, viewModel.content != nil {
+                    completeCatalogJumpAfterExternalRecovery()
+                }
+            }
+        case .skipFailedChapter:
+            Task { @MainActor in
+                let ok = await viewModel.skipFailedChapter()
+                if ok {
+                    cancelCatalogJump()
+                    closeChrome()
+                } else {
+                    presentToast("暂无可跳过章节")
+                }
+            }
+        case .recoverFirstChapter:
+            Task { @MainActor in
+                let ok = await viewModel.recoverToFirstChapter()
+                if ok {
+                    cancelCatalogJump()
+                    closeChrome()
+                }
+            }
+        case .copyDiagnostics:
+            copyDiagnosticsToPasteboard()
+        case .dismiss:
+            cancelCatalogJump()
+            withAnimation(AppMotion.standard) {
+                viewModel.dismissIssue()
+            }
+        case .closeReader:
+            cancelCatalogJump()
+            handleIssueAction(.closeReader)
+        }
+    }
+
+    private func completeCatalogJumpAfterExternalRecovery() {
+        guard let target = activeCatalogJump else {
+            if catalogJumpPhase != nil { cancelCatalogJump() }
+            return
+        }
+        guard target.bookID == viewModel.bookID,
+              viewModel.content != nil,
+              viewModel.issue == nil else {
+            cancelCatalogJump()
+            return
+        }
+        let resolvedChapter = viewModel.currentChapter
+        let generation = target.generation
+        if resolvedChapter.id != target.chapter.id {
+            activeCatalogJump = CatalogJumpTarget(
+                generation: generation,
+                bookID: target.bookID,
+                sourceID: resolvedChapter.sourceID.isEmpty ? target.sourceID : resolvedChapter.sourceID,
+                chapter: resolvedChapter,
+                textOffset: target.textOffset,
+                anchor: target.anchor,
+                legacyBookmark: target.legacyBookmark,
+                predictedCached: target.predictedCached,
+                openedFromCatalog: target.openedFromCatalog
+            )
+        }
+        if chaptersRepresentSameChapter(resolvedChapter, target.chapter) {
+            if let textOffset = target.textOffset {
+                textNavigation.begin(chapterID: resolvedChapter.id, offset: textOffset, anchor: target.anchor)
+            } else if let legacy = target.legacyBookmark {
+                pendingBookmarkJump = legacy
+                pendingBookmarkShouldMaterialize = legacy.bookID == viewModel.bookID
+                    && normalizedChapterURLMatchText(legacy.chapterURL) == normalizedChapterURLMatchText(resolvedChapter.url)
+                applyPendingBookmarkJump()
+            }
+        }
+        catalogJumpPhase = .waitingForFirstFrame(title: resolvedChapter.title, showsChrome: true)
+        completeCatalogJumpIfVisible(selection: lastVisiblePageSelection)
+        if activeCatalogJump?.generation == generation {
+            catalogJumpSafetyTimeoutTask?.cancel()
+            catalogJumpSafetyTimeoutTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled, activeCatalogJump?.generation == generation else { return }
+                if viewModel.bookID == target.bookID,
+                   viewModel.currentChapter.id == resolvedChapter.id,
+                   viewModel.content != nil,
+                   viewModel.issue == nil {
+                    finishCatalogJumpReveal(generation: generation)
+                }
+            }
+        }
+    }
+
+    private func returnToCatalogFromJumpFailure() {
+        cancelCatalogJump()
+        pendingCatalogJumpSourceSwitch = nil
+        openPanel(.catalog)
+    }
+
+    private var isSwitchingSourceFromCatalogJump: Bool {
+        pendingCatalogJumpSourceSwitch != nil
+    }
+
+    private func catalogJumpFailureActionDescriptors(for actions: [ReaderRecoveryAction]) -> [ReaderActionDescriptor] {
+        actions.map { action in
+            ReaderActionDescriptor(
+                title: ReaderCatalogJumpRecoveryPolicy.displayTitle(for: action),
+                systemImage: issueSystemImage(for: action),
+                role: action == .closeReader ? .destructive : nil,
+                prominence: issueProminence(for: action),
+                accessibilityIdentifier: ReaderCatalogJumpRecoveryPolicy.accessibilityIdentifier(for: action)
+            ) {
+                handleCatalogJumpIssueAction(action)
+            }
+        }
+    }
+
+    private func switchSourceFromCatalogJump() {
+        guard canOfferCatalogJumpSourceSwitch, let target = activeCatalogJump else { return }
+        let failureMessage: String? = {
+            if case .failed(_, let message) = catalogJumpPhase { return message }
+            return nil
+        }()
+        let context = CatalogJumpSourceSwitchContext(
+            originalBookID: target.bookID,
+            originalSourceID: target.sourceID,
+            targetChapter: target.chapter,
+            targetTextOffset: target.textOffset,
+            targetAnchor: target.anchor,
+            targetLegacyBookmark: target.legacyBookmark,
+            failureMessage: failureMessage
+        )
+        // 只中止在途加载并失效旧代次，保留当前目标章的不透明空白纸面留在底层，
+        // 避免点「换源」时突然退回上一章缓存正文或弹出旧正文工具栏。
+        catalogJumpGeneration += 1
+        catalogJumpTask?.cancel()
+        catalogJumpTask = nil
+        catalogJumpChromeRevealTask?.cancel()
+        catalogJumpChromeRevealTask = nil
+        catalogJumpSafetyTimeoutTask?.cancel()
+        catalogJumpSafetyTimeoutTask = nil
+        pendingBookmarkJump = nil
+        pendingBookmarkShouldMaterialize = true
+        textNavigation.cancel()
+        viewModel.cancelReaderLoads()
+        pendingCatalogJumpSourceSwitch = context
+        catalogJumpPhase = .failed(
+            title: target.chapter.title,
+            message: failureMessage ?? "已暂停加载，可换源、重试或返回目录"
+        )
+        presentSourceSwitchPanel()
+    }
+
+    private func handleCatalogJumpSourceSwitchCompleted(toastMessage: String) {
+        guard let switchContext = pendingCatalogJumpSourceSwitch else {
+            closeChrome()
+            presentToast(toastMessage)
+            return
+        }
+        pendingCatalogJumpSourceSwitch = nil
+        if let matched = resolveTargetChapterInSwitchedSource(
+            target: switchContext.targetChapter,
+            in: viewModel.chapters
+        ) {
+            let reboundLegacyBookmark: BookmarkEntry?
+            let shouldMaterializeLegacy: Bool
+            if let legacy = switchContext.targetLegacyBookmark {
+                let sameTarget = legacy.bookID == viewModel.bookID
+                    && normalizedChapterURLMatchText(legacy.chapterURL) == normalizedChapterURLMatchText(matched.url)
+                if sameTarget {
+                    reboundLegacyBookmark = legacy
+                    shouldMaterializeLegacy = true
+                } else {
+                    reboundLegacyBookmark = BookmarkEntry(
+                        bookID: viewModel.bookID,
+                        bookTitle: viewModel.bookTitle,
+                        chapterURL: matched.url,
+                        chapterTitle: matched.title,
+                        pageIndex: legacy.pageIndex,
+                        createdAt: legacy.createdAt,
+                        updatedAt: legacy.updatedAt,
+                        anchor: legacy.anchor
+                    )
+                    shouldMaterializeLegacy = false
+                }
+            } else {
+                reboundLegacyBookmark = nil
+                shouldMaterializeLegacy = true
+            }
+
+            if viewModel.currentChapter.id == matched.id,
+               viewModel.content != nil,
+               viewModel.issue == nil {
+                cancelCatalogJump()
+                closeChrome()
+                if let textOffset = switchContext.targetTextOffset {
+                    textNavigation.begin(chapterID: matched.id, offset: textOffset, anchor: switchContext.targetAnchor)
+                } else if let legacy = reboundLegacyBookmark {
+                    pendingBookmarkJump = legacy
+                    pendingBookmarkShouldMaterialize = shouldMaterializeLegacy
+                    applyPendingBookmarkJump()
+                }
+                presentToast(toastMessage)
+            } else {
+                // 先同步发起新源目标章跳转与定位恢复，Toast 独立显示且不阻塞业务流程。
+                jumpFromCatalogOverlay(
+                    matched,
+                    textOffset: switchContext.targetTextOffset,
+                    anchor: switchContext.targetAnchor,
+                    legacyBookmark: reboundLegacyBookmark,
+                    materializesLegacyBookmark: shouldMaterializeLegacy
+                )
+                presentToast(toastMessage)
+            }
+        } else {
+            // 新源无法可靠匹配原目标章：不沿用旧 URL，也不盲目套数字索引，打开新源目录供选择。
+            cancelCatalogJump()
+            openPanel(.catalog)
+            presentToast("\(toastMessage)，请在目录中选择《\(switchContext.targetChapter.title)》")
+        }
+    }
+
+    private func restoreCatalogJumpFailureAfterCancelledSourceSwitchIfNeeded(closingPanel: ReaderPanel?) {
+        guard closingPanel == .sourceSwitch,
+              let switchContext = pendingCatalogJumpSourceSwitch,
+              viewModel.bookID == switchContext.originalBookID else {
+            return
+        }
+        pendingCatalogJumpSourceSwitch = nil
+        withAnimation(readerChromeAnimation) {
+            if activeCatalogJump == nil {
+                catalogJumpGeneration += 1
+                activeCatalogJump = CatalogJumpTarget(
+                    generation: catalogJumpGeneration,
+                    bookID: switchContext.originalBookID,
+                    sourceID: switchContext.originalSourceID,
+                    chapter: switchContext.targetChapter,
+                    textOffset: switchContext.targetTextOffset,
+                    anchor: switchContext.targetAnchor,
+                    legacyBookmark: switchContext.targetLegacyBookmark,
+                    predictedCached: false,
+                    openedFromCatalog: true
+                )
+            }
+            catalogJumpPhase = .failed(
+                title: switchContext.targetChapter.title,
+                message: switchContext.failureMessage ?? "已取消换源，可重试加载或返回目录"
+            )
+            barsHidden = true
+        }
+    }
+
+    /// 换源后在新源目录中按现有章节匹配规则重新解析目标章：
+    /// 不复用旧源 URL，不无条件套用数字索引；无法可靠匹配时返回 nil 交由目录选择。
+    private func resolveTargetChapterInSwitchedSource(
+        target: ChapterItem,
+        in chapters: [ChapterItem]
+    ) -> ChapterItem? {
+        let readable = chapters.filter { !$0.isVolume }
+        guard !readable.isEmpty else { return nil }
+
+        let targetNormalized = normalizedBookMatchText(target.title)
+        let targetMainTitle = chapterMainTitle(from: target.title)
+        let targetSerial = chapterSerialNumber(from: target.title)
+
+        // 1. 精确规范化章名匹配（唯一命中，或重名时有同索引印证）
+        if !targetNormalized.isEmpty {
+            let exactMatches = readable.filter { normalizedBookMatchText($0.title) == targetNormalized }
+            if exactMatches.count == 1 {
+                return exactMatches[0]
+            }
+            if exactMatches.count > 1, let indexed = exactMatches.first(where: { $0.index == target.index }) {
+                return indexed
+            }
+        }
+
+        // 2. 去掉章号前缀后的主标题精确匹配
+        if !targetMainTitle.isEmpty {
+            let mainMatches = readable.filter { chapterMainTitle(from: $0.title) == targetMainTitle }
+            if mainMatches.count == 1 {
+                return mainMatches[0]
+            }
+            if mainMatches.count > 1, let targetSerial,
+               let serialHit = mainMatches.first(where: { chapterSerialNumber(from: $0.title) == targetSerial }) {
+                return serialHit
+            }
+        }
+
+        // 3. 章节序号匹配（如「第12章」「第十二章」）
+        if let targetSerial {
+            let serialMatches = readable.filter { chapterSerialNumber(from: $0.title) == targetSerial }
+            if serialMatches.count == 1 {
+                return serialMatches[0]
+            }
+        }
+
+        // 4. 同索引位置仅在标题存在包含相似度时接受，绝不盲目套用纯数字序号
+        if chapters.indices.contains(target.index) {
+            let candidate = chapters[target.index]
+            if !candidate.isVolume, !targetNormalized.isEmpty {
+                let candidateNormalized = normalizedBookMatchText(candidate.title)
+                if !candidateNormalized.isEmpty,
+                   min(targetNormalized.count, candidateNormalized.count) >= 2,
+                   (targetNormalized.contains(candidateNormalized) || candidateNormalized.contains(targetNormalized)) {
+                    return candidate
+                }
+            }
+        }
+
+        return nil
     }
 
     private var sourceSwitchPanelContent: some View {
@@ -2986,7 +3668,7 @@ private struct ReaderScreen: View {
             availableSources: viewModel.availableSources,
             unmatchedSources: viewModel.unmatchedAlternativeSources,
             retryingSourceID: viewModel.retryingSourceID,
-            isLoadingSources: viewModel.isLoadingSources,
+            isLoadingSources: viewModel.isLoadingSources || isPreparingSourceSwitchSearch,
             isSwitchingSource: viewModel.isSwitchingSource,
             switchingSourceID: sourceSwitchingSourceID,
             searchProgress: viewModel.sourceSearchProgress,
@@ -2999,6 +3681,9 @@ private struct ReaderScreen: View {
                 }
             ),
             onStopSearch: {
+                sourceSearchLaunchTask?.cancel()
+                sourceSearchLaunchTask = nil
+                isPreparingSourceSwitchSearch = false
                 viewModel.cancelAlternativeSourceSearch()
             },
             onCancelSwitch: {
@@ -3030,8 +3715,7 @@ private struct ReaderScreen: View {
                             source,
                             preservedOffset: pageOffset
                         )
-                        closeChrome()
-                        await showToast(message)
+                        handleCatalogJumpSourceSwitchCompleted(toastMessage: message)
                     } catch is CancellationError {
                         if scenePhase == .active { await showToast(sourceSwitchCancellationMessage) }
                     } catch SourceSwitchCommitError.targetAlreadyExists {
@@ -3892,6 +4576,45 @@ private struct ReaderScreen: View {
         isReaderExporterPresented = true
     }
 
+    private func editAnnotation(id: String) {
+        annotationController.beginEditingExistingAnnotation(
+            id: id,
+            bookID: viewModel.bookID,
+            bookTitle: ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode),
+            onUnavailable: { msg in Task { await showToast(msg) } }
+        )
+    }
+
+    /// 在线阅读与整书导出共用系统文件选择器。
+    private func exportAnnotations() {
+        exportAnnotations(entries: annotationController.annotations)
+    }
+
+    private func exportAnnotation(id: String) {
+        guard let entry = annotationController.annotations.first(where: {
+            $0.id == id && $0.bookID == viewModel.bookID
+        }) else {
+            Task { await showToast("笔记已不存在") }
+            return
+        }
+        exportAnnotations(entries: [entry])
+    }
+
+    private func exportAnnotations(entries: [BookAnnotationEntry]) {
+        guard !isPreparingReaderExport, !isReaderExporterPresented else {
+            Task { await showToast("正在准备导出，请稍候") }
+            return
+        }
+        guard let document = BookExportService.makeAnnotationDocument(
+            bookTitle: viewModel.bookTitle, author: viewModel.bookAuthor, entries: entries
+        ) else {
+            Task { await showToast("暂无划线或笔记") }
+            return
+        }
+        readerExportDocument = document
+        isReaderExporterPresented = true
+    }
+
     private func dismissRecap() {
         recapTask?.cancel()
         recapTask = nil
@@ -3991,6 +4714,7 @@ private struct ReaderScreen: View {
     }
 
     private func handleVisiblePageSelection(_ selection: ReaderVisiblePageSelection) {
+        lastVisiblePageSelection = selection
         maybeAcceleratePrefetch(for: selection.pageIndex)
         if currentPage != selection.pageIndex {
             currentPage = selection.pageIndex
@@ -4002,6 +4726,7 @@ private struct ReaderScreen: View {
         currentPageLocation = selection.location
         currentPageLocationChapterID = selection.chapterID
         visibleChapterContext = ReaderVisibleChapterContext(selection: selection)
+        completeCatalogJumpIfVisible(selection: selection)
         let selectionKey = "\(selection.id.id)|\(selection.totalPages)|\(selection.location.textOffset)"
         let isDuplicateSelection = selectionKey == lastVisiblePageSelectionKey
         lastVisiblePageSelectionKey = selectionKey
@@ -4184,6 +4909,7 @@ private struct ReaderScreen: View {
         usesSwiftUIStatusOverlay
             && barsHidden
             && activePanel == nil
+            && catalogJumpPhase == nil
             && viewModel.content != nil
             && blockingIssue == nil
     }
@@ -4195,6 +4921,7 @@ private struct ReaderScreen: View {
     private var readerGesturesEnabled: Bool {
         let enabled = barsHidden
             && activePanel == nil
+            && catalogJumpPhase == nil
             && blockingIssue == nil
             && !viewModel.isLoading
             && !viewModel.isSwitchingSource
@@ -4208,7 +4935,7 @@ private struct ReaderScreen: View {
     }
 
     private var bannerIssue: ReaderIssue? {
-        guard activePanel == nil else { return nil }
+        guard activePanel == nil, catalogJumpPhase == nil else { return nil }
         guard let issue = viewModel.issue, issue.presentation == .banner else { return nil }
         return issue
     }
@@ -4352,10 +5079,17 @@ private struct ReaderScreen: View {
                             }
                             let success = await viewModel.retryLastFailedOperation()
                             if success {
-                                if activePanel == .catalog {
+                                if catalogJumpPhase != nil {
+                                    completeCatalogJumpAfterExternalRecovery()
+                                } else if activePanel == .catalog {
                                     closeChrome()
                                 }
                                 return .resumed
+                            }
+                            if case .failed(let title, _) = catalogJumpPhase,
+                               let updated = viewModel.issue?.message.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !updated.isEmpty {
+                                catalogJumpPhase = .failed(title: title, message: updated)
                             }
                             return .failed
                         }
@@ -4371,27 +5105,34 @@ private struct ReaderScreen: View {
         Task {
             do {
                 let source = try await currentStoredSource()
+                let paymentChapter: ChapterItem = {
+                    if let failedJump = activeCatalogJump,
+                       viewModel.issue?.failedChapterID == failedJump.chapter.id {
+                        return failedJump.chapter
+                    }
+                    return viewModel.currentChapter
+                }()
                 let nextURL = nextChapterURLForAccessAction()
                 // 对标 Android: AnalyzeRule.evalJS(payAction)
                 // 在 JS 引擎中执行 payAction 脚本（可能包含 startBrowserAwait 等调用）
                 let jsResult = try container.legadoAccessActionService.evaluatePayActionViaJS(
                     source: source.normalized,
-                    chapterURL: viewModel.currentChapter.url,
-                    chapterTitle: viewModel.currentChapter.title,
+                    chapterURL: paymentChapter.url,
+                    chapterTitle: paymentChapter.title,
                     nextChapterURL: nextURL
                 )
                 // fallback：也预构建 HTTP 请求信息用于显示
                 let request = try? container.legadoAccessActionService.payActionRequest(
                     source: source.normalized,
-                    chapterURL: viewModel.currentChapter.url,
-                    chapterTitle: viewModel.currentChapter.title,
+                    chapterURL: paymentChapter.url,
+                    chapterTitle: paymentChapter.title,
                     nextChapterURL: nextURL
                 )
                 let issuePayURL = viewModel.issue
                     .flatMap { issueURL(from: $0.underlyingMessage, prefix: "payUrl=")?.absoluteString }
                 pendingPaymentPayload = ReaderPaymentActionPayload(
                     source: source,
-                    chapter: viewModel.currentChapter,
+                    chapter: paymentChapter,
                     nextChapterURL: nextURL,
                     bookID: viewModel.bookID,
                     generation: viewModel.currentGeneration,
@@ -4619,8 +5360,12 @@ private struct ReaderScreen: View {
             // 显式购买流程后的刷新：先验支付打开时的上下文（见下）。
             guard await shouldRefreshAfterPayment(payload) else { return }
             let success = await viewModel.retryLastFailedOperation(requireCurrentGeneration: false)
-            if success, activePanel == .catalog {
-                closeChrome()
+            if success {
+                if catalogJumpPhase != nil {
+                    completeCatalogJumpAfterExternalRecovery()
+                } else if activePanel == .catalog {
+                    closeChrome()
+                }
             }
         } catch {
             await showToast("购买/解锁失败：\(error.localizedDescription)")
@@ -4868,31 +5613,35 @@ private struct ReaderScreen: View {
         // 上下文已在入口校验；此处是同一支付回调内的显式刷新。
         let success = await viewModel.retryLastFailedOperation(requireCurrentGeneration: false)
         if success {
-            await showToast("章节已刷新")
-            if activePanel == .catalog {
+            presentToast("章节已刷新")
+            if catalogJumpPhase != nil {
+                completeCatalogJumpAfterExternalRecovery()
+            } else if activePanel == .catalog {
                 closeChrome()
             }
         } else {
-            await showToast("刷新失败，请手动重试")
+            presentToast("刷新失败，请手动重试")
         }
     }
 
-    private func toggleChrome() {
+    private func toggleChrome(emitHaptic: Bool = true) {
         if barsHidden, activePanel == nil, autoReadSession.revealCollapsedControls() { return }
         if !barsHidden || activePanel != nil {
             logReaderEvent("interaction centerTap hideChrome")
             closeChrome()
         } else {
             logReaderEvent("interaction centerTap revealChrome")
-            revealChrome()
+            revealChrome(emitHaptic: emitHaptic)
         }
     }
 
-    private func revealChrome() {
+    private func revealChrome(emitHaptic: Bool = true) {
         autoReadSession.pause()
         showTutorialNudge = false
         updateSwipeGestureHint(nil)
-        AppHaptics.light()
+        if emitHaptic {
+            AppHaptics.light()
+        }
         withAnimation(readerChromeAnimation) {
             barsHidden = false
         }
@@ -4907,103 +5656,174 @@ private struct ReaderScreen: View {
     }
 
     private func closeCatalogToReading() {
-        cancelCatalogJump()
-        if !panelState.usesCatalogZoom {
-            ReaderPerformance.event("PanelClose")
-            readerPreferences.setTypographyEditing(false)
-        }
-        closeChrome()
-    }
-
-    private func finishInteractiveCatalogDismissToReading() {
+        guard panelState.rendered == .catalog else { return }
+        guard panelState.beginCatalogExit(
+            catalogPanel: .catalog,
+            intent: .returnToCurrent,
+            session: &catalogSession
+        ) != nil else { return }
         cancelCatalogJump()
         ReaderPerformance.event("PanelClose")
         readerPreferences.setTypographyEditing(false)
-        panelNavigation.clear()
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            panelState.finishImmediately()
-            barsHidden = true
-        }
+        barsHidden = true
     }
 
-    private func finishCatalogZoom() {
-        guard panelState.finishCatalogZoom() else { return }
+    @discardableResult
+    private func closeCatalogToReadingForJump() -> Bool {
+        guard panelState.rendered == .catalog else { return false }
+        guard panelState.beginCatalogExit(
+            catalogPanel: .catalog,
+            intent: .selectTarget,
+            session: &catalogSession
+        ) != nil else { return false }
         ReaderPerformance.event("PanelClose")
-        cancelCatalogJump()
-        panelNavigation.clear()
         readerPreferences.setTypographyEditing(false)
-        withAnimation(readerChromeAnimation) { barsHidden = true }
+        barsHidden = true
+        return true
+    }
+
+    private func commitInteractiveCatalogDismissToReading() -> Int? {
+        guard let closeToken = panelState.beginCatalogExit(
+            catalogPanel: .catalog,
+            intent: .returnToCurrent,
+            session: &catalogSession
+        ) else { return nil }
+        cancelCatalogJump()
+        frozenCatalogChapterID = nil
+        ReaderPerformance.event("PanelClose")
+        readerPreferences.setTypographyEditing(false)
+        barsHidden = true
+        return closeToken
+    }
+
+    private func completeCatalogExitFromAnimator(
+        sessionID: Int,
+        closeToken: Int,
+        endpoint: ReaderCatalogTransitionEndpoint
+    ) {
+        isCatalogInteractiveDismissing = false
+        if panelState.completeCatalogExit(
+            sessionID: sessionID,
+            closeToken: closeToken,
+            endpoint: endpoint,
+            session: &catalogSession,
+            navigation: &panelNavigation
+        ) != nil {
+            frozenCatalogChapterID = nil
+        }
     }
 
     private func closeChrome() {
-        if panelState.usesCatalogZoom {
-            panelState.isZoomCatalogPresented = false
+        let closingPanel = activePanel ?? renderedPanel
+        if closingPanel == .catalog {
+            closeCatalogToReading()
             return
         }
-        withAnimation(readerChromeAnimation) {
-            panelState.applyClose()
+        sourceSearchLaunchTask?.cancel()
+        sourceSearchLaunchTask = nil
+        isPreparingSourceSwitchSearch = false
+        let animation = panelState.closingAnimation(reduceMotion: reduceMotion, isFullScreen: false)
+        var transition = 0
+        withAnimation(animation) {
+            transition = panelState.applyClose()
             barsHidden = true
         }
-        schedulePanelRetire()
+        ReaderPanelTransitionState.scheduleRetirement(
+            token: transition,
+            reduceMotion: reduceMotion,
+            isFullScreen: false,
+            state: $panelState,
+            navigation: $panelNavigation
+        )
+        restoreCatalogJumpFailureAfterCancelledSourceSwitchIfNeeded(closingPanel: closingPanel)
     }
 
-    private func schedulePanelRetire() {
-        let transition = panelState.transitionID
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: ReaderPanelTransitionState<ReaderPanel>.cleanupDelayNanoseconds(reduceMotion: reduceMotion))
-            guard panelState.shouldRetireRendered(token: transition) else { return }
-            panelState.retireRendered()
-            panelNavigation.clear()
-        }
-    }
-
-    private func openPanel(_ panel: ReaderPanel, returningToParent: Bool = false, presentation: ReaderPanelPresentation = .overlay) {
+    private func openPanel(_ panel: ReaderPanel, returningToParent: Bool = false) {
         autoReadSession.pause()
         showTutorialNudge = false
         updateSwipeGestureHint(nil)
+        let preservesJumpBackdrop = panel == .sourceSwitch && isSwitchingSourceFromCatalogJump
+        if catalogJumpTitle != nil, !preservesJumpBackdrop { cancelCatalogJump() }
+        if panel != .sourceSwitch {
+            sourceSearchLaunchTask?.cancel()
+            sourceSearchLaunchTask = nil
+            isPreparingSourceSwitchSearch = false
+        }
         if panel == .catalog {
+            pendingCatalogJumpSourceSwitch = nil
+            frozenCatalogChapterID = nil
             viewModel.cancelBackgroundChapterWork()
             catalogSegmentSelection = 0
             catalogSearchText = ""
-        } else if panel == .sourceSwitch {
-            Task {
+            isCatalogInteractiveDismissing = false
+            let direction = ReaderCatalogDismissDirectionPreference.resolved()
+            panelContentDirection = panelNavigation.open(panel, asDetail: false)
+            ReaderPerformance.event("PanelOpen")
+            panelState.openCatalog(.catalog, direction: direction, session: &catalogSession)
+            barsHidden = false
+            return
+        }
+        if catalogSession.phase != .idle {
+            catalogSession.invalidate()
+            isCatalogInteractiveDismissing = false
+        }
+        if panel == .sourceSwitch {
+            sourceSearchLaunchTask?.cancel()
+            isPreparingSourceSwitchSearch = true
+            sourceSearchLaunchTask = Task { @MainActor in
+                // 等换源面板进场动画基本落稳后再并发查询书源，避免飞行模式瞬间密集报错拖垮进场帧率。
+                if !reduceMotion {
+                    try? await Task.sleep(nanoseconds: 260_000_000)
+                }
+                guard !Task.isCancelled, activePanel == .sourceSwitch else {
+                    isPreparingSourceSwitchSearch = false
+                    return
+                }
+                isPreparingSourceSwitchSearch = false
                 await viewModel.loadAlternativeSources()
             }
         }
         panelContentDirection = panelNavigation.open(panel, asDetail: returningToParent || (panel.isSettingsDetail && activePanel != nil))
-        let animation = panelState.openingAnimation(reduceMotion: reduceMotion)
+        let animation = panelState.openingAnimation(reduceMotion: reduceMotion, isFullScreen: false)
         ReaderPerformance.event("PanelOpen")
-        if panel == .catalog, presentation == .catalogZoom {
-            panelState.applyOpen(panel, presentation: .catalogZoom)
-            return
-        }
         withAnimation(animation) {
             panelState.applyOpen(panel)
-            barsHidden = false
+            barsHidden = preservesJumpBackdrop
         }
     }
 
-    private func togglePanel(_ panel: ReaderPanel, presentation: ReaderPanelPresentation = .overlay) {
+    private func togglePanel(_ panel: ReaderPanel) {
         if activePanel == panel {
             closeActivePanel()
         } else {
-            openPanel(panel, presentation: presentation)
+            openPanel(panel)
         }
     }
 
     private func closeActivePanel() {
-        if panelState.usesCatalogZoom {
+        let closingPanel = activePanel ?? renderedPanel
+        if closingPanel == .catalog {
             closeCatalogToReading()
             return
         }
+        sourceSearchLaunchTask?.cancel()
+        sourceSearchLaunchTask = nil
+        isPreparingSourceSwitchSearch = false
         ReaderPerformance.event("PanelClose")
         readerPreferences.setTypographyEditing(false)
-        withAnimation(readerChromeAnimation) {
-            panelState.applyClose()
+        let animation = panelState.closingAnimation(reduceMotion: reduceMotion, isFullScreen: false)
+        var transition = 0
+        withAnimation(animation) {
+            transition = panelState.applyClose()
         }
-        schedulePanelRetire()
+        ReaderPanelTransitionState.scheduleRetirement(
+            token: transition,
+            reduceMotion: reduceMotion,
+            isFullScreen: false,
+            state: $panelState,
+            navigation: $panelNavigation
+        )
+        restoreCatalogJumpFailureAfterCancelledSourceSwitchIfNeeded(closingPanel: closingPanel)
     }
 
     private func openTypographyEditor() {
@@ -5342,9 +6162,10 @@ private struct ReaderScreen: View {
     /// 用户手动翻页/滚动：进入“自由浏览”。音频继续，页面不再被拉回，
     /// 直到用户点“回到朗读”（参照 Readest 的做法：自己翻阅后手动回到朗读位置，而不是几秒后自动拉回）。
     private func handleUserPageNavigation() {
-        if catalogJumpTask != nil { cancelCatalogJump() }
+        if catalogJumpTask != nil || catalogJumpPhase != nil { cancelCatalogJump() }
         if textNavigation.pending != nil { textNavigation.cancel() }
         pendingBookmarkJump = nil
+        pendingBookmarkShouldMaterialize = true
         // 听书进行中（含暂停、含下一句还在合成的空档）都算：只认 activeSpeechPosition 的话，
         // 空档里翻页不会进入自由浏览，下一句一到页面又被拉回，表现为“听书时不能随便翻”。
         guard readAloudSession.readAloudBookID == viewModel.bookID,
@@ -5709,8 +6530,13 @@ private struct ReaderScreen: View {
         #if canImport(UIKit)
         UIPasteboard.general.string = viewModel.diagnosticSummary
         #endif
-        Task {
-            await showToast("已复制诊断信息")
+        presentToast("已复制诊断信息")
+    }
+
+    private func presentToast(_ message: String) {
+        toastTask?.cancel()
+        toastTask = Task { @MainActor in
+            await showToast(message)
         }
     }
 
@@ -5720,6 +6546,7 @@ private struct ReaderScreen: View {
         }
         // 1:1 香色闺阁 LCCommonTool showHudText:delay:view: 默认 delay 为 2.0s (0x1000108bc)
         try? await Task.sleep(nanoseconds: 2_000_000_000)
+        guard !Task.isCancelled else { return }
         withAnimation(AppMotion.standard) {
             if uiStore.cacheToast == message {
                 uiStore.cacheToast = nil
@@ -5834,13 +6661,10 @@ struct ReaderPagingPanel: View {
     let progress: Double
     let totalPages: Int
     let currentPage: Int
-    let turnPageType: Int
-    let pageTurnAnimationEnabled: Bool
-    var followsSystemReduceMotion: Bool = true
+    @Binding var turnPageType: Int
+    @Binding var pageTurnAnimationEnabled: Bool
+    @Binding var followsSystemReduceMotion: Bool
     var onBack: (() -> Void)? = nil
-    let onTurnPageTypeChange: (Int) -> Void
-    let onPageTurnAnimationChange: (Bool) -> Void
-    var onFollowsSystemReduceMotionChange: (Bool) -> Void = { _ in }
     let onProgressChange: (Double) -> Void
     let onPreviousChapter: () -> Void
     let onNextChapter: () -> Void
@@ -5877,7 +6701,7 @@ struct ReaderPagingPanel: View {
                     subtitle: turnPageType == 0 ? "当前" : "左右",
                     isSelected: turnPageType == 0
                 ) {
-                    onTurnPageTypeChange(0)
+                    turnPageType = 0
                 }
                 ReaderSettingsVerticalDivider()
                 pagingModeButton(
@@ -5885,7 +6709,7 @@ struct ReaderPagingPanel: View {
                     subtitle: turnPageType == 1 ? "当前" : "3D",
                     isSelected: turnPageType == 1
                 ) {
-                    onTurnPageTypeChange(1)
+                    turnPageType = 1
                 }
                 ReaderSettingsVerticalDivider()
                 pagingModeButton(
@@ -5893,7 +6717,7 @@ struct ReaderPagingPanel: View {
                     subtitle: turnPageType == MTSKReadPageContainer.paperTurnPageType ? "当前" : "覆盖",
                     isSelected: turnPageType == MTSKReadPageContainer.paperTurnPageType
                 ) {
-                    onTurnPageTypeChange(MTSKReadPageContainer.paperTurnPageType)
+                    turnPageType = MTSKReadPageContainer.paperTurnPageType
                 }
                 .accessibilityIdentifier("reader.turnPage.paper")
                 ReaderSettingsVerticalDivider()
@@ -5902,7 +6726,7 @@ struct ReaderPagingPanel: View {
                     subtitle: turnPageType == MTSKReadPageContainer.lightWipeTurnPageType ? "当前" : "渐隐",
                     isSelected: turnPageType == MTSKReadPageContainer.lightWipeTurnPageType
                 ) {
-                    onTurnPageTypeChange(MTSKReadPageContainer.lightWipeTurnPageType)
+                    turnPageType = MTSKReadPageContainer.lightWipeTurnPageType
                 }
                 .accessibilityIdentifier("reader.turnPage.lightWipe")
             }
@@ -5917,7 +6741,7 @@ struct ReaderPagingPanel: View {
                     subtitle: turnPageType == 2 ? "当前" : "平移",
                     isSelected: turnPageType == 2
                 ) {
-                    onTurnPageTypeChange(2)
+                    turnPageType = 2
                 }
                 ReaderSettingsVerticalDivider()
                 pagingModeButton(
@@ -5925,7 +6749,7 @@ struct ReaderPagingPanel: View {
                     subtitle: turnPageType == 3 ? "当前" : "连续",
                     isSelected: turnPageType == 3
                 ) {
-                    onTurnPageTypeChange(3)
+                    turnPageType = 3
                 }
                 ReaderSettingsVerticalDivider()
                 pagingModeButton(
@@ -5933,7 +6757,7 @@ struct ReaderPagingPanel: View {
                     subtitle: turnPageType == MTSKReadPageContainer.waterRippleTurnPageType ? "当前" : "左右",
                     isSelected: turnPageType == MTSKReadPageContainer.waterRippleTurnPageType
                 ) {
-                    onTurnPageTypeChange(MTSKReadPageContainer.waterRippleTurnPageType)
+                    turnPageType = MTSKReadPageContainer.waterRippleTurnPageType
                 }
                 .accessibilityIdentifier("reader.turnPage.waterRipple")
             }
@@ -5948,10 +6772,7 @@ struct ReaderPagingPanel: View {
                 Spacer()
                 Toggle(
                     "轻点翻页动画",
-                    isOn: Binding(
-                        get: { pageTurnAnimationEnabled },
-                        set: onPageTurnAnimationChange
-                    )
+                    isOn: $pageTurnAnimationEnabled
                 )
                 .labelsHidden()
                 .tint(.orange)
@@ -5968,10 +6789,7 @@ struct ReaderPagingPanel: View {
                     Spacer()
                     Toggle(
                         "跟随系统减弱动态效果",
-                        isOn: Binding(
-                            get: { followsSystemReduceMotion },
-                            set: onFollowsSystemReduceMotionChange
-                        )
+                        isOn: $followsSystemReduceMotion
                     )
                     .labelsHidden()
                     .tint(.orange)
@@ -6333,6 +7151,202 @@ struct ReadAloudPositionChoiceCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+private enum ReaderCatalogJumpOverlayPhase: Equatable {
+    case loading(title: String, showsChrome: Bool)
+    case waitingForFirstFrame(title: String, showsChrome: Bool)
+    case failed(title: String, message: String)
+
+    var title: String {
+        switch self {
+        case .loading(let title, _), .waitingForFirstFrame(let title, _), .failed(let title, _):
+            return title
+        }
+    }
+}
+
+enum ReaderCatalogJumpRecoveryPolicy {
+    static func actions(for issue: ReaderIssue?, canSwitchSource: Bool) -> [ReaderRecoveryAction] {
+        guard let issue else {
+            var fallback: [ReaderRecoveryAction] = [.retryFailedLoad]
+            if canSwitchSource {
+                fallback.append(.switchSource)
+            }
+            fallback.append(.openCatalog)
+            return fallback
+        }
+
+        var result = issue.actions
+        if issue.context != .catalogLoad && result.contains(.openCatalog) {
+            result.removeAll { $0 == .reloadCatalog }
+        }
+        if canSwitchSource, !result.contains(.switchSource) {
+            let insertIndex = result.firstIndex(where: { $0 == .reloadCatalog || $0 == .openCatalog || $0 == .copyDiagnostics || $0 == .dismiss || $0 == .closeReader }) ?? result.endIndex
+            result.insert(.switchSource, at: insertIndex)
+        }
+        if !canSwitchSource {
+            result.removeAll { $0 == .switchSource }
+        }
+        if !result.contains(.openCatalog) {
+            let insertIndex = result.firstIndex(where: { $0 == .copyDiagnostics || $0 == .dismiss || $0 == .closeReader }) ?? result.endIndex
+            result.insert(.openCatalog, at: insertIndex)
+        }
+
+        let priorityOrder: [ReaderRecoveryAction] = [
+            .openLogin, .openPayment, .retryFailedLoad, .switchSource, .openCatalog,
+            .reloadCatalog, .skipFailedChapter, .recoverFirstChapter, .copyDiagnostics, .dismiss, .closeReader
+        ]
+        var seen = Set<ReaderRecoveryAction>()
+        var ordered: [ReaderRecoveryAction] = []
+        for candidate in priorityOrder where result.contains(candidate) && seen.insert(candidate).inserted {
+            ordered.append(candidate)
+        }
+        for candidate in result where seen.insert(candidate).inserted {
+            ordered.append(candidate)
+        }
+        return ordered
+    }
+
+    static func isPrimary(_ action: ReaderRecoveryAction) -> Bool {
+        switch action {
+        case .openLogin, .openPayment, .retryFailedLoad, .switchSource, .openCatalog:
+            return true
+        case .reloadCatalog, .skipFailedChapter, .recoverFirstChapter, .copyDiagnostics, .dismiss, .closeReader:
+            return false
+        }
+    }
+
+    static func displayTitle(for action: ReaderRecoveryAction) -> String {
+        action.rawValue
+    }
+
+    static func accessibilityIdentifier(for action: ReaderRecoveryAction) -> String {
+        switch action {
+        case .retryFailedLoad:
+            return "reader.catalog.jump.retry"
+        case .switchSource:
+            return "reader.catalog.jump.switchSource"
+        case .openCatalog:
+            return "reader.catalog.jump.backToCatalog"
+        case .openLogin:
+            return "reader.catalog.jump.login"
+        case .openPayment:
+            return "reader.catalog.jump.payment"
+        case .reloadCatalog:
+            return "reader.catalog.jump.reloadCatalog"
+        case .skipFailedChapter:
+            return "reader.catalog.jump.skip"
+        case .recoverFirstChapter:
+            return "reader.catalog.jump.recoverFirst"
+        case .copyDiagnostics:
+            return "reader.catalog.jump.diagnostics"
+        case .dismiss:
+            return "reader.catalog.jump.dismiss"
+        case .closeReader:
+            return "reader.catalog.jump.close"
+        }
+    }
+}
+
+/// 目录跳转等待与失败恢复页：先铺与正文一致的不透明纸张承托退场目录，
+/// 杜绝旧正文闪现；首帧真正落页后再撤下纸面。失败态统一复用 `ReaderMessageCard`。
+private struct ReaderCatalogJumpLoadingPage: View {
+    let phase: ReaderCatalogJumpOverlayPhase
+    let theme: ReaderThemeOption
+    let textColor: Color
+    let backgroundColor: Color
+    let failureIssue: ReaderIssue?
+    let recoveryActions: [ReaderRecoveryAction]
+    let failureActionDescriptors: [ReaderActionDescriptor]
+    let hidesFailureCard: Bool
+    let onCancel: () -> Void
+    let onAction: (ReaderRecoveryAction) -> Void
+
+    private var canSwitchSource: Bool {
+        recoveryActions.contains(.switchSource)
+    }
+
+    var body: some View {
+        ZStack {
+            backgroundColor
+                .ignoresSafeArea()
+            ReaderThemeTextureView(theme: theme)
+                .ignoresSafeArea()
+
+            switch phase {
+            case .loading(let title, let showsChrome), .waitingForFirstFrame(let title, let showsChrome):
+                if showsChrome {
+                    VStack(spacing: AppSpacing.standard) {
+                        ProgressView()
+                            .tint(textColor)
+                        Text("正在加载《\(title)》")
+                            .appChromeFont(size: 14, weight: .medium)
+                            .foregroundStyle(textColor)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                        HStack(spacing: 12) {
+                            if canSwitchSource {
+                                loadingActionButton(
+                                    title: "换源",
+                                    identifier: "reader.catalog.jump.switchSource",
+                                    action: { onAction(.switchSource) }
+                                )
+                            }
+                            loadingActionButton(
+                                title: "取消",
+                                identifier: "reader.catalog.jump.cancel",
+                                action: onCancel
+                            )
+                        }
+                    }
+                    .padding(.horizontal, AppSpacing.large)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("reader.catalog.jump.loading")
+                }
+
+            case .failed(let title, let message):
+                if !hidesFailureCard {
+                    let cardTitle = failureIssue?.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ReaderMessageCard(
+                        iconName: "exclamationmark.triangle.fill",
+                        title: (cardTitle?.isEmpty == false ? cardTitle : nil) ?? "《\(title)》加载失败",
+                        message: message,
+                        suggestion: failureIssue?.recoverySuggestion,
+                        actions: failureActionDescriptors,
+                        compact: true
+                    )
+                    .padding(.horizontal, AppSpacing.standard)
+                    .transition(.opacity)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("reader.catalog.jump.loading")
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func loadingActionButton(
+        title: String,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .appChromeFont(size: 13, weight: .medium)
+                .foregroundStyle(textColor)
+                .lineLimit(1)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(textColor.opacity(0.3), lineWidth: 1)
+                )
+                .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(AppPressableButtonStyle())
         .accessibilityIdentifier(identifier)
     }
 }
