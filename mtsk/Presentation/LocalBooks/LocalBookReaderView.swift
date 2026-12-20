@@ -3982,7 +3982,7 @@ private struct LocalEPUBScrollPosition {
     let isAtAnchor: Bool
 }
 
-private struct LocalEPUBReader: UIViewRepresentable {
+struct LocalEPUBReader: UIViewRepresentable {
     let url: URL
     let root: URL
     let initialProgression: Double
@@ -4080,7 +4080,7 @@ private struct LocalEPUBReader: UIViewRepresentable {
         }
     }
 
-    private static let observationScript = #"""
+    static let observationScript = #"""
     (() => {
         if (document.head && !document.querySelector('meta[name=viewport]')) {
             const viewport = document.createElementNS('http://www.w3.org/1999/xhtml', 'meta');
@@ -4375,6 +4375,337 @@ private struct LocalEPUBReader: UIViewRepresentable {
     })();
     """#
 
+    static let applyPositionScript = #"""
+        const reading = globalThis.mtskLocalReading;
+        reading.revision = revision;
+        reading.restoring = true;
+        reading.fixedLayout = fixedLayout;
+        const html = 'http://www.w3.org/1999/xhtml';
+        if (document.head) {
+            if (!reading.style) {
+                reading.style = document.createElementNS(html, 'style');
+                document.head.appendChild(reading.style);
+            }
+            reading.style.textContent = css;
+        }
+        const target = fragment ? document.getElementById(fragment) || document.getElementsByName?.(fragment)?.[0] : null;
+        function isElementVisible(el) {
+            if (!el) return false;
+            let current = el;
+            while (current && current.nodeType === 1) {
+                const style = getComputedStyle(current);
+                if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return false;
+                if (current === document.documentElement) break;
+                current = current.parentElement;
+            }
+            return true;
+        }
+        function isExternalBlockedImageURL(raw) {
+            if (!raw) return false;
+            try {
+                const resolved = new URL(raw, document.baseURI);
+                return resolved.protocol === 'http:' || resolved.protocol === 'https:';
+            } catch (_) {
+                return false;
+            }
+        }
+        function measureDocumentVisibleTextLength() {
+            const body = document.body;
+            if (!body) return 0;
+            if (typeof body.innerText === 'string') {
+                return body.innerText.replace(/\s+/g, '').length;
+            }
+            let count = 0;
+            const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+            let node;
+            while ((node = walker.nextNode())) {
+                const parent = node.parentElement;
+                if (!parent) continue;
+                const tag = parent.localName?.toLowerCase() || '';
+                if (tag === 'style' || tag === 'script' || tag === 'title' || tag === 'noscript' || tag === 'template') continue;
+                if (!isElementVisible(parent)) continue;
+                count += (node.nodeValue || '').replace(/\s+/g, '').length;
+                if (count > 0) break;
+            }
+            return count;
+        }
+        function rectIntersectsViewport(rect, viewportWidth, viewportHeight) {
+            if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+            return rect.bottom > 0 && rect.top < viewportHeight && rect.right > 0 && rect.left < viewportWidth;
+        }
+        function measureViewportVisibleTextLength() {
+            const body = document.body;
+            if (!body) return 0;
+            const viewportWidth = innerWidth || document.documentElement?.clientWidth || 0;
+            const viewportHeight = innerHeight || document.documentElement?.clientHeight || 0;
+            if (viewportWidth <= 0 || viewportHeight <= 0) return 0;
+            let count = 0;
+            const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+            const range = document.createRange();
+            let node;
+            while ((node = walker.nextNode())) {
+                const text = (node.nodeValue || '').replace(/\s+/g, '');
+                if (!text.length) continue;
+                const parent = node.parentElement;
+                if (!parent) continue;
+                const tag = parent.localName?.toLowerCase() || '';
+                if (tag === 'style' || tag === 'script' || tag === 'title' || tag === 'noscript' || tag === 'template') continue;
+                if (!isElementVisible(parent)) continue;
+                range.selectNodeContents(node);
+                const rects = range.getClientRects();
+                let visibleInViewport = false;
+                for (let i = 0; i < rects.length; i += 1) {
+                    if (rectIntersectsViewport(rects[i], viewportWidth, viewportHeight)) {
+                        visibleInViewport = true;
+                        break;
+                    }
+                }
+                if (!visibleInViewport && rects.length === 0) {
+                    visibleInViewport = rectIntersectsViewport(range.getBoundingClientRect(), viewportWidth, viewportHeight);
+                }
+                if (visibleInViewport) {
+                    count += text.length;
+                    break;
+                }
+            }
+            return count;
+        }
+        function collectAllVisibleImages() {
+            const seen = new Set();
+            const list = [];
+            const htmlImgs = document.querySelectorAll('img');
+            for (const el of htmlImgs) {
+                const src = el.getAttribute('src') || el.currentSrc || '';
+                if (isExternalBlockedImageURL(src)) continue;
+                if (!seen.has(el) && isElementVisible(el)) {
+                    seen.add(el);
+                    list.push({ el, kind: 'html' });
+                }
+            }
+            const svgNS = document.getElementsByTagNameNS ? Array.from(document.getElementsByTagNameNS('http://www.w3.org/2000/svg', 'image')) : [];
+            const svgQuery = Array.from(document.querySelectorAll('image'));
+            for (const el of svgNS.concat(svgQuery)) {
+                const rawHref = el.getAttribute('href')
+                    || el.getAttributeNS?.('http://www.w3.org/1999/xlink', 'href')
+                    || el.getAttribute('xlink:href')
+                    || '';
+                if (isExternalBlockedImageURL(rawHref)) continue;
+                if (!seen.has(el) && isElementVisible(el)) {
+                    seen.add(el);
+                    list.push({ el, kind: 'svg' });
+                }
+            }
+            return list;
+        }
+        function waitForSingleImage(entry) {
+            if (entry.kind === 'html') {
+                const img = entry.el;
+                if (img.complete) {
+                    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                        return (img.decode ? img.decode().catch(() => {}) : Promise.resolve()).then(() => img.naturalWidth > 0 && img.naturalHeight > 0);
+                    }
+                    return Promise.resolve(false);
+                }
+                return new Promise(resolve => {
+                    const finish = () => {
+                        img.removeEventListener('load', finish);
+                        img.removeEventListener('error', finish);
+                        const ok = img.complete && img.naturalWidth > 0 && img.naturalHeight > 0;
+                        if (ok && img.decode) {
+                            img.decode().catch(() => {}).finally(() => resolve(img.naturalWidth > 0 && img.naturalHeight > 0));
+                        } else {
+                            resolve(ok);
+                        }
+                    };
+                    img.addEventListener('load', finish, { once: true });
+                    img.addEventListener('error', finish, { once: true });
+                });
+            }
+            const svgImg = entry.el;
+            const rawHref = svgImg.getAttribute('href')
+                || svgImg.getAttributeNS?.('http://www.w3.org/1999/xlink', 'href')
+                || svgImg.getAttribute('xlink:href')
+                || '';
+            if (!rawHref) {
+                const rect = svgImg.getBoundingClientRect();
+                return Promise.resolve(rect.width > 0 && rect.height > 0);
+            }
+            let resolvedURL = rawHref;
+            try { resolvedURL = new URL(rawHref, document.baseURI).href; } catch (_) {}
+            return new Promise(resolve => {
+                const probe = new Image();
+                let settled = false;
+                const done = ok => {
+                    if (settled) return;
+                    settled = true;
+                    probe.onload = null;
+                    probe.onerror = null;
+                    resolve(ok);
+                };
+                probe.onload = () => {
+                    const ok = probe.naturalWidth > 0 && probe.naturalHeight > 0;
+                    if (ok && probe.decode) {
+                        probe.decode().catch(() => {}).finally(() => done(probe.naturalWidth > 0 && probe.naturalHeight > 0));
+                    } else {
+                        done(ok);
+                    }
+                };
+                probe.onerror = () => done(false);
+                probe.src = resolvedURL;
+                if (probe.complete && probe.naturalWidth > 0 && probe.naturalHeight > 0) {
+                    if (probe.decode) {
+                        probe.decode().catch(() => {}).finally(() => done(probe.naturalWidth > 0 && probe.naturalHeight > 0));
+                    } else {
+                        done(true);
+                    }
+                }
+            });
+        }
+        async function settleTargetImages(entries) {
+            if (entries.length === 0) {
+                return { totalCount: 0, loadedCount: 0, failedCount: 0, pendingCount: 0, timedOut: false };
+            }
+            let settledCount = 0;
+            let loadedCount = 0;
+            let failedCount = 0;
+            let timedOut = false;
+            const checks = entries.map(entry =>
+                waitForSingleImage(entry).then(ok => {
+                    settledCount += 1;
+                    if (ok) loadedCount += 1;
+                    else failedCount += 1;
+                }, () => {
+                    settledCount += 1;
+                    failedCount += 1;
+                })
+            );
+            let timer = null;
+            await Promise.race([
+                Promise.all(checks),
+                new Promise(resolve => {
+                    timer = setTimeout(() => {
+                        timedOut = true;
+                        resolve();
+                    }, 4000);
+                })
+            ]);
+            if (timer !== null) clearTimeout(timer);
+            const pendingCount = Math.max(0, entries.length - settledCount);
+            return { totalCount: entries.length, loadedCount, failedCount, pendingCount, timedOut };
+        }
+        function evaluateReadiness(imageState, visibleTextLength) {
+            const hasViewportText = visibleTextLength > 0;
+            const contentKind = imageState.totalCount === 0
+                ? 'textOnly'
+                : (hasViewportText ? 'mixed' : 'imageOnly');
+            const hasVisibleImage = imageState.loadedCount > 0;
+            const targetImagesReady = imageState.totalCount === 0
+                ? true
+                : (imageState.timedOut
+                    ? false
+                    : (hasViewportText ? imageState.pendingCount === 0 : hasVisibleImage));
+            let failureReason = null;
+            if (imageState.timedOut) {
+                failureReason = '页面图片加载超时，请重试或返回目录';
+            } else if (imageState.totalCount > 0 && !hasViewportText && !hasVisibleImage) {
+                failureReason = '图片加载失败或已损坏，请重试或返回目录';
+            }
+            return {
+                contentKind,
+                hasViewportText,
+                hasVisibleImage,
+                targetImagesReady,
+                timedOut: imageState.timedOut,
+                failedImageCount: imageState.failedCount,
+                failureReason
+            };
+        }
+        const documentTextLength = measureDocumentVisibleTextLength();
+        const allImages = collectAllVisibleImages();
+        if (fixedLayout) {
+            const imageState = await settleTargetImages(allImages);
+            if (reading.revision !== revision) return null;
+            reading.pageCanvas = reading.prepareFixedCanvas();
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            if (reading.revision !== revision) return null;
+            const readiness = evaluateReadiness(imageState, documentTextLength);
+            reading.anchor = target;
+            reading.restoring = false;
+            return { ...reading.metrics(), canvas: reading.pageCanvas, ...readiness };
+        }
+        const ratio = preservePosition ? reading.metrics().progress : progression;
+        if (isolatesFootnote && !reading.noteIsolated && !reading.isolateFootnote(target)) return null;
+        await document.fonts?.ready;
+        if (reading.revision !== revision) return null;
+        if (adaptsWideTables) reading.prepareWideTables(tableScrollLabel);
+        const anchor = !preservePosition && !isolatesFootnote ? target : null;
+        if (anchor) {
+            anchor.scrollIntoView();
+        } else {
+            const surface = document.scrollingElement || document.documentElement;
+            scrollTo(0, Math.max(0, surface.scrollHeight - innerHeight) * Math.min(1, Math.max(0, ratio)));
+        }
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        if (reading.revision !== revision) return null;
+        let targetImages = allImages.filter(entry => {
+            if (anchor && anchor.contains(entry.el)) return true;
+            const rect = entry.el.getBoundingClientRect();
+            if (entry.el.loading === 'lazy' && rect.top >= innerHeight) return false;
+            return rect.bottom >= -innerHeight * 0.1 && rect.top <= innerHeight * 1.05;
+        });
+        if (documentTextLength === 0 && targetImages.length === 0 && allImages.length > 0) {
+            targetImages = allImages;
+        }
+        const imageState = await settleTargetImages(targetImages.length > 0 ? targetImages : (documentTextLength === 0 ? allImages : []));
+        if (reading.revision !== revision) return null;
+        if (anchor) {
+            anchor.scrollIntoView();
+        } else if (!preservePosition && ratio > 0) {
+            const surface = document.scrollingElement || document.documentElement;
+            scrollTo(0, Math.max(0, surface.scrollHeight - innerHeight) * Math.min(1, Math.max(0, ratio)));
+        }
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        if (reading.revision !== revision) return null;
+        const viewportTextLength = measureViewportVisibleTextLength();
+        const readiness = evaluateReadiness(imageState, viewportTextLength);
+        if (!preservePosition) {
+            reading.anchor = anchor;
+            reading.anchorTop = anchor?.getBoundingClientRect().top;
+        }
+        const metrics = reading.metrics();
+        reading.lastReportedAtAnchor = metrics.isAtAnchor;
+        reading.restoring = false;
+        return { ...metrics, ...readiness };
+        """#
+
+    static func makeReadySignal(
+        from payload: [String: Any]?,
+        navigationRevision: Int,
+        documentURL: URL,
+        fragment: String?
+    ) -> LocalEPUBReadySignal {
+        let kindRaw = payload?["contentKind"] as? String ?? "textOnly"
+        let contentKind = LocalEPUBChapterContentKind(rawValue: kindRaw) ?? .textOnly
+        let hasViewportText = payload?["hasViewportText"] as? Bool
+        let hasVisibleImage = payload?["hasVisibleImage"] as? Bool == true
+        let targetImagesReady = payload?["targetImagesReady"] as? Bool ?? true
+        let timedOut = payload?["timedOut"] as? Bool == true
+        let failedImageCount = payload?["failedImageCount"] as? Int ?? 0
+        let failureReason = payload?["failureReason"] as? String
+        return LocalEPUBReadySignal(
+            navigationRevision: navigationRevision,
+            documentURL: documentURL,
+            fragment: fragment,
+            contentKind: contentKind,
+            hasVisibleImage: hasVisibleImage,
+            targetImagesReady: targetImagesReady,
+            timedOut: timedOut,
+            failedImageCount: failedImageCount,
+            failureReason: failureReason,
+            hasViewportText: hasViewportText
+        )
+    }
+
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         private struct Request: Equatable {
             let document: URL
@@ -4431,250 +4762,7 @@ private struct LocalEPUBReader: UIViewRepresentable {
                 "fixedLayout": fixedSurface != nil,
                 "tableScrollLabel": String(localized: "可横向滚动的表格")
             ]
-            view.callAsyncJavaScript("""
-                const reading = globalThis.mtskLocalReading;
-                reading.revision = revision;
-                reading.restoring = true;
-                reading.fixedLayout = fixedLayout;
-                const html = 'http://www.w3.org/1999/xhtml';
-                if (document.head) {
-                    if (!reading.style) {
-                        reading.style = document.createElementNS(html, 'style');
-                        document.head.appendChild(reading.style);
-                    }
-                    reading.style.textContent = css;
-                }
-                const target = fragment ? document.getElementById(fragment) || document.getElementsByName?.(fragment)?.[0] : null;
-                function isElementVisible(el) {
-                    if (!el) return false;
-                    let current = el;
-                    while (current && current.nodeType === 1) {
-                        const style = getComputedStyle(current);
-                        if (style.display === 'none' || style.visibility === 'hidden') return false;
-                        if (current === document.documentElement) break;
-                        current = current.parentElement;
-                    }
-                    return true;
-                }
-                function isExternalBlockedImageURL(raw) {
-                    if (!raw) return false;
-                    try {
-                        const resolved = new URL(raw, document.baseURI);
-                        return resolved.protocol === 'http:' || resolved.protocol === 'https:';
-                    } catch (_) {
-                        return false;
-                    }
-                }
-                function measureVisibleTextLength() {
-                    const body = document.body;
-                    if (!body) return 0;
-                    if (typeof body.innerText === 'string') {
-                        return body.innerText.replace(/\\s+/g, '').length;
-                    }
-                    let count = 0;
-                    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-                    let node;
-                    while ((node = walker.nextNode())) {
-                        const parent = node.parentElement;
-                        if (!parent) continue;
-                        const tag = parent.localName?.toLowerCase() || '';
-                        if (tag === 'style' || tag === 'script' || tag === 'title') continue;
-                        if (!isElementVisible(parent)) continue;
-                        count += (node.nodeValue || '').replace(/\\s+/g, '').length;
-                        if (count > 0) break;
-                    }
-                    return count;
-                }
-                function collectAllVisibleImages() {
-                    const seen = new Set();
-                    const list = [];
-                    const htmlImgs = document.querySelectorAll('img');
-                    for (const el of htmlImgs) {
-                        const src = el.getAttribute('src') || el.currentSrc || '';
-                        if (isExternalBlockedImageURL(src)) continue;
-                        if (!seen.has(el) && isElementVisible(el)) {
-                            seen.add(el);
-                            list.push({ el, kind: 'html' });
-                        }
-                    }
-                    const svgNS = document.getElementsByTagNameNS ? Array.from(document.getElementsByTagNameNS('http://www.w3.org/2000/svg', 'image')) : [];
-                    const svgQuery = Array.from(document.querySelectorAll('image'));
-                    for (const el of svgNS.concat(svgQuery)) {
-                        const rawHref = el.getAttribute('href')
-                            || el.getAttributeNS?.('http://www.w3.org/1999/xlink', 'href')
-                            || el.getAttribute('xlink:href')
-                            || '';
-                        if (isExternalBlockedImageURL(rawHref)) continue;
-                        if (!seen.has(el) && isElementVisible(el)) {
-                            seen.add(el);
-                            list.push({ el, kind: 'svg' });
-                        }
-                    }
-                    return list;
-                }
-                function waitForSingleImage(entry) {
-                    if (entry.kind === 'html') {
-                        const img = entry.el;
-                        if (img.complete) {
-                            if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                                return (img.decode ? img.decode().catch(() => {}) : Promise.resolve()).then(() => img.naturalWidth > 0 && img.naturalHeight > 0);
-                            }
-                            return Promise.resolve(false);
-                        }
-                        return new Promise(resolve => {
-                            const finish = () => {
-                                img.removeEventListener('load', finish);
-                                img.removeEventListener('error', finish);
-                                const ok = img.complete && img.naturalWidth > 0 && img.naturalHeight > 0;
-                                if (ok && img.decode) {
-                                    img.decode().catch(() => {}).finally(() => resolve(img.naturalWidth > 0 && img.naturalHeight > 0));
-                                } else {
-                                    resolve(ok);
-                                }
-                            };
-                            img.addEventListener('load', finish, { once: true });
-                            img.addEventListener('error', finish, { once: true });
-                        });
-                    }
-                    const svgImg = entry.el;
-                    const rawHref = svgImg.getAttribute('href')
-                        || svgImg.getAttributeNS?.('http://www.w3.org/1999/xlink', 'href')
-                        || svgImg.getAttribute('xlink:href')
-                        || '';
-                    if (!rawHref) {
-                        const rect = svgImg.getBoundingClientRect();
-                        return Promise.resolve(rect.width > 0 && rect.height > 0);
-                    }
-                    let resolvedURL = rawHref;
-                    try { resolvedURL = new URL(rawHref, document.baseURI).href; } catch (_) {}
-                    return new Promise(resolve => {
-                        const probe = new Image();
-                        let settled = false;
-                        const done = ok => {
-                            if (settled) return;
-                            settled = true;
-                            probe.onload = null;
-                            probe.onerror = null;
-                            resolve(ok);
-                        };
-                        probe.onload = () => {
-                            const ok = probe.naturalWidth > 0 && probe.naturalHeight > 0;
-                            if (ok && probe.decode) {
-                                probe.decode().catch(() => {}).finally(() => done(probe.naturalWidth > 0 && probe.naturalHeight > 0));
-                            } else {
-                                done(ok);
-                            }
-                        };
-                        probe.onerror = () => done(false);
-                        probe.src = resolvedURL;
-                        if (probe.complete && probe.naturalWidth > 0 && probe.naturalHeight > 0) {
-                            if (probe.decode) {
-                                probe.decode().catch(() => {}).finally(() => done(probe.naturalWidth > 0 && probe.naturalHeight > 0));
-                            } else {
-                                done(true);
-                            }
-                        }
-                    });
-                }
-                async function inspectReadiness(entries, visibleTextLength) {
-                    const contentKind = entries.length === 0
-                        ? 'textOnly'
-                        : (visibleTextLength === 0 ? 'imageOnly' : 'mixed');
-                    if (entries.length === 0) {
-                        return { contentKind, hasVisibleImage: false, targetImagesReady: true, timedOut: false, failedImageCount: 0, failureReason: null };
-                    }
-                    let settledCount = 0;
-                    let loadedCount = 0;
-                    let failedCount = 0;
-                    let timedOut = false;
-                    const checks = entries.map(entry =>
-                        waitForSingleImage(entry).then(ok => {
-                            settledCount += 1;
-                            if (ok) loadedCount += 1;
-                            else failedCount += 1;
-                        }, () => {
-                            settledCount += 1;
-                            failedCount += 1;
-                        })
-                    );
-                    let timer = null;
-                    await Promise.race([
-                        Promise.all(checks),
-                        new Promise(resolve => {
-                            timer = setTimeout(() => {
-                                timedOut = true;
-                                resolve();
-                            }, 4000);
-                        })
-                    ]);
-                    if (timer !== null) clearTimeout(timer);
-                    const pendingCount = Math.max(0, entries.length - settledCount);
-                    const hasVisibleImage = loadedCount > 0;
-                    const targetImagesReady = contentKind === 'imageOnly'
-                        ? (!timedOut && loadedCount > 0)
-                        : (!timedOut && pendingCount === 0);
-                    let failureReason = null;
-                    if (timedOut) {
-                        failureReason = '页面图片加载超时，请重试或返回目录';
-                    } else if (contentKind === 'imageOnly' && loadedCount === 0) {
-                        failureReason = '图片加载失败或已损坏，请重试或返回目录';
-                    }
-                    return { contentKind, hasVisibleImage, targetImagesReady, timedOut, failedImageCount: failedCount, failureReason };
-                }
-                const visibleTextLength = measureVisibleTextLength();
-                const allImages = collectAllVisibleImages();
-                if (fixedLayout) {
-                    const readiness = await inspectReadiness(allImages, visibleTextLength);
-                    if (reading.revision !== revision) return null;
-                    reading.pageCanvas = reading.prepareFixedCanvas();
-                    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-                    if (reading.revision !== revision) return null;
-                    reading.anchor = target;
-                    reading.restoring = false;
-                    return { ...reading.metrics(), canvas: reading.pageCanvas, ...readiness };
-                }
-                const ratio = preservePosition ? reading.metrics().progress : progression;
-                if (isolatesFootnote && !reading.noteIsolated && !reading.isolateFootnote(target)) return null;
-                await document.fonts?.ready;
-                if (reading.revision !== revision) return null;
-                if (adaptsWideTables) reading.prepareWideTables(tableScrollLabel);
-                const anchor = !preservePosition && !isolatesFootnote ? target : null;
-                if (anchor) {
-                    anchor.scrollIntoView();
-                } else {
-                    const surface = document.scrollingElement || document.documentElement;
-                    scrollTo(0, Math.max(0, surface.scrollHeight - innerHeight) * Math.min(1, Math.max(0, ratio)));
-                }
-                await new Promise(resolve => requestAnimationFrame(resolve));
-                if (reading.revision !== revision) return null;
-                let targetImages = allImages.filter(entry => {
-                    if (anchor && anchor.contains(entry.el)) return true;
-                    const rect = entry.el.getBoundingClientRect();
-                    if (entry.el.loading === 'lazy' && rect.top >= innerHeight) return false;
-                    return rect.bottom >= -innerHeight * 0.1 && rect.top <= innerHeight * 1.05;
-                });
-                if (visibleTextLength === 0 && targetImages.length === 0 && allImages.length > 0) {
-                    targetImages = allImages;
-                }
-                const readiness = await inspectReadiness(targetImages.length > 0 ? targetImages : (visibleTextLength === 0 ? allImages : []), visibleTextLength);
-                if (reading.revision !== revision) return null;
-                if (anchor) {
-                    anchor.scrollIntoView();
-                } else if (!preservePosition && ratio > 0) {
-                    const surface = document.scrollingElement || document.documentElement;
-                    scrollTo(0, Math.max(0, surface.scrollHeight - innerHeight) * Math.min(1, Math.max(0, ratio)));
-                }
-                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-                if (reading.revision !== revision) return null;
-                if (!preservePosition) {
-                    reading.anchor = anchor;
-                    reading.anchorTop = anchor?.getBoundingClientRect().top;
-                }
-                const metrics = reading.metrics();
-                reading.lastReportedAtAnchor = metrics.isAtAnchor;
-                reading.restoring = false;
-                return { ...metrics, ...readiness };
-                """, arguments: arguments, in: nil, in: .defaultClient) { [weak self] result in
+            view.callAsyncJavaScript(LocalEPUBReader.applyPositionScript, arguments: arguments, in: nil, in: .defaultClient) { [weak self] result in
                 guard let self, self.isReady, self.positionRevision == revision else { return }
                 switch result {
                 case .success(let metrics):
@@ -4683,23 +4771,11 @@ private struct LocalEPUBReader: UIViewRepresentable {
                         return
                     }
                     let payload = metrics as? [String: Any]
-                    let kindRaw = payload?["contentKind"] as? String ?? "textOnly"
-                    let contentKind = LocalEPUBChapterContentKind(rawValue: kindRaw) ?? .textOnly
-                    let hasVisibleImage = payload?["hasVisibleImage"] as? Bool == true
-                    let targetImagesReady = payload?["targetImagesReady"] as? Bool ?? true
-                    let timedOut = payload?["timedOut"] as? Bool == true
-                    let failedImageCount = payload?["failedImageCount"] as? Int ?? 0
-                    let failureReason = payload?["failureReason"] as? String
-                    let signal = LocalEPUBReadySignal(
+                    let signal = LocalEPUBReader.makeReadySignal(
+                        from: payload,
                         navigationRevision: request.revision,
                         documentURL: request.document,
-                        fragment: request.fragment,
-                        contentKind: contentKind,
-                        hasVisibleImage: hasVisibleImage,
-                        targetImagesReady: targetImagesReady,
-                        timedOut: timedOut,
-                        failedImageCount: failedImageCount,
-                        failureReason: failureReason
+                        fragment: request.fragment
                     )
                     if let fixedSurface = self.fixedSurface,
                        LocalEPUBReadinessPolicy.evaluate(signal) == .ready {
@@ -4813,6 +4889,7 @@ struct LocalEPUBReadySignal: Equatable {
     let documentURL: URL
     let fragment: String?
     let contentKind: LocalEPUBChapterContentKind
+    let hasViewportText: Bool
     let hasVisibleImage: Bool
     let targetImagesReady: Bool
     let timedOut: Bool
@@ -4828,12 +4905,14 @@ struct LocalEPUBReadySignal: Equatable {
         targetImagesReady: Bool = true,
         timedOut: Bool = false,
         failedImageCount: Int = 0,
-        failureReason: String? = nil
+        failureReason: String? = nil,
+        hasViewportText: Bool? = nil
     ) {
         self.navigationRevision = navigationRevision
         self.documentURL = documentURL
         self.fragment = fragment
         self.contentKind = contentKind
+        self.hasViewportText = hasViewportText ?? (contentKind != .imageOnly)
         self.hasVisibleImage = hasVisibleImage
         self.targetImagesReady = targetImagesReady
         self.timedOut = timedOut
@@ -4851,6 +4930,9 @@ enum LocalEPUBReadinessPolicy {
     static func evaluate(_ signal: LocalEPUBReadySignal) -> Outcome {
         if signal.timedOut {
             return .failed(signal.failureReason ?? "页面内容加载超时，请重试或返回目录")
+        }
+        if !signal.hasViewportText, signal.failedImageCount > 0, !signal.hasVisibleImage {
+            return .failed(signal.failureReason ?? "图片内容未能正常显示，请重试或返回目录")
         }
         switch signal.contentKind {
         case .textOnly:
