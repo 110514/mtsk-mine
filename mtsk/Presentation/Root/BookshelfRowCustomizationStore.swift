@@ -83,6 +83,21 @@ final class BookshelfRowCustomizationStore: ObservableObject {
         return true
     }
 
+    /// 应用当前编辑布局，同时保留已保存样式库中最新的个人样式列表，避免旧草稿快照覆盖刚保存的样式。
+    @discardableResult
+    func applyConfiguration(_ configuration: BookshelfRowCustomizationConfiguration) -> Bool {
+        var next = library
+        next.current = configuration
+        next.normalize()
+        guard let encoded = Self.encode(next) else { return false }
+        if next != library { library = next }
+        if defaults.string(forKey: Self.storageKey) != encoded {
+            defaults.set(encoded, forKey: Self.storageKey)
+        }
+        saveDraft(next)
+        return true
+    }
+
     nonisolated static func decode(_ raw: String) -> ShelfLayoutLibrary? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return nil }

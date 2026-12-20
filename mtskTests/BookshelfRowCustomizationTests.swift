@@ -841,4 +841,34 @@ final class BookshelfRowCustomizationTests: XCTestCase {
         XCTAssertEqual(ShelfLayoutLibrary.unnamedStyleName(existing: [first, second]), "自定义 3")
         XCTAssertEqual(ShelfLayoutLibrary.unnamedStyleName(existing: [other]), "自定义")
     }
+
+    @MainActor
+    func testUndoLayoutAndApplyKeepsSavedStylesAddedAfterHistorySnapshot() throws {
+        let suiteName = "bookshelf.customization.undoApply.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = BookshelfRowCustomizationStore(defaults: defaults)
+        let initialCurrent = store.library.current
+
+        var adjusted = initialCurrent
+        adjusted.lines = ShelfLayoutPreset.compact.lines
+        // 布局回退历史只保存 current 快照；另存 A 立即写入已保存样式库，不进入回退历史。
+        let historySnapshot = initialCurrent
+        let styleA = ShelfLayoutEntry(name: "A", configuration: adjusted)
+        XCTAssertTrue(store.persistSavedStyles([styleA]))
+
+        var draftAfterUndo = store.editingLibrary()
+        draftAfterUndo.current = historySnapshot
+        draftAfterUndo.saved = []
+        store.saveDraft(draftAfterUndo)
+        XCTAssertEqual(store.library.saved.map(\.name), ["A"])
+        XCTAssertEqual(store.library.current, initialCurrent)
+
+        XCTAssertTrue(store.applyConfiguration(historySnapshot))
+        let reopened = BookshelfRowCustomizationStore(defaults: defaults)
+        XCTAssertEqual(reopened.library.current, initialCurrent)
+        XCTAssertEqual(reopened.library.saved.map(\.name), ["A"])
+        XCTAssertEqual(reopened.library.saved.first?.configuration.lines, ShelfLayoutPreset.compact.lines)
+        XCTAssertEqual(reopened.editingLibrary().saved.map(\.name), ["A"])
+    }
 }

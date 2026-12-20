@@ -6,7 +6,7 @@ struct BookshelfCustomizationView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var draft = ShelfLayoutLibrary()
     @State private var loaded = false
-    @State private var history: [ShelfLayoutLibrary] = []
+    @State private var history: [BookshelfRowCustomizationConfiguration] = []
     @State private var selected: ShelfCustomField?
     @State private var sample: ShelfPreviewSample = .regular
     @State private var panel: Panel?
@@ -455,8 +455,11 @@ struct BookshelfCustomizationView: View {
         change(&next)
         if resetBaseline { styleBaseline = next.current }
         guard next != draft else { return }
-        history.append(draft)
-        if history.count > 40 { history.removeFirst() }
+        // 布局回退只记录 current；个人样式的保存、重命名、删除等不进入回退历史。
+        if next.current != draft.current {
+            history.append(draft.current)
+            if history.count > 40 { history.removeFirst() }
+        }
         if feedback { AppHaptics.selection() }
         if animated {
             withAnimation(AppMotion.spring) { draft = next }
@@ -469,21 +472,24 @@ struct BookshelfCustomizationView: View {
     private func undo() {
         guard let previous = history.popLast() else { return }
         AppHaptics.selection()
+        let store = BookshelfRowCustomizationStore.shared
         withAnimation(AppMotion.spring) {
-            draft = previous
+            draft.current = previous
+            draft.saved = store.library.saved
             selected = nil
         }
-        BookshelfRowCustomizationStore.shared.saveDraft(previous)
+        store.saveDraft(draft)
         syncStyleSelectionID()
     }
 
     private func apply() {
         let store = BookshelfRowCustomizationStore.shared
-        guard loaded, store.replace(with: draft) else {
+        guard loaded, store.applyConfiguration(draft.current) else {
             failedToSave = true
             return
         }
-        store.saveDraft(draft)
+        draft.current = store.library.current
+        draft.saved = store.library.saved
         styleBaseline = draft.current
         AppHaptics.success()
         dismiss()
