@@ -241,4 +241,107 @@ final class LocalEPUBFilterAnchorTests: XCTestCase {
         let deletedMapped = LocalBookFilteredContentResolver.anchorOffset(forFragment: "insideDeleted", in: resolved)
         XCTAssertEqual(deletedMapped, (resolved.text as NSString).range(of: "X").location)
     }
+
+    func testDeduplicatingLeadingTitleStripsDuplicateHeadingAndShiftsOffsets() {
+        let raw = "  第一章　Dawn  \r\n\r\n广告词。正文第一句。\n第二段目标词。"
+        let nsRaw = raw as NSString
+        let bodyRange = nsRaw.range(of: "正文第一句")
+        let targetRange = nsRaw.range(of: "目标词")
+        let anchors = ["body": bodyRange.location, "target": targetRange.location]
+
+        // 无净化规则：去重后仅保留正文，锚点与源/显示偏移双向一致。
+        let noFilter = ReaderContentFilter(config: ReaderFilterConfig(rules: []))
+        let plain = LocalBookFilteredContentResolver.resolve(
+            text: raw,
+            anchors: anchors,
+            filter: noFilter,
+            allowsFilter: true,
+            deduplicatingLeadingTitle: "第一章 Dawn"
+        )
+        XCTAssertEqual(plain.text, "广告词。正文第一句。\n第二段目标词。")
+        let plainBody = (plain.text as NSString).range(of: "正文第一句")
+        XCTAssertEqual(plain.anchors["body"], plainBody.location)
+        XCTAssertEqual(plain.displayOffset(forSourceOffset: bodyRange.location), plainBody.location)
+        XCTAssertEqual(plain.sourceOffset(forDisplayOffset: plainBody.location), bodyRange.location)
+        XCTAssertEqual(plain.displayRange(forSourceRange: targetRange), (plain.text as NSString).range(of: "目标词"))
+        XCTAssertEqual(plain.sourceRange(forDisplayRange: (plain.text as NSString).range(of: "目标词")), targetRange)
+
+        // 有净化规则：净化与去重叠加后偏移映射依然准确。
+        let adRule = ReaderFilterRule(
+            name: "去广告",
+            pattern: "广告词。",
+            replacement: "",
+            isRegex: false,
+            isEnabled: true,
+            scopeTitle: false,
+            scopeContent: true
+        )
+        let activeFilter = ReaderContentFilter(config: ReaderFilterConfig(rules: [adRule]))
+        let filtered = LocalBookFilteredContentResolver.resolve(
+            text: raw,
+            anchors: anchors,
+            filter: activeFilter,
+            allowsFilter: true,
+            deduplicatingLeadingTitle: "第一章 dawn"
+        )
+        XCTAssertEqual(filtered.text, "正文第一句。\n第二段目标词。")
+        XCTAssertEqual(filtered.anchors["body"], 0)
+        XCTAssertEqual(filtered.sourceRange(forDisplayRange: NSRange(location: 0, length: "正文第一句".utf16.count)), bodyRange)
+        XCTAssertEqual(
+            filtered.anchors["target"],
+            (filtered.text as NSString).range(of: "目标词").location
+        )
+    }
+
+    func testDeduplicatingLeadingTitlePreservesNonMatchingTitleOnlyAndImageLines() {
+        let noFilter = ReaderContentFilter(config: ReaderFilterConfig(rules: []))
+
+        let differentFirstLine = "序言开头\n正文内容。"
+        XCTAssertEqual(
+            LocalBookFilteredContentResolver.resolve(
+                text: differentFirstLine,
+                anchors: [:],
+                filter: noFilter,
+                allowsFilter: true,
+                deduplicatingLeadingTitle: "第一章"
+            ).text,
+            differentFirstLine
+        )
+
+        let titleOnly = "第一章\n   \n"
+        XCTAssertEqual(
+            LocalBookFilteredContentResolver.resolve(
+                text: titleOnly,
+                anchors: [:],
+                filter: noFilter,
+                allowsFilter: true,
+                deduplicatingLeadingTitle: "第一章"
+            ).text,
+            titleOnly
+        )
+
+        let imageFirstLine = "<img src=\"cover.png\"/>第一章\n正文内容。"
+        XCTAssertEqual(
+            LocalBookFilteredContentResolver.resolve(
+                text: imageFirstLine,
+                anchors: [:],
+                filter: noFilter,
+                allowsFilter: true,
+                deduplicatingLeadingTitle: "第一章"
+            ).text,
+            imageFirstLine
+        )
+
+        let inlineAttachmentHeading = "第一章\u{FFFC}\n正文内容\u{FFFC}。"
+        XCTAssertEqual(
+            LocalBookFilteredContentResolver.resolve(
+                text: inlineAttachmentHeading,
+                anchors: [:],
+                filter: noFilter,
+                allowsFilter: true,
+                deduplicatingLeadingTitle: "第一章\u{FFFC}"
+            ).text,
+            inlineAttachmentHeading
+        )
+    }
 }

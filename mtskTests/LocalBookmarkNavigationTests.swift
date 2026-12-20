@@ -1179,4 +1179,102 @@ final class LocalBookmarkNavigationTests: XCTestCase {
         let restoredVisibleRange = try XCTUnwrap(targetHost.currentVisibleSourceUTF16Range)
         XCTAssertTrue(NSLocationInRange(page4Offset, restoredVisibleRange))
     }
+
+    func testEPUBReadinessPolicyDistinguishesTextMixedAndImageOnlyChaptersAndRejectsTimeouts() {
+        let docURL = URL(fileURLWithPath: "/tmp/page1.xhtml")
+
+        let textReady = LocalEPUBReadySignal(
+            navigationRevision: 1,
+            documentURL: docURL,
+            fragment: nil,
+            contentKind: .textOnly,
+            hasVisibleImage: false,
+            targetImagesReady: true,
+            timedOut: false
+        )
+        XCTAssertEqual(LocalEPUBReadinessPolicy.evaluate(textReady), .ready)
+
+        let imageReady = LocalEPUBReadySignal(
+            navigationRevision: 1,
+            documentURL: docURL,
+            fragment: nil,
+            contentKind: .imageOnly,
+            hasVisibleImage: true,
+            targetImagesReady: true,
+            timedOut: false
+        )
+        XCTAssertEqual(LocalEPUBReadinessPolicy.evaluate(imageReady), .ready)
+
+        let imageBroken = LocalEPUBReadySignal(
+            navigationRevision: 1,
+            documentURL: docURL,
+            fragment: nil,
+            contentKind: .imageOnly,
+            hasVisibleImage: false,
+            targetImagesReady: false,
+            timedOut: false,
+            failedImageCount: 1,
+            failureReason: "图片加载失败或已损坏，请重试或返回目录"
+        )
+        XCTAssertEqual(LocalEPUBReadinessPolicy.evaluate(imageBroken), .failed("图片加载失败或已损坏，请重试或返回目录"))
+
+        let mixedPending = LocalEPUBReadySignal(
+            navigationRevision: 1,
+            documentURL: docURL,
+            fragment: nil,
+            contentKind: .mixed,
+            hasVisibleImage: false,
+            targetImagesReady: false,
+            timedOut: false
+        )
+        if case .failed = LocalEPUBReadinessPolicy.evaluate(mixedPending) {
+            // Expected
+        } else {
+            XCTFail("Expected mixed chapter with unsettled images to fail readiness check")
+        }
+
+        let timedOutText = LocalEPUBReadySignal(
+            navigationRevision: 1,
+            documentURL: docURL,
+            fragment: nil,
+            contentKind: .textOnly,
+            hasVisibleImage: false,
+            targetImagesReady: true,
+            timedOut: true,
+            failureReason: "页面图片加载超时，请重试或返回目录"
+        )
+        XCTAssertEqual(LocalEPUBReadinessPolicy.evaluate(timedOutText), .failed("页面图片加载超时，请重试或返回目录"))
+    }
+
+    func testLocalCatalogJumpDecisionSeparatesCatalogDismissalFromRetryWaitingSession() {
+        XCTAssertTrue(LocalCatalogJumpDecision.shouldEstablishWaitingSession(shouldDismissCatalog: true, isExplicitRetry: false))
+        XCTAssertTrue(LocalCatalogJumpDecision.shouldEstablishWaitingSession(shouldDismissCatalog: false, isExplicitRetry: true))
+        XCTAssertFalse(LocalCatalogJumpDecision.shouldEstablishWaitingSession(shouldDismissCatalog: false, isExplicitRetry: false))
+    }
+
+    func testLocalCatalogJumpDecisionRejectsStaleReflowPageSelections() {
+        // 无进行中跳转时始终接受。
+        XCTAssertTrue(LocalCatalogJumpDecision.shouldAcceptReflowPageSelection(
+            expectedChapterIndex: nil,
+            usesOriginalEPUB: false,
+            selectionChapterIndex: 10
+        ))
+        // 进行中重排跳转只接受目标章索引。
+        XCTAssertTrue(LocalCatalogJumpDecision.shouldAcceptReflowPageSelection(
+            expectedChapterIndex: 500,
+            usesOriginalEPUB: false,
+            selectionChapterIndex: 500
+        ))
+        XCTAssertFalse(LocalCatalogJumpDecision.shouldAcceptReflowPageSelection(
+            expectedChapterIndex: 500,
+            usesOriginalEPUB: false,
+            selectionChapterIndex: 10
+        ))
+        // 原版 EPUB 跳转不走重排拦截。
+        XCTAssertTrue(LocalCatalogJumpDecision.shouldAcceptReflowPageSelection(
+            expectedChapterIndex: 500,
+            usesOriginalEPUB: true,
+            selectionChapterIndex: 10
+        ))
+    }
 }
