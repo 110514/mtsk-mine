@@ -610,7 +610,10 @@ struct RootView: View {
                     SourceDetailLoader(alias: alias, library: sourceLibraryViewModel)
                         .environmentObject(container)
                 case .meSettings(let initialDestination):
-                    if initialDestination == .rssSubscriptions {
+                    if initialDestination == .shelfCustomization {
+                        BookshelfCustomizationView()
+                            .hidesNavigationBarCompat(false)
+                    } else if initialDestination == .rssSubscriptions {
                         RSSSubscriptionsPage(container: container)
                             .navigationBarTitleDisplayMode(.inline)
                             .hidesNavigationBarCompat(false)
@@ -1604,6 +1607,8 @@ struct RootView: View {
             isBookshelfEditing = true
         case .manageGroups:
             navigationCoordinator.present(.shelfGroups)
+        case .shelfCustomization:
+            navigationCoordinator.present(.meSettings(initialDestination: .shelfCustomization))
         case .announcement:
             navigationCoordinator.present(.announcement)
         case .about:

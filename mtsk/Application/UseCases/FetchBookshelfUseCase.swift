@@ -147,6 +147,25 @@ struct FetchBookshelfUseCase {
             let total = max(totalChapterNum, cachedChapterCount)
             return Double(total - $0) / Double(total)
         } : nil
+        let storedWholeBookProgress: Double? = {
+            let total = max(totalChapterNum, cachedChapterCount)
+            guard total > 0 else { return nil }
+            if let comic {
+                let safeIndex = min(max(comic.chapterIndex, 0), total - 1)
+                let phase: Double
+                if comic.hasFinishedChapter {
+                    phase = 1
+                } else {
+                    let pages = max(comic.pageCount, 1)
+                    phase = min(max((Double(comic.pageIndex) + comic.progressInPage) / Double(pages), 0), 1)
+                }
+                return min(max((Double(safeIndex) + phase) / Double(total), 0), 1)
+            }
+            guard !declaredComic, let locator = entry.locator else { return nil }
+            let safeIndex = min(max(locator.chapterIndex, 0), total - 1)
+            let phase = min(max(locator.progressPercent, 0), 1)
+            return min(max((Double(safeIndex) + phase) / Double(total), 0), 1)
+        }()
         return BookshelfItemViewData(
             bookID: entry.bookID,
             sourceID: parts.sourceID,
@@ -176,7 +195,8 @@ struct FetchBookshelfUseCase {
             latestCachedChapterTitle: catalog?.latestChapterTitle,
             cachedChapterListURL: catalog?.catalogURL,
             cachedCatalogRevision: catalog?.cacheRevision,
-            groupID: groupID
+            groupID: groupID,
+            storedWholeBookProgress: storedWholeBookProgress
         )
     }
 

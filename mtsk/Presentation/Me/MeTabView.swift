@@ -78,6 +78,12 @@ struct MeTabView: View {
                     .onChangeCompat(of: updateTypeRaw) { _ in
                         BookshelfBackgroundRefreshScheduler.shared.scheduleFromCurrentSettings()
                     }
+                    NavigationLink {
+                        BookshelfCustomizationView()
+                    } label: {
+                        Text("书架自定义")
+                    }
+                    .accessibilityIdentifier("settings.bookshelf.customization")
                     Toggle("新章节通知", isOn: $notifyOnUpdate)
                         .accessibilityIdentifier("settings.bookshelf.notifyOnUpdate")
                         .onChangeCompat(of: notifyOnUpdate) { enabled in
@@ -228,6 +234,8 @@ struct MeTabView: View {
                 SearchSettingsPage()
             case .bookshelfSettings:
                 BookshelfSettingsPage()
+            case .shelfCustomization:
+                BookshelfCustomizationView()
             case .comicReaderSettings:
                 ComicReaderSettingsPage()
             case .rssSubscriptions:
