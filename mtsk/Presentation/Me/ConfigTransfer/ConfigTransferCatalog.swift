@@ -465,6 +465,7 @@ enum ConfigTransferCatalog {
         "reader.bookmarks",                  // 书签
         "bs_pinnedBookIDs",                  // 书架置顶的书（属于书架内容）
         "app.theme.favorites",               // 主题广场本机收藏的主题 ID（可能含本地导入主题）
+        ReaderCatalogDismissDirectionPreference.storageKey, // 各主题本机目录返回方向（第一阶段仅限本机，不随配置/主题包迁移）
         // 诊断、额度与实验开关。
         "com.mtsk.speech.official_listening_quota.v1",
         "com.mtsk.speech.role-analysis.v1",

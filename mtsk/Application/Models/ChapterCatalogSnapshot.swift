@@ -149,6 +149,29 @@ struct ChapterCatalogSnapshot: Sendable {
         return reversed ? Array(offsets.reversed()) : offsets
     }
 
+    /// Reader fullscreen display filtering using continuous 1-based numbering over readable chapters.
+    /// Keeps volume headers unnumbered and leaves `displayOffsets(keyword:reversed:)`, `ChapterItem.index`,
+    /// IDs, URLs, and persisted data untouched.
+    func readerDisplayOffsets(
+        keyword: String,
+        reversed: Bool,
+        numbering: CatalogContinuousNumbering
+    ) -> [Int] {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return reversed ? reverseOffsets : forwardOffsets }
+        let offsets = forwardOffsets.filter { offset in
+            if chapters[offset].title.localizedCaseInsensitiveContains(trimmed) {
+                return true
+            }
+            if hasFilteredTitles && rows[offset].displayTitle.localizedCaseInsensitiveContains(trimmed) {
+                return true
+            }
+            let numberText = numbering.numberSearchText(atOffset: offset)
+            return !numberText.isEmpty && numberText.contains(trimmed)
+        }
+        return reversed ? Array(offsets.reversed()) : offsets
+    }
+
     private static let leadingNumber = try! NSRegularExpression(pattern: #"^\d+\s*[\.\、,，]\s*"#)
 
     static func displayTitle(_ title: String) -> String {
@@ -187,5 +210,41 @@ enum ReaderCatalogOrder {
         let ordinal = number == 0 ? "[0零〇]" : "\(number)"
         return chapter.range(of: #"^第\s*"# + ordinal + #"\s*[章回话話节節]"#,
                              options: .regularExpression) != nil
+    }
+}
+
+/// Continuous 1-based display numbering over clickable/readable (non-volume) chapters in original
+/// unreversed, unfiltered catalog order. Built once per catalog generation for reader fullscreen
+/// display without modifying `ChapterItem.index`, IDs, URLs, progress, or non-reader paths.
+struct CatalogContinuousNumbering: Equatable, Sendable {
+    /// Parallel to the catalog's original `chapters` array by offset:
+    /// `nil` for volume headers, `1...readableChapterCount` for readable chapters (including openable EPUB image pages).
+    let numbersByOffset: [Int?]
+    let readableChapterCount: Int
+
+    init(chapters: [ChapterItem]) {
+        var numbers: [Int?] = []
+        numbers.reserveCapacity(chapters.count)
+        var nextNumber = 0
+        for chapter in chapters {
+            if chapter.isVolume {
+                numbers.append(nil)
+            } else {
+                nextNumber += 1
+                numbers.append(nextNumber)
+            }
+        }
+        self.numbersByOffset = numbers
+        self.readableChapterCount = nextNumber
+    }
+
+    func displayNumber(atOffset offset: Int) -> Int? {
+        guard numbersByOffset.indices.contains(offset) else { return nil }
+        return numbersByOffset[offset]
+    }
+
+    func numberSearchText(atOffset offset: Int) -> String {
+        guard let number = displayNumber(atOffset: offset) else { return "" }
+        return "\(number)"
     }
 }

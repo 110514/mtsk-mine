@@ -28,6 +28,11 @@ final class LocalBookPagingStore: ObservableObject {
         return true
     }
 
+    func cancelPendingLoad() {
+        ticket += 1
+        error = nil
+    }
+
     func load(
         index: Int,
         count: Int,

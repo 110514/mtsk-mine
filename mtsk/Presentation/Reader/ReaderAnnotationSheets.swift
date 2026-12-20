@@ -23,6 +23,70 @@ struct ReaderNoteDraft: Identifiable, Equatable {
     let isExisting: Bool
     let createdAt: Date
 
+    init(
+        id: String,
+        bookID: String,
+        bookTitle: String,
+        sourceID: String,
+        chapterID: String,
+        chapterURL: String,
+        chapterTitle: String,
+        chapterIndex: Int,
+        utf16Location: Int,
+        utf16Length: Int,
+        quoteText: String,
+        prefixContext: String,
+        suffixContext: String,
+        style: BookHighlightStyle,
+        color: BookHighlightColor,
+        noteText: String,
+        isExisting: Bool,
+        createdAt: Date
+    ) {
+        self.id = id
+        self.bookID = bookID
+        self.bookTitle = bookTitle
+        self.sourceID = sourceID
+        self.chapterID = chapterID
+        self.chapterURL = chapterURL
+        self.chapterTitle = chapterTitle
+        self.chapterIndex = chapterIndex
+        self.utf16Location = utf16Location
+        self.utf16Length = utf16Length
+        self.quoteText = quoteText
+        self.prefixContext = prefixContext
+        self.suffixContext = suffixContext
+        self.style = style
+        self.color = color
+        self.noteText = noteText
+        self.isExisting = isExisting
+        self.createdAt = createdAt
+    }
+
+    /// 为已有划线或笔记创建编辑草稿，严格保留原 ID、书源/书籍归属、章节锚点、UTF-16 范围、前后文、摘录与创建时间。
+    init(existing: BookAnnotationEntry, bookTitle: String) {
+        self.init(
+            id: existing.id,
+            bookID: existing.bookID,
+            bookTitle: bookTitle,
+            sourceID: existing.sourceID,
+            chapterID: existing.chapterID,
+            chapterURL: existing.chapterURL,
+            chapterTitle: existing.chapterTitle,
+            chapterIndex: existing.chapterIndex,
+            utf16Location: existing.utf16Location,
+            utf16Length: existing.utf16Length,
+            quoteText: existing.quoteText,
+            prefixContext: existing.prefixContext,
+            suffixContext: existing.suffixContext,
+            style: existing.style,
+            color: existing.color,
+            noteText: existing.noteText ?? "",
+            isExisting: true,
+            createdAt: existing.createdAt
+        )
+    }
+
     func makeEntry(updatedAt: Date = Date()) -> BookAnnotationEntry {
         BookAnnotationEntry(
             id: id,
@@ -167,18 +231,46 @@ final class ReaderAnnotationController: ObservableObject {
         }
     }
 
+    /// 按稳定 ID 打开已有条目的编辑草稿；弹窗前核验仍属当前书且条目存在，绝不借用正文当前选区。
+    @discardableResult
+    func beginEditingExistingAnnotation(
+        id: String,
+        bookID: String,
+        bookTitle: String,
+        onUnavailable: ((String) -> Void)? = nil
+    ) -> Bool {
+        guard loadedBookID == nil || loadedBookID == bookID,
+              let existing = annotations.first(where: { $0.id == id && $0.bookID == bookID }) else {
+            onUnavailable?("笔记已不存在")
+            return false
+        }
+        activeNoteDraft = ReaderNoteDraft(existing: existing, bookTitle: bookTitle)
+        return true
+    }
+
+    @discardableResult
     func saveDraft(
         _ draft: ReaderNoteDraft,
         repository: any BookAnnotationRepositoryProtocol,
         onToast: @escaping (String) -> Void
-    ) async {
+    ) async -> String? {
         let entry = draft.makeEntry()
         do {
             try await repository.save(entry)
+            if loadedBookID == nil || loadedBookID == draft.bookID {
+                if let index = annotations.firstIndex(where: { $0.id == entry.id }) {
+                    annotations[index] = entry
+                } else {
+                    annotations.append(entry)
+                }
+            }
             await load(bookID: draft.bookID, repository: repository)
             publishToast(entry.hasNote ? "笔记已保存" : "已更新划线", onToast: onToast)
+            return nil
         } catch {
-            publishToast("保存失败：\(error.localizedDescription)", onToast: onToast)
+            let message = "保存失败：\(error.localizedDescription)"
+            publishToast(message, onToast: onToast)
+            return message
         }
     }
 
@@ -298,7 +390,9 @@ final class ReaderAnnotationController: ObservableObject {
 
 struct ReaderNoteEditorSheet: View {
     @State private var draft: ReaderNoteDraft
-    let onSave: (ReaderNoteDraft) -> Void
+    @State private var isSaving = false
+    @State private var saveErrorMessage: String?
+    let onSave: (ReaderNoteDraft) async -> String?
     let onDelete: ((String) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
@@ -306,7 +400,7 @@ struct ReaderNoteEditorSheet: View {
 
     init(
         draft: ReaderNoteDraft,
-        onSave: @escaping (ReaderNoteDraft) -> Void,
+        onSave: @escaping (ReaderNoteDraft) async -> String?,
         onDelete: ((String) -> Void)? = nil
     ) {
         _draft = State(initialValue: draft)
@@ -318,6 +412,21 @@ struct ReaderNoteEditorSheet: View {
         CompatibleNavigationRoot {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    if let saveErrorMessage {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(saveErrorMessage)
+                                .appFont(size: 13)
+                                .foregroundStyle(.primary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.orange.opacity(0.12))
+                        )
+                    }
                     quoteSection
                     stylePickerSection
                     noteEditorSection
@@ -333,6 +442,7 @@ struct ReaderNoteEditorSheet: View {
                         }
                         .buttonStyle(.bordered)
                         .tint(.red)
+                        .disabled(isSaving)
                     }
                 }
                 .padding(16)
@@ -343,15 +453,32 @@ struct ReaderNoteEditorSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                        .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
-                        onSave(draft)
-                        dismiss()
+                        guard !isSaving else { return }
+                        isSaving = true
+                        saveErrorMessage = nil
+                        let snapshot = draft
+                        Task {
+                            let error = await onSave(snapshot)
+                            isSaving = false
+                            if let error {
+                                saveErrorMessage = error
+                            } else {
+                                dismiss()
+                            }
+                        }
                     } label: {
-                        Text("保存")
-                            .appFont(size: 16, weight: .semibold)
+                        if isSaving {
+                            ProgressView()
+                        } else {
+                            Text("保存")
+                                .appFont(size: 16, weight: .semibold)
+                        }
                     }
+                    .disabled(isSaving)
                 }
             }
             .onAppear {

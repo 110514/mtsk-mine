@@ -120,6 +120,10 @@ final class ReaderAutoReadSession: ObservableObject {
         }
     }
 
+    static func shouldDisableIdleTimer(keepScreenOn: Bool, isAdvancing: Bool) -> Bool {
+        keepScreenOn || isAdvancing
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
     }

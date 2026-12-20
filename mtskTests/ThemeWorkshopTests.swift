@@ -96,4 +96,119 @@ final class ThemeWorkshopTests: XCTestCase {
         }
         XCTAssertTrue(AppTheme.current === active)
     }
+
+    func testSameIDReinstallPreservesLocalCatalogDismissDirectionAndManifestStaysLocalOnly() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "ThemeWorkshopReinstall.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let previous = AppTheme.current
+        defer {
+            AppTheme.current = previous
+            InkPaperAppearance.apply()
+            try? FileManager.default.removeItem(at: folder)
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let library = ThemeLibrary(directory: folder)
+        let store = AppSkinStore(defaults: defaults, notifications: NotificationCenter(), library: library)
+
+        let v1Data = Data(#"{"schemaVersion":2,"id":"author.river","name":"江雾","version":"1.0.0","base":"refined","layout":{"catalog":"ink"}}"#.utf8)
+        let v1Candidate = try ThemePackage.read(data: v1Data, fileName: ThemeManifest.fileName)
+        try store.install(v1Candidate, activate: true)
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: store.theme, in: defaults), .right)
+
+        // 用户为该主题设置本机目录返回方向 .left
+        ReaderCatalogDismissDirectionPreference.set(.left, forThemeID: "author.river", in: defaults)
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: store.theme, in: defaults), .left)
+
+        // 同 ID 重新导入/覆盖新版本主题包，本机目录返回方向不被抹掉，且主题包原文不含该偏好。
+        let v2Data = Data(#"{"schemaVersion":2,"id":"author.river","name":"江雾 · 修订","version":"1.1.0","base":"classic","layout":{"catalog":"classic"}}"#.utf8)
+        let v2Candidate = try ThemePackage.read(data: v2Data, fileName: ThemeManifest.fileName)
+        try store.install(v2Candidate, activate: true)
+        XCTAssertEqual(store.theme.id, "author.river")
+        XCTAssertEqual(store.theme.title, "江雾 · 修订")
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: store.theme, in: defaults), .left)
+
+        // 导出的主题清单也不携带本机目录返回方向。
+        let persistedManifest = try String(decoding: library.manifestData(id: "author.river"), as: UTF8.self)
+        XCTAssertFalse(persistedManifest.contains("dismissDirection"))
+        XCTAssertFalse(persistedManifest.contains(ReaderCatalogDismissDirectionPreference.storageKey))
+    }
+
+    func testWorkshopAllowsConfiguringBuiltinThemesWithoutSavingCopy() throws {
+        let suite = "ThemeWorkshopBuiltinDirection.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // 从内置「灯下」打开创作草稿（未保存副本），默认方向目标直接指向 builtin.dengxia。
+        let dengxiaDraft = try ThemeDraft(data: ThemeDraft.builtinManifest(.dengxia), copy: true)
+        XCTAssertNil(dengxiaDraft.originalID)
+        XCTAssertEqual(
+            ThemeWorkshopCatalogDirectionModel.defaultTargetID(draft: dengxiaDraft, currentTheme: .dengxia),
+            AppTheme.dengxia.id
+        )
+
+        let targets = ThemeWorkshopCatalogDirectionModel.targets(
+            draft: dengxiaDraft,
+            currentTheme: .dengxia,
+            installed: []
+        )
+        for builtin in AppTheme.builtins {
+            XCTAssertTrue(targets.contains(where: { $0.id == builtin.id && $0.isBuiltin && !$0.isUnsavedDraft }), builtin.id)
+        }
+        let dengxiaTarget = try XCTUnwrap(targets.first(where: { $0.id == AppTheme.dengxia.id }))
+        let classicTarget = try XCTUnwrap(targets.first(where: { $0.id == AppTheme.classic.id }))
+
+        // 直接设置内置主题方向，无需保存副本，且不影响其他内置主题。
+        ReaderCatalogDismissDirectionPreference.set(.down, forThemeID: dengxiaTarget.id, in: defaults)
+        XCTAssertEqual(
+            ThemeWorkshopCatalogDirectionModel.resolvedDirection(
+                for: dengxiaTarget,
+                pendingDraftDirection: nil,
+                in: defaults
+            ),
+            .down
+        )
+        XCTAssertTrue(
+            ThemeWorkshopCatalogDirectionModel.hasCustomDirection(
+                for: dengxiaTarget,
+                pendingDraftDirection: nil,
+                in: defaults
+            )
+        )
+        XCTAssertEqual(
+            ThemeWorkshopCatalogDirectionModel.resolvedDirection(
+                for: classicTarget,
+                pendingDraftDirection: nil,
+                in: defaults
+            ),
+            .right
+        )
+
+        // 重置内置主题恢复默认 .right。
+        ReaderCatalogDismissDirectionPreference.reset(forThemeID: dengxiaTarget.id, in: defaults)
+        XCTAssertEqual(
+            ThemeWorkshopCatalogDirectionModel.resolvedDirection(
+                for: dengxiaTarget,
+                pendingDraftDirection: nil,
+                in: defaults
+            ),
+            .right
+        )
+        XCTAssertFalse(
+            ThemeWorkshopCatalogDirectionModel.hasCustomDirection(
+                for: dengxiaTarget,
+                pendingDraftDirection: nil,
+                in: defaults
+            )
+        )
+
+        // 编辑已有导入主题时，默认目标为该导入主题的稳定 ID。
+        let customData = Data(#"{"schemaVersion":1,"id":"author.mist","name":"薄雾","base":"refined"}"#.utf8)
+        let customDraft = try ThemeDraft(data: customData, copy: false)
+        XCTAssertEqual(
+            ThemeWorkshopCatalogDirectionModel.defaultTargetID(draft: customDraft, currentTheme: .classic),
+            "author.mist"
+        )
+    }
 }

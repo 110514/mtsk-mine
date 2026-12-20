@@ -248,6 +248,24 @@ struct ReaderContentFilter: Sendable {
             let end = sourceOffset(forDisplayOffset: NSMaxRange(range))
             return NSRange(location: start, length: max(0, end - start))
         }
+
+        func strippingPrefix(utf16Length: Int) -> FilteredTextResult {
+            let totalLength = text.utf16.count
+            guard utf16Length > 0, utf16Length < totalLength else { return self }
+            let strippedText = (text as NSString).substring(from: utf16Length)
+            let edit = [OffsetEdit(range: NSRange(location: 0, length: utf16Length), replacementLength: 0)]
+            var mappedAnchors = anchors
+            if !mappedAnchors.isEmpty {
+                ReaderContentFilter.mapUTF16Offsets(&mappedAnchors, through: edit, resultingLength: strippedText.utf16.count)
+                let maxValidOffset = max(0, strippedText.utf16.count - 1)
+                for (key, offset) in mappedAnchors {
+                    mappedAnchors[key] = min(max(0, offset), maxValidOffset)
+                }
+            }
+            var result = FilteredTextResult(text: strippedText, anchors: mappedAnchors)
+            result.edits = edits + [edit]
+            return result
+        }
     }
 
     func apply(to text: String) -> String {

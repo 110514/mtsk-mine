@@ -84,6 +84,24 @@ struct BookExportArchiveEntry: Hashable {
 }
 
 enum BookExportService {
+    /// 笔记按传入顺序导出。空列表由阅读页面提示，不创建空文件。
+    static func makeAnnotationDocument(
+        bookTitle: String,
+        author: String?,
+        entries: [BookAnnotationEntry],
+        generatedAt: Date = Date()
+    ) -> ReaderExportDocument? {
+        guard !entries.isEmpty else { return nil }
+        let markdown = BookAnnotationExportFormatter.markdown(
+            bookTitle: bookTitle, author: author, entries: entries, generatedAt: generatedAt
+        )
+        return ReaderExportDocument(
+            data: Data(markdown.utf8),
+            suggestedFilename: BookAnnotationExportFormatter.suggestedFilename(bookTitle: bookTitle),
+            contentType: UTType(filenameExtension: "md") ?? .plainText
+        )
+    }
+
     static func makeDocument(
         format: ReaderExportFormat,
         bookTitle: String,

@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 struct ReaderAutoReadControls: View {
     @ObservedObject var session: ReaderAutoReadSession
@@ -68,5 +71,58 @@ struct ReaderAutoReadControls: View {
         .buttonStyle(.plain)
         .accessibilityLabel(Text(title))
         .accessibilityIdentifier("reader.autoRead.\(id)")
+    }
+}
+
+private struct ReaderAutoReadLifecycleModifier: ViewModifier {
+    @ObservedObject var session: ReaderAutoReadSession
+    let keepScreenOn: Bool
+    let turnPageType: Int
+    @Environment(\.scenePhase) private var scenePhase
+
+    func body(content: Content) -> some View {
+        content
+            .onChangeCompat(of: keepScreenOn) { value in
+                #if canImport(UIKit)
+                UIApplication.shared.isIdleTimerDisabled = ReaderAutoReadSession.shouldDisableIdleTimer(
+                    keepScreenOn: value,
+                    isAdvancing: session.phase.isAdvancing
+                )
+                #endif
+            }
+            .onChangeCompat(of: session.phase.isAdvancing) { advancing in
+                #if canImport(UIKit)
+                UIApplication.shared.isIdleTimerDisabled = ReaderAutoReadSession.shouldDisableIdleTimer(
+                    keepScreenOn: keepScreenOn,
+                    isAdvancing: advancing
+                )
+                #endif
+            }
+            .onChangeCompat(of: turnPageType) { newType in
+                session.readingModeChanged(to: newType)
+            }
+            .onChangeCompat(of: scenePhase) { phase in
+                if phase != .active {
+                    session.pause()
+                }
+            }
+    }
+}
+
+extension View {
+    /// 统一接线自动阅读共享生命周期（常亮、翻页模式切换、失活暂停）。
+    /// 页面自身的 `onAppear` / `onDisappear` 亮屏恢复与阅读进度保存仍由调用方维护。
+    func readerAutoReadLifecycle(
+        session: ReaderAutoReadSession,
+        keepScreenOn: Bool,
+        turnPageType: Int
+    ) -> some View {
+        modifier(
+            ReaderAutoReadLifecycleModifier(
+                session: session,
+                keepScreenOn: keepScreenOn,
+                turnPageType: turnPageType
+            )
+        )
     }
 }

@@ -310,4 +310,111 @@ final class ReaderGestureSettingsTests: XCTestCase {
         XCTAssertFalse(ReaderLongPressSelectionPreference.migrateLegacyTrialKeyIfNeeded(defaults: targetDefaults))
         XCTAssertFalse(ReaderLongPressSelectionPreference.isEnabled(defaults: targetDefaults))
     }
+
+    func testSameActionMappedAcrossAllDirectionsResolvesAndChecksSupport() {
+        let translations: [(ReaderSwipeDirection, CGPoint)] = [
+            (.up, CGPoint(x: 0, y: -100)),
+            (.down, CGPoint(x: 0, y: 100)),
+            (.left, CGPoint(x: -100, y: 0)),
+            (.right, CGPoint(x: 100, y: 0))
+        ]
+        for (direction, translation) in translations {
+            let config: ReaderSwipeGestureConfiguration
+            switch direction {
+            case .up: config = ReaderSwipeGestureConfiguration(up: .toggleBookmark)
+            case .down: config = ReaderSwipeGestureConfiguration(down: .toggleBookmark)
+            case .left: config = ReaderSwipeGestureConfiguration(left: .toggleBookmark)
+            case .right: config = ReaderSwipeGestureConfiguration(right: .toggleBookmark)
+            }
+            let resolved = ReaderSwipeGesturePolicy.resolvedAction(
+                translation: translation,
+                velocity: .zero,
+                configuration: config
+            )
+            XCTAssertEqual(resolved?.0, direction)
+            XCTAssertEqual(resolved?.1, .toggleBookmark)
+
+            var allowedFeedback = ReaderSwipeGestureFeedbackState()
+            XCTAssertEqual(
+                allowedFeedback.resolveExecution(
+                    action: .toggleBookmark,
+                    isAllowed: true,
+                    supportedActions: ReaderSwipeGestureConfiguration.localSupportedActions(supportsBookmarks: true)
+                ),
+                ReaderSwipeExecutionDecision(action: .toggleBookmark, shouldEmitHaptic: true)
+            )
+
+            var unsupportedFeedback = ReaderSwipeGestureFeedbackState()
+            XCTAssertNil(
+                unsupportedFeedback.resolveExecution(
+                    action: .toggleBookmark,
+                    isAllowed: true,
+                    supportedActions: ReaderSwipeGestureConfiguration.localSupportedActions(supportsBookmarks: false)
+                )
+            )
+
+            var blockedFeedback = ReaderSwipeGestureFeedbackState()
+            XCTAssertNil(
+                blockedFeedback.resolveExecution(
+                    action: .toggleBookmark,
+                    isAllowed: false,
+                    supportedActions: ReaderSwipeGestureConfiguration.onlineSupportedActions
+                )
+            )
+        }
+
+        var noneFeedback = ReaderSwipeGestureFeedbackState()
+        XCTAssertNil(
+            noneFeedback.resolveExecution(
+                action: .none,
+                isAllowed: true,
+                supportedActions: ReaderSwipeGestureConfiguration.onlineSupportedActions
+            )
+        )
+
+        var chromeAllowed = ReaderSwipeGestureFeedbackState()
+        XCTAssertEqual(
+            chromeAllowed.resolveChromeRightSwipeExit(isAllowed: true),
+            ReaderSwipeExecutionDecision(action: .exitReader, shouldEmitHaptic: true)
+        )
+
+        var chromeBlocked = ReaderSwipeGestureFeedbackState()
+        XCTAssertNil(chromeBlocked.resolveChromeRightSwipeExit(isAllowed: false))
+    }
+
+    func testLocalFilteringDoesNotOverwritePersistedOnlineSourceSwitchPreference() throws {
+        let name = "local-filter-preserve-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+
+        defaults.set(ReaderSwipeGestureAction.openSourceSwitch.rawValue, forKey: ReaderSwipeDirection.left.storageKey)
+        defaults.set(ReaderSwipeGestureAction.toggleBookmark.rawValue, forKey: ReaderSwipeDirection.down.storageKey)
+
+        let stored = ReaderSwipeGestureConfiguration.current(defaults: defaults)
+        let localText = stored.filtering(
+            supportedActions: ReaderSwipeGestureConfiguration.localSupportedActions(supportsBookmarks: true)
+        )
+        XCTAssertEqual(localText.left, .none)
+        XCTAssertEqual(localText.down, .toggleBookmark)
+
+        let localPDF = stored.filtering(
+            supportedActions: ReaderSwipeGestureConfiguration.localSupportedActions(supportsBookmarks: false)
+        )
+        XCTAssertEqual(localPDF.left, .none)
+        XCTAssertEqual(localPDF.down, .none)
+
+        // 返回在线阅读时原始持久化偏好必须保持不变。
+        XCTAssertEqual(
+            defaults.string(forKey: ReaderSwipeDirection.left.storageKey),
+            ReaderSwipeGestureAction.openSourceSwitch.rawValue
+        )
+        XCTAssertEqual(
+            defaults.string(forKey: ReaderSwipeDirection.down.storageKey),
+            ReaderSwipeGestureAction.toggleBookmark.rawValue
+        )
+        let onlineReloaded = ReaderSwipeGestureConfiguration.current(defaults: defaults)
+            .filtering(supportedActions: ReaderSwipeGestureConfiguration.onlineSupportedActions)
+        XCTAssertEqual(onlineReloaded.left, .openSourceSwitch)
+        XCTAssertEqual(onlineReloaded.down, .toggleBookmark)
+    }
 }
