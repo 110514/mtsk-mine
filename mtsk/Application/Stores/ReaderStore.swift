@@ -1662,9 +1662,11 @@ final class ReaderStore: ObservableObject {
             return false
         }
 
+        let retryGeneration = navigationGeneration
         switch record.operation {
         case .loadCurrentChapter(let context):
             let retryChapter = await refreshCatalogBeforeRetryIfNeeded(for: currentChapter)
+            guard !Task.isCancelled, bookID == record.bookID, navigationGeneration == retryGeneration else { return false }
             clearContentCache(for: retryChapter)
             return await transitionToChapter(
                 retryChapter,
@@ -1674,6 +1676,7 @@ final class ReaderStore: ObservableObject {
             )
         case .loadSpecificChapter(let chapter, let offset, let context):
             let retryChapter = await refreshCatalogBeforeRetryIfNeeded(for: chapter)
+            guard !Task.isCancelled, bookID == record.bookID, navigationGeneration == retryGeneration else { return false }
             clearContentCache(for: retryChapter)
             return await transitionToChapter(retryChapter, offset: offset, context: context, retry: true)
         case .reloadCatalog:
@@ -1703,7 +1706,9 @@ final class ReaderStore: ObservableObject {
         if let failure = lastChapterLoadFailure,
            failure.bookID == expectedBookID,
            (failure.chapterID == chapter.id || chapterURLMatches(failure.url, chapter.url)) {
+            let retryGeneration = navigationGeneration
             let retryChapter = await refreshCatalogBeforeRetryIfNeeded(for: chapter)
+            guard !Task.isCancelled, bookID == expectedBookID, navigationGeneration == retryGeneration else { return false }
             clearContentCache(for: retryChapter)
             return await transitionToChapter(retryChapter, offset: 0, context: .jumpChapter, retry: true)
         }
