@@ -3982,7 +3982,7 @@ private struct LocalEPUBScrollPosition {
     let isAtAnchor: Bool
 }
 
-struct LocalEPUBReader: UIViewRepresentable {
+private struct LocalEPUBReader: UIViewRepresentable {
     let url: URL
     let root: URL
     let initialProgression: Double
@@ -4080,7 +4080,7 @@ struct LocalEPUBReader: UIViewRepresentable {
         }
     }
 
-    static let observationScript = #"""
+    fileprivate static let observationScript = #"""
     (() => {
         if (document.head && !document.querySelector('meta[name=viewport]')) {
             const viewport = document.createElementNS('http://www.w3.org/1999/xhtml', 'meta');
@@ -4374,6 +4374,181 @@ struct LocalEPUBReader: UIViewRepresentable {
         };
     })();
     """#
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+        private struct Request: Equatable {
+            let document: URL
+            let fragment: String?
+            let revision: Int
+
+            init(url: URL, revision: Int) {
+                var components = URLComponents(url: url, resolvingAgainstBaseURL: true)
+                fragment = components?.fragment
+                components?.fragment = nil
+                components?.query = nil
+                document = components?.url ?? url
+                self.revision = revision
+            }
+        }
+
+        var parent: LocalEPUBReader
+        var isReady = false
+        weak var fixedSurface: LocalEPUBFixedPageSurface?
+        private var request: Request?
+        private var navigation: WKNavigation?
+        private var appliedStyle: LocalPublicationStyle?
+        private var positionRevision = 0
+        private var restoredRevision: Int?
+
+        init(_ parent: LocalEPUBReader) { self.parent = parent }
+
+        func loadIfNeeded(_ view: WKWebView) {
+            guard isReady else { return }
+            let next = Request(url: parent.url, revision: parent.navigationRevision)
+            let previous = request
+            request = next
+            if previous?.document != next.document {
+                positionRevision += 1
+                restoredRevision = nil
+                appliedStyle = nil
+                view.stopLoading()
+                fixedSurface?.beginPageLoad()
+                navigation = view.loadFileURL(next.document, allowingReadAccessTo: parent.root)
+            } else if navigation == nil, previous != next || appliedStyle != parent.style {
+                applyPosition(view, request: next, preservePosition: previous == next)
+            }
+        }
+
+        private func applyPosition(_ view: WKWebView, request: Request, preservePosition: Bool) {
+            positionRevision += 1
+            let revision = positionRevision
+            restoredRevision = nil
+            appliedStyle = parent.style
+            let arguments: [String: Any] = [
+                "revision": revision, "fragment": request.fragment ?? "", "css": parent.style.css,
+                "progression": parent.initialProgression, "preservePosition": preservePosition,
+                "isolatesFootnote": parent.isolatesFootnote, "adaptsWideTables": parent.adaptsWideTables,
+                "fixedLayout": fixedSurface != nil,
+                "tableScrollLabel": String(localized: "可横向滚动的表格")
+            ]
+            view.callAsyncJavaScript(LocalEPUBReadinessBridge.applyPositionScript, arguments: arguments, in: nil, in: .defaultClient) { [weak self] result in
+                guard let self, self.isReady, self.positionRevision == revision else { return }
+                switch result {
+                case .success(let metrics):
+                    if self.parent.isolatesFootnote && !(metrics is [String: Any]) {
+                        self.parent.onError("书中找不到这条脚注。")
+                        return
+                    }
+                    let payload = metrics as? [String: Any]
+                    let signal = LocalEPUBReadinessBridge.makeReadySignal(
+                        from: payload,
+                        navigationRevision: request.revision,
+                        documentURL: request.document,
+                        fragment: request.fragment
+                    )
+                    if let fixedSurface = self.fixedSurface,
+                       LocalEPUBReadinessPolicy.evaluate(signal) == .ready {
+                        let coordinates = payload?["canvas"] as? [String: Any]
+                        let size: CGSize?
+                        if let width = coordinates?["width"] as? Double, let height = coordinates?["height"] as? Double,
+                           width.isFinite, height.isFinite, width > 0, height > 0 {
+                            size = CGSize(width: width, height: height)
+                        } else { size = nil }
+                        fixedSurface.showPage(canvas: size, resetZoom: !preservePosition)
+                    }
+                    self.restoredRevision = revision
+                    self.publishPosition(metrics, restored: true)
+                    self.parent.onNavigationReady?(signal)
+                case .failure(let error):
+                    self.parent.onError("阅读位置无法恢复：\(error.localizedDescription)")
+                }
+            }
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard isReady, message.frameInfo.isMainFrame else { return }
+            if message.name == "localTap" {
+                parent.onTap()
+            } else if message.name == "localProgress" {
+                publishPosition(message.body, restored: false)
+            } else if message.name == "localBookImage", let onImage = parent.onImage,
+                      let data = message.body as? [String: Any], let position = data["position"] as? [String: Any],
+                      let restoredRevision, position["revision"] as? Int == restoredRevision,
+                      let value = data["url"] as? String, let url = URL(string: value) {
+                let image = relativeBookLink(url).flatMap {
+                    LocalEPUBImageReference(path: $0, root: parent.root, alternativeText: data["alt"] as? String ?? "")
+                }
+                publishPosition(position, restored: false)
+                onImage(image, data["fillsViewport"] as? Bool == true)
+            } else if message.name == "localBookLink", let link = message.body as? [String: Any],
+                      let value = link["url"] as? String, let url = URL(string: value), let path = relativeBookLink(url) {
+                if let position = link["position"] { publishPosition(position, restored: false) }
+                if link["isFootnote"] as? Bool == true { parent.onFootnote?(path) }
+                else { parent.onLink(path) }
+            }
+        }
+
+        private func publishPosition(_ value: Any, restored: Bool) {
+            guard let restoredRevision, let metrics = value as? [String: Any],
+                  metrics["revision"] as? Int == restoredRevision,
+                  let progress = metrics["progress"] as? Double, progress.isFinite,
+                  let page = metrics["page"] as? Int, let total = metrics["total"] as? Int, total > 0 else { return }
+            parent.onPosition(LocalEPUBScrollPosition(progression: min(max(progress, 0), 1),
+                page: min(max(page, 0), total - 1), totalPages: total,
+                restored: restored, isAtAnchor: metrics["isAtAnchor"] as? Bool == true))
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard navigation === self.navigation, let request else { return }
+            self.navigation = nil
+            applyPosition(webView, request: request, preservePosition: false)
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard let url = action.request.url, let path = relativeBookLink(url) else {
+                decisionHandler(.cancel)
+                return
+            }
+            if action.navigationType == .linkActivated, action.targetFrame?.isMainFrame != false {
+                decisionHandler(.cancel)
+                parent.onLink(path)
+            } else {
+                decisionHandler(.allow)
+            }
+        }
+
+        private func relativeBookLink(_ url: URL) -> String? {
+            guard url.isFileURL else { return nil }
+            let prefix = parent.root.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+            let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+            guard path.hasPrefix(prefix) else { return nil }
+            let relative = String(path.dropFirst(prefix.count))
+            let encoded = relative.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "%#?"))) ?? relative
+            let fragment = URLComponents(url: url, resolvingAgainstBaseURL: true)?.percentEncodedFragment
+            return encoded + (fragment.map { "#" + $0 } ?? "")
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            guard navigation === self.navigation else { return }
+            self.navigation = nil
+            let failure = error as NSError
+            guard failure.domain != NSURLErrorDomain || failure.code != NSURLErrorCancelled else { return }
+            parent.onError("章节打开失败：\(error.localizedDescription)")
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            self.webView(webView, didFail: navigation, withError: error)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            parent.onError("阅读页面已释放，轻点重试。")
+        }
+    }
+}
+
+enum LocalEPUBReadinessBridge {
+    static var observationScript: String { LocalEPUBReader.observationScript }
 
     static let applyPositionScript = #"""
         const reading = globalThis.mtskLocalReading;
@@ -4704,177 +4879,6 @@ struct LocalEPUBReader: UIViewRepresentable {
             failureReason: failureReason,
             hasViewportText: hasViewportText
         )
-    }
-
-    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
-        private struct Request: Equatable {
-            let document: URL
-            let fragment: String?
-            let revision: Int
-
-            init(url: URL, revision: Int) {
-                var components = URLComponents(url: url, resolvingAgainstBaseURL: true)
-                fragment = components?.fragment
-                components?.fragment = nil
-                components?.query = nil
-                document = components?.url ?? url
-                self.revision = revision
-            }
-        }
-
-        var parent: LocalEPUBReader
-        var isReady = false
-        weak var fixedSurface: LocalEPUBFixedPageSurface?
-        private var request: Request?
-        private var navigation: WKNavigation?
-        private var appliedStyle: LocalPublicationStyle?
-        private var positionRevision = 0
-        private var restoredRevision: Int?
-
-        init(_ parent: LocalEPUBReader) { self.parent = parent }
-
-        func loadIfNeeded(_ view: WKWebView) {
-            guard isReady else { return }
-            let next = Request(url: parent.url, revision: parent.navigationRevision)
-            let previous = request
-            request = next
-            if previous?.document != next.document {
-                positionRevision += 1
-                restoredRevision = nil
-                appliedStyle = nil
-                view.stopLoading()
-                fixedSurface?.beginPageLoad()
-                navigation = view.loadFileURL(next.document, allowingReadAccessTo: parent.root)
-            } else if navigation == nil, previous != next || appliedStyle != parent.style {
-                applyPosition(view, request: next, preservePosition: previous == next)
-            }
-        }
-
-        private func applyPosition(_ view: WKWebView, request: Request, preservePosition: Bool) {
-            positionRevision += 1
-            let revision = positionRevision
-            restoredRevision = nil
-            appliedStyle = parent.style
-            let arguments: [String: Any] = [
-                "revision": revision, "fragment": request.fragment ?? "", "css": parent.style.css,
-                "progression": parent.initialProgression, "preservePosition": preservePosition,
-                "isolatesFootnote": parent.isolatesFootnote, "adaptsWideTables": parent.adaptsWideTables,
-                "fixedLayout": fixedSurface != nil,
-                "tableScrollLabel": String(localized: "可横向滚动的表格")
-            ]
-            view.callAsyncJavaScript(LocalEPUBReader.applyPositionScript, arguments: arguments, in: nil, in: .defaultClient) { [weak self] result in
-                guard let self, self.isReady, self.positionRevision == revision else { return }
-                switch result {
-                case .success(let metrics):
-                    if self.parent.isolatesFootnote && !(metrics is [String: Any]) {
-                        self.parent.onError("书中找不到这条脚注。")
-                        return
-                    }
-                    let payload = metrics as? [String: Any]
-                    let signal = LocalEPUBReader.makeReadySignal(
-                        from: payload,
-                        navigationRevision: request.revision,
-                        documentURL: request.document,
-                        fragment: request.fragment
-                    )
-                    if let fixedSurface = self.fixedSurface,
-                       LocalEPUBReadinessPolicy.evaluate(signal) == .ready {
-                        let coordinates = payload?["canvas"] as? [String: Any]
-                        let size: CGSize?
-                        if let width = coordinates?["width"] as? Double, let height = coordinates?["height"] as? Double,
-                           width.isFinite, height.isFinite, width > 0, height > 0 {
-                            size = CGSize(width: width, height: height)
-                        } else { size = nil }
-                        fixedSurface.showPage(canvas: size, resetZoom: !preservePosition)
-                    }
-                    self.restoredRevision = revision
-                    self.publishPosition(metrics, restored: true)
-                    self.parent.onNavigationReady?(signal)
-                case .failure(let error):
-                    self.parent.onError("阅读位置无法恢复：\(error.localizedDescription)")
-                }
-            }
-        }
-
-        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard isReady, message.frameInfo.isMainFrame else { return }
-            if message.name == "localTap" {
-                parent.onTap()
-            } else if message.name == "localProgress" {
-                publishPosition(message.body, restored: false)
-            } else if message.name == "localBookImage", let onImage = parent.onImage,
-                      let data = message.body as? [String: Any], let position = data["position"] as? [String: Any],
-                      let restoredRevision, position["revision"] as? Int == restoredRevision,
-                      let value = data["url"] as? String, let url = URL(string: value) {
-                let image = relativeBookLink(url).flatMap {
-                    LocalEPUBImageReference(path: $0, root: parent.root, alternativeText: data["alt"] as? String ?? "")
-                }
-                publishPosition(position, restored: false)
-                onImage(image, data["fillsViewport"] as? Bool == true)
-            } else if message.name == "localBookLink", let link = message.body as? [String: Any],
-                      let value = link["url"] as? String, let url = URL(string: value), let path = relativeBookLink(url) {
-                if let position = link["position"] { publishPosition(position, restored: false) }
-                if link["isFootnote"] as? Bool == true { parent.onFootnote?(path) }
-                else { parent.onLink(path) }
-            }
-        }
-
-        private func publishPosition(_ value: Any, restored: Bool) {
-            guard let restoredRevision, let metrics = value as? [String: Any],
-                  metrics["revision"] as? Int == restoredRevision,
-                  let progress = metrics["progress"] as? Double, progress.isFinite,
-                  let page = metrics["page"] as? Int, let total = metrics["total"] as? Int, total > 0 else { return }
-            parent.onPosition(LocalEPUBScrollPosition(progression: min(max(progress, 0), 1),
-                page: min(max(page, 0), total - 1), totalPages: total,
-                restored: restored, isAtAnchor: metrics["isAtAnchor"] as? Bool == true))
-        }
-
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            guard navigation === self.navigation, let request else { return }
-            self.navigation = nil
-            applyPosition(webView, request: request, preservePosition: false)
-        }
-
-        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            guard let url = action.request.url, let path = relativeBookLink(url) else {
-                decisionHandler(.cancel)
-                return
-            }
-            if action.navigationType == .linkActivated, action.targetFrame?.isMainFrame != false {
-                decisionHandler(.cancel)
-                parent.onLink(path)
-            } else {
-                decisionHandler(.allow)
-            }
-        }
-
-        private func relativeBookLink(_ url: URL) -> String? {
-            guard url.isFileURL else { return nil }
-            let prefix = parent.root.standardizedFileURL.resolvingSymlinksInPath().path + "/"
-            let path = url.standardizedFileURL.resolvingSymlinksInPath().path
-            guard path.hasPrefix(prefix) else { return nil }
-            let relative = String(path.dropFirst(prefix.count))
-            let encoded = relative.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "%#?"))) ?? relative
-            let fragment = URLComponents(url: url, resolvingAgainstBaseURL: true)?.percentEncodedFragment
-            return encoded + (fragment.map { "#" + $0 } ?? "")
-        }
-
-        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            guard navigation === self.navigation else { return }
-            self.navigation = nil
-            let failure = error as NSError
-            guard failure.domain != NSURLErrorDomain || failure.code != NSURLErrorCancelled else { return }
-            parent.onError("章节打开失败：\(error.localizedDescription)")
-        }
-
-        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            self.webView(webView, didFail: navigation, withError: error)
-        }
-
-        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-            parent.onError("阅读页面已释放，轻点重试。")
-        }
     }
 }
 

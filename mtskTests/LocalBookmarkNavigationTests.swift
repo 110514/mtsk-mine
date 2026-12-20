@@ -85,6 +85,31 @@ private struct UnlockedLocalBookmarkBackupClient: PremiumStoreClient {
 }
 
 @MainActor
+private final class OriginalEPUBReadinessNoOpMessageHandler: NSObject, WKScriptMessageHandler {
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {}
+}
+
+@MainActor
+private final class OriginalEPUBReadinessLoadDelegate: NSObject, WKNavigationDelegate {
+    var continuation: CheckedContinuation<Void, Error>?
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        continuation?.resume()
+        continuation = nil
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        continuation?.resume(throwing: error)
+        continuation = nil
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        continuation?.resume(throwing: error)
+        continuation = nil
+    }
+}
+
+@MainActor
 final class LocalBookmarkNavigationTests: XCTestCase {
 
     private func makeLongChapterText(prefix: String, paragraphs: Int = 72) -> String {
@@ -1355,25 +1380,6 @@ final class LocalBookmarkNavigationTests: XCTestCase {
     }
 
     private func evaluateOriginalEPUBReadiness(xhtml: String, fileName: String) async throws -> LocalEPUBReadySignal {
-        final class NoOpMessageHandler: NSObject, WKScriptMessageHandler {
-            func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {}
-        }
-        final class LoadDelegate: NSObject, WKNavigationDelegate {
-            var continuation: CheckedContinuation<Void, Error>?
-            func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-                continuation?.resume()
-                continuation = nil
-            }
-            func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-                continuation?.resume(throwing: error)
-                continuation = nil
-            }
-            func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-                continuation?.resume(throwing: error)
-                continuation = nil
-            }
-        }
-
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("epub-viewport-readiness-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -1383,27 +1389,36 @@ final class LocalBookmarkNavigationTests: XCTestCase {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.defaultWebpagePreferences.allowsContentJavaScript = false
-        let messageHandler = NoOpMessageHandler()
+        let messageHandler = OriginalEPUBReadinessNoOpMessageHandler()
         config.userContentController.add(messageHandler, contentWorld: .defaultClient, name: "localProgress")
         config.userContentController.add(messageHandler, contentWorld: .defaultClient, name: "localTap")
         config.userContentController.addUserScript(WKUserScript(
-            source: LocalEPUBReader.observationScript,
+            source: LocalEPUBReadinessBridge.observationScript,
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true,
             in: .defaultClient
         ))
 
         let frame = CGRect(x: 0, y: 0, width: 390, height: 844)
-        let window = UIWindow(frame: frame)
+        let window: UIWindow
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            window = UIWindow(windowScene: scene)
+            window.frame = frame
+        } else {
+            window = UIWindow(frame: frame)
+        }
         let rootVC = UIViewController()
         let webView = WKWebView(frame: frame, configuration: config)
-        let delegate = LoadDelegate()
+        webView.autoresizingMask = []
+        let delegate = OriginalEPUBReadinessLoadDelegate()
         webView.navigationDelegate = delegate
         rootVC.view.frame = frame
         rootVC.view.addSubview(webView)
         window.rootViewController = rootVC
         window.makeKeyAndVisible()
         window.layoutIfNeeded()
+        webView.frame = frame
+        webView.layoutIfNeeded()
 
         defer {
             webView.navigationDelegate = nil
@@ -1432,13 +1447,13 @@ final class LocalBookmarkNavigationTests: XCTestCase {
             "tableScrollLabel": "可横向滚动的表格"
         ]
         let rawResult = try await webView.callAsyncJavaScript(
-            LocalEPUBReader.applyPositionScript,
+            LocalEPUBReadinessBridge.applyPositionScript,
             arguments: arguments,
             in: nil,
-            in: .defaultClient
+            contentWorld: .defaultClient
         )
         let payload = try XCTUnwrap(rawResult as? [String: Any])
-        return LocalEPUBReader.makeReadySignal(
+        return LocalEPUBReadinessBridge.makeReadySignal(
             from: payload,
             navigationRevision: 1,
             documentURL: fileURL,
