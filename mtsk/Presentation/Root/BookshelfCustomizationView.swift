@@ -14,6 +14,8 @@ struct BookshelfCustomizationView: View {
     @State private var failedToSave = false
     @State private var dragSession = UUID()
     @State private var selectedStyleID = "preset.daily"
+    @State private var styleBaseline: BookshelfRowCustomizationConfiguration?
+    @State private var previousSavedStyleCount = 0
 
     private enum Panel: Identifiable {
         case style(ShelfCustomField), library
@@ -36,7 +38,7 @@ struct BookshelfCustomizationView: View {
                 LazyVStack(spacing: 0, pinnedViews: canPin ? [.sectionHeaders] : []) {
                     Section {
                         VStack(alignment: .leading, spacing: 16) {
-                            presets
+                            presets(availableWidth: min(width, 560) - 32)
                             lineEditor
                             spacingOptions
                             libraryActions
@@ -62,7 +64,11 @@ struct BookshelfCustomizationView: View {
         }
         .onAppear {
             guard !loaded else { return }
-            draft = BookshelfRowCustomizationStore.shared.library
+            let store = BookshelfRowCustomizationStore.shared
+            let loadedDraft = store.editingLibrary()
+            draft = loadedDraft
+            styleBaseline = store.library.current
+            previousSavedStyleCount = loadedDraft.saved.count
             loaded = true
             syncStyleSelectionID()
         }
@@ -78,6 +84,9 @@ struct BookshelfCustomizationView: View {
                     edit(feedback: false, animated: false) { $0 = updated }
                     selected = nil
                     syncStyleSelectionID()
+                    if updated.saved.contains(where: { $0.configuration == updated.current }) {
+                        styleBaseline = updated.current
+                    }
                 }
             }
         }
@@ -126,45 +135,45 @@ struct BookshelfCustomizationView: View {
         .background(ShelfLayoutPreview.backgroundColor)
     }
 
-    private var presets: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func presets(availableWidth: CGFloat) -> some View {
+        let cardWidth = max(84, floor((availableWidth - 18) / 3))
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("选个样式").font(.headline).foregroundStyle(ShelfCustomizationTheme.text)
                 Spacer()
                 Button { panel = .library } label: {
-                    Label("我的样式", systemImage: "square.stack").font(.subheadline)
+                    Label(isCurrentStyleModified ? String(localized: "保存样式")
+                                                 : String(localized: "我的样式"),
+                          systemImage: "square.stack")
+                        .font(.subheadline)
                 }
                 .accessibilityIdentifier("bookshelf.customization.library.open")
             }
-            if draft.saved.isEmpty {
-                HStack(spacing: 9) {
-                    ForEach(ShelfLayoutPreset.allCases) { preset in
-                        let id = "preset.\(preset.rawValue)"
-                        Button { applyStyleChoice(id) } label: {
-                            styleCard(title: preset.title, lines: preset.lines,
-                                      active: draft.current.lines == preset.lines)
+            ScrollViewReader { reader in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 9) {
+                        ForEach(styleChoices) { choice in
+                            Button { applyStyleChoice(choice.id) } label: {
+                                styleCard(title: choice.title, lines: choice.lines,
+                                          active: choice.id == resolvedStyleSelectionID)
+                                    .frame(width: cardWidth)
+                            }
+                            .buttonStyle(AppPressableButtonStyle())
+                            .accessibilityAddTraits(choice.id == resolvedStyleSelectionID ? .isSelected : [])
+                            .accessibilityIdentifier(styleIdentifier(for: choice))
+                            .id(choice.id)
                         }
-                        .buttonStyle(AppPressableButtonStyle())
-                        .accessibilityAddTraits(draft.current.lines == preset.lines ? .isSelected : [])
-                        .accessibilityIdentifier("bookshelf.customization.preset.\(preset.rawValue)")
                     }
                 }
-            } else {
-                TabView(selection: styleSelectionBinding) {
-                    ForEach(styleChoices) { choice in
-                        styleCard(title: choice.title, lines: choice.lines,
-                                  active: choice.id == resolvedStyleSelectionID,
-                                  kindTitle: choice.isSaved ? String(localized: "我的样式")
-                                                            : String(localized: "内置样式"))
-                            .frame(maxWidth: 300)
-                            .padding(.horizontal, 2)
-                            .padding(.bottom, 26)
-                            .tag(choice.id)
+                .accessibilityIdentifier("bookshelf.customization.styleStrip")
+                .onChangeCompat(of: draft.saved.count) { newCount in
+                    let didAdd = newCount > previousSavedStyleCount
+                    previousSavedStyleCount = newCount
+                    guard didAdd, let last = draft.saved.last else { return }
+                    withAnimation(AppMotion.standard) {
+                        reader.scrollTo("saved.\(last.id.uuidString)", anchor: .trailing)
                     }
                 }
-                .tabViewStyle(PageTabViewStyle(indexDisplayMode: .automatic))
-                .frame(height: 126)
-                .accessibilityIdentifier("bookshelf.customization.stylePager")
             }
         }
     }
@@ -185,29 +194,23 @@ struct BookshelfCustomizationView: View {
             : (styleChoices.first?.id ?? "preset.daily")
     }
 
-    private var styleSelectionBinding: Binding<String> {
-        Binding(
-            get: { resolvedStyleSelectionID },
-            set: { newID in
-                guard newID != resolvedStyleSelectionID else { return }
-                applyStyleChoice(newID)
-            }
-        )
+    private var isCurrentStyleModified: Bool {
+        guard let styleBaseline else { return false }
+        return draft.current != styleBaseline
     }
 
-    private func styleCard(title: String, lines: [ShelfLine], active: Bool,
-                           kindTitle: String? = nil) -> some View {
-        VStack(spacing: 6) {
+    private func styleIdentifier(for choice: ShelfStyleChoice) -> String {
+        let raw = choice.id.split(separator: ".", maxSplits: 1).last.map(String.init) ?? choice.id
+        return "bookshelf.customization.\(choice.isSaved ? "savedStyle" : "preset").\(raw)"
+    }
+
+    private func styleCard(title: String, lines: [ShelfLine], active: Bool) -> some View {
+        VStack(spacing: 7) {
             ShelfLayoutThumbnail(lines: lines)
             Text(title).font(.subheadline.weight(.medium)).lineLimit(1)
-            if let kindTitle {
-                Text(kindTitle)
-                    .font(.caption2)
-                    .foregroundStyle(ShelfCustomizationTheme.secondaryText)
-            }
         }
-        .padding(.vertical, 10)
-        .padding(.horizontal, 8)
+        .padding(.vertical, 11)
+        .padding(.horizontal, 6)
         .frame(maxWidth: .infinity)
         .foregroundStyle(active ? ShelfCustomizationTheme.accent : ShelfCustomizationTheme.text)
         .background(active ? ShelfCustomizationTheme.accent.opacity(0.10) : ShelfCustomizationTheme.card,
@@ -223,11 +226,11 @@ struct BookshelfCustomizationView: View {
     private func applyStyleChoice(_ id: String) {
         if let preset = ShelfLayoutPreset.allCases.first(where: { "preset.\($0.rawValue)" == id }) {
             selectedStyleID = id
-            edit { $0.current.lines = preset.lines }
+            edit(resetBaseline: true) { $0.current.lines = preset.lines }
             selected = nil
         } else if let entry = draft.saved.first(where: { "saved.\($0.id.uuidString)" == id }) {
             selectedStyleID = id
-            edit { $0.current = entry.configuration }
+            edit(resetBaseline: true) { $0.current = entry.configuration }
             selected = nil
         }
     }
@@ -257,7 +260,7 @@ struct BookshelfCustomizationView: View {
                 Text("逐行排版").font(.headline).foregroundStyle(ShelfCustomizationTheme.text)
                 Spacer()
                 if !history.isEmpty {
-                    Button { undo() } label: { Label("撤销", systemImage: "arrow.uturn.backward") }
+                    Button { undo() } label: { Label("回退", systemImage: "arrow.uturn.backward") }
                         .font(.subheadline)
                 }
             }
@@ -299,9 +302,10 @@ struct BookshelfCustomizationView: View {
                     .strokeBorder(ShelfCustomizationTheme.separator, lineWidth: 0.6)
             }
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            Text("点预览文字或标签可选中字段；用「前移 / 后移 / 上移 / 下移」排序，也可按住行首手柄或长按字段标签拖动。")
+            Text("　　点击预览文字或标签可选中字段；用「前移 / 后移 / 上移 / 下移」排序，也可按住行首手柄或长按字段标签拖动。")
                 .font(.footnote)
                 .foregroundStyle(ShelfCustomizationTheme.secondaryText)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -390,8 +394,6 @@ struct BookshelfCustomizationView: View {
             Button("恢复默认") { confirmReset = true }
                 .accessibilityIdentifier("bookshelf.customization.reset")
             Spacer()
-            Button("另存样式") { panel = .library }
-                .accessibilityIdentifier("bookshelf.customization.library.saveAs")
         }
         .font(.subheadline)
         .foregroundStyle(ShelfCustomizationTheme.accent)
@@ -418,9 +420,11 @@ struct BookshelfCustomizationView: View {
         edit { $0.current.moveLine(from: source, to: destination) }
     }
 
-    private func edit(feedback: Bool = true, animated: Bool = true, _ change: (inout ShelfLayoutLibrary) -> Void) {
+    private func edit(feedback: Bool = true, animated: Bool = true, resetBaseline: Bool = false,
+                      _ change: (inout ShelfLayoutLibrary) -> Void) {
         var next = draft
         change(&next)
+        if resetBaseline { styleBaseline = next.current }
         guard next != draft else { return }
         history.append(draft)
         if history.count > 40 { history.removeFirst() }
@@ -430,6 +434,7 @@ struct BookshelfCustomizationView: View {
         } else {
             draft = next
         }
+        BookshelfRowCustomizationStore.shared.saveDraft(next)
     }
 
     private func undo() {
@@ -439,14 +444,18 @@ struct BookshelfCustomizationView: View {
             draft = previous
             selected = nil
         }
+        BookshelfRowCustomizationStore.shared.saveDraft(previous)
         syncStyleSelectionID()
     }
 
     private func apply() {
-        guard loaded, BookshelfRowCustomizationStore.shared.replace(with: draft) else {
+        let store = BookshelfRowCustomizationStore.shared
+        guard loaded, store.replace(with: draft) else {
             failedToSave = true
             return
         }
+        store.saveDraft(draft)
+        styleBaseline = draft.current
         AppHaptics.success()
         dismiss()
     }

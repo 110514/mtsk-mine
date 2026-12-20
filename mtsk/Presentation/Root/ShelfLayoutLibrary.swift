@@ -107,7 +107,7 @@ struct ShelfLayoutLibrary: Codable, Equatable, Sendable {
 
     static func cleanedName(_ name: String) -> String {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? String(localized: "未命名样式") : String(trimmed.prefix(nameLimit))
+        return trimmed.isEmpty ? String(localized: "自定义") : String(trimmed.prefix(nameLimit))
     }
 }
 

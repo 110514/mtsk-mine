@@ -39,6 +39,9 @@ enum ShelfRowLayoutEngine {
         }
     }
 
+    /// 文本块从封面顶部统一位置排起，行数变化（例如本地 PDF 缺少作者/最新章节）不会让书名上下跳动。
+    static let topContentInset: CGFloat = 3
+
     static func layout(
         configuration: BookshelfRowCustomizationConfiguration,
         values: ShelfCustomRowValues,
@@ -75,10 +78,9 @@ enum ShelfRowLayoutEngine {
         let content = heights.reduce(0, +)
         let gaps = CGFloat(max(0, lines.count - 1))
         let spacing = CGFloat(configuration.lineSpacing)
-        let height = max(ShelfRowLayoutResult.baseInfoHeight, content + gaps * spacing)
-        // 封面较高时均匀分配上下余白，超过封面时按用户间距自然增高。
-        let padding = (height - content - gaps * spacing) / CGFloat(lines.count + 1)
-        var y = padding
+        let height = max(ShelfRowLayoutResult.baseInfoHeight,
+                         topContentInset + content + gaps * spacing)
+        var y = topContentInset
         var blocks: [ShelfRowBlockFrame] = []
         var separators: [CGRect] = []
         for (line, lineHeight) in zip(lines, heights) {
@@ -104,7 +106,7 @@ enum ShelfRowLayoutEngine {
                 blocks.append(ShelfRowBlockFrame(field: entry.field, style: entry.style, text: entry.text, frame: frame))
                 x += w
             }
-            y += lineHeight + spacing + padding
+            y += lineHeight + spacing
         }
         return ShelfRowLayoutResult(infoWidth: width, infoHeight: height, blocks: blocks, separators: separators,
                                     isExpanded: width > baseWidth + 0.5)

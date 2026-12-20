@@ -551,7 +551,7 @@ final class BookshelfRowCustomizationTests: XCTestCase {
         let decoded = try XCTUnwrap(BookshelfRowCustomizationStore.decode(encoded))
         XCTAssertEqual(decoded, library)
         XCTAssertEqual(decoded.saved.count, ShelfLayoutLibrary.maxSavedCount)
-        XCTAssertEqual(decoded.saved[0].name, "未命名样式")
+        XCTAssertEqual(decoded.saved[0].name, "自定义")
         XCTAssertEqual(decoded.saved[1].name, String(repeating: "书", count: ShelfLayoutLibrary.nameLimit))
         XCTAssertEqual(decoded.current.lines, ShelfLayoutPreset.compact.lines)
         XCTAssertEqual(decoded.current.style(for: .title).fontSize, 22)
@@ -776,5 +776,50 @@ final class BookshelfRowCustomizationTests: XCTestCase {
         XCTAssertEqual(reloaded.saved.map(\.name), ["我的样式"])
         XCTAssertEqual(reloaded.current.lines,
                        [ShelfLine([.title, .author, .latestChapter], trailing: .latestChapter)])
+    }
+
+    func testLocalPDFTitleDoesNotMoveBetweenCompactAndUpdatesPresets() {
+        let pdfValues = ShelfCustomRowValues(title: "江南园林图录", author: "作者",
+                                             readingPosition: "第 126 页", percentage: 0.625,
+                                             bookType: "PDF")
+        var compact = BookshelfRowCustomizationConfiguration()
+        compact.lines = ShelfLayoutPreset.compact.lines
+        var updates = BookshelfRowCustomizationConfiguration()
+        updates.lines = ShelfLayoutPreset.updates.lines
+        let compactResult = layout(compact, values: pdfValues)
+        let updatesResult = layout(updates, values: pdfValues)
+        let compactTitle = block(.title, in: compactResult)!
+        let updatesTitle = block(.title, in: updatesResult)!
+        XCTAssertEqual(compactTitle.frame.minY, updatesTitle.frame.minY, accuracy: 0.01)
+        XCTAssertEqual(compactTitle.frame.height, updatesTitle.frame.height, accuracy: 0.01)
+        XCTAssertEqual(compactTitle.frame.minY, ShelfRowLayoutEngine.topContentInset, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testEditingDraftAutosavesWithoutChangingAppliedLibraryUntilApply() throws {
+        let suiteName = "bookshelf.customization.draft.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = BookshelfRowCustomizationStore(defaults: defaults)
+        let applied = store.library
+        var edited = applied
+        edited.current.lines = ShelfLayoutPreset.compact.lines
+        edited.current.setStyle(ShelfFieldStyle(fontSize: 21, isBold: true, color: .accent,
+                                                showsPrefix: true, percentageFractionDigits: 1),
+                                for: .title)
+        edited.saved.append(ShelfLayoutEntry(name: "我的样式", configuration: edited.current))
+        store.saveDraft(edited)
+
+        XCTAssertEqual(store.library.current, applied.current)
+        XCTAssertEqual(BookshelfRowCustomizationStore.load(from: defaults).current, applied.current)
+        let reopened = BookshelfRowCustomizationStore(defaults: defaults)
+        XCTAssertEqual(reopened.editingLibrary().current.lines, ShelfLayoutPreset.compact.lines)
+        XCTAssertEqual(reopened.editingLibrary().saved.map(\.name), ["我的样式"])
+        XCTAssertEqual(reopened.library.current, applied.current)
+
+        XCTAssertTrue(reopened.replace(with: reopened.editingLibrary()))
+        let afterApply = BookshelfRowCustomizationStore(defaults: defaults)
+        XCTAssertEqual(afterApply.library.current.lines, ShelfLayoutPreset.compact.lines)
+        XCTAssertEqual(afterApply.library.saved.map(\.name), ["我的样式"])
     }
 }

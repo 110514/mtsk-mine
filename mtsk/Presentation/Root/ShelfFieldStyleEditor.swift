@@ -200,8 +200,9 @@ struct ShelfFieldStyleEditor: View {
                 Button {
                     undoRestore()
                 } label: {
-                    Label("撤销恢复", systemImage: "arrow.uturn.backward")
+                    Label("回退", systemImage: "arrow.uturn.backward")
                 }
+                .accessibilityLabel("回退到恢复前样式")
                 .accessibilityIdentifier("bookshelf.customization.style.undoRestore")
             }
         }
@@ -353,7 +354,7 @@ private struct ShelfNumberSeparator: View {
     }
 }
 
-private struct ShelfStyleSheetHeight: ViewModifier {
+struct ShelfStyleSheetHeight: ViewModifier {
     @ViewBuilder func body(content: Content) -> some View {
         if #available(iOS 16.0, *) {
             // 初始高度接近整屏，保证所有控件默认可见；仍可继续上拉到全屏。
@@ -366,7 +367,7 @@ private struct ShelfStyleSheetHeight: ViewModifier {
     }
 }
 
-private struct ShelfLegacySheetHeight: UIViewControllerRepresentable {
+struct ShelfLegacySheetHeight: UIViewControllerRepresentable {
     final class Controller: UIViewController {
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)

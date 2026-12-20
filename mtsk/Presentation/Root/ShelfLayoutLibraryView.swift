@@ -20,7 +20,7 @@ struct ShelfLayoutLibraryView: View {
         NavigationView {
             List {
                 Section {
-                    TextField("样式名称，最多 30 字", text: $name)
+                    TextField("样式名称（留空保存为“自定义”）", text: $name)
                         .foregroundStyle(ShelfCustomizationTheme.text)
                         .onChangeCompat(of: name) { value in
                             if value.count > ShelfLayoutLibrary.nameLimit {
@@ -40,7 +40,7 @@ struct ShelfLayoutLibraryView: View {
                 } header: {
                     Text("另存样式").foregroundStyle(ShelfCustomizationTheme.secondaryText)
                 } footer: {
-                    Text("保存当前字段排列和每个字段的样式。同名样式会提示是否更新，最多保存 \(ShelfLayoutLibrary.maxSavedCount) 个。")
+                    Text("不填写名称保存为「自定义」。保存当前字段排列和每个字段的样式；同名样式会提示是否更新，最多保存 \(ShelfLayoutLibrary.maxSavedCount) 个。")
                         .foregroundStyle(ShelfCustomizationTheme.secondaryText)
                 }
 
@@ -89,6 +89,7 @@ struct ShelfLayoutLibraryView: View {
         }
         .navigationViewStyle(.stack)
         .tint(ShelfCustomizationTheme.accent)
+        .modifier(ShelfStyleSheetHeight())
     }
 
     @ViewBuilder

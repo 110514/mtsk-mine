@@ -5,6 +5,8 @@ import Combine
 final class BookshelfRowCustomizationStore: ObservableObject {
     static let shared = BookshelfRowCustomizationStore()
     nonisolated static let storageKey = "bs_shelfRowCustomization"
+    /// 编辑页实时草稿单独保存；书架仍只读取 `storageKey` 中已应用的样式。
+    nonisolated static let draftStorageKey = "bs_shelfRowCustomization.draft"
 
     @Published private(set) var library: ShelfLayoutLibrary
 
@@ -38,6 +40,28 @@ final class BookshelfRowCustomizationStore: ObservableObject {
         let next = Self.load(from: defaults)
         guard next != library else { return }
         library = next
+        // 已应用样式被外部恢复/导入替换后，旧草稿不再适用，避免下次进入编辑页时显示过期内容。
+        defaults.removeObject(forKey: Self.draftStorageKey)
+    }
+
+    nonisolated static func loadDraft(from defaults: UserDefaults) -> ShelfLayoutLibrary? {
+        guard let raw = defaults.string(forKey: draftStorageKey) else { return nil }
+        return decode(raw)
+    }
+
+    /// 编辑页进入时优先恢复实时保存的草稿；没有草稿则使用已应用的样式。
+    func editingLibrary() -> ShelfLayoutLibrary {
+        Self.loadDraft(from: defaults) ?? library
+    }
+
+    /// 编辑状态自动保存；只写草稿，不改变书架正在使用的 `library`。
+    func saveDraft(_ value: ShelfLayoutLibrary) {
+        var normalized = value
+        normalized.normalize()
+        guard let encoded = Self.encode(normalized) else { return }
+        if defaults.string(forKey: Self.draftStorageKey) != encoded {
+            defaults.set(encoded, forKey: Self.draftStorageKey)
+        }
     }
 
     nonisolated static func decode(_ raw: String) -> ShelfLayoutLibrary? {
