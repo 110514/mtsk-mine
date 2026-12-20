@@ -585,4 +585,196 @@ final class BookshelfRowCustomizationTests: XCTestCase {
         XCTAssertEqual(ShelfFieldStyle(isBold: true, weightDelta: 1).resolvedWeightValue, 3)
         XCTAssertEqual(ShelfFieldStyle(isBold: false, weightDelta: -2).resolvedWeightValue, -2)
     }
+
+    // MARK: - 配置导入校验
+
+    private func makeValidV2ImportRecord() throws -> String {
+        var configuration = BookshelfRowCustomizationConfiguration()
+        configuration.lines = [ShelfLine([.title, .author, .latestChapter], trailing: .latestChapter)]
+        configuration.setStyle(ShelfFieldStyle(fontSize: 20, isBold: true, color: .accent,
+                                               showsPrefix: true, percentageFractionDigits: 2),
+                               for: .title)
+        let saved = [ShelfLayoutEntry(name: "我的样式", configuration: configuration)]
+        return try XCTUnwrap(BookshelfRowCustomizationStore.encode(
+            ShelfLayoutLibrary(current: configuration, saved: saved)
+        ))
+    }
+
+    private func validLegacyLayoutJSON() -> String {
+        """
+        {"version":1,"separator":"space","fields":[
+          {"field":"title","isEnabled":true,"slot":{"column":0,"row":0},"anchor":"top","offsetX":0,"offsetY":0,
+           "style":{"fontSize":18,"fontName":"","isBold":true,"weightDelta":0,"isItalic":false},"percentageFractionDigits":2},
+          {"field":"author","isEnabled":true,"slot":{"column":0,"row":1},"anchor":"leading","offsetX":0,"offsetY":0,
+           "style":{"fontSize":13,"fontName":"","isBold":false,"weightDelta":0,"isItalic":false},"percentageFractionDigits":2},
+          {"field":"percentage","isEnabled":true,"slot":{"column":2,"row":0},"anchor":"top","offsetX":0,"offsetY":0,
+           "style":{"fontSize":15,"fontName":"","isBold":true,"weightDelta":0,"isItalic":false},"percentageFractionDigits":2},
+          {"field":"readingPosition","isEnabled":true,"slot":{"column":1,"row":1},"anchor":"leading","offsetX":0,"offsetY":0,
+           "style":{"fontSize":13,"fontName":"","isBold":false,"weightDelta":0,"isItalic":false},"percentageFractionDigits":1},
+          {"field":"latestChapter","isEnabled":true,"slot":{"column":0,"row":3},"anchor":"bottom","offsetX":0,"offsetY":0,
+           "style":{"fontSize":13,"fontName":"","isBold":false,"weightDelta":0,"isItalic":false},"percentageFractionDigits":1}
+        ]}
+        """
+    }
+
+    private func mutateJSONObject(
+        _ raw: String, _ change: (inout [String: Any]) throws -> Void
+    ) throws -> String {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+        try change(&object)
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func mutateV2Current(
+        _ raw: String, _ change: (inout [String: Any]) throws -> Void
+    ) throws -> String {
+        try mutateJSONObject(raw) { root in
+            var current = try XCTUnwrap(root["current"] as? [String: Any])
+            try change(&current)
+            root["current"] = current
+        }
+    }
+
+    private func mutateLegacyField(
+        _ raw: String, at index: Int = 0, _ change: (inout [String: Any]) throws -> Void
+    ) throws -> String {
+        try mutateJSONObject(raw) { root in
+            var fields = try XCTUnwrap(root["fields"] as? [[String: Any]])
+            var field = fields[index]
+            try change(&field)
+            fields[index] = field
+            root["fields"] = fields
+        }
+    }
+
+    func testImportValidatorRejectsMalformedAndDamagedRecords() throws {
+        for raw in ["", "   ", "not json", "{}", "[]", "null", "\"text\""] {
+            XCTAssertFalse(BookshelfRowCustomizationStore.isValidImportRecord(raw))
+        }
+        let validV2 = try makeValidV2ImportRecord()
+        let validLegacy = validLegacyLayoutJSON()
+
+        let wrongVersion = try mutateJSONObject(validV2) { $0["version"] = 99 }
+        let malformedCurrent = try mutateJSONObject(validV2) { $0["current"] = ["lines": "broken"] }
+        let malformedSaved = try mutateJSONObject(validV2) { $0["saved"] = "broken" }
+        let malformedSavedEntry = try mutateJSONObject(validV2) { root in
+            var saved = try XCTUnwrap(root["saved"] as? [[String: Any]])
+            saved[0]["configuration"] = "broken"
+            root["saved"] = saved
+        }
+        let invalidSeparator = try mutateV2Current(validV2) { $0["separator"] = "invalid" }
+        let invalidLineSpacing = try mutateV2Current(validV2) { $0["lineSpacing"] = 99 }
+        let missingStyles = try mutateV2Current(validV2) { $0.removeValue(forKey: "styles") }
+        let invalidFontSize = try mutateV2Current(validV2) { current in
+            var styles = try XCTUnwrap(current["styles"] as? [[String: Any]])
+            styles[0]["fontSize"] = 999
+            current["styles"] = styles
+        }
+        let invalidColor = try mutateV2Current(validV2) { current in
+            var styles = try XCTUnwrap(current["styles"] as? [[String: Any]])
+            styles[0]["color"] = "futureColor"
+            current["styles"] = styles
+        }
+        let unknownField = try mutateV2Current(validV2) { current in
+            var lines = try XCTUnwrap(current["lines"] as? [[String: Any]])
+            lines[0]["fields"] = ["title", "futureField", "latestChapter"]
+            current["lines"] = lines
+        }
+        let duplicateField = try mutateV2Current(validV2) { current in
+            var lines = try XCTUnwrap(current["lines"] as? [[String: Any]])
+            lines[0]["fields"] = ["title", "title", "latestChapter"]
+            current["lines"] = lines
+        }
+        let danglingTrailing = try mutateV2Current(validV2) { current in
+            var lines = try XCTUnwrap(current["lines"] as? [[String: Any]])
+            lines[0]["trailing"] = "author"
+            current["lines"] = lines
+        }
+        for damaged in [wrongVersion, malformedCurrent, malformedSaved, malformedSavedEntry,
+                        invalidSeparator, invalidLineSpacing, missingStyles, invalidFontSize,
+                        invalidColor, unknownField, duplicateField, danglingTrailing] {
+            XCTAssertFalse(BookshelfRowCustomizationStore.isValidImportRecord(damaged))
+        }
+
+        let invalidLegacySeparator = try mutateJSONObject(validLegacy) { $0["separator"] = "comma" }
+        let invalidLegacyField = try mutateLegacyField(validLegacy) { $0["field"] = "futureField" }
+        let invalidLegacySlot = try mutateLegacyField(validLegacy) { $0["slot"] = ["column": 9, "row": 0] }
+        let invalidLegacyStyle = try mutateLegacyField(validLegacy) { field in
+            var style = try XCTUnwrap(field["style"] as? [String: Any])
+            style["fontSize"] = "large"
+            field["style"] = style
+        }
+        for damaged in [invalidLegacySeparator, invalidLegacyField, invalidLegacySlot, invalidLegacyStyle] {
+            XCTAssertFalse(BookshelfRowCustomizationStore.isValidImportRecord(damaged))
+        }
+    }
+
+    func testValidV2AndLegacyLayoutsPassImportValidation() throws {
+        let validV2 = try makeValidV2ImportRecord()
+        let validLegacy = validLegacyLayoutJSON()
+        XCTAssertTrue(BookshelfRowCustomizationStore.isValidImportRecord(validV2))
+        XCTAssertTrue(BookshelfRowCustomizationStore.isValidImportRecord(validLegacy))
+
+        let migrated = try XCTUnwrap(BookshelfRowCustomizationStore.decode(validLegacy))
+        XCTAssertEqual(migrated.current.separator, .space)
+        XCTAssertEqual(migrated.current.lines.count, 3)
+        XCTAssertEqual(migrated.current.lines[0], ShelfLine([.title, .percentage], trailing: .percentage))
+
+        let suiteName = "bookshelf.customization.import.positive.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let v2Package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: BookshelfRowCustomizationStore.storageKey, kind: .string, value: validV2)
+        ])
+        _ = try ConfigTransferService.apply(v2Package, to: defaults)
+        let loadedV2 = BookshelfRowCustomizationStore.load(from: defaults)
+        XCTAssertEqual(loadedV2.saved.map(\.name), ["我的样式"])
+        XCTAssertEqual(loadedV2.current.lines,
+                       [ShelfLine([.title, .author, .latestChapter], trailing: .latestChapter)])
+
+        defaults.removeObject(forKey: BookshelfRowCustomizationStore.storageKey)
+        let legacyPackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: BookshelfRowCustomizationStore.storageKey, kind: .string, value: validLegacy)
+        ])
+        _ = try ConfigTransferService.apply(legacyPackage, to: defaults)
+        let loadedLegacy = BookshelfRowCustomizationStore.load(from: defaults)
+        XCTAssertEqual(loadedLegacy.current.separator, .space)
+        XCTAssertEqual(loadedLegacy.current.lines.count, 3)
+    }
+
+    func testInvalidImportIsRejectedAndPreservesSavedStyles() throws {
+        let validLibraryRaw = try makeValidV2ImportRecord()
+        let suiteName = "bookshelf.customization.import.reject.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(validLibraryRaw, forKey: BookshelfRowCustomizationStore.storageKey)
+
+        let damagedRecord = try mutateJSONObject(validLibraryRaw) { root in
+            root["current"] = ["lines": "broken"]
+            root["saved"] = "broken"
+        }
+        XCTAssertNotNil(BookshelfRowCustomizationStore.decode(damagedRecord),
+                        "本地容错读取会退回默认值，因此导入校验必须与它分开")
+        XCTAssertFalse(BookshelfRowCustomizationStore.isValidImportRecord(damagedRecord))
+
+        let invalidPackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: BookshelfRowCustomizationStore.storageKey, kind: .string, value: damagedRecord)
+        ])
+        XCTAssertThrowsError(try ConfigTransferService.apply(invalidPackage, to: defaults))
+        XCTAssertEqual(defaults.string(forKey: BookshelfRowCustomizationStore.storageKey), validLibraryRaw)
+
+        let mixedPackage = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: "bs_showUpdateBadge", kind: .bool, value: "true"),
+            ConfigTransferEntry(key: BookshelfRowCustomizationStore.storageKey, kind: .string, value: damagedRecord)
+        ])
+        XCTAssertThrowsError(try ConfigTransferService.apply(mixedPackage, to: defaults))
+        XCTAssertNil(defaults.object(forKey: "bs_showUpdateBadge"), "拒绝导入时不能留下部分写入")
+        XCTAssertEqual(defaults.string(forKey: BookshelfRowCustomizationStore.storageKey), validLibraryRaw)
+
+        let reloaded = BookshelfRowCustomizationStore.load(from: defaults)
+        XCTAssertEqual(reloaded.saved.map(\.name), ["我的样式"])
+        XCTAssertEqual(reloaded.current.lines,
+                       [ShelfLine([.title, .author, .latestChapter], trailing: .latestChapter)])
+    }
 }

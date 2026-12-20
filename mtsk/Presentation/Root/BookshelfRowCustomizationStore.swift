@@ -46,6 +46,11 @@ final class BookshelfRowCustomizationStore: ObservableObject {
         return ShelfLayoutLibrary.decode(from: data)
     }
 
+    /// 配置导入/备份恢复专用的严格校验，避免损坏记录被本地默认值兜底后覆盖原样式。
+    nonisolated static func isValidImportRecord(_ raw: String) -> Bool {
+        ShelfLayoutImportValidator.validate(raw)
+    }
+
     nonisolated static func encode(_ library: ShelfLayoutLibrary) -> String? {
         var normalized = library
         normalized.normalize()

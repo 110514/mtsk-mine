@@ -509,7 +509,7 @@ struct BackupPackage: Codable, Sendable {
                 return BookReadingModeOverrideStore.isValidBackupJSON(setting.value)
             }
             if setting.key == BookshelfRowCustomizationStore.storageKey {
-                return BookshelfRowCustomizationStore.decode(setting.value) != nil
+                return BookshelfRowCustomizationStore.isValidImportRecord(setting.value)
             }
             if setting.key == "discover.displayMode" {
                 return ["followTheme", "list", "curated"].contains(setting.value)

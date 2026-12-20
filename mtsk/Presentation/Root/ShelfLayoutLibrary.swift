@@ -201,3 +201,179 @@ enum ShelfLegacyLayoutMigrator {
         return ShelfLayoutLibrary(current: configuration)
     }
 }
+
+/// 配置导入专用严格校验，与本地容错读取 `ShelfLayoutLibrary.decode` 分开。
+/// 本地读取允许旧数据或缺字段回退默认值；配置导入必须先在这里拒绝损坏记录，避免默认值把损坏字段掩盖后覆盖原样式。
+enum ShelfLayoutImportValidator {
+    private struct Header: Decodable {
+        let hasCurrent: Bool
+        let hasLegacyFields: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case current, fields
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            hasCurrent = container.contains(.current)
+            hasLegacyFields = container.contains(.fields)
+        }
+    }
+
+    private struct StrictV2Library: Decodable {
+        let version: Int
+        let current: StrictConfiguration
+        let saved: [StrictEntry]
+    }
+
+    private struct StrictEntry: Decodable {
+        let id: UUID
+        let name: String
+        let configuration: StrictConfiguration
+    }
+
+    private struct StrictConfiguration: Decodable {
+        let lines: [StrictLine]
+        let separator: String
+        let lineSpacing: Int
+        let styles: [StrictStyle]
+    }
+
+    private struct StrictLine: Decodable {
+        let fields: [String]
+        let trailing: String?
+    }
+
+    private struct StrictStyle: Decodable {
+        let fontSize: Int
+        let fontName: String
+        let isBold: Bool
+        let weightDelta: Int
+        let isItalic: Bool
+        let color: String
+        let customColorHex: String
+        let showsPrefix: Bool
+        let percentageFractionDigits: Int
+    }
+
+    private struct StrictLegacy: Decodable {
+        let version: Int
+        let separator: String
+        let fields: [StrictLegacyField]
+    }
+
+    private struct StrictLegacyField: Decodable {
+        let field: String
+        let isEnabled: Bool?
+        let slot: StrictLegacySlot?
+        let anchor: String?
+        let offsetX: Int?
+        let offsetY: Int?
+        let style: StrictLegacyStyle?
+        let percentageFractionDigits: Int?
+    }
+
+    private struct StrictLegacySlot: Decodable {
+        let column: Int
+        let row: Int
+    }
+
+    private struct StrictLegacyStyle: Decodable {
+        let fontSize: Double?
+        let fontName: String?
+        let isBold: Bool?
+        let weightDelta: Int?
+        let isItalic: Bool?
+    }
+
+    static func validate(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8),
+              let header = try? JSONDecoder().decode(Header.self, from: data) else { return false }
+        if header.hasCurrent {
+            guard let library = try? JSONDecoder().decode(StrictV2Library.self, from: data),
+                  validate(library) else { return false }
+            return ShelfLayoutLibrary.decode(from: data) != nil
+        }
+        if header.hasLegacyFields {
+            guard let legacy = try? JSONDecoder().decode(StrictLegacy.self, from: data),
+                  validate(legacy) else { return false }
+            return ShelfLegacyLayoutMigrator.migrate(data) != nil
+        }
+        return false
+    }
+
+    private static func validate(_ library: StrictV2Library) -> Bool {
+        guard library.version == ShelfLayoutLibrary.currentVersion,
+              validate(library.current),
+              library.saved.count <= ShelfLayoutLibrary.maxSavedCount else { return false }
+        var ids = Set<UUID>()
+        for entry in library.saved {
+            let trimmedName = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard ids.insert(entry.id).inserted,
+                  !trimmedName.isEmpty,
+                  trimmedName.count <= ShelfLayoutLibrary.nameLimit,
+                  validate(entry.configuration) else { return false }
+        }
+        return true
+    }
+
+    private static func validate(_ configuration: StrictConfiguration) -> Bool {
+        guard ShelfFieldSeparator(rawValue: configuration.separator) != nil,
+              BookshelfRowCustomizationConfiguration.spacingRange.contains(configuration.lineSpacing),
+              configuration.styles.count == ShelfCustomField.allCases.count,
+              !configuration.lines.isEmpty,
+              configuration.lines.count <= ShelfCustomField.allCases.count else { return false }
+        var seenFields = Set<ShelfCustomField>()
+        for line in configuration.lines {
+            guard !line.fields.isEmpty, line.fields.count <= ShelfCustomField.allCases.count else { return false }
+            var lineNames = Set<String>()
+            for name in line.fields {
+                guard lineNames.insert(name).inserted,
+                      let field = ShelfCustomField(rawValue: name),
+                      seenFields.insert(field).inserted else { return false }
+            }
+            if let trailing = line.trailing {
+                guard ShelfCustomField(rawValue: trailing) != nil,
+                      line.fields.last == trailing else { return false }
+            }
+        }
+        return configuration.styles.allSatisfy(validate)
+    }
+
+    private static func validate(_ style: StrictStyle) -> Bool {
+        ShelfFieldStyle.fontSizeRange.contains(style.fontSize)
+            && ShelfFieldStyle.weightDeltaRange.contains(style.weightDelta)
+            && (0...2).contains(style.percentageFractionDigits)
+            && ShelfFieldColor(rawValue: style.color) != nil
+            && ShelfHexColor.normalized(style.customColorHex) != nil
+    }
+
+    private static func validate(_ legacy: StrictLegacy) -> Bool {
+        guard legacy.version == 1,
+              ShelfFieldSeparator(rawValue: legacy.separator) != nil,
+              !legacy.fields.isEmpty,
+              legacy.fields.count <= ShelfCustomField.allCases.count else { return false }
+        let anchors: Set<String> = ["top", "bottom", "leading", "trailing"]
+        var seenFields = Set<ShelfCustomField>()
+        var hasEnabledField = false
+        for entry in legacy.fields {
+            guard let field = ShelfCustomField(rawValue: entry.field),
+                  seenFields.insert(field).inserted else { return false }
+            if entry.isEnabled != false { hasEnabledField = true }
+            if let slot = entry.slot,
+               !(0...2).contains(slot.column) || !(0...3).contains(slot.row) {
+                return false
+            }
+            if let anchor = entry.anchor, !anchors.contains(anchor) { return false }
+            if let offsetX = entry.offsetX, !(-20...20).contains(offsetX) { return false }
+            if let offsetY = entry.offsetY, !(-20...20).contains(offsetY) { return false }
+            if let digits = entry.percentageFractionDigits, !(1...2).contains(digits) { return false }
+            if let style = entry.style {
+                if let size = style.fontSize, !size.isFinite || !(10...36).contains(size) { return false }
+                if let weight = style.weightDelta, !(-3...3).contains(weight) { return false }
+            }
+        }
+        return hasEnabledField
+    }
+}
