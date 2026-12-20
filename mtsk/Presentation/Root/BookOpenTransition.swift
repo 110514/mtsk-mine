@@ -1169,27 +1169,13 @@ final class BookOpenAnimator {
         page.backgroundColor = UIColor(theme.fallbackBackgroundColor)
         if let image = library.image(for: theme) {
             let style = theme.backgroundStyle ?? (theme.shouldTileImage ? .tile : .fill)
-            if style == .tile, frame.width > 0, frame.height > 0, image.size.width > 0, image.size.height > 0 {
-                let format = UIGraphicsImageRendererFormat()
-                let rawScale = window.screen.scale
-                format.scale = rawScale > 0 ? rawScale : UIScreen.main.scale
-                format.opaque = true
-                let baseColor = UIColor(theme.fallbackBackgroundColor)
-                let tiled = UIGraphicsImageRenderer(size: frame.size, format: format).image { context in
-                    baseColor.setFill()
-                    context.fill(CGRect(origin: .zero, size: frame.size))
-                    let tileW = image.size.width
-                    let tileH = image.size.height
-                    var y: CGFloat = 0
-                    while y < frame.height {
-                        var x: CGFloat = 0
-                        while x < frame.width {
-                            image.draw(at: CGPoint(x: x, y: y))
-                            x += tileW
-                        }
-                        y += tileH
-                    }
-                }
+            if style == .tile,
+               let tiled = ReaderAppearanceLibrary.makeTiledBackgroundImage(
+                   tile: image,
+                   size: frame.size,
+                   scale: window.screen.scale > 0 ? window.screen.scale : UIScreen.main.scale,
+                   baseColor: UIColor(theme.fallbackBackgroundColor)
+               ) {
                 page.layer.contents = tiled.cgImage
                 page.layer.contentsGravity = .resize
             } else {

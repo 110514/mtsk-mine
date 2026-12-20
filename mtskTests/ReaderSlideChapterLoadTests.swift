@@ -25,6 +25,11 @@ final class ReaderSlideChapterLoadTests: XCTestCase {
         var onNext: (() -> Void)?
         var onPrevious: (() -> Void)?
         var onReport: ((Int, Int) -> Void)?
+        private(set) var navigationStarts = 0
+
+        func pageContainerDidBeginUserNavigation(_ container: MTSKReadPageContainer) {
+            navigationStarts += 1
+        }
 
         func pageContainer(
             _ container: MTSKReadPageContainer,
@@ -407,7 +412,13 @@ final class ReaderSlideChapterLoadTests: XCTestCase {
         wait(for: [slowLanded], timeout: 5)
         delegate.onReport = nil
 
-        // 4. 未达阈值、反向回拖、取消手势都不得翻页
+        // 章末停在原页也可能是错误地发起了下一章请求。检查请求、进度回调及实际可见页。
+        let startsBeforeCancel = delegate.navigationStarts
+        let visibleBeforeCancel = container.currentVisiblePageVC?.pageModel
+        XCTAssertNotNil(visibleBeforeCancel)
+        delegate.onNext = { XCTFail("回拖或取消不能请求下一章") }
+        delegate.onPrevious = { XCTFail("回拖不能触发反向跨章") }
+        delegate.onReport = { _, _ in XCTFail("取消后不应写入新阅读位置") }
         sendSwipe(points: [(CGPoint(x: -5, y: 0), .zero), (CGPoint(x: -10, y: 0), .zero)])
         sendSwipe(points: [
             (CGPoint(x: -20, y: 0), .zero),
@@ -415,14 +426,25 @@ final class ReaderSlideChapterLoadTests: XCTestCase {
             (CGPoint(x: -65, y: 0), CGPoint(x: 300, y: 0))
         ])
         sendSwipe(points: [(CGPoint(x: -20, y: 0), .zero), (CGPoint(x: -100, y: 0), .zero)], endState: .cancelled)
+        // 同一次拖动越过起点，反向速度达到快滑条件也不能误退一页。
+        sendSwipe(points: [
+            (CGPoint(x: -20, y: 0), .zero),
+            (CGPoint(x: -120, y: 0), .zero),
+            (CGPoint(x: 15, y: 0), CGPoint(x: 600, y: 0))
+        ])
+        XCTAssertEqual(delegate.navigationStarts, startsBeforeCancel)
+        XCTAssertEqual(container.currentVisiblePageVC?.pageModel, visibleBeforeCancel)
         XCTAssertEqual(container.currentChapterIndex, 0)
         XCTAssertEqual(container.currentPageIndex, 2)
+        delegate.onPrevious = nil
+        delegate.onReport = nil
 
         // 5. 末页未缓存下一章时向前滑应请求下一章
         let nextRequested = expectation(description: "next chapter requested via pan")
         delegate.onNext = { nextRequested.fulfill() }
         sendSwipe(points: [(CGPoint(x: -10, y: 0), .zero), (CGPoint(x: -70, y: 0), .zero)])
         wait(for: [nextRequested], timeout: 2)
+        XCTAssertEqual(delegate.navigationStarts, startsBeforeCancel + 1)
         delegate.onNext = nil
 
         // 6. 注入下一章缓存后滑动应无缝跨到下一章第 0 页，再回滑回到本章末页
@@ -443,6 +465,48 @@ final class ReaderSlideChapterLoadTests: XCTestCase {
         wait(for: [backChapterLanded], timeout: 5)
         XCTAssertEqual(container.currentChapterIndex, 0)
         XCTAssertEqual(container.currentPageIndex, 2)
+    }
+
+    func testReducedMotionBurstCountsEachGestureOnceAcrossCachedBoundary() {
+        let container = makeContainer()
+        container.systemReduceMotionOverride = true
+        container.pageTurnAnimationEnabled = false
+        XCTAssertEqual(container.pageTurnPanGesture?.isEnabled, true)
+        let delegate = ChapterEdgeDelegate()
+        container.pageDelegate = delegate
+        let initial = expectation(description: "先落在第一章倒数第二页")
+        delegate.onReport = { chapter, page in
+            if chapter == 0 && page == 1 { initial.fulfill() }
+        }
+        container.setChapterPages(models: models(chapter: 0, count: 3), chapterIndex: 0,
+                                  initialPageIndex: 1, animated: false)
+        wait(for: [initial], timeout: 5)
+        let nextPages = models(chapter: 1, count: 4)
+        container.setAdjacentPages([1: nextPages])
+        delegate.onNext = { XCTFail("已预排的相邻章不应发起额外请求") }
+        delegate.onPrevious = { XCTFail("向前连翻不应请求上一章") }
+        let landed = expectation(description: "三次滑动后落在第二章第二页")
+        delegate.onReport = { chapter, page in
+            if chapter == 1 && page == 1 { landed.fulfill() }
+            if chapter > 1 || (chapter == 1 && page > 1) { XCTFail("连续翻页多走了一步") }
+        }
+
+        // 同一轮 RunLoop 投递，覆盖过渡期间的相对步数队列和重复结束事件。
+        let pan = MockPageTurnPanGestureRecognizer()
+        for _ in 0..<3 {
+            pan.mockTranslation = CGPoint(x: -20, y: 0)
+            pan.state = .began
+            container.handlePageTurnPan(pan)
+            pan.mockTranslation = CGPoint(x: -140, y: 0)
+            pan.state = .ended
+            container.handlePageTurnPan(pan)
+            container.handlePageTurnPan(pan)
+        }
+        wait(for: [landed], timeout: 5)
+        XCTAssertEqual(delegate.navigationStarts, 3)
+        XCTAssertEqual(container.currentChapterIndex, 1)
+        XCTAssertEqual(container.currentPageIndex, 1)
+        XCTAssertEqual(container.currentVisiblePageVC?.pageModel, nextPages[1])
     }
 
     func testReducedMotionPanCancelAndSubThresholdEndFlushDeferredBoundaryRefresh() {
@@ -508,6 +572,259 @@ final class ReaderSlideChapterLoadTests: XCTestCase {
         XCTAssertFalse(shortContainer.needsAdjacentBoundaryRefresh)
         XCTAssertEqual(shortContainer.currentChapterIndex, 0)
         XCTAssertEqual(shortContainer.currentPageIndex, 0)
+    }
+
+    // MARK: - Batch 6 (6A / 6B)
+
+    func testBoundaryPanCooldownCancelAndDynamicPrefetchArrival() {
+        let container = makeContainer()
+        let delegate = ChapterEdgeDelegate()
+        container.pageDelegate = delegate
+
+        let landed = expectation(description: "last page landed")
+        delegate.onReport = { chapter, page in
+            if chapter == 0, page == 2 { landed.fulfill() }
+        }
+        container.setChapterPages(models: models(chapter: 0, count: 3), chapterIndex: 0, initialPageIndex: 2, animated: false)
+        wait(for: [landed], timeout: 5)
+        delegate.onReport = nil
+
+        let pan = MockPageTurnPanGestureRecognizer()
+        var nextCount = 0
+        delegate.onNext = { nextCount += 1 }
+        delegate.onPrevious = { XCTFail("末页左滑不得请求上一章") }
+
+        // 1. 末页 -32pt 触发一次下一章请求；0.8s 冷却期内的第二次结束不得重复触发。
+        pan.mockTranslation = CGPoint(x: -32, y: 0)
+        pan.state = .ended
+        container.handleBoundaryPan(pan)
+        container.handleBoundaryPan(pan)
+        XCTAssertEqual(nextCount, 1)
+        XCTAssertEqual(delegate.navigationStarts, 1)
+
+        // 2. 拖动中预排到达并取消：刷新相邻页边界但不上报新页码、不发起章节请求。
+        delegate.onReport = { _, _ in XCTFail("取消不得提交新页码") }
+        container.setAdjacentPages([1: models(chapter: 1, count: 2)])
+        XCTAssertTrue(container.needsAdjacentBoundaryRefresh)
+        pan.state = .cancelled
+        container.handleBoundaryPan(pan)
+        let flushed = expectation(description: "boundary refresh flushed after cancel")
+        DispatchQueue.main.async { flushed.fulfill() }
+        wait(for: [flushed], timeout: 2)
+        XCTAssertEqual(nextCount, 1)
+        XCTAssertEqual(container.currentChapterIndex, 0)
+        XCTAssertEqual(container.currentPageIndex, 2)
+
+        // 3. 下一章空数组 vs 非空数组与开始阶段判断保持既有差异语义。
+        XCTAssertFalse(
+            ReaderPageTurnPolicy.shouldBeginBoundaryPan(
+                currentPage: 2,
+                pageCount: 3,
+                hasPreviousAdjacentEntry: false,
+                hasNextAdjacentEntry: true
+            )
+        )
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.boundaryChapterRequest(
+                translation: CGPoint(x: -40, y: 0),
+                isVerticalPaging: false,
+                currentPage: 2,
+                pageCount: 3,
+                hasPreviousChapterPages: false,
+                hasNextChapterPages: false
+            ),
+            .nextChapter
+        )
+        XCTAssertEqual(
+            ReaderPageTurnPolicy.boundaryChapterRequest(
+                translation: CGPoint(x: -40, y: 0),
+                isVerticalPaging: false,
+                currentPage: 2,
+                pageCount: 3,
+                hasPreviousChapterPages: false,
+                hasNextChapterPages: true
+            ),
+            .none
+        )
+    }
+
+    func testReducedMotionBurstThenSwipeBackPreservesPageOrderAndMotionCombinations() {
+        let combinations: [(followSystem: Bool, animationEnabled: Bool, expectedSwipesAnimated: Bool, expectedTapAnimated: Bool)] = [
+            (true, false, false, false),
+            (true, true, false, false),
+            (false, false, true, false),
+        ]
+        for combo in combinations {
+            let policy = ReaderPageTurnPolicy.MotionPolicy(
+                pageTurnAnimationEnabled: combo.animationEnabled,
+                followsSystemReduceMotion: combo.followSystem,
+                systemReduceMotionEnabled: true
+            )
+            XCTAssertEqual(policy.animatesSwipes, combo.expectedSwipesAnimated)
+            XCTAssertEqual(policy.animatesTapAndProgrammatic, combo.expectedTapAnimated)
+        }
+
+        let container = makeContainer()
+        container.systemReduceMotionOverride = true
+        container.pageTurnAnimationEnabled = false
+        let delegate = ChapterEdgeDelegate()
+        container.pageDelegate = delegate
+        let initial = expectation(description: "start at ch0 p1")
+        delegate.onReport = { chapter, page in
+            if chapter == 0, page == 1 { initial.fulfill() }
+        }
+        container.setChapterPages(models: models(chapter: 0, count: 3), chapterIndex: 0, initialPageIndex: 1, animated: false)
+        wait(for: [initial], timeout: 5)
+
+        let prevPages = models(chapter: 0, count: 3)
+        let nextPages = models(chapter: 1, count: 4)
+        container.setAdjacentPages([1: nextPages])
+        delegate.onNext = { XCTFail("已缓存下一章不应发起额外请求") }
+        delegate.onPrevious = { XCTFail("已缓存上一章不应发起额外请求") }
+
+        let forwardLanded = expectation(description: "forward burst landed ch1 p1")
+        delegate.onReport = { chapter, page in
+            if chapter == 1, page == 1 { forwardLanded.fulfill() }
+        }
+        let pan = MockPageTurnPanGestureRecognizer()
+        for _ in 0..<3 {
+            pan.mockTranslation = CGPoint(x: -20, y: 0)
+            pan.state = .began
+            container.handlePageTurnPan(pan)
+            pan.mockTranslation = CGPoint(x: -140, y: 0)
+            pan.state = .ended
+            container.handlePageTurnPan(pan)
+        }
+        wait(for: [forwardLanded], timeout: 5)
+        XCTAssertEqual(container.currentVisiblePageVC?.pageModel, nextPages[1])
+
+        // 回滑两步回到 ch0 p2，核对页序与文本。
+        let backToFirst = expectation(description: "back to ch1 p0")
+        delegate.onReport = { chapter, page in
+            if chapter == 1, page == 0 { backToFirst.fulfill() }
+        }
+        pan.mockTranslation = CGPoint(x: 20, y: 0)
+        pan.state = .began
+        container.handlePageTurnPan(pan)
+        pan.mockTranslation = CGPoint(x: 120, y: 0)
+        pan.state = .ended
+        container.handlePageTurnPan(pan)
+        wait(for: [backToFirst], timeout: 5)
+        XCTAssertEqual(container.currentVisiblePageVC?.pageModel, nextPages[0])
+
+        let backToPrevChapter = expectation(description: "back to ch0 p2")
+        delegate.onReport = { chapter, page in
+            if chapter == 0, page == 2 { backToPrevChapter.fulfill() }
+        }
+        pan.mockTranslation = CGPoint(x: 20, y: 0)
+        pan.state = .began
+        container.handlePageTurnPan(pan)
+        pan.mockTranslation = CGPoint(x: 120, y: 0)
+        pan.state = .ended
+        container.handlePageTurnPan(pan)
+        wait(for: [backToPrevChapter], timeout: 5)
+        XCTAssertEqual(container.currentChapterIndex, 0)
+        XCTAssertEqual(container.currentPageIndex, 2)
+        XCTAssertEqual(container.currentVisiblePageVC?.pageModel?.attributedString.string, prevPages[2].attributedString.string)
+    }
+
+    func testWatchdogTimeoutRecoversBusyStateAndClearsPaperAndLightWipeEffects() {
+        for mode in [MTSKReadPageContainer.paperTurnPageType, MTSKReadPageContainer.lightWipeTurnPageType] {
+            let container = MTSKReadPageContainer.create(turnPageType: mode)
+            container.transitionWatchdogInterval = 0.05
+            let delegate = ChapterEdgeDelegate()
+            container.pageDelegate = delegate
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+            window.rootViewController = container
+            window.makeKeyAndVisible()
+            container.view.layoutIfNeeded()
+            self.window = window
+
+            let initial = expectation(description: "initial page landed for mode \(mode)")
+            delegate.onReport = { chapter, page in
+                if chapter == 0, page == 0 { initial.fulfill() }
+            }
+            container.setChapterPages(models: models(chapter: 0, count: 2), chapterIndex: 0, initialPageIndex: 0, animated: false)
+            wait(for: [initial], timeout: 5)
+
+            var unexpectedReport = false
+            delegate.onReport = { _, _ in unexpectedReport = true }
+
+            let scrollView = container.view.subviews.compactMap { $0 as? UIScrollView }.first
+            let syntheticPage = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+            syntheticPage.transform = CGAffineTransform(translationX: -120, y: 0)
+            syntheticPage.layer.zPosition = 2
+            syntheticPage.layer.shadowOpacity = 0.3
+            syntheticPage.layer.opacity = 0.5
+            scrollView?.addSubview(syntheticPage)
+
+            container.pageViewController(container, willTransitionTo: [])
+            let watchdogDone = expectation(description: "watchdog fired for mode \(mode)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { watchdogDone.fulfill() }
+            wait(for: [watchdogDone], timeout: 2)
+
+            XCTAssertFalse(unexpectedReport, "未换页时看门狗恢复不应重复上报位置")
+            XCTAssertEqual(syntheticPage.transform, .identity)
+            XCTAssertEqual(syntheticPage.layer.zPosition, 0)
+            if mode == MTSKReadPageContainer.paperTurnPageType {
+                XCTAssertEqual(syntheticPage.layer.shadowOpacity, 0)
+                XCTAssertNil(syntheticPage.layer.shadowPath)
+            } else {
+                XCTAssertEqual(syntheticPage.layer.opacity, 1)
+                XCTAssertNil(syntheticPage.layer.mask)
+            }
+
+            // 恢复后队列应可正常处理下一次翻页。
+            let nextLanded = expectation(description: "next page works after watchdog for mode \(mode)")
+            delegate.onReport = { chapter, page in
+                if chapter == 0, page == 1 { nextLanded.fulfill() }
+            }
+            container.gotoNextPage(animated: false)
+            wait(for: [nextLanded], timeout: 5)
+        }
+    }
+
+    func testDoubleColumnToSingleColumnClearsRightColumnTextOnReuse() {
+        let container = makeContainer()
+        let delegate = ChapterEdgeDelegate()
+        container.pageDelegate = delegate
+
+        let spreadModel = MTSKPageViewModel(
+            chapterIndex: 0,
+            chapterTitle: "第1章",
+            pageIndex: 0,
+            totalPages: 2,
+            attributedString: NSAttributedString(string: "left column body"),
+            secondaryAttributedString: NSAttributedString(string: "right column stale body"),
+            isDoubleColumnSpread: true
+        )
+        let singleModel = MTSKPageViewModel(
+            chapterIndex: 0,
+            chapterTitle: "第1章",
+            pageIndex: 1,
+            totalPages: 2,
+            attributedString: NSAttributedString(string: "single column body"),
+            secondaryAttributedString: nil,
+            isDoubleColumnSpread: false
+        )
+
+        let spreadLanded = expectation(description: "spread page landed")
+        delegate.onReport = { chapter, page in
+            if chapter == 0, page == 0 { spreadLanded.fulfill() }
+        }
+        container.setChapterPages(models: [spreadModel, singleModel], chapterIndex: 0, initialPageIndex: 0, animated: false)
+        wait(for: [spreadLanded], timeout: 5)
+        XCTAssertEqual(container.currentVisiblePageVC?.textViewL.attributedString?.string, "left column body")
+        XCTAssertEqual(container.currentVisiblePageVC?.textViewR.attributedString?.string, "right column stale body")
+
+        let singleLanded = expectation(description: "single page landed")
+        delegate.onReport = { chapter, page in
+            if chapter == 0, page == 1 { singleLanded.fulfill() }
+        }
+        container.gotoPage(at: 1, animated: false)
+        wait(for: [singleLanded], timeout: 5)
+        XCTAssertEqual(container.currentVisiblePageVC?.textViewL.attributedString?.string, "single column body")
+        XCTAssertNil(container.currentVisiblePageVC?.textViewR.attributedString)
     }
 
     // MARK: - Helpers

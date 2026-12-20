@@ -475,4 +475,102 @@ final class ReaderPageTurnPolicyTests: XCTestCase {
         XCTAssertEqual(tracker.maxNegativeExcursion, 0)
         XCTAssertFalse(tracker.hasTriggered)
     }
+
+    // MARK: - Ordinary chapter boundary pan policy (6A)
+
+    func testBoundaryChapterRequestMatrix() {
+        struct Case {
+            let translation: CGPoint
+            let isVertical: Bool
+            let currentPage: Int
+            let pageCount: Int
+            let hasPrev: Bool
+            let hasNext: Bool
+            let expected: ReaderPageTurnPolicy.BoundaryChapterRequest
+            let label: String
+        }
+        let cases: [Case] = [
+            // 末页横向阈值边界：-31.9 / -32 / -33
+            .init(translation: CGPoint(x: -31.9, y: 0), isVertical: false, currentPage: 2, pageCount: 3, hasPrev: false, hasNext: false, expected: .none, label: "last horizontal below threshold"),
+            .init(translation: CGPoint(x: -32, y: 0), isVertical: false, currentPage: 2, pageCount: 3, hasPrev: false, hasNext: false, expected: .nextChapter, label: "last horizontal exact threshold"),
+            .init(translation: CGPoint(x: -33, y: 0), isVertical: false, currentPage: 2, pageCount: 3, hasPrev: false, hasNext: false, expected: .nextChapter, label: "last horizontal past threshold"),
+            // 首页向右、上下平移首页向下、末页向上
+            .init(translation: CGPoint(x: 32, y: 0), isVertical: false, currentPage: 0, pageCount: 3, hasPrev: false, hasNext: false, expected: .previousChapter, label: "first horizontal right"),
+            .init(translation: CGPoint(x: 0, y: 32), isVertical: true, currentPage: 0, pageCount: 3, hasPrev: false, hasNext: false, expected: .previousChapter, label: "first vertical down"),
+            .init(translation: CGPoint(x: 0, y: -32), isVertical: true, currentPage: 2, pageCount: 3, hasPrev: false, hasNext: false, expected: .nextChapter, label: "last vertical up"),
+            // 两轴相等、反轴占优、中间页、已存在非空相邻页、空章、非有限值
+            .init(translation: CGPoint(x: -32, y: 32), isVertical: false, currentPage: 2, pageCount: 3, hasPrev: false, hasNext: false, expected: .none, label: "equal axes"),
+            .init(translation: CGPoint(x: -40, y: 50), isVertical: false, currentPage: 2, pageCount: 3, hasPrev: false, hasNext: false, expected: .none, label: "cross axis dominant"),
+            .init(translation: CGPoint(x: -50, y: 0), isVertical: false, currentPage: 1, pageCount: 3, hasPrev: false, hasNext: false, expected: .none, label: "middle page forward"),
+            .init(translation: CGPoint(x: 50, y: 0), isVertical: false, currentPage: 1, pageCount: 3, hasPrev: false, hasNext: false, expected: .none, label: "middle page backward"),
+            .init(translation: CGPoint(x: -50, y: 0), isVertical: false, currentPage: 2, pageCount: 3, hasPrev: false, hasNext: true, expected: .none, label: "next non-empty cached"),
+            .init(translation: CGPoint(x: 50, y: 0), isVertical: false, currentPage: 0, pageCount: 3, hasPrev: true, hasNext: false, expected: .none, label: "prev non-empty cached"),
+            .init(translation: CGPoint(x: -50, y: 0), isVertical: false, currentPage: 0, pageCount: 0, hasPrev: false, hasNext: false, expected: .none, label: "empty chapter"),
+            .init(translation: CGPoint(x: CGFloat.nan, y: 0), isVertical: false, currentPage: 0, pageCount: 1, hasPrev: false, hasNext: false, expected: .none, label: "nan translation"),
+            .init(translation: CGPoint(x: -CGFloat.infinity, y: 0), isVertical: false, currentPage: 0, pageCount: 1, hasPrev: false, hasNext: false, expected: .none, label: "inf translation"),
+            // 单页章根据方向只请求一侧
+            .init(translation: CGPoint(x: -32, y: 0), isVertical: false, currentPage: 0, pageCount: 1, hasPrev: false, hasNext: false, expected: .nextChapter, label: "single page next"),
+            .init(translation: CGPoint(x: 32, y: 0), isVertical: false, currentPage: 0, pageCount: 1, hasPrev: false, hasNext: false, expected: .previousChapter, label: "single page prev"),
+        ]
+        for testCase in cases {
+            XCTAssertEqual(
+                ReaderPageTurnPolicy.boundaryChapterRequest(
+                    translation: testCase.translation,
+                    isVerticalPaging: testCase.isVertical,
+                    currentPage: testCase.currentPage,
+                    pageCount: testCase.pageCount,
+                    hasPreviousChapterPages: testCase.hasPrev,
+                    hasNextChapterPages: testCase.hasNext
+                ),
+                testCase.expected,
+                testCase.label
+            )
+        }
+    }
+
+    func testShouldBeginBoundaryPanDistinguishesNilEntryFromPresentEntry() {
+        XCTAssertFalse(ReaderPageTurnPolicy.shouldBeginBoundaryPan(currentPage: 0, pageCount: 0, hasPreviousAdjacentEntry: false, hasNextAdjacentEntry: false))
+        XCTAssertFalse(ReaderPageTurnPolicy.shouldBeginBoundaryPan(currentPage: 1, pageCount: 3, hasPreviousAdjacentEntry: false, hasNextAdjacentEntry: false))
+        XCTAssertTrue(ReaderPageTurnPolicy.shouldBeginBoundaryPan(currentPage: 0, pageCount: 3, hasPreviousAdjacentEntry: false, hasNextAdjacentEntry: true))
+        XCTAssertFalse(ReaderPageTurnPolicy.shouldBeginBoundaryPan(currentPage: 0, pageCount: 3, hasPreviousAdjacentEntry: true, hasNextAdjacentEntry: false))
+        XCTAssertTrue(ReaderPageTurnPolicy.shouldBeginBoundaryPan(currentPage: 2, pageCount: 3, hasPreviousAdjacentEntry: true, hasNextAdjacentEntry: false))
+        XCTAssertFalse(ReaderPageTurnPolicy.shouldBeginBoundaryPan(currentPage: 2, pageCount: 3, hasPreviousAdjacentEntry: false, hasNextAdjacentEntry: true))
+        XCTAssertTrue(ReaderPageTurnPolicy.shouldBeginBoundaryPan(currentPage: 0, pageCount: 1, hasPreviousAdjacentEntry: true, hasNextAdjacentEntry: false))
+        XCTAssertTrue(ReaderPageTurnPolicy.shouldBeginBoundaryPan(currentPage: 0, pageCount: 1, hasPreviousAdjacentEntry: false, hasNextAdjacentEntry: true))
+        XCTAssertFalse(ReaderPageTurnPolicy.shouldBeginBoundaryPan(currentPage: 0, pageCount: 1, hasPreviousAdjacentEntry: true, hasNextAdjacentEntry: true))
+    }
+
+    // MARK: - Duplicate and stale SlideChapterLoad callbacks (6B)
+
+    func testDuplicateAndStaleSlideChapterLoadCallbacksConsumeTurnsOnlyOnce() {
+        var target = ReaderPageTurnPolicy.SlideTarget()
+        for tap in 0..<3 { target.tap(1, at: Double(tap) * 0.08) }
+        target.landed(1)
+
+        let load = ReaderPageTurnPolicy.SlideChapterLoad()
+        let first = ReaderPageTurnPolicy.SlideChapterLoad.Request(source: 0, turns: target)
+        first.target = 1
+        load.pending = first
+
+        var resumed: [Int] = []
+        load.finish(first, success: true)
+        load.finish(first, success: true)
+        load.landed(first, chapter: 1, page: 0, count: 2) { resumed.append($0.distance) }
+        // 再次回调或迟到失败回调不得重复消费或触发 resume。
+        load.finish(first, success: true)
+        load.landed(first, chapter: 1, page: 0, count: 2) { resumed.append($0.distance) }
+        XCTAssertEqual(resumed, [1])
+        XCTAssertNil(load.pending)
+
+        // 被新请求替换后，旧请求的成功/失败回调不得清除新请求。
+        let oldRequest = ReaderPageTurnPolicy.SlideChapterLoad.Request(source: 0, turns: target)
+        oldRequest.target = 1
+        let replacement = ReaderPageTurnPolicy.SlideChapterLoad.Request(source: 0, turns: target)
+        replacement.target = 2
+        load.pending = replacement
+        load.finish(oldRequest, success: false)
+        load.landed(oldRequest, chapter: 1, page: 0, count: 2) { resumed.append($0.distance) }
+        XCTAssertTrue(load.pending === replacement)
+        XCTAssertEqual(resumed, [1])
+    }
 }
