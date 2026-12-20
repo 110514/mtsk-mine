@@ -2,7 +2,7 @@
 //  BookReadingModeOverrideStore.swift
 //  mtsk
 //
-//  单书手动阅读模式持久化：按「书源 + 书籍标识/规范化地址」独立保存，
+//  书源级手动阅读模式持久化：按「书源」独立保存，兼容读取旧版 v1 单书键，
 //  优先级高于一切自动识别与书源默认类型；切换时不改动书源规则，不清除原有进度。
 //
 
@@ -79,7 +79,7 @@ final class BookReadingModeOverrideStore: ObservableObject {
     static let shared = BookReadingModeOverrideStore()
     nonisolated static let storageKey = "mtsk.bookReadingModeOverride.v1"
 
-    /// 变更版本号，供书架/详情等视图响应单书阅读模式变更。
+    /// 变更版本号，供书架/详情等视图响应书源级阅读模式变更。
     @Published private(set) var revision: Int = 0
 
     private let defaults: UserDefaults
@@ -90,21 +90,26 @@ final class BookReadingModeOverrideStore: ObservableObject {
         self.defaults = defaults
     }
 
-    /// 读取单书手动阅读模式；未指定时返回 `.auto`。
+    /// 读取书源级手动阅读模式；未指定时返回 `.auto`。兼容旧版 v1 单书键：
+    /// 若该书源已保存书源级覆盖直接返回；否则优先命中传入书籍对应的旧键，
+    /// 未命中时仅当该书源所有旧键模式一致才回退到该模式。
     func mode(
         sourceID: String,
         bookID: String? = nil,
         urls: [String?] = []
     ) -> BookReadingModeOverride {
-        let keys = Self.lookupKeys(sourceID: sourceID, bookID: bookID, urls: urls)
-        guard !keys.isEmpty else { return .auto }
+        guard let sourceKey = Self.canonicalSourceKey(sourceID: sourceID) else { return .auto }
         let map = currentOverrides()
-        for key in keys {
+        if let value = map[sourceKey], value != .auto {
+            return value
+        }
+        let legacyKeys = Self.lookupKeys(sourceID: sourceKey, bookID: bookID, urls: urls)
+        for key in legacyKeys {
             if let value = map[key], value != .auto {
                 return value
             }
         }
-        return .auto
+        return Self.uniformLegacyMode(forSourceKey: sourceKey, in: map) ?? .auto
     }
 
     /// 读取手动指定的 sourceType 字符串（`.auto` 返回 `nil`）。
@@ -116,26 +121,31 @@ final class BookReadingModeOverrideStore: ObservableObject {
         mode(sourceID: sourceID, bookID: bookID, urls: urls).sourceTypeValue
     }
 
-    /// 设置或恢复（`.auto`）单书手动阅读模式。
+    /// 设置或恢复（`.auto`）书源级手动阅读模式，并清理该书源下的旧版 v1 单书键。
     func set(
         _ mode: BookReadingModeOverride,
         sourceID: String,
         bookID: String? = nil,
         urls: [String?] = []
     ) {
-        let keys = Self.lookupKeys(sourceID: sourceID, bookID: bookID, urls: urls)
-        guard !keys.isEmpty else { return }
+        guard let sourceKey = Self.canonicalSourceKey(sourceID: sourceID) else { return }
         var map = currentOverrides()
+        let legacyPrefix = sourceKey + "\u{1f}"
+        map = map.filter { !$0.key.hasPrefix(legacyPrefix) }
         if mode == .auto {
-            for key in keys {
-                map.removeValue(forKey: key)
-            }
+            map.removeValue(forKey: sourceKey)
         } else {
-            for key in keys {
-                map[key] = mode
-            }
+            map[sourceKey] = mode
         }
         persist(map)
+    }
+
+    /// 从 UserDefaults 重新加载缓存并通知观察者（供备份恢复同步存活实例）。
+    func reloadFromDefaults() {
+        cachedRawJSON = nil
+        cachedOverrides = [:]
+        _ = currentOverrides()
+        revision &+= 1
     }
 
     /// 清空全部手动覆盖（仅测试或重置用）。
@@ -155,7 +165,29 @@ final class BookReadingModeOverrideStore: ObservableObject {
         decodeJSON(raw) != nil
     }
 
-    /// 统一规范化键：优先拆解 `sourceID::identifier` 并规范化 URL，保证 `(sourceID, bookID)` 与 `(sourceID, detailURL)` 命中同一条记录。
+    /// 规范化书源级键。
+    nonisolated static func canonicalSourceKey(sourceID: String) -> String? {
+        let source = sourceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return source.isEmpty ? nil : source
+    }
+
+    /// 兼容旧版 v1 单书条目：若该书源下所有旧键模式一致则返回该模式，存在冲突或无条目时返回 `nil`。
+    private nonisolated static func uniformLegacyMode(
+        forSourceKey sourceKey: String,
+        in map: [String: BookReadingModeOverride]
+    ) -> BookReadingModeOverride? {
+        let legacyPrefix = sourceKey + "\u{1f}"
+        var matched: BookReadingModeOverride?
+        for (key, value) in map where key.hasPrefix(legacyPrefix) && value != .auto {
+            if let existing = matched, existing != value {
+                return nil
+            }
+            matched = value
+        }
+        return matched
+    }
+
+    /// 统一规范化键：优先拆解 `sourceID::identifier` 并规范化 URL，保证 `(sourceID, bookID)` 与 `(sourceID, detailURL)` 命中同一条旧版记录。
     nonisolated static func canonicalKey(sourceID: String, identifier: String?) -> String? {
         let source = sourceID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty, let raw = trimmedNonEmptyString(identifier) else { return nil }

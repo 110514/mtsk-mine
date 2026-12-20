@@ -44,6 +44,7 @@ struct BookDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var container: DependencyContainer
     @AppStorage("fanjianZi") private var globalFanjianMode = 0
+    @ObservedObject private var readingModeOverrides = BookReadingModeOverrideStore.shared
     @StateObject var viewModel: BookDetailViewModel
     @State private var showActionTips = false
     @State private var actionTipMessage = ""
@@ -137,6 +138,9 @@ struct BookDetailView: View {
                 guard !Task.isCancelled else { return }
                 legadoContentSource = stored.normalized.legadoSource
                 reviewContext = context?.source.supportsBookReviews == true ? context : nil
+            }
+            .onChange(of: readingModeOverrides.revision) { _ in
+                Task { await viewModel.syncReadingModeOverrideFromStore() }
             }
             .sheet(isPresented: $isMediaCatalogPresented, onDismiss: {
                 // 等目录收起再推阅读页：iOS 15/16 在 sheet 收起途中 push 会被吞掉。
@@ -755,14 +759,14 @@ struct BookDetailView: View {
 
     private func detailMoreMenu(glassmorphic: Bool) -> some View {
         Menu {
-            Section("阅读模式") {
+            Section("书源阅读模式") {
                 ForEach(BookReadingModeOverride.allCases) { mode in
                     Button {
                         Task {
                             await viewModel.setReadingModeOverride(mode)
                             bookshelfNotice = mode == .auto
-                                ? String(localized: "已恢复自动识别阅读模式")
-                                : String(localized: "已切换为\(mode.title)模式")
+                                ? String(localized: "当前书源已恢复自动识别")
+                                : String(localized: "当前书源已切换为\(mode.title)模式")
                         }
                     } label: {
                         if viewModel.readingModeOverride == mode {
@@ -1304,10 +1308,12 @@ struct BookDetailView: View {
 
     private func sourceSection(detail: BookDetailModel) -> some View {
         VStack(alignment: .leading, spacing: AppSpacing.small) {
-            Text("当前书源：\(detail.sourceName)")
-                .appFont(size: 15)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            if viewModel.isLoadingSources {
+                Text("当前书源：\(detail.sourceName)")
+                    .appFont(size: 15)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
             if let message = viewModel.unsupportedReaderMessage {
                 Text(message)
                     .appFont(size: 13)
@@ -1357,16 +1363,26 @@ struct BookDetailView: View {
     }
 
     private func catalogSection(detail: BookDetailModel) -> some View {
-        VStack(alignment: .leading, spacing: AppSpacing.small) {
+        let convertedLastChapter = detail.lastChapterTitle.flatMap { $0.isEmpty ? nil : convertedCatalogText($0) }
+        let showsLastChapterInCatalogButton =
+            ((viewModel.supportsTextReader || viewModel.supportsAudioPlayer)
+                && viewModel.chapterListViewModel != nil
+                && !waitingForPDFCatalog)
+            || viewModel.supportsComicReader
+            || viewModel.supportsVideoReader
+
+        return VStack(alignment: .leading, spacing: AppSpacing.small) {
             if waitingForPDFCatalog {
                 pdfCatalogStatus
             } else if viewModel.localBook?.format == .pdf, let list = viewModel.chapterListViewModel {
                 Text("共 \(list.chapters.count) 页").appFont(size: 15).foregroundStyle(.secondary)
-            } else if let lastChapter = detail.lastChapterTitle, !lastChapter.isEmpty {
-                Text(convertedCatalogText(lastChapter))
-                    .appFont(size: 15)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            } else if let lastChapter = convertedLastChapter {
+                if !showsLastChapterInCatalogButton {
+                    Text(lastChapter)
+                        .appFont(size: 15)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             } else {
                 Text("无目录信息")
                     .appFont(size: 15)
@@ -1384,7 +1400,7 @@ struct BookDetailView: View {
                     } label: {
                         detailNavigationRow(
                             title: "查看所有目录",
-                            subtitle: detail.lastChapterTitle.flatMap { $0.isEmpty ? nil : convertedCatalogText($0) }
+                            subtitle: convertedLastChapter
                         )
                     }
                     .buttonStyle(AppRowHighlightButtonStyle())
@@ -1400,7 +1416,7 @@ struct BookDetailView: View {
                 } label: {
                     detailNavigationRow(
                         title: "查看所有目录",
-                        subtitle: detail.lastChapterTitle.flatMap { $0.isEmpty ? nil : convertedCatalogText($0) }
+                        subtitle: convertedLastChapter
                     )
                 }
                 .buttonStyle(AppRowHighlightButtonStyle())

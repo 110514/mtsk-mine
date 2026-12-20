@@ -396,7 +396,7 @@ final class BookDetailViewModel: ObservableObject {
         do {
             if isBookWorldPlaceholderURL(item.detailUrl) {
                 detail = fallbackDetail()
-                currentSourceType = item.sourceType ?? "text"
+                await updateCurrentSourceType(sourceID: item.sourceID)
                 errorMessage = "这个分类结果缺少详情链接，暂时只能展示列表信息。"
                 await checkBookshelfStatus()
                 return
@@ -1224,7 +1224,7 @@ final class BookDetailViewModel: ObservableObject {
         }
     }
 
-    /// 手动切换单书阅读模式：仅写入独立 override 存储，不修改书源规则、不清除阅读进度。
+    /// 手动切换书源级阅读模式：仅写入独立 override 存储，不修改书源规则、不清除阅读进度。
     func setReadingModeOverride(_ mode: BookReadingModeOverride) async {
         guard !isLocalBook else { return }
         let sourceID = currentSourceID
@@ -1250,6 +1250,29 @@ final class BookDetailViewModel: ObservableObject {
             )
         }
         postBookshelfDidChange()
+    }
+
+    /// 响应其他页面或备份恢复造成的书源级阅读模式变化，同步存活详情页状态。
+    func syncReadingModeOverrideFromStore() async {
+        guard !isLocalBook else { return }
+        let stored = currentStoredReadingModeOverride()
+        guard stored != readingModeOverride else { return }
+        readingModeOverride = stored
+        let resolved = await resolveSourceType(sourceID: currentSourceID)
+        guard resolved != currentSourceType else { return }
+        let previousChapters = chapterListViewModel?.chapters
+        let previousSnapshot = chapterListViewModel?.catalogSnapshot
+        currentSourceType = resolved
+        if let detail {
+            chapterListViewModelKey = nil
+            prepareChapterListViewModel(
+                for: detail,
+                initialChapters: previousChapters,
+                initialCatalogSnapshot: previousSnapshot,
+                initialProgress: currentProgress,
+                isPersistedBookshelfEntry: isInBookshelf
+            )
+        }
     }
 
     private var readingModeOverrideURLs: [String?] {
@@ -1701,6 +1724,7 @@ final class BookDetailViewModel: ObservableObject {
     /// 只有目录直接命中缓存（脚本没跑、持久的类型记录可能已被挤掉）时才单独跑一次目录开头。
     func resolveRuntimeMediaTypeBeforeOpening() async {
         guard let detail else { return }
+        let previousOverride = readingModeOverride
         let manualOverride = BookReadingModeOverrideStore.shared.mode(
             sourceID: detail.sourceID,
             bookID: bookID,
@@ -1714,6 +1738,14 @@ final class BookDetailViewModel: ObservableObject {
                 prepareChapterListViewModel(for: detail, initialChapters: chapterListViewModel?.chapters, initialCatalogSnapshot: chapterListViewModel?.catalogSnapshot, initialProgress: currentProgress)
             }
             return
+        }
+        if previousOverride != .auto {
+            let resolved = await resolveSourceType(sourceID: detail.sourceID)
+            if resolved != currentSourceType {
+                currentSourceType = resolved
+                chapterListViewModelKey = nil
+                prepareChapterListViewModel(for: detail, initialChapters: chapterListViewModel?.chapters, initialCatalogSnapshot: chapterListViewModel?.catalogSnapshot, initialProgress: currentProgress)
+            }
         }
         guard supportsTextReader else { return }
         let tocURL = resolvedChapterListURL(for: detail)

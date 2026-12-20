@@ -2,7 +2,7 @@ import Foundation
 
 /// 聚合源在目录脚本里按书设置 `book.type`（例如同一个书源里「听书」分类的书是音频），
 /// 而 iOS 端原先只看书源的 bookSourceType，结果听书内容被当成文字显示成乱码。
-/// 这里按「书源 + 书/目录地址」记住脚本给出的类型，并与手动阅读模式覆盖、实际正文确认缓存共同按优先级解析：
+/// 这里按「书源 + 书/目录地址」记住脚本给出的类型，并与书源级手动阅读模式覆盖、实际正文确认缓存共同按优先级解析：
 /// `用户手动指定 > 已确认的实际正文类型 > 书源脚本动态声明 > 书源默认类型 > 文本模式兜底`。
 /// UserDefaults writes synchronously notify SwiftUI's AppStorage observers.
 /// Keep reads and writes on MainActor: a background writer holding a store
@@ -161,7 +161,17 @@ final class BookRuntimeKindStore {
         sourceType(sourceID: sourceID, bookID: nil, urls: urls)
     }
 
-    /// 按优先级解析单书类型：用户手动指定 > 已确认的实际正文类型 > 书源运行时脚本动态声明。
+    /// 仅按自动识别链路解析单书类型（排除用户手动阅读模式覆盖）：
+    /// `已确认的实际正文类型 > 书源运行时脚本动态声明`。
+    /// 供书源健康检测等不应受用户阅读偏好干扰的路径使用。
+    func automaticSourceType(sourceID: String, bookID: String? = nil, urls: [String?]) -> String? {
+        if let confirmed = confirmedStore.kind(sourceID: sourceID, bookID: bookID, urls: urls) {
+            return confirmed.stringValue
+        }
+        return scriptDeclaredSourceType(sourceID: sourceID, urls: urls)
+    }
+
+    /// 按优先级解析单书类型：书源级用户手动指定 > 已确认的实际正文类型 > 书源运行时脚本动态声明。
     func sourceType(sourceID: String, bookID: String?, urls: [String?]) -> String? {
         if let manual = overrideStore.overrideSourceType(sourceID: sourceID, bookID: bookID, urls: urls) {
             return manual
