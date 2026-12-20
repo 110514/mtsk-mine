@@ -130,32 +130,39 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
             return cached
         }
         let style = theme.backgroundStyle ?? (theme.shouldTileImage ? .tile : .fill)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = scale
-        format.opaque = true
-        let rendered = UIGraphicsImageRenderer(size: size, format: format).image { context in
-            themeBackgroundColor.setFill()
-            context.fill(CGRect(origin: .zero, size: size))
-            switch style {
-            case .tile:
-                let tileW = image.size.width
-                let tileH = image.size.height
-                var y: CGFloat = 0
-                while y < size.height {
-                    var x: CGFloat = 0
-                    while x < size.width {
-                        image.draw(at: CGPoint(x: x, y: y))
-                        x += tileW
-                    }
-                    y += tileH
+        let rendered: UIImage?
+        switch style {
+        case .tile:
+            rendered = ReaderAppearanceLibrary.makeTiledBackgroundImage(
+                tile: image,
+                size: size,
+                scale: scale,
+                baseColor: themeBackgroundColor
+            )
+        case .stretch, .fill:
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = scale
+            format.opaque = true
+            rendered = UIGraphicsImageRenderer(size: size, format: format).image { context in
+                themeBackgroundColor.setFill()
+                context.fill(CGRect(origin: .zero, size: size))
+                switch style {
+                case .tile:
+                    break
+                case .stretch:
+                    image.draw(in: CGRect(origin: .zero, size: size))
+                case .fill:
+                    let fillScale = max(size.width / image.size.width, size.height / image.size.height)
+                    let width = image.size.width * fillScale, height = image.size.height * fillScale
+                    image.draw(in: CGRect(x: (size.width - width) / 2, y: (size.height - height) / 2, width: width, height: height))
                 }
-            case .stretch:
-                image.draw(in: CGRect(origin: .zero, size: size))
-            case .fill:
-                let fillScale = max(size.width / image.size.width, size.height / image.size.height)
-                let width = image.size.width * fillScale, height = image.size.height * fillScale
-                image.draw(in: CGRect(x: (size.width - width) / 2, y: (size.height - height) / 2, width: width, height: height))
             }
+        }
+        guard let rendered else {
+            cachedBackgroundSize = .zero
+            cachedBackgroundScale = 0
+            cachedBackgroundImage = nil
+            return nil
         }
         cachedBackgroundSize = size
         cachedBackgroundScale = scale
