@@ -595,6 +595,9 @@ enum ConfigTransferService {
         in defaults: UserDefaults,
         domainName: String = Bundle.main.bundleIdentifier ?? ""
     ) -> Int {
+        // 在清空偏好前记录当前 WebDAV 账号范围，并随「仅重置设置」保留；
+        // 否则重置后先用空地址/用户名初始化会把范围记为空，原账号再也迁移不到旧密码。
+        WebDAVCredentialStore.rememberLegacyScope(in: defaults)
         let domain = !domainName.isEmpty ? defaults.persistentDomain(forName: domainName) : nil
         let keys = Set(domain?.keys ?? defaults.dictionaryRepresentation().keys)
         var removed = 0
@@ -623,7 +626,8 @@ enum ConfigTransferService {
             || key == "mtsk.search.history"
             || key == "reader.bookmarks"
             || key == "mtsk.detailRequestURL.v1"
-            || key == "com.mtsk.speech.official_listening_quota.v1" {
+            || key == "com.mtsk.speech.official_listening_quota.v1"
+            || key == WebDAVCredentialStore.legacyScopeKey {
             return true
         }
         return key.hasPrefix("rss.")

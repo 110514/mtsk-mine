@@ -1193,7 +1193,7 @@ struct WebDAVCredentialVault: Sendable {
 }
 
 enum WebDAVCredentialStore {
-    private static let legacyScopeKey = "webdav.legacyCredentialScope.v1"
+    static let legacyScopeKey = "webdav.legacyCredentialScope.v1"
     private static let legacyScopeLock = NSLock()
 
     /// Capture the existing account before a restore can replace its endpoint or username.
