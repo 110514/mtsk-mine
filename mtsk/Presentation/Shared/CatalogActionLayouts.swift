@@ -124,3 +124,30 @@ struct CatalogFloatingPillLabel: View {
         .contentShape(Capsule())
     }
 }
+
+// MARK: - 阅读器全屏双行目录（纯标签外观，不含 Button 与标识）
+
+struct CatalogReaderQuickActionLabel: View {
+    let systemImage: String
+    var title: String? = nil
+    let foreground: Color
+    var isDisabled: Bool = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .font(.system(size: 14, weight: .medium))
+            if let title, !title.isEmpty {
+                Text(title)
+                    .appChromeFont(size: 13, weight: .medium)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .foregroundStyle(foreground)
+        .opacity(isDisabled ? 0.36 : 1)
+        .padding(.horizontal, title == nil ? 0 : 7)
+        .frame(minWidth: 36, minHeight: 38)
+        .contentShape(Rectangle())
+    }
+}

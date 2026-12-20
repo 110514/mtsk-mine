@@ -45,7 +45,8 @@ struct ReaderReturnToSpeechCapsule: View {
             in: Capsule(),
             tint: Color.black.opacity(0.5),
             fallback: Color(white: 0.16).opacity(0.94),
-            interactive: true
+            interactive: true,
+            opaqueFallback: Color(white: 0.16)
         )
         .shadow(color: .black.opacity(0.15), radius: 6, y: 1)
     }

@@ -20,7 +20,8 @@ enum C15ReadingFlowFixture {
         let allowed: Set<String> = ["tr_turnPageType", "tr_fontSize", "reader.header.fontSize", "reader.header.fontWeight",
             "reader.layout.widgetTitleTop", "reader.layout.widgetBottom", "tr_showCpTitle", "tr_showProgress",
             "tr_showFProgress", "tr_showTime", "tr_showBatView", "tr_showBatLabel", "r_statusBarStatus",
-            "r_statusBarVisibility"]
+            "r_statusBarVisibility", "reader.page.turn.animation", "reader.page.turn.followSystemReduceMotion",
+            "reader.tutorial.completed", "reader.tutorial.never.show"]
         for (key, value) in values where allowed.contains(key) {
             if let number = value as? NSNumber, number.doubleValue.isFinite {
                 UserDefaults.standard.set(number, forKey: key)
@@ -136,7 +137,8 @@ enum C15ReadingFlowFixture {
             ),
             "chapterContent": action(
                 actionID: "chapterContent",
-                requestInfo: dynamicURLScript,
+                requestInfo: ProcessInfo.processInfo.arguments.contains("-ui-test-long-reader-pages")
+                    ? numberedChapterScript : dynamicURLScript,
                 title: "//h1/text()",
                 content: "//div[@id='content']"
             )
@@ -226,6 +228,20 @@ enum C15ReadingFlowFixture {
     var url = typeof result === 'string' ? result : (params.queryInfo ? params.queryInfo.url : '');
     if (url.indexOf('data') === 0 && url.charAt(4) === ':') { return fixturePage(url.substring(url.indexOf(',') + 1)); }
     return url;
+    """
+
+    // 解码后再扩充正文，避免章节、目录和详情多层嵌套的 data URL 随段落数膨胀。
+    private static let numberedChapterScript = """
+    @js:
+    \(fixturePageFunction)
+    var url = typeof result === 'string' ? result : (params.queryInfo ? params.queryInfo.url : '');
+    var page = fixturePage(url.substring(url.indexOf(',') + 1));
+    var paragraphs = '';
+    for (var i = 1; i <= 160; i++) {
+        paragraphs += '<p>段落' + i + '，溪水流过石桥，远处的灯火照亮山间小路。这里是翻页测试正文。</p>';
+    }
+    page.response = page.response.replace('</div>', paragraphs + '</div>');
+    return page;
     """
 
     private static var searchURL: String {

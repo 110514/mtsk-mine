@@ -446,7 +446,15 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
                 context.coordinator.presentationGeneration &+= 1
                 context.coordinator.awaitingInitialPageReport = true
                 context.coordinator.pendingReportedPage = nil
+                let previousPage = host.currentPageIndex
                 host.seekToPageIndex(pageIndex)
+                if host.currentPageIndex == previousPage, host.totalPagesCount > 0 {
+                    let completion = onPaginationComplete
+                    let total = host.totalPagesCount
+                    DispatchQueue.main.async {
+                        completion(total)
+                    }
+                }
             }
         }
 

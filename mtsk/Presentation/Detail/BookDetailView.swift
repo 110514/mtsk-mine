@@ -787,16 +787,7 @@ struct BookDetailView: View {
                     minWidth: AppControlMetrics.minimumTouchTarget,
                     minHeight: AppControlMetrics.minimumTouchTarget
                 )
-                .background {
-                    if glassmorphic {
-                        Circle()
-                            .fill(InkPaper.surface.opacity(0.6))
-                            .background {
-                                Circle()
-                                    .fill(.ultraThinMaterial)
-                            }
-                    }
-                }
+                .appCircularTopBarButtonBackground(enabled: glassmorphic, interactive: true)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("更多")

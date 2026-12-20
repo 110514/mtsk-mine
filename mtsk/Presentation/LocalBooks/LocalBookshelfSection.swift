@@ -12,6 +12,8 @@ struct LocalBookshelfSection: View {
     var onToast: ((String) -> Void)? = nil
     var onCreateGroupAndMove: ((String) -> Void)? = nil
     @AppStorage("bs_tapCoverOpensDetail") private var tapCoverOpensDetail = false
+    @ObservedObject private var rowCustomization = BookshelfRowCustomizationStore.shared
+    @Environment(\.dynamicTypeSize) private var rowTypeSize
     let selectedBookIDs: Set<String>
     let canChangeSelection: Bool
     let onSelectBook: (String) -> Void
@@ -135,7 +137,7 @@ struct LocalBookshelfSection: View {
     }
 
     private var listColumns: [GridItem] {
-        [GridItem(.adaptive(minimum: 360), spacing: 0, alignment: .top)]
+        ShelfCustomRowMetrics.columns(for: viewportWidth)
     }
 
     private var displayedBooks: [LocalBook] {
@@ -265,12 +267,17 @@ struct LocalBookshelfSection: View {
     private func localListCell(_ book: LocalBook) -> some View {
         let swipeID = BookshelfPinStore.localKey(book.id)
         let identifier = "bookshelf.local.\(book.id)"
+        let presentation = ShelfCustomRowMetrics.presentation(
+            viewportWidth: viewportWidth, editing: isEditing, size: rowTypeSize,
+            configuration: rowCustomization.configuration,
+            values: ShelfCustomRowValues(local: book)
+        )
         if isEditing {
-            localBookCell(book) { localListRow(book) }
+            localBookCell(book) { localListRow(book, presentation: presentation) }
         } else {
             BookshelfSwipeRow(
                 session: swipeSession,
-                rowHeight: 84 + 2 * 12,
+                rowHeight: presentation.rowHeight,
                 isPinned: pinnedBookIDs.contains(swipeID),
                 onPin: { onTogglePin(swipeID) },
                 onDetail: { detailBook = book },
@@ -278,7 +285,7 @@ struct LocalBookshelfSection: View {
                 onTap: { open(book) },
                 onTapCover: tapCoverOpensDetail ? { detailBook = book } : nil
             ) { coverAction in
-                localListRow(book, coverAction: coverAction)
+                localListRow(book, presentation: presentation, coverAction: coverAction)
                     .contextMenu { localBookshelfContextMenu(book) }
                     .accessibilityElement(children: coverAction == nil ? .combine : .contain)
                     .accessibilityAddTraits(.isButton)
@@ -309,30 +316,13 @@ struct LocalBookshelfSection: View {
         Button(role: .destructive) { deletingBook = book } label: { Label("删除本地书籍", systemImage: "trash") }
     }
 
-    private func localListRow(_ book: LocalBook, coverAction: (() -> Void)? = nil) -> some View {
-        HStack(alignment: .top, spacing: 16) {
+    @ViewBuilder
+    private func localListRow(
+        _ book: LocalBook, presentation: ShelfRowPresentation, coverAction: (() -> Void)? = nil
+    ) -> some View {
+        ShelfCustomListRow(presentation: presentation) {
             localListCover(book, action: coverAction)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(book.title)
-                    .appFont(size: 18)
-                    .foregroundStyle(InkPaper.primaryStyle)
-                    .lineLimit(1)
-                    .padding(.top, 3)
-                Spacer(minLength: 6)
-                Text(book.author.isEmpty ? book.format.rawValue.uppercased() : book.author)
-                    .appFont(size: 15)
-                    .foregroundStyle(InkPaper.secondaryStyle)
-                    .lineLimit(1)
-                localStatusLine(book)
-                    .padding(.top, 3)
-            }
-            .frame(height: 84, alignment: .topLeading)
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
     }
 
     @ViewBuilder
@@ -382,25 +372,6 @@ struct LocalBookshelfSection: View {
             }
         }
         .bookCoverAnchor(Self.anchorID(book))
-    }
-
-    /// 新版：未读的书用一枚朱砂「离线」小标，读过的显示进度；经典保持原来的一行灰字。
-    @ViewBuilder
-    private func localStatusLine(_ book: LocalBook) -> some View {
-        if AppSkinLayout.active.localShelf.isInk, book.lastReadAt == nil {
-            HStack(spacing: 6) {
-                InkChip(text: "未读", emphasized: true)
-                Text("离线可读")
-                    .appFont(size: 15)
-                    .foregroundStyle(InkPaper.inkSecondary)
-                    .lineLimit(1)
-            }
-        } else {
-            Text(book.lastReadAt == nil ? "未读 · 离线可读" : progressText(book))
-                .appFont(size: 15)
-                .foregroundStyle(InkPaper.secondaryStyle)
-                .lineLimit(1)
-        }
     }
 
     private func progressText(_ book: LocalBook) -> String {

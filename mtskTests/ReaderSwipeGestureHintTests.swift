@@ -317,4 +317,85 @@ final class ReaderSwipeGestureHintTests: XCTestCase {
             configuration: bodyConfig
         ))
     }
+
+    func testFeedbackStatePreservesThresholdHapticAcrossNilHintUntilExecution() {
+        var feedback = ReaderSwipeGestureFeedbackState()
+        let partial = ReaderSwipeGestureHintState(direction: .left, action: .openCatalog, progress: 0.5, isArmed: false)
+        let armed = ReaderSwipeGestureHintState(direction: .left, action: .openCatalog, progress: 1.0, isArmed: true)
+
+        feedback.updateHint(partial)
+        feedback.updateHint(armed)
+        feedback.recordThresholdHaptic()
+        // 宿主在 .ended 先清空提示，再异步分发动作：nil 提示不得立刻抹掉已反馈标记。
+        feedback.updateHint(nil)
+        XCTAssertNil(feedback.hint)
+        XCTAssertTrue(feedback.didFireThresholdHaptic)
+
+        let first = feedback.resolveExecution(
+            action: .openCatalog,
+            isAllowed: true,
+            supportedActions: ReaderSwipeGestureConfiguration.onlineSupportedActions
+        )
+        XCTAssertEqual(first, ReaderSwipeExecutionDecision(action: .openCatalog, shouldEmitHaptic: false))
+        XCTAssertFalse(feedback.didFireThresholdHaptic)
+
+        // 下一次快速轻拂未触发阈值提示时，应由执行入口补一次轻触反馈。
+        let second = feedback.resolveExecution(
+            action: .openCatalog,
+            isAllowed: true,
+            supportedActions: ReaderSwipeGestureConfiguration.onlineSupportedActions
+        )
+        XCTAssertEqual(second, ReaderSwipeExecutionDecision(action: .openCatalog, shouldEmitHaptic: true))
+    }
+
+    func testFeedbackStateResetsOnNewGestureAndRejectsDisallowedAsyncCallback() {
+        var feedback = ReaderSwipeGestureFeedbackState()
+        let partial = ReaderSwipeGestureHintState(direction: .down, action: .toggleBookmark, progress: 0.4, isArmed: false)
+        let armed = ReaderSwipeGestureHintState(direction: .down, action: .toggleBookmark, progress: 1.0, isArmed: true)
+
+        // 越过阈值后取消（未进入 resolveExecution），下次新手势开始时必须重置标记。
+        feedback.updateHint(armed)
+        feedback.recordThresholdHaptic()
+        feedback.updateHint(nil)
+        feedback.updateHint(partial)
+        XCTAssertFalse(feedback.didFireThresholdHaptic)
+
+        // 提示已关闭 / 快速轻拂直接结算时补震。
+        feedback.updateHint(nil)
+        XCTAssertEqual(
+            feedback.resolveExecution(
+                action: .toggleBookmark,
+                isAllowed: true,
+                supportedActions: ReaderSwipeGestureConfiguration.onlineSupportedActions
+            ),
+            ReaderSwipeExecutionDecision(action: .toggleBookmark, shouldEmitHaptic: true)
+        )
+
+        // 异步回调抵达前页面打开了面板（isAllowed == false）：拒绝执行并清理标记。
+        feedback.updateHint(armed)
+        feedback.recordThresholdHaptic()
+        feedback.updateHint(nil)
+        XCTAssertNil(
+            feedback.resolveExecution(
+                action: .toggleBookmark,
+                isAllowed: false,
+                supportedActions: ReaderSwipeGestureConfiguration.onlineSupportedActions
+            )
+        )
+        XCTAssertFalse(feedback.didFireThresholdHaptic)
+
+        // 工具栏展开右滑退出复用同一触觉去重语义。
+        feedback.recordThresholdHaptic()
+        XCTAssertEqual(
+            feedback.resolveChromeRightSwipeExit(isAllowed: true),
+            ReaderSwipeExecutionDecision(action: .exitReader, shouldEmitHaptic: false)
+        )
+        XCTAssertEqual(
+            feedback.resolveChromeRightSwipeExit(isAllowed: true),
+            ReaderSwipeExecutionDecision(action: .exitReader, shouldEmitHaptic: true)
+        )
+        feedback.recordThresholdHaptic()
+        XCTAssertNil(feedback.resolveChromeRightSwipeExit(isAllowed: false))
+        XCTAssertFalse(feedback.didFireThresholdHaptic)
+    }
 }

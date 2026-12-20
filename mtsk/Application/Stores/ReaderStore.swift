@@ -30,7 +30,7 @@ enum ReaderRecoveryAction: String, Identifiable {
     case recoverFirstChapter = "转到首章"
     case openLogin = "打开登录"
     case openPayment = "打开购买"
-    case dismiss = "继续阅读"
+    case dismiss = "返回原章"
     case closeReader = "返回上一级"
     case copyDiagnostics = "复制信息"
 
@@ -1662,9 +1662,11 @@ final class ReaderStore: ObservableObject {
             return false
         }
 
+        let retryGeneration = navigationGeneration
         switch record.operation {
         case .loadCurrentChapter(let context):
             let retryChapter = await refreshCatalogBeforeRetryIfNeeded(for: currentChapter)
+            guard !Task.isCancelled, bookID == record.bookID, navigationGeneration == retryGeneration else { return false }
             clearContentCache(for: retryChapter)
             return await transitionToChapter(
                 retryChapter,
@@ -1674,11 +1676,44 @@ final class ReaderStore: ObservableObject {
             )
         case .loadSpecificChapter(let chapter, let offset, let context):
             let retryChapter = await refreshCatalogBeforeRetryIfNeeded(for: chapter)
+            guard !Task.isCancelled, bookID == record.bookID, navigationGeneration == retryGeneration else { return false }
             clearContentCache(for: retryChapter)
             return await transitionToChapter(retryChapter, offset: offset, context: context, retry: true)
         case .reloadCatalog:
             return await reloadCatalog()
         }
+    }
+
+    /// 显式重试指定章节跳转：核对仍属于当前书籍，复用现有重试与目录修复机制，
+    /// 同时保留普通跳转 `jumpToChapter(_:)` 的重复失败保护。
+    @discardableResult
+    func retryChapterJump(_ chapter: ChapterItem, bookID expectedBookID: String) async -> Bool {
+        guard !chapter.isVolume, bookID == expectedBookID else { return false }
+        if let record = lastFailedRecord, record.bookID == expectedBookID {
+            let targetsChapter: Bool
+            switch record.operation {
+            case .loadSpecificChapter(let failedChapter, _, _):
+                targetsChapter = chaptersRepresentSameChapter(failedChapter, chapter)
+            case .loadCurrentChapter:
+                targetsChapter = chaptersRepresentSameChapter(currentChapter, chapter)
+            case .reloadCatalog:
+                targetsChapter = false
+            }
+            if targetsChapter {
+                return await retryLastFailedOperation(requireCurrentGeneration: false)
+            }
+        }
+        if let failure = lastChapterLoadFailure,
+           failure.bookID == expectedBookID,
+           (failure.chapterID == chapter.id || chapterURLMatches(failure.url, chapter.url)) {
+            let retryGeneration = navigationGeneration
+            let retryChapter = await refreshCatalogBeforeRetryIfNeeded(for: chapter)
+            guard !Task.isCancelled, bookID == expectedBookID, navigationGeneration == retryGeneration else { return false }
+            clearContentCache(for: retryChapter)
+            return await transitionToChapter(retryChapter, offset: 0, context: .jumpChapter, retry: true)
+        }
+        clearContentCache(for: chapter)
+        return await transitionToChapter(chapter, offset: 0, context: .jumpChapter, retry: true)
     }
 
     @discardableResult
@@ -3809,8 +3844,10 @@ final class ReaderStore: ObservableObject {
         if skipTargetChapter(after: failedChapter, context: context) != nil {
             actions.append(.skipFailedChapter)
         }
-        if catalogNotice != nil || hasUsableCatalog {
+        if context == .catalogLoad || !hasUsableCatalog || catalogNotice != nil {
             actions.append(.reloadCatalog)
+        }
+        if hasUsableCatalog {
             actions.append(.openCatalog)
         }
         if !hasFallbackContent && hasUsableCatalog {

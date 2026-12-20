@@ -227,6 +227,23 @@ public struct ReaderSwipeGestureConfiguration: Equatable, Sendable {
         )
     }
 
+    /// 在线阅读器正文支持的全部自定义手势动作集合。
+    public static let onlineSupportedActions: Set<ReaderSwipeGestureAction> = [
+        .exitReader, .toggleBookmark, .openCatalog, .openSourceSwitch,
+        .toggleNightMode, .toggleReadAloud, .toggleMenu
+    ]
+
+    /// 本地阅读器正文支持的自定义手势动作集合（不含换源，按 `supportsBookmarks` 决定书签手势）。
+    public static func localSupportedActions(supportsBookmarks: Bool) -> Set<ReaderSwipeGestureAction> {
+        var actions: Set<ReaderSwipeGestureAction> = [
+            .exitReader, .openCatalog, .toggleNightMode, .toggleReadAloud, .toggleMenu
+        ]
+        if supportsBookmarks {
+            actions.insert(.toggleBookmark)
+        }
+        return actions
+    }
+
     public func filtering(supportedActions: Set<ReaderSwipeGestureAction>) -> Self {
         func keep(_ action: ReaderSwipeGestureAction) -> ReaderSwipeGestureAction {
             action != .none && supportedActions.contains(action) ? action : .none
@@ -488,6 +505,77 @@ public struct ReaderSwipeGestureTracker: Equatable, Sendable {
             velocity: velocity,
             configuration: configuration,
             lockedDirection: locked
+        )
+    }
+}
+
+/// 正文自定义手势与工具栏右滑退出共用的可执行性判定结果。
+public struct ReaderSwipeExecutionDecision: Equatable, Sendable {
+    public let action: ReaderSwipeGestureAction
+    /// 阈值跨越阶段未触发过震动时，需要由执行入口补一次轻触反馈。
+    public let shouldEmitHaptic: Bool
+
+    public init(action: ReaderSwipeGestureAction, shouldEmitHaptic: Bool) {
+        self.action = action
+        self.shouldEmitHaptic = shouldEmitHaptic
+    }
+}
+
+/// 单页持有的滑动提示胶囊与阈值触觉去重状态（值类型，每个阅读页独立一份 `@State`）。
+public struct ReaderSwipeGestureFeedbackState: Equatable, Sendable {
+    public private(set) var hint: ReaderSwipeGestureHintState?
+    public private(set) var didFireThresholdHaptic = false
+
+    public init(
+        hint: ReaderSwipeGestureHintState? = nil,
+        didFireThresholdHaptic: Bool = false
+    ) {
+        self.hint = hint
+        self.didFireThresholdHaptic = didFireThresholdHaptic
+    }
+
+    /// 更新顶部提示状态：新手势开始（nil -> non-nil）时重置触觉标记；
+    /// 收到 nil 时保留 `didFireThresholdHaptic`，等待异步动作分发结算时消费。
+    public mutating func updateHint(_ state: ReaderSwipeGestureHintState?) {
+        if hint == nil && state != nil {
+            didFireThresholdHaptic = false
+        }
+        if hint != state {
+            hint = state
+        }
+    }
+
+    public mutating func recordThresholdHaptic() {
+        didFireThresholdHaptic = true
+    }
+
+    /// 结算一次已识别动作：校验当前页面允许条件与支持集合并消费触觉标记。
+    /// 拒绝 `.none`、不允许或不支持的动作（仍清理已过期的触觉标记，返回 nil）。
+    public mutating func resolveExecution(
+        action: ReaderSwipeGestureAction,
+        isAllowed: Bool,
+        supportedActions: Set<ReaderSwipeGestureAction>
+    ) -> ReaderSwipeExecutionDecision? {
+        let alreadyBuzzed = didFireThresholdHaptic
+        didFireThresholdHaptic = false
+        guard isAllowed, action != .none, supportedActions.contains(action) else {
+            return nil
+        }
+        return ReaderSwipeExecutionDecision(
+            action: action,
+            shouldEmitHaptic: !alreadyBuzzed
+        )
+    }
+
+    /// 工具栏展开态右滑退出的结算入口，复用同一可执行性判断与触觉消费逻辑。
+    public mutating func resolveChromeRightSwipeExit(
+        isAllowed: Bool,
+        supportedActions: Set<ReaderSwipeGestureAction> = [.exitReader]
+    ) -> ReaderSwipeExecutionDecision? {
+        resolveExecution(
+            action: .exitReader,
+            isAllowed: isAllowed,
+            supportedActions: supportedActions
         )
     }
 }

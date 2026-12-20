@@ -18,6 +18,7 @@ struct ReaderActionDescriptor: Identifiable {
     let systemImage: String?
     let role: ButtonRole?
     let prominence: ReaderActionProminence
+    let accessibilityIdentifier: String?
     let action: () -> Void
 
     init(
@@ -25,12 +26,14 @@ struct ReaderActionDescriptor: Identifiable {
         systemImage: String? = nil,
         role: ButtonRole? = nil,
         prominence: ReaderActionProminence = .secondary,
+        accessibilityIdentifier: String? = nil,
         action: @escaping () -> Void
     ) {
         self.title = title
         self.systemImage = systemImage
         self.role = role
         self.prominence = prominence
+        self.accessibilityIdentifier = accessibilityIdentifier
         self.action = action
     }
 }
@@ -284,7 +287,7 @@ struct ReaderMessageCard: View {
             if let suggestion, !suggestion.isEmpty {
                 Text(suggestion)
                     .appChromeFont(size: 13)
-                    .foregroundStyle(ReadingChromeStyle.iconTint)
+                    .foregroundStyle(.white.opacity(0.74))
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -301,6 +304,7 @@ struct ReaderMessageCard: View {
                             }
                         }
                         .buttonStyle(readerButtonStyle(for: action.prominence))
+                        .optionalAccessibilityIdentifier(action.accessibilityIdentifier)
                     }
                 }
             }

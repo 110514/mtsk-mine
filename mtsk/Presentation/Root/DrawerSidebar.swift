@@ -20,6 +20,7 @@ enum DrawerMenuItem: Identifiable, Hashable {
     case customShelf(BookshelfCustomGroup)
     case selectBooks
     case manageGroups
+    case shelfCustomization
     case announcement
     case about
     case settings
@@ -35,6 +36,7 @@ enum DrawerMenuItem: Identifiable, Hashable {
         case .customShelf(let group): return "customShelf.\(group.id)"
         case .selectBooks: return "selectBooks"
         case .manageGroups: return "manageGroups"
+        case .shelfCustomization: return "shelfCustomization"
         case .announcement: return "announcement"
         case .about: return "about"
         case .settings: return "settings"
@@ -56,7 +58,7 @@ struct DrawerSidebar: View {
     let onTapItem: (DrawerMenuItem) -> Void
 
     var shelfMenuItems: [DrawerMenuItem] {
-        [.defaultShelf] + customGroups.map { .customShelf($0) } + [.manageGroups]
+        [.defaultShelf] + customGroups.map { .customShelf($0) } + [.manageGroups, .shelfCustomization]
     }
 
     var toolMenuItems: [DrawerMenuItem] {
@@ -111,6 +113,7 @@ struct DrawerSidebar: View {
         case .customShelf: return "folder"
         case .selectBooks: return "checklist"
         case .manageGroups: return "folder.badge.plus"
+        case .shelfCustomization: return "textformat.size"
         case .siteManager: return "globe"
         case .rssSubscriptions: return "dot.radiowaves.left.and.right"
         case .readingHistory: return "clock.arrow.circlepath"
@@ -342,6 +345,8 @@ struct DrawerSidebar: View {
             return String(localized: "多选书籍")
         case .manageGroups:
             return String(localized: "管理分组")
+        case .shelfCustomization:
+            return String(localized: "书架自定义")
         case .announcement:
             return String(localized: "公告")
         case .about:

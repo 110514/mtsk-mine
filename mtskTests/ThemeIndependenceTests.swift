@@ -327,4 +327,168 @@ final class ThemeIndependenceTests: XCTestCase {
             XCTAssertEqual(defaults.object(forKey: ReaderPreferencesStore.followsSystemReduceMotionKey) as? Bool, false, theme.id)
         }
     }
+
+    func testBuiltinThemesDefaultCatalogDismissDirectionToRightWithoutInferringSlidesUp() throws {
+        let suite = "ThemeCatalogDirectionDefaults.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // 确认内置主题的合并 behavior 中确有 readerCatalogSlidesUp == true（纸墨/灯下/夜阑），
+        // 但目录返回方向绝不据此推断，四套内置主题统一缺省 .right。
+        XCTAssertFalse(AppTheme.classic.behavior.readerCatalogSlidesUp)
+        XCTAssertTrue(AppTheme.refined.behavior.readerCatalogSlidesUp)
+        XCTAssertTrue(AppTheme.dengxia.behavior.readerCatalogSlidesUp)
+        XCTAssertTrue(AppTheme.yelan.behavior.readerCatalogSlidesUp)
+
+        for theme in AppTheme.builtins {
+            XCTAssertEqual(
+                ReaderCatalogDismissDirectionPreference.resolved(for: theme, in: defaults),
+                .right,
+                theme.id
+            )
+            XCTAssertNil(
+                ReaderCatalogDismissDirectionPreference.stored(forThemeID: theme.id, in: defaults),
+                theme.id
+            )
+            XCTAssertFalse(
+                ReaderCatalogDismissDirectionPreference.hasCustomDirection(forThemeID: theme.id, in: defaults),
+                theme.id
+            )
+        }
+        XCTAssertNil(defaults.object(forKey: ReaderCatalogDismissDirectionPreference.storageKey))
+        XCTAssertTrue(ConfigTransferCatalog.excludedKeys.contains(ReaderCatalogDismissDirectionPreference.storageKey))
+        XCTAssertNil(ConfigTransferCatalog.switchesByKey[ReaderCatalogDismissDirectionPreference.storageKey])
+    }
+
+    func testCatalogDismissDirectionPerThemeIsolationSwitchPersistenceAndReset() throws {
+        let suite = "ThemeCatalogDirectionIsolation.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let previous = AppTheme.current
+        defer {
+            AppTheme.current = previous
+            InkPaperAppearance.apply()
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        // 修改灯下为向下、夜阑为向上，经典与纸墨保持默认向右。
+        ReaderCatalogDismissDirectionPreference.set(.down, forThemeID: AppTheme.dengxia.id, in: defaults)
+        ReaderCatalogDismissDirectionPreference.set(.up, forThemeID: AppTheme.yelan.id, in: defaults)
+
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: .classic, in: defaults), .right)
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: .refined, in: defaults), .right)
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: .dengxia, in: defaults), .down)
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: .yelan, in: defaults), .up)
+
+        // 切换主题来回往返，各主题本机方向保持独立且不互相污染。
+        let store = AppSkinStore(defaults: defaults, notifications: NotificationCenter())
+        try store.apply(themeID: AppTheme.dengxia.id)
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: store.theme, in: defaults), .down)
+        try store.apply(themeID: AppTheme.classic.id)
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: store.theme, in: defaults), .right)
+        try store.apply(themeID: AppTheme.yelan.id)
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: store.theme, in: defaults), .up)
+        try store.apply(themeID: AppTheme.dengxia.id)
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: store.theme, in: defaults), .down)
+
+        // 本机仅重置灯下，不影响夜阑。
+        ReaderCatalogDismissDirectionPreference.reset(forThemeID: AppTheme.dengxia.id, in: defaults)
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: .dengxia, in: defaults), .right)
+        XCTAssertFalse(ReaderCatalogDismissDirectionPreference.hasCustomDirection(forThemeID: AppTheme.dengxia.id, in: defaults))
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: .yelan, in: defaults), .up)
+
+        // 重置最后一个自定义主题后清空字典键。
+        ReaderCatalogDismissDirectionPreference.reset(forThemeID: AppTheme.yelan.id, in: defaults)
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: .yelan, in: defaults), .right)
+        XCTAssertNil(defaults.object(forKey: ReaderCatalogDismissDirectionPreference.storageKey))
+    }
+
+    func testCatalogDismissDirectionInvalidRawValuesFallbackCleanly() throws {
+        let suite = "ThemeCatalogDirectionInvalid.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertNil(ReaderCatalogDismissDirection.fromRaw(nil))
+        XCTAssertNil(ReaderCatalogDismissDirection.fromRaw(""))
+        XCTAssertNil(ReaderCatalogDismissDirection.fromRaw("diagonal"))
+        XCTAssertNil(ReaderCatalogDismissDirection.fromRaw("RIGHT"))
+        XCTAssertEqual(ReaderCatalogDismissDirection.fromRawOrDefault("invalid"), .right)
+
+        // 非字典脏值直接回退默认 .right。
+        defaults.set("corrupted", forKey: ReaderCatalogDismissDirectionPreference.storageKey)
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: .classic, in: defaults), .right)
+
+        // 混合合法与非法条目：非法条目回退 .right，合法条目不受影响。
+        let mixedRaw: [String: Any] = [
+            AppTheme.classic.id: "diagonal",
+            AppTheme.refined.id: 123,
+            AppTheme.dengxia.id: "left",
+            AppTheme.retiredClearID: "up"
+        ]
+        defaults.set(mixedRaw, forKey: ReaderCatalogDismissDirectionPreference.storageKey)
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: .classic, in: defaults), .right)
+        XCTAssertNil(ReaderCatalogDismissDirectionPreference.stored(forThemeID: AppTheme.classic.id, in: defaults))
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: .refined, in: defaults), .right)
+        // 规范 ID（builtin.dengxia）优先于旧退役 ID（builtin.clear）。
+        XCTAssertEqual(ReaderCatalogDismissDirectionPreference.resolved(for: .dengxia, in: defaults), .left)
+    }
+
+    func testCatalogDismissDirectionLegacyPackUndeclaredVsExplicitConflict() throws {
+        let suite = "ThemeCatalogDirectionLegacy.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // 旧 V1 包基于 refined（合并后 behavior.readerCatalogSlidesUp == true），但原包未显式声明。
+        let undeclaredData = Data(#"{"schemaVersion":1,"id":"legacy.undeclared","name":"未声明旧包","base":"refined","behavior":{"coverFadeIn":false}}"#.utf8)
+        let undeclaredParsed = try ThemeManifest.parse(undeclaredData)
+        XCTAssertTrue(undeclaredParsed.theme.behavior.readerCatalogSlidesUp)
+        XCTAssertFalse(undeclaredParsed.theme.behavior.coverFadeIn)
+        XCTAssertNil(ReaderCatalogDismissDirectionPreference.explicitLegacyDeclaration(in: undeclaredData))
+
+        let undeclaredResolution = ReaderCatalogDismissDirectionPreference.resolve(
+            forThemeID: undeclaredParsed.theme.id,
+            in: defaults,
+            rawManifestData: undeclaredData
+        )
+        XCTAssertEqual(undeclaredResolution.direction, .right)
+        XCTAssertEqual(undeclaredResolution.source, .defaultValue)
+        XCTAssertNil(undeclaredResolution.legacyConflict)
+
+        // 显式声明 behavior.readerCatalogSlidesUp = true 的旧包：不改写旧包行为，默认仍 .right 并单独报告冲突。
+        let explicitData = Data(#"{"schemaVersion":1,"id":"legacy.explicit","name":"显式旧包","base":"classic","behavior":{"readerCatalogSlidesUp":true,"coverFadeIn":true}}"#.utf8)
+        let explicitParsed = try ThemeManifest.parse(explicitData)
+        XCTAssertTrue(explicitParsed.theme.behavior.readerCatalogSlidesUp)
+        XCTAssertTrue(explicitParsed.theme.behavior.coverFadeIn)
+
+        let defaultResolution = ReaderCatalogDismissDirectionPreference.resolve(
+            forThemeID: explicitParsed.theme.id,
+            in: defaults,
+            rawManifestData: explicitData
+        )
+        XCTAssertEqual(defaultResolution.direction, .right)
+        XCTAssertEqual(defaultResolution.source, .defaultValue)
+        XCTAssertEqual(defaultResolution.legacyConflict?.declaredSlidesUp, true)
+        XCTAssertEqual(defaultResolution.legacyConflict?.impliedDirection, .down)
+        XCTAssertEqual(defaultResolution.legacyConflict?.effectiveDirection, .right)
+
+        // 本机选择优先级最高：若用户显式选择 .down 与旧包一致，则无冲突；改选 .left 则生效 .left 并报告冲突。
+        ReaderCatalogDismissDirectionPreference.set(.down, forThemeID: explicitParsed.theme.id, in: defaults)
+        let alignedResolution = ReaderCatalogDismissDirectionPreference.resolve(
+            forThemeID: explicitParsed.theme.id,
+            in: defaults,
+            rawManifestData: explicitData
+        )
+        XCTAssertEqual(alignedResolution.direction, .down)
+        XCTAssertEqual(alignedResolution.source, .localPreference)
+        XCTAssertNil(alignedResolution.legacyConflict)
+
+        ReaderCatalogDismissDirectionPreference.set(.left, forThemeID: explicitParsed.theme.id, in: defaults)
+        let overriddenResolution = ReaderCatalogDismissDirectionPreference.resolve(
+            forThemeID: explicitParsed.theme.id,
+            in: defaults,
+            rawManifestData: explicitData
+        )
+        XCTAssertEqual(overriddenResolution.direction, .left)
+        XCTAssertEqual(overriddenResolution.source, .localPreference)
+        XCTAssertEqual(overriddenResolution.legacyConflict?.effectiveDirection, .left)
+    }
 }
