@@ -101,16 +101,7 @@ struct UnifiedBackButton: View {
                 minHeight: AppControlMetrics.minimumTouchTarget
             )
             // 玻璃圆形背景
-            .background {
-                if style.hasBackground {
-                    Circle()
-                        .fill(InkPaper.surface.opacity(0.6))
-                        .background {
-                            Circle()
-                                .fill(.ultraThinMaterial)
-                        }
-                }
-            }
+            .appCircularTopBarButtonBackground(enabled: style.hasBackground, interactive: false)
             .contentShape(Rectangle())
         }
         .buttonStyle(AppPressableButtonStyle())
@@ -176,16 +167,7 @@ struct UnifiedToolButton: View {
                 minWidth: AppControlMetrics.minimumTouchTarget,
                 minHeight: AppControlMetrics.minimumTouchTarget
             )
-            .background {
-                if style == .glassmorphic {
-                    Circle()
-                        .fill(InkPaper.surface.opacity(0.6))
-                        .background {
-                            Circle()
-                                .fill(.ultraThinMaterial)
-                        }
-                }
-            }
+            .appCircularTopBarButtonBackground(enabled: style == .glassmorphic, interactive: false)
             .contentShape(Rectangle())
         }
         .buttonStyle(AppPressableButtonStyle())
@@ -238,9 +220,50 @@ struct AppNavigationConfig {
     }
 }
 
+// MARK: - 圆形顶栏按钮背景
+
+private struct AppCircularTopBarButtonBackgroundModifier: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let enabled: Bool
+    let interactive: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if !enabled {
+            content
+        } else if reduceTransparency {
+            content.background {
+                ZStack {
+                    Color(.secondarySystemBackground)
+                    InkPaper.canvas
+                    InkPaper.surface
+                }
+                .compositingGroup()
+                .clipShape(Circle())
+            }
+        } else if #available(iOS 26.0, *) {
+            content.appGlass(in: Circle(), interactive: interactive)
+        } else {
+            content.background {
+                Circle()
+                    .fill(InkPaper.surface.opacity(0.6))
+                    .background {
+                        Circle()
+                            .fill(.ultraThinMaterial)
+                    }
+            }
+        }
+    }
+}
+
 // MARK: - View Extension
 
 extension View {
+    /// 顶栏圆形按钮（返回、工具按钮、更多菜单）共享背景外观，不含交互或导航状态。
+    func appCircularTopBarButtonBackground(enabled: Bool = true, interactive: Bool = false) -> some View {
+        modifier(AppCircularTopBarButtonBackgroundModifier(enabled: enabled, interactive: interactive))
+    }
+
     /// 应用统一导航配置
     func unifiedNavigation(
         config: AppNavigationConfig,
