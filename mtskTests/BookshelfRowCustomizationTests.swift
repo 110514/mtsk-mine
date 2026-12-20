@@ -161,6 +161,22 @@ final class BookshelfRowCustomizationTests: XCTestCase {
         }
     }
 
+    func testSeparatorOnlyAppliesToAdjacentInlineFieldsAndNotRightAlignedFields() {
+        var config = BookshelfRowCustomizationConfiguration()
+        config.separator = .dot
+        config.lines = [ShelfLine([.title, .percentage], trailing: .percentage)]
+        let trailingRow = layout(config)
+        XCTAssertEqual(block(.percentage, in: trailingRow)!.frame.maxX, canvasWidth, accuracy: 0.01)
+        XCTAssertTrue(trailingRow.separators.isEmpty, "靠右对齐字段前不显示圆点")
+
+        config.lines = [ShelfLine([.percentage], trailing: .percentage)]
+        XCTAssertTrue(layout(config).separators.isEmpty, "靠右字段独占一行时没有相邻字段，不显示圆点")
+
+        config.lines = [ShelfLine([.title, .author])]
+        let adjacentRow = layout(config)
+        XCTAssertEqual(adjacentRow.separators.count, 1, "连续排列的相邻字段仍显示圆点")
+    }
+
     func testThreeFieldsOnOneLineKeepShortFieldsIntact() {
         var config = BookshelfRowCustomizationConfiguration()
         config.lines = [ShelfLine([.title, .author, .percentage], trailing: .percentage)]

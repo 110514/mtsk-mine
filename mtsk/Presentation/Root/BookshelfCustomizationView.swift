@@ -364,6 +364,11 @@ struct BookshelfCustomizationView: View {
                 }
                 .labelsHidden().pickerStyle(.segmented).frame(maxWidth: 190)
             }
+            Text("仅对同行连续排列的相邻字段生效；靠右对齐字段与左侧之间不显示圆点。")
+                .font(.caption)
+                .foregroundStyle(ShelfCustomizationTheme.secondaryText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("bookshelf.customization.separator.hint")
             ShelfCustomizationHairline()
             Stepper(value: setting(\.lineSpacing), in: BookshelfRowCustomizationConfiguration.spacingRange) {
                 Text("行间距  \(draft.current.lineSpacing) pt")
