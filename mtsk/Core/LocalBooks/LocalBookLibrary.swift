@@ -11,10 +11,16 @@ actor LocalBookLibraryWorker {
     private var recovered = false
     private let rootURL: URL
     private let progressWriter: @Sendable (Data, URL) throws -> Void
+    private let indexWriter: @Sendable (Data, URL) throws -> Void
 
-    init(rootURL: URL = LocalBookFiles.root, progressWriter: @escaping @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }) {
+    init(
+        rootURL: URL = LocalBookFiles.root,
+        progressWriter: @escaping @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) },
+        indexWriter: @escaping @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
+    ) {
         self.rootURL = rootURL
         self.progressWriter = progressWriter
+        self.indexWriter = indexWriter
     }
     private func directory(_ id: String) -> URL { rootURL.appendingPathComponent(id, isDirectory: true) }
     private var index: URL { rootURL.appendingPathComponent("library.json") }
@@ -83,14 +89,19 @@ actor LocalBookLibraryWorker {
     }
 
     private func save(_ books: [LocalBook]) throws {
-        try JSONEncoder().encode(books).write(to: index, options: .atomic)
+        try indexWriter(JSONEncoder().encode(books), index)
         cachedBooks = books
         // books 来自 load()，已含全部进度；进度文件留着也只会被判为不比书库新。
         pendingProgress.removeAll()
         try? manager.removeItem(at: progressIndex)
     }
 
-    func importFile(_ url: URL, forBackupRestore: Bool = false, consumeTemporaryFile: Bool = false) throws -> [LocalBook] {
+    func importFile(
+        _ url: URL,
+        forBackupRestore: Bool = false,
+        consumeTemporaryFile: Bool = false,
+        fallbackTitle: String? = nil
+    ) throws -> [LocalBook] {
         try Task.checkCancellation()
         var books = try load()
         guard let format = LocalBook.Format(rawValue: url.pathExtension.lowercased()) else {
@@ -119,7 +130,8 @@ actor LocalBookLibraryWorker {
         try Self.validateOriginal(at: original)
         let id = try Self.fileIdentifier(at: original)
         if books.contains(where: { $0.id == id }) { return books }
-        let title = url.deletingPathExtension().lastPathComponent
+        let trimmedFallback = fallbackTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let title = trimmedFallback.isEmpty ? url.deletingPathExtension().lastPathComponent : trimmedFallback
         var book: LocalBook
         switch format {
         case .pdf:
@@ -192,6 +204,74 @@ actor LocalBookLibraryWorker {
             return books
         }
         return try updateProgress(id: id, chapter: chapter, progression: progression, resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset)
+    }
+
+    struct RestoreBatch: Sendable {
+        let books: [LocalBook]
+        let applied: Int
+        let skipped: Int
+        let changed: Bool
+    }
+
+    /// 同一批记录只保存一次索引。分组统计匹配数，进度统计接受的记录数。
+    private func restoreBatch<Record>(
+        _ records: [Record], keyedBy id: KeyPath<Record, String>,
+        update: (inout LocalBook, Record) -> Bool
+    ) throws -> RestoreBatch {
+        var books = try load()
+        var indexByID: [String: Int] = [:]
+        for (index, book) in books.enumerated() { indexByID[book.id] = index }
+
+        var applied = 0
+        var changed = false
+        for record in records {
+            guard let index = indexByID[record[keyPath: id]] else { continue }
+            var book = books[index]
+            guard update(&book, record) else { continue }
+            applied += 1
+            if book != books[index] {
+                books[index] = book
+                changed = true
+            }
+        }
+        if changed { try save(books) }
+        return RestoreBatch(books: books, applied: applied, skipped: records.count - applied, changed: changed)
+    }
+
+    func applyRestoredGroupsBatch(_ assignments: [BackupBookGroupAssignment]) throws -> RestoreBatch {
+        try restoreBatch(assignments, keyedBy: \.bookID) { book, item in
+            book.groupID = BookshelfCustomGroups.resolvedGroupID(item.groupID, validGroupIDs: nil)
+            return true
+        }
+    }
+
+    func applyRestoredProgressBatch(_ records: [BackupLocalProgressRecord]) throws -> RestoreBatch {
+        try restoreBatch(records, keyedBy: \.bookID) { book, record in
+            if let localDate = book.lastReadAt, localDate >= (record.lastReadAt ?? .distantPast) {
+                return false
+            }
+            let chapters = book.chapters
+            let safeChapter = chapters.isEmpty ? max(0, record.chapterIndex) : min(max(0, record.chapterIndex), chapters.count - 1)
+            let resolvedPath: String? = (book.format == .txt && record.lastResourcePath != nil && chapters.indices.contains(safeChapter))
+                ? chapters[safeChapter].path
+                : record.lastResourcePath
+            let safeProg = record.progression.isFinite ? min(max(record.progression, 0), 1) : 0
+            let safeOffset = record.textOffset.map { max(0, $0) }
+            let safeComic = record.comicPageOffset.flatMap { $0.isFinite ? min(max(0, $0), 1) : nil }
+            let sameFields = book.chapterIndex == safeChapter
+                && book.progression == safeProg
+                && book.lastResourcePath == resolvedPath
+                && book.textOffset == safeOffset
+                && book.comicPageOffset == safeComic
+            if record.lastReadAt == nil && sameFields { return false }
+            book.chapterIndex = safeChapter
+            book.progression = safeProg
+            book.lastResourcePath = resolvedPath
+            book.textOffset = safeOffset
+            book.comicPageOffset = safeComic
+            book.lastReadAt = record.lastReadAt ?? Date()
+            return true
+        }
     }
 
     func updateProgress(id: String, chapter: Int, progression: Double, resourcePath: String?, textOffset: Int?, comicPageOffset: Double? = nil) throws -> [LocalBook] {
@@ -454,9 +534,13 @@ final class LocalBookLibrary: ObservableObject {
     /// 书库目录：默认 Application Support/LocalBooks；测试注入临时目录。
     let rootURL: URL
 
-    init(rootURL: URL = LocalBookFiles.root, progressWriter: @escaping @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }) {
+    init(
+        rootURL: URL = LocalBookFiles.root,
+        progressWriter: @escaping @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) },
+        indexWriter: @escaping @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
+    ) {
         self.rootURL = rootURL
-        worker = LocalBookLibraryWorker(rootURL: rootURL, progressWriter: progressWriter)
+        worker = LocalBookLibraryWorker(rootURL: rootURL, progressWriter: progressWriter, indexWriter: indexWriter)
     }
 
     func load() async {
@@ -464,14 +548,24 @@ final class LocalBookLibrary: ObservableObject {
         do { books = try await worker.load() }
         catch { errorMessage = "本地书架读取失败：\(error.localizedDescription)" }
     }
-    func importFile(_ url: URL, forBackupRestore: Bool = false, consumeTemporaryFile: Bool = false) async throws {
+    func importFile(
+        _ url: URL,
+        forBackupRestore: Bool = false,
+        consumeTemporaryFile: Bool = false,
+        fallbackTitle: String? = nil
+    ) async throws {
         activeImports += 1
         isImporting = true
         defer {
             activeImports -= 1
             if activeImports == 0 { isImporting = false }
         }
-        books = try await worker.importFile(url, forBackupRestore: forBackupRestore, consumeTemporaryFile: consumeTemporaryFile)
+        books = try await worker.importFile(
+            url,
+            forBackupRestore: forBackupRestore,
+            consumeTemporaryFile: consumeTemporaryFile,
+            fallbackTitle: fallbackTitle
+        )
     }
     func lastReadBook() async throws -> LocalBook? { try await worker.lastReadBook() }
     func snapshotForBackup() async throws -> [LocalBook] { try await worker.load() }
@@ -495,6 +589,108 @@ final class LocalBookLibrary: ObservableObject {
     func saveRestoredProgress(id: String, chapter: Int, progression: Double, resourcePath: String?, textOffset: Int?, comicPageOffset: Double?, savedAt: Date? = nil) async throws {
         books = try await worker.restoreArchiveProgress(id: id, chapter: chapter, progression: progression, resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset, savedAt: savedAt)
     }
+
+    /// 供备份恢复使用：刷新书库清单并在读取失败时直接抛错（区分空书库与读失败）。
+    @discardableResult
+    func reloadForBackup() async throws -> [LocalBook] {
+        let loaded = try await worker.load()
+        books = loaded
+        hasLoadedOnce = true
+        return loaded
+    }
+
+    enum BackupOriginalRestoreOutcome: Equatable, Sendable {
+        case imported(LocalBook)
+        case alreadyExists(LocalBook)
+        case hashMismatch
+    }
+
+    /// 选择性恢复本地书籍原件：仅导入原文件，不自动套用未选的进度、分组或自定义封面。
+    /// 在调用 `importFile` 之前先校验文件 SHA-256 与预期书籍 ID 一致，避免写入错误文件或遗留待恢复记录。
+    /// `fallbackTitle` 用于在临时随机文件名场景下保留可信的原始书名（尤其是无内嵌元数据的 TXT）。
+    func importOriginalForBackupRestore(
+        from originalURL: URL,
+        expectedBookID: String,
+        format: LocalBook.Format,
+        fallbackTitle: String? = nil
+    ) async throws -> BackupOriginalRestoreOutcome {
+        let currentBooks = try await worker.load()
+        if let existing = currentBooks.first(where: { $0.id == expectedBookID }),
+           existing.pendingArchiveRestore != true {
+            return .alreadyExists(existing)
+        }
+        let digest = try await Task.detached(priority: .userInitiated) {
+            try ICloudBackupPackage.digest(originalURL, limit: Int64(LocalBook.maximumImportBytes))
+        }.value
+        guard digest.sha256 == expectedBookID else {
+            return .hashMismatch
+        }
+        // `worker.importFile` 已在后台 actor 上流式拷贝至书籍目录，`consumeTemporaryFile: false` 保留解包暂存文件供校验与清理。
+        try await importFile(
+            originalURL,
+            forBackupRestore: true,
+            consumeTemporaryFile: false,
+            fallbackTitle: fallbackTitle
+        )
+        guard let imported = books.first(where: { $0.id == expectedBookID }) else {
+            return .hashMismatch
+        }
+        try await completeArchiveRestore(id: imported.id)
+        let finalBook = books.first(where: { $0.id == imported.id }) ?? imported
+        return .imported(finalBook)
+    }
+
+    /// 仅更新已有本地书的书架元数据与自定义封面（不修改原文件、阅读进度或分组）。
+    @discardableResult
+    func applyRestoredShelfMetadata(
+        id: String,
+        title: String,
+        author: String,
+        tags: [String]?,
+        introduction: String?,
+        txtChapterPattern: String?,
+        txtChapterTitleReplacement: String?,
+        fanjianMode: Int?,
+        coverData: Data?
+    ) async throws -> Bool {
+        guard let current = books.first(where: { $0.id == id }) else { return false }
+        let safeTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? current.title : title
+        if safeTitle != current.title || coverData != nil {
+            try await edit(id: id, title: safeTitle, coverData: coverData, removeCustomCover: false)
+        }
+        let refreshed = books.first(where: { $0.id == id }) ?? current
+        let safeAuthor = author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? refreshed.author : author
+        let mergedTags = tags ?? refreshed.tags
+        let mergedIntro = introduction ?? refreshed.introduction
+        if safeAuthor != refreshed.author || mergedTags != refreshed.tags || mergedIntro != refreshed.introduction {
+            try await updateInfo(id: id, author: safeAuthor, tags: mergedTags, introduction: mergedIntro)
+        }
+        if let fanjianMode {
+            try await setFanjianMode(id: id, mode: fanjianMode)
+        }
+        if refreshed.format == .txt,
+           let pattern = txtChapterPattern,
+           !pattern.isEmpty,
+           pattern != refreshed.txtChapterPattern || txtChapterTitleReplacement != refreshed.txtChapterTitleReplacement {
+            try await rebuildTXTChapters(id: id, pattern: pattern, replacement: txtChapterTitleReplacement ?? "")
+        }
+        return true
+    }
+
+    private func publishRestoredBatch(_ batch: LocalBookLibraryWorker.RestoreBatch) -> (applied: Int, skipped: Int) {
+        if batch.changed || !hasLoadedOnce { books = batch.books }
+        if !hasLoadedOnce { hasLoadedOnce = true }
+        return (batch.applied, batch.skipped)
+    }
+
+    func applyRestoredGroupsBatch(_ assignments: [BackupBookGroupAssignment]) async throws -> (applied: Int, skipped: Int) {
+        publishRestoredBatch(try await worker.applyRestoredGroupsBatch(assignments))
+    }
+
+    func applyRestoredProgressBatch(_ records: [BackupLocalProgressRecord]) async throws -> (applied: Int, skipped: Int) {
+        publishRestoredBatch(try await worker.applyRestoredProgressBatch(records))
+    }
+
     func saveProgress(id: String, chapter: Int, progression: Double, resourcePath: String? = nil, textOffset: Int? = nil, comicPageOffset: Double? = nil, refreshShelf: Bool = false) async {
         do {
             let updated = try await worker.updateProgress(id: id, chapter: chapter, progression: progression, resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset)
