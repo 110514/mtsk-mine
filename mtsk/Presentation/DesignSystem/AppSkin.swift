@@ -117,7 +117,6 @@ final class AppSkinStore: ObservableObject {
         theme = resolved
         fallbackReason = reason
         AppTheme.current = resolved
-        if resolved.usesDengxiaTypography { DengxiaSerif.shared.prepare() }
         log(startupLog.0, startupLog.1)
     }
 
@@ -418,7 +417,6 @@ final class AppSkinStore: ObservableObject {
         // 也写基础皮肤：降级到只认 app.skin 的旧版本时还能保持相近的外观。
         defaults.set(theme.base.rawValue, forKey: AppSkin.defaultsKey)
         AppTheme.current = theme
-        if theme.usesDengxiaTypography { DengxiaSerif.shared.prepare() }
         fallbackReason = nil
         self.theme = theme
         revision += 1

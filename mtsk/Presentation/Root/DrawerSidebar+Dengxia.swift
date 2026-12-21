@@ -9,14 +9,14 @@
 import SwiftUI
 
 extension DrawerSidebar {
-    /// 灯下抽屉：宋体刊头，三组纯文字菜单，组间发丝线；当前书架陶土色字，不铺底。
+    /// 灯下抽屉：系统字体刊头，三组纯文字菜单，组间发丝线；当前书架陶土色字，不铺底。
     var dengxiaBody: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 24) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("红笺墨语").dengxiaSerif(size: 26, bold: true)
+                    Text("红笺墨语").dengxiaTitle(size: 26, bold: true)
                         .foregroundStyle(InkPaper.ink)
-                    Text("留一处，安放心中山海").dengxiaSerif(size: 13)
+                    Text("留一处，安放心中山海").dengxiaTitle(size: 13)
                         .foregroundStyle(InkPaper.inkSecondary)
                 }
                 .padding(.leading, 12)

@@ -373,7 +373,6 @@ struct AppSegmentedControl<Value: Hashable>: View {
     var segmentAccessibilityIdentifier: ((Value) -> String)? = nil
     var providesSelectionFeedback = true
 
-    @Namespace private var thumb
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
@@ -424,7 +423,35 @@ struct AppSegmentedControl<Value: Hashable>: View {
             }
         }
         .frame(height: height)
-        .background(Capsule(style: .continuous).fill(trackFill))
+        .background {
+            GeometryReader { proxy in
+                let count = options.count
+                let segmentWidth = count > 0 ? proxy.size.width / CGFloat(count) : 0
+                let selectedIndex = options.firstIndex { $0.value == selection }
+                ZStack(alignment: .topLeading) {
+                    Capsule(style: .continuous).fill(trackFill)
+                    if let selectedIndex {
+                        Capsule(style: .continuous)
+                            .fill(thumbFill)
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(thumbRim, lineWidth: 0.5)
+                            )
+                            .shadow(
+                                color: colorScheme == .light ? .black.opacity(0.10) : .clear,
+                                radius: 5, x: 0, y: 2
+                            )
+                            .shadow(
+                                color: colorScheme == .light ? .black.opacity(0.05) : .clear,
+                                radius: 1, x: 0, y: 0.5
+                            )
+                            .frame(width: max(0, segmentWidth - 6), height: max(0, proxy.size.height - 6))
+                            .offset(x: segmentWidth * CGFloat(selectedIndex) + 3, y: 3)
+                            .animation(reduceMotion ? nil : Self.selectionSpring, value: selectedIndex)
+                    }
+                }
+            }
+        }
         .accessibilityElement(children: .contain)
         .optionalAccessibilityIdentifier(accessibilityIdentifier)
     }
@@ -445,26 +472,6 @@ struct AppSegmentedControl<Value: Hashable>: View {
                 .minimumScaleFactor(0.75)
                 .padding(.horizontal, 6)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background {
-                    if isSelected {
-                        Capsule(style: .continuous)
-                            .fill(thumbFill)
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(thumbRim, lineWidth: 0.5)
-                            )
-                            .shadow(
-                                color: colorScheme == .light ? .black.opacity(0.10) : .clear,
-                                radius: 5, x: 0, y: 2
-                            )
-                            .shadow(
-                                color: colorScheme == .light ? .black.opacity(0.05) : .clear,
-                                radius: 1, x: 0, y: 0.5
-                            )
-                            .padding(3)
-                            .matchedGeometryEffect(id: "thumb", in: thumb)
-                    }
-                }
                 .contentShape(Capsule())
         }
         .buttonStyle(.borderless)

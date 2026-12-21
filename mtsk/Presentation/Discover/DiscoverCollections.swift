@@ -84,8 +84,8 @@ enum DiscoverCollectionsLayout {
     }
 }
 
-struct DiscoverCollections<Detail: View, TrailingActions: View>: View {
-    enum Tab: String, CaseIterable, Identifiable {
+struct DiscoverCollections<TrailingActions: View>: View {
+    enum Tab: String, CaseIterable, Identifiable, Hashable {
         case featured = "精选", categories = "分类", rankings = "榜单"
         var id: String { rawValue }
 
@@ -100,7 +100,7 @@ struct DiscoverCollections<Detail: View, TrailingActions: View>: View {
 
     @ObservedObject var viewModel: DiscoverViewModel
     let sourceName: String
-    let detailFactory: (SearchBookItem) -> Detail
+    let onSelectBook: (SearchBookItem) -> Void
     /// 外部要求重新取数（下拉刷新、登录完成）时变化。
     var reloadKey = 0
     private let trailingActions: TrailingActions
@@ -108,13 +108,13 @@ struct DiscoverCollections<Detail: View, TrailingActions: View>: View {
     init(
         viewModel: DiscoverViewModel,
         sourceName: String,
-        detailFactory: @escaping (SearchBookItem) -> Detail,
+        onSelectBook: @escaping (SearchBookItem) -> Void,
         reloadKey: Int = 0,
         @ViewBuilder trailingActions: () -> TrailingActions
     ) {
         self.viewModel = viewModel
         self.sourceName = sourceName
-        self.detailFactory = detailFactory
+        self.onSelectBook = onSelectBook
         self.reloadKey = reloadKey
         self.trailingActions = trailingActions()
     }
@@ -125,7 +125,6 @@ struct DiscoverCollections<Detail: View, TrailingActions: View>: View {
     @State private var heroPage = 0
     /// 推进的详情页 / 列表页。不用懒加载容器里的 NavigationLink：横排、轮播滚出屏幕后
     /// 链接被回收，推进去的详情页里再推阅读器会被立刻退回。
-    @State private var pushedBook: SearchBookItem?
     @State private var pushedEntry: DiscoverFilterEntry?
 
     private var scope: String {
@@ -171,10 +170,9 @@ struct DiscoverCollections<Detail: View, TrailingActions: View>: View {
             }
         }
         .padding(.bottom, 32)
-        .compatibleNavigationDestination(item: $pushedBook) { detailFactory($0) }
         .compatibleNavigationDestination(item: $pushedEntry) { entry in
             DiscoverCollectionListPage(entry: entry, sourceName: sourceName, viewModel: viewModel,
-                                 detailFactory: detailFactory)
+                                 onSelectBook: onSelectBook)
         }
         .onAppear { store.reset(scope: scope) }
         .onChangeCompat(of: scope) { store.reset(scope: $0) }
@@ -188,7 +186,7 @@ struct DiscoverCollections<Detail: View, TrailingActions: View>: View {
                     withAnimation(AppMotion.standard) { tab = item }
                 } label: {
                     Text(item.title)
-                        .dengxiaSerif(size: selected ? 18 : 16, bold: selected)
+                        .dengxiaTitle(size: selected ? 18 : 16, bold: selected)
                         .foregroundStyle(selected ? InkPaper.ink : InkPaper.inkSecondary)
                         .padding(.bottom, 6)
                         .overlay(alignment: .bottom) {
@@ -214,7 +212,7 @@ struct DiscoverCollections<Detail: View, TrailingActions: View>: View {
                 .font(.system(size: 26, weight: .light))
                 .foregroundStyle(InkPaper.inkTertiary)
             Text("这个书源没有发现页")
-                .dengxiaSerif(size: 17, bold: true)
+                .dengxiaTitle(size: 17, bold: true)
                 .foregroundStyle(InkPaper.ink)
             Text("可以点右上角直接搜索，或换一个书源")
                 .appFont(size: 13)
@@ -300,7 +298,7 @@ struct DiscoverCollections<Detail: View, TrailingActions: View>: View {
                     let kicker = [entry.label, item.category?.nonEmptySingleLine].compactMap { $0 }.joined(separator: " · ")
                     let subtitle = Self.meta(item, includeWordCount: false)
                     let blurb = item.desc?.nonEmptySingleLine
-                    Button { pushedBook = item } label: {
+                    Button { onSelectBook(item) } label: {
                         if usesSpreadHeroCard {
                             YelanDiscoverHeroCard(
                                 sourceID: item.sourceID, coverURL: item.cover, title: item.bookName,
@@ -383,7 +381,7 @@ struct DiscoverCollections<Detail: View, TrailingActions: View>: View {
     }
 
     private func bookTile(_ item: SearchBookItem, width: CGFloat) -> some View {
-        Button { pushedBook = item } label: {
+        Button { onSelectBook(item) } label: {
             VStack(alignment: .leading, spacing: 7) {
                 DengxiaCover(sourceID: item.sourceID, coverURL: item.cover, title: item.bookName,
                              author: item.author, width: width, height: (width * 1.42).rounded())
@@ -424,7 +422,7 @@ struct DiscoverCollections<Detail: View, TrailingActions: View>: View {
         return ZStack(alignment: .leading) {
             RoundedRectangle(cornerRadius: 18, style: .continuous).fill(InkPaper.surface.opacity(0.82))
             Text(entry.label)
-                .dengxiaSerif(size: 19, bold: true)
+                .dengxiaTitle(size: 19, bold: true)
                 .foregroundStyle(InkPaper.ink)
                 .lineLimit(2)
                 .minimumScaleFactor(0.75)
@@ -493,10 +491,10 @@ struct DiscoverCollections<Detail: View, TrailingActions: View>: View {
             if items.count > 3 {
                 VStack(spacing: 0) {
                     ForEach(Array(items.dropFirst(3).enumerated()), id: \.element.id) { offset, item in
-                        Button { pushedBook = item } label: {
+                        Button { onSelectBook(item) } label: {
                             HStack(spacing: 14) {
                                 Text("\(offset + 4)")
-                                    .dengxiaSerif(size: 17, bold: true)
+                                    .dengxiaTitle(size: 17, bold: true)
                                     .foregroundStyle(InkPaper.inkTertiary)
                                     .frame(width: 26)
                                 DengxiaCover(sourceID: item.sourceID, coverURL: item.cover, title: item.bookName,
@@ -537,10 +535,10 @@ struct DiscoverCollections<Detail: View, TrailingActions: View>: View {
 
     private func podiumItem(_ item: SearchBookItem, rank: Int) -> some View {
         let width: CGFloat = rank == 1 ? 112 : 92
-        return Button { pushedBook = item } label: {
+        return Button { onSelectBook(item) } label: {
             VStack(spacing: 6) {
                 Text("\(rank)")
-                    .dengxiaSerif(size: rank == 1 ? 26 : 20, bold: true)
+                    .dengxiaTitle(size: rank == 1 ? 26 : 20, bold: true)
                     .foregroundStyle(Dengxia.link)
                 DengxiaCover(sourceID: item.sourceID, coverURL: item.cover, title: item.bookName,
                              author: item.author, width: width, height: (width * 1.41).rounded())
@@ -586,11 +584,11 @@ private struct CollectionPagingIfAvailable: ViewModifier {
 
 /// 点行标题或分类卡进来的完整列表：封面 + 书名 + 作者 / 状态 / 字数 + 简介 + 最新章节，
 /// 上滑到底自动加载下一页；右上角可切成三列封面。
-struct DiscoverCollectionListPage<Detail: View>: View {
+struct DiscoverCollectionListPage: View {
     let entry: DiscoverFilterEntry
     let sourceName: String
     @ObservedObject var viewModel: DiscoverViewModel
-    let detailFactory: (SearchBookItem) -> Detail
+    let onSelectBook: (SearchBookItem) -> Void
 
     @State private var items: [SearchBookItem] = []
     @State private var page = 0
@@ -598,7 +596,6 @@ struct DiscoverCollectionListPage<Detail: View>: View {
     @State private var isLoading = false
     @State private var failed = false
     @AppStorage("dengxia.discover.listGrid") private var showsGrid = false
-    @State private var pushedBook: SearchBookItem?
 
     var body: some View {
         ScrollView {
@@ -630,14 +627,13 @@ struct DiscoverCollectionListPage<Detail: View>: View {
                 .accessibilityLabel(showsGrid ? String(localized: "切换为列表") : String(localized: "切换为三列封面"))
             }
         }
-        .compatibleNavigationDestination(item: $pushedBook) { detailFactory($0) }
         .task { if items.isEmpty { await loadNextPage() } }
     }
 
     private var grid: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14, alignment: .top), count: 3), spacing: 20) {
             ForEach(items) { item in
-                Button { pushedBook = item } label: {
+                Button { onSelectBook(item) } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         GeometryReader { proxy in
                             DengxiaCover(sourceID: item.sourceID, coverURL: item.cover, title: item.bookName,
@@ -656,13 +652,13 @@ struct DiscoverCollectionListPage<Detail: View>: View {
     }
 
     private func row(_ item: SearchBookItem) -> some View {
-        Button { pushedBook = item } label: {
+        Button { onSelectBook(item) } label: {
             HStack(alignment: .top, spacing: 14) {
                 DengxiaCover(sourceID: item.sourceID, coverURL: item.cover, title: item.bookName,
                              author: item.author, width: 74, height: 104, cornerRadius: 7)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(item.bookName).dengxiaSerif(size: 18, bold: true).foregroundStyle(InkPaper.ink).lineLimit(1)
-                    if let meta = DiscoverCollections<Detail, EmptyView>.meta(item, includeWordCount: true) {
+                    Text(item.bookName).dengxiaTitle(size: 18, bold: true).foregroundStyle(InkPaper.ink).lineLimit(1)
+                    if let meta = DiscoverCollections<EmptyView>.meta(item, includeWordCount: true) {
                         Text(meta).appFont(size: 12).foregroundStyle(InkPaper.inkSecondary).lineLimit(1)
                     }
                     if let desc = item.desc?.nonEmptySingleLine {
@@ -735,13 +731,13 @@ extension DiscoverCollections where TrailingActions == EmptyView {
     init(
         viewModel: DiscoverViewModel,
         sourceName: String,
-        detailFactory: @escaping (SearchBookItem) -> Detail,
+        onSelectBook: @escaping (SearchBookItem) -> Void,
         reloadKey: Int = 0
     ) {
         self.init(
             viewModel: viewModel,
             sourceName: sourceName,
-            detailFactory: detailFactory,
+            onSelectBook: onSelectBook,
             reloadKey: reloadKey,
             trailingActions: { EmptyView() }
         )

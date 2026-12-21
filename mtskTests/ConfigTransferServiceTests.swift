@@ -438,6 +438,53 @@ final class ConfigTransferServiceTests: XCTestCase {
         XCTAssertFalse(counter.value, "没有自定义配置时不应触发后台任务重排")
     }
 
+    func testCurrentInstallResetRestoresNewDefaultsAndConfigImportCanOverrideThem() throws {
+        _ = AppInstallDefaults.applyIfNeeded(defaults: defaults, legacyInstallExists: false)
+        let exportedKeys = Set(ConfigTransferService.collectCurrent(from: defaults).map(\.key))
+        XCTAssertTrue(Set(AppInstallDefaults.currentValues.keys).isSubset(of: exportedKeys))
+        let package = ConfigTransferPackage(entries: [
+            ConfigTransferEntry(key: "bs_tapCoverOpensDetail", kind: .bool, value: "false"),
+            ConfigTransferEntry(key: ReaderStatusBarVisibility.defaultsKey, kind: .int, value: "0"),
+            ConfigTransferEntry(key: ReaderSwipeDirection.up.storageKey, kind: .string, value: "none"),
+            ConfigTransferEntry(key: "tr_showFProgress", kind: .bool, value: "false")
+        ])
+
+        let imported = try ConfigTransferService.apply(package, to: defaults)
+
+        XCTAssertFalse(defaults.bool(forKey: "bs_tapCoverOpensDetail"))
+        XCTAssertEqual(defaults.integer(forKey: ReaderStatusBarVisibility.defaultsKey), ReaderStatusBarVisibility.hidden.rawValue)
+        XCTAssertEqual(defaults.string(forKey: ReaderSwipeDirection.up.storageKey), "none")
+        XCTAssertFalse(defaults.bool(forKey: "tr_showFProgress"))
+        XCTAssertTrue(defaults.bool(forKey: "cr_showFProgress"))
+
+        ConfigTransferService.revert(undoSnapshot: imported.undoSnapshot, in: defaults)
+        XCTAssertTrue(defaults.bool(forKey: "bs_tapCoverOpensDetail"))
+        XCTAssertEqual(defaults.integer(forKey: ReaderStatusBarVisibility.defaultsKey), ReaderStatusBarVisibility.menu.rawValue)
+
+        _ = try ConfigTransferService.apply(package, to: defaults)
+        XCTAssertFalse(defaults.bool(forKey: "bs_tapCoverOpensDetail"))
+        _ = ConfigTransferService.resetToDefaults(in: defaults)
+
+        XCTAssertTrue(defaults.bool(forKey: "bs_tapCoverOpensDetail"))
+        XCTAssertEqual(defaults.integer(forKey: ReaderStatusBarVisibility.defaultsKey), ReaderStatusBarVisibility.menu.rawValue)
+        XCTAssertEqual(defaults.string(forKey: ReaderSwipeDirection.up.storageKey), ReaderSwipeGestureAction.exitReader.rawValue)
+        XCTAssertEqual(defaults.string(forKey: ReaderSwipeDirection.down.storageKey), ReaderSwipeGestureAction.toggleBookmark.rawValue)
+        XCTAssertTrue(defaults.bool(forKey: "tr_showFProgress"))
+    }
+
+    func testLegacyInstallResetAppliesCurrentDefaultsWithoutChangingProfile() {
+        _ = AppInstallDefaults.applyIfNeeded(defaults: defaults, legacyInstallExists: true)
+        defaults.set(false, forKey: "bs_tapCoverOpensDetail")
+        defaults.set(ReaderStatusBarVisibility.hidden.rawValue, forKey: ReaderStatusBarVisibility.defaultsKey)
+
+        _ = ConfigTransferService.resetToDefaults(in: defaults)
+
+        XCTAssertTrue(defaults.bool(forKey: "bs_tapCoverOpensDetail"))
+        XCTAssertEqual(defaults.integer(forKey: ReaderStatusBarVisibility.defaultsKey), ReaderStatusBarVisibility.menu.rawValue)
+        XCTAssertEqual(defaults.string(forKey: ReaderSwipeDirection.down.storageKey), ReaderSwipeGestureAction.toggleBookmark.rawValue)
+        XCTAssertEqual(AppInstallDefaults.profile(in: defaults), .legacy)
+    }
+
     // MARK: 完整性
 
     // MARK: 文件往返兼容
@@ -620,6 +667,83 @@ final class ConfigTransferServiceTests: XCTestCase {
         XCTAssertNil(target.object(forKey: animKey))
         XCTAssertNil(target.object(forKey: followKey))
     }
+
+    @MainActor
+    func testResetAllSettingsPreservesMigratableLegacyWebDAVPasswordForOriginalAccountOnly() throws {
+        let suite = "config.transfer.reset.webdav.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let endpoint = "https://dav.example.invalid/backup/"
+        let username = "original@example.invalid"
+        let legacyPassword = "legacy-app-password"
+        defaults.set(endpoint, forKey: "webdav.endpoint")
+        defaults.set(username, forKey: "webdav.username")
+        defaults.set(false, forKey: "reader.swipeGesture.showHint")
+        defaults.synchronize()
+
+        let scope = try XCTUnwrap(WebDAVCredentialScope(endpoint: endpoint, username: username))
+        let legacyKey = try XCTUnwrap(
+            WebDAVCredentialVault.legacyAccountKeys(
+                for: endpoint,
+                canonicalDirectoryURL: scope.canonicalDirectoryURL
+            ).first
+        )
+        let backend = MockWebDAVCredentialBackend()
+        XCTAssertTrue(backend.write(legacyPassword, accountKey: legacyKey))
+        let vault = WebDAVCredentialVault(backend: backend)
+
+        _ = ConfigTransferService.resetAllSettingsToInstallDefaults(in: defaults, domainName: suite)
+
+        XCTAssertNil(defaults.object(forKey: "webdav.endpoint"))
+        XCTAssertNil(defaults.object(forKey: "webdav.username"))
+        XCTAssertNil(defaults.object(forKey: "reader.swipeGesture.showHint"))
+        let expectedScope = WebDAVCredentialVault.scopedAccountKey(for: scope)
+        XCTAssertEqual(defaults.string(forKey: WebDAVCredentialStore.legacyScopeKey), expectedScope)
+
+        // 重置后先用空地址、空用户名初始化 WebDAV 配置，不得把保留的旧范围覆盖为空。
+        XCTAssertFalse(WebDAVCredentialStore.canMigrateLegacyPassword(for: "", username: "", defaults: defaults))
+        XCTAssertEqual(defaults.string(forKey: WebDAVCredentialStore.legacyScopeKey), expectedScope)
+        XCTAssertEqual(vault.password(for: "", username: "", allowLegacyFallback: false), "")
+
+        // 恢复原账号后仍能迁移旧版密码，并写入新的分账号作用域键。
+        defaults.set(endpoint, forKey: "webdav.endpoint")
+        defaults.set(username, forKey: "webdav.username")
+        XCTAssertTrue(WebDAVCredentialStore.canMigrateLegacyPassword(for: endpoint, username: username, defaults: defaults))
+        XCTAssertEqual(
+            vault.password(for: endpoint, username: username, allowLegacyFallback: true, migrateLegacyIfFound: true),
+            legacyPassword
+        )
+        XCTAssertNil(backend.read(accountKey: legacyKey))
+        XCTAssertEqual(vault.password(for: endpoint, username: username, allowLegacyFallback: false), legacyPassword)
+
+        // 其他账号 / 其他地址不能取得该密码或旧版回退资格。
+        let otherUsername = "other@example.invalid"
+        let otherEndpoint = "https://other.example.invalid/backup/"
+        XCTAssertFalse(WebDAVCredentialStore.canMigrateLegacyPassword(for: endpoint, username: otherUsername, defaults: defaults))
+        XCTAssertEqual(
+            vault.password(
+                for: endpoint,
+                username: otherUsername,
+                allowLegacyFallback: WebDAVCredentialStore.canMigrateLegacyPassword(
+                    for: endpoint, username: otherUsername, defaults: defaults
+                )
+            ),
+            ""
+        )
+        XCTAssertFalse(WebDAVCredentialStore.canMigrateLegacyPassword(for: otherEndpoint, username: username, defaults: defaults))
+        XCTAssertEqual(
+            vault.password(
+                for: otherEndpoint,
+                username: username,
+                allowLegacyFallback: WebDAVCredentialStore.canMigrateLegacyPassword(
+                    for: otherEndpoint, username: username, defaults: defaults
+                )
+            ),
+            ""
+        )
+    }
 }
 
 // MARK: - 测试辅助
@@ -627,4 +751,34 @@ final class ConfigTransferServiceTests: XCTestCase {
 /// 通知观察闭包需要 `@Sendable`，用一个引用类型承载标志位。
 private final class NotificationFlag: @unchecked Sendable {
     var value = false
+}
+
+/// 独立于钥匙串的内存凭据后端，用于验证旧版 WebDAV 密码迁移与范围隔离。
+private final class MockWebDAVCredentialBackend: WebDAVSecretBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: String] = [:]
+
+    func read(accountKey: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[accountKey]
+    }
+
+    @discardableResult
+    func write(_ password: String, accountKey: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if password.isEmpty {
+            storage.removeValue(forKey: accountKey)
+        } else {
+            storage[accountKey] = password
+        }
+        return true
+    }
+
+    func delete(accountKey: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeValue(forKey: accountKey)
+    }
 }

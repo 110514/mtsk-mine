@@ -69,11 +69,14 @@ enum ShelfResumeBook: Identifiable {
         // 与冷启动共用实际阅读记录。更新书籍资料、刷新章节都可能改动 updatedAt。
         if let record = lastReading {
             if record.isLocal {
-                return local.first { $0.id == record.bookID }.map(Self.local)
-            }
-            return online.first {
+                if let book = local.first(where: { $0.id == record.bookID }) { return .local(book) }
+            } else if let item = online.first(where: {
                 $0.bookID == record.bookID && !$0.chapterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }.map(Self.online)
+            }) {
+                return .online(item)
+            }
+            // 最近阅读记录对应的书已不在当前书架或链接暂不可用时，继续向后回退，
+            // 不能因为这一条记录没匹配上就让顶部「阅读进度」卡片整体消失。
         }
         // 旧版书库没有实际阅读记录时，仅从已保存进度的书里选择。
         let books = online.lazy.map(Self.online)

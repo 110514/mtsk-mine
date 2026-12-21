@@ -282,19 +282,20 @@ struct DiscoverFilterControls: View {
     }
 }
 
-struct DiscoverBookFeedSection<Destination: View>: View {
+struct DiscoverBookFeedSection: View {
     let items: [SearchBookItem]
     let isLoading: Bool
     let errorMessage: String?
     let emptyMessage: String
     let isLoadingMore: Bool
     let canLoadMore: Bool
-    let detailFactory: (SearchBookItem) -> Destination
     let onLoadMore: (() async -> Void)?
     let onReachEnd: ((SearchBookItem) async -> Void)?
     let onRetry: (() -> Void)?
     let secondaryActionTitle: String?
     let onSecondaryAction: (() -> Void)?
+    /// 由所属页面统一以全屏模态打开详情，列表本身不推进导航栈。
+    let onSelectBook: (SearchBookItem) -> Void
 
     var body: some View {
         Group {
@@ -329,20 +330,13 @@ struct DiscoverBookFeedSection<Destination: View>: View {
                     LazyVGrid(columns: AppWideLayout.bookRowColumns, spacing: 0) {
                         ForEach(items) { item in
                             VStack(spacing: 0) {
-                                NavigationLink {
-                                    detailFactory(item)
-                                } label: {
-                                    AppBookFeedRow(
-                                        item: item,
-                                        showsDescription: true
-                                    )
-                                }
-                                .buttonStyle(AppRowHighlightButtonStyle())
-                                .task(id: item.id) {
-                                    guard item.id == items.last?.id else { return }
-                                    guard let onReachEnd else { return }
-                                    await onReachEnd(item)
-                                }
+                                bookLink(for: item)
+                                    .buttonStyle(AppRowHighlightButtonStyle())
+                                    .task(id: item.id) {
+                                        guard item.id == items.last?.id else { return }
+                                        guard let onReachEnd else { return }
+                                        await onReachEnd(item)
+                                    }
 
                                 if item.id != items.last?.id {
                                     Divider()
@@ -377,6 +371,14 @@ struct DiscoverBookFeedSection<Destination: View>: View {
                     }
                 }
             }
+        }
+    }
+
+    private func bookLink(for item: SearchBookItem) -> some View {
+        Button {
+            onSelectBook(item)
+        } label: {
+            AppBookFeedRow(item: item, showsDescription: true)
         }
     }
 }

@@ -67,7 +67,7 @@ actor SQLiteBookExtraRepository: BookExtraRepositoryProtocol {
             bindings: [
                 .text(entry.bookID),
                 optionalText(entry.customCover),
-                optionalText(entry.customIntro),
+                entry.customIntro.map { SQLiteValue.text($0) } ?? SQLiteValue.null,
                 optionalText(entry.groupID),
                 .integer(entry.stopUpdate ? 1 : 0),
                 .integer(Int64(max(entry.totalChapterNum, 0))),
@@ -126,7 +126,7 @@ actor SQLiteBookExtraRepository: BookExtraRepositoryProtocol {
         BookExtraEntry(
             bookID: row.string("book_id"),
             customCover: row.optionalString("custom_cover"),
-            customIntro: row.optionalString("custom_intro"),
+            customIntro: row.optionalRawText("custom_intro"),
             groupID: row.optionalString("group_id"),
             stopUpdate: row.integer("stop_update") != 0,
             totalChapterNum: Int(row.integer("total_chapter_num")),

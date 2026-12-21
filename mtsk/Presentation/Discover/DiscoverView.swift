@@ -7,7 +7,7 @@
 
 import SwiftUI
 
-struct DiscoverView<Detail: View>: View {
+struct DiscoverView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @EnvironmentObject private var container: DependencyContainer
@@ -29,7 +29,7 @@ struct DiscoverView<Detail: View>: View {
     let onManageSources: () -> Void
     let onOpenSourceSettings: (String) -> Void
     let onSearch: (String, String?) -> Void
-    let detailFactory: (SearchBookItem) -> Detail
+    let onSelectBook: (SearchBookItem) -> Void
 
     private var accent: Color { appearance.accent }
     /// 筛选区超过这么多行才折叠（香色默认全部展开）。
@@ -41,14 +41,14 @@ struct DiscoverView<Detail: View>: View {
         onManageSources: @escaping () -> Void,
         onOpenSourceSettings: @escaping (String) -> Void,
         onSearch: @escaping (String, String?) -> Void,
-        detailFactory: @escaping (SearchBookItem) -> Detail
+        onSelectBook: @escaping (SearchBookItem) -> Void
     ) {
         self.viewModel = viewModel
         self.bottomSafeAreaInset = bottomSafeAreaInset
         self.onManageSources = onManageSources
         self.onOpenSourceSettings = onOpenSourceSettings
         self.onSearch = onSearch
-        self.detailFactory = detailFactory
+        self.onSelectBook = onSelectBook
     }
 
     var body: some View {
@@ -125,7 +125,7 @@ struct DiscoverView<Detail: View>: View {
     private var discoverContent: some View {
         VStack(alignment: .leading, spacing: 0) {
             sourceActionBar
-            XBSCommunityEntryBar(alias: viewModel.selectedSource?.alias, detailFactory: detailFactory)
+            XBSCommunityEntryBar(alias: viewModel.selectedSource?.alias, onSelectBook: onSelectBook)
             if let notice = visibleExploreControlNotice {
                 DiscoverSourceNotice(text: notice)
                     .padding(.horizontal, AppSpacing.standard)
@@ -148,7 +148,7 @@ struct DiscoverView<Detail: View>: View {
                 DiscoverCollections(
                     viewModel: viewModel,
                     sourceName: currentSourceName,
-                    detailFactory: detailFactory,
+                    onSelectBook: onSelectBook,
                     reloadKey: viewModel.curatedReloadRevision
                 ) {
                     if placesActionsInlineInCollections {
@@ -225,12 +225,12 @@ struct DiscoverView<Detail: View>: View {
             emptyMessage: emptyFeedMessage,
             isLoadingMore: viewModel.isLoadingMore,
             canLoadMore: viewModel.canLoadMore,
-            detailFactory: detailFactory,
             onLoadMore: { await viewModel.loadMore() },
             onReachEnd: { await viewModel.loadMoreIfNeeded(currentItem: $0) },
             onRetry: { startLoad { await viewModel.retryCurrentEntry() } },
             secondaryActionTitle: String(localized: "尝试其他书源"),
-            onSecondaryAction: { viewModel.isSourceSheetPresented = true }
+            onSecondaryAction: { viewModel.isSourceSheetPresented = true },
+            onSelectBook: onSelectBook
         )
         .id(viewModel.bookListIdentity)
         .padding(.top, AppSpacing.xSmall)

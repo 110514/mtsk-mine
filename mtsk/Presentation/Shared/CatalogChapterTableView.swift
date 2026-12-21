@@ -214,7 +214,7 @@ struct CatalogChapterTableView: UIViewRepresentable {
     let currentIndex: Int?
     let hasVolumes: Bool
     let isInk: Bool
-    /// 灯下的宋体平纸行（CatalogDengxiaChapterCell）；为 false 时按 isInk 选纸墨 / 经典行。
+    /// 灯下的系统字体平纸行（CatalogDengxiaChapterCell）；为 false 时按 isInk 选纸墨 / 经典行。
     var usesPaperRows: Bool = false
     let isReversed: Bool
     let isSearchActive: Bool
@@ -1599,12 +1599,7 @@ final class CatalogDengxiaChapterCell: UITableViewCell {
             indexLabel.text = "\(resolvedNumber)"
 
             let titleSize = AppScaledFont.scaledSize(16, dynamicTypeSize: dynamicTypeSize, cap: AppScaledFont.contentCap)
-            if let serifName = DengxiaSerif.installedName(bold: isCurrent),
-               let serifFont = UIFont(name: serifName, size: titleSize) {
-                titleLabel.font = serifFont
-            } else {
-                titleLabel.font = UIFont.systemFont(ofSize: titleSize, weight: isCurrent ? .semibold : .regular)
-            }
+            titleLabel.font = UIFont.systemFont(ofSize: titleSize, weight: isCurrent ? .semibold : .regular)
             titleLabel.textColor = isCurrent ? InkPaper.uiAccent : InkPaper.uiInk
             titleLabel.text = title
 

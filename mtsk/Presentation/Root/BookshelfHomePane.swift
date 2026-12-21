@@ -159,6 +159,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     @ObservedObject var viewModel: BookshelfViewModel
     @ObservedObject var localLibrary: LocalBookLibrary
     @ObservedObject private var readingModeOverrides = BookReadingModeOverrideStore.shared
+    @Namespace private var detailZoomNamespace
     let viewportWidth: CGFloat
     let bottomSafeAreaInset: CGFloat
     let displayMode: BookshelfDisplayMode
@@ -211,25 +212,46 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     @State private var confirmsSelectedDeletion = false
     /// 新版：书架首次出现的逐行浮入只播一次。
     @State private var hasRevealedRows = false
+    /// 排序、多选与显示模式三个入口默认收起，在书架顶部继续下拉后显示。
+    @State private var showsShelfTopActions = false
 
     private var validGroupIDs: Set<String> {
         Set(customGroups.map(\.id))
     }
 
-    private var filteredLocalBooks: [LocalBook] {
-        let books = localLibrary.books.filter { $0.matchesShelf(selectedShelf, validGroupIDs: validGroupIDs) }
-        return BookshelfPinStore.ordered(books, pinned: pinnedBookIDs, id: { BookshelfPinStore.localKey($0.id) })
+    private var localBooksForCurrentShelf: [LocalBook] {
+        localLibrary.books.filter { $0.matchesShelf(selectedShelf, validGroupIDs: validGroupIDs) }
     }
 
-    private var filteredBooks: [BookshelfItemViewData] {
-        viewModel.displayCache.value(
+    /// 在线书与本地书按当前排序模式合并后的统一书架顺序，再整体应用置顶顺序。
+    private var shelfEntries: [BookshelfShelfEntry] {
+        let online = viewModel.displayCache.value(
             books: viewModel.books,
             revision: viewModel.booksRevision,
             selection: selectedShelf,
             mode: sortMode,
-            pinned: pinnedBookIDs,
             validGroupIDs: validGroupIDs
         )
+        return BookshelfShelfOrdering.ordered(
+            onlineSorted: online,
+            local: localBooksForCurrentShelf,
+            mode: sortMode,
+            pinned: pinnedBookIDs
+        )
+    }
+
+    private var filteredLocalBooks: [LocalBook] {
+        shelfEntries.compactMap { entry in
+            if case .local(let book) = entry { return book }
+            return nil
+        }
+    }
+
+    private var filteredBooks: [BookshelfItemViewData] {
+        shelfEntries.compactMap { entry in
+            if case .online(let item) = entry { return item }
+            return nil
+        }
     }
 
     private var showsResumeCard: Bool {
@@ -260,14 +282,23 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                 }
                 shelfHeader
                 Section {
-                    if !filteredLocalBooks.isEmpty || (selectedShelf == .primary && localLibrary.isImporting) {
+                    let unifiedEntries = shelfEntries
+                    if !unifiedEntries.isEmpty {
                         LocalBookshelfSection(
                             library: localLibrary,
+                            entries: unifiedEntries,
+                            focusedOnlineBookID: nil,
+                            staggerEnabled: AppSkinBehavior.active.staggeredShelfAppear && !hasRevealedRows,
+                            onlineListRow: { item, _ in
+                                AnyView(listItem(item))
+                            },
+                            onlineCoverRow: { item, _, preset in
+                                AnyView(coverItem(item, preset: preset))
+                            },
                             isEditing: isEditing,
                             displayMode: displayMode,
                             viewportWidth: viewportWidth,
                             requestedOpenBookID: $requestedLocalBookID,
-                            selectedShelf: selectedShelf,
                             customGroups: customGroups,
                             onToast: onToast,
                             onCreateGroupAndMove: onCreateGroupAndMoveLocal,
@@ -276,21 +307,23 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                             onSelectBook: { id in Self.toggleSelection(id, in: &selectedLocalBookIDs) },
                             onRemoveBook: removeLocalBook,
                             swipeSession: swipeSession,
+                            detailZoomNamespace: detailZoomNamespace,
                             pinnedBookIDs: pinnedBookIDs,
                             onTogglePin: { bookID in togglePin(bookID: bookID) }
                         )
-                    }
-                    if filteredBooks.isEmpty {
-                        if isAwaitingFirstLoad {
-                            BookshelfLoadingPlaceholder(displayMode: displayMode)
-                                .transition(.opacity)
-                        } else if filteredLocalBooks.isEmpty {
-                            bookshelfEmptyState
+                        .onAppear {
+                            guard !unifiedEntries.isEmpty,
+                                  AppSkinBehavior.active.staggeredShelfAppear, !hasRevealedRows else { return }
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                                hasRevealedRows = true
+                            }
                         }
-                    } else if displayMode == .list {
-                        listView()
+                    } else if isAwaitingFirstLoad {
+                        BookshelfLoadingPlaceholder(displayMode: displayMode)
+                            .transition(.opacity)
                     } else {
-                        coverView()
+                        bookshelfEmptyState
                     }
                 } header: {
                     if isEditing { selectionToolbar }
@@ -298,6 +331,14 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             }
             .frame(width: viewportWidth, alignment: .leading)
             .padding(.bottom, bottomSafeAreaInset)
+            .background {
+                BookshelfTopActionsScrollProbe(
+                    onOffsetChanged: { offsetFromTop in updateShelfTopActions(offsetFromTop: offsetFromTop) },
+                    onPullDown: { setShelfTopActionsVisible(true) }
+                )
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
             .background {
                 if #unavailable(iOS 16.4) { BookshelfVerticalBounceProbe().allowsHitTesting(false) }
             }
@@ -360,6 +401,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         }
         .compatibleNavigationDestination(item: $pendingRoute) { route in
             detailFactory(route.item, false, nil)
+                .appZoomDestination(id: BookshelfShelfEntry.online(route.item).id, in: detailZoomNamespace)
         }
         .onChangeCompat(of: navigationResetRevision) { _ in
             pendingRoute = nil
@@ -368,10 +410,14 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             deferredAction = nil
             requestedLocalBookID = nil
             isEditing = false
+            showsShelfTopActions = false
         }
         .onChangeCompat(of: isEditing) { editing in
             resetRevealedRow()
-            if !editing { clearSelection() }
+            if !editing {
+                clearSelection()
+                showsShelfTopActions = false
+            }
         }
         .onChangeCompat(of: displayMode) { _ in
             resetRevealedRow()
@@ -379,6 +425,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         .onChangeCompat(of: selectedShelf) { _ in
             clearSelection()
             requestedLocalBookID = nil
+            showsShelfTopActions = false
             resetRevealedRow()
         }
         .onChangeCompat(of: viewModel.booksRevision) { _ in
@@ -396,9 +443,28 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             Text("将永久删除选中的书籍及其应用内数据。")
         }
         .onDisappear {
+            showsShelfTopActions = false
             resetRevealedRow()
         }
         .ignoresSafeArea(.keyboard)
+    }
+
+    private func updateShelfTopActions(offsetFromTop: CGFloat) {
+        setShelfTopActionsVisible(BookshelfTopActionsRevealPolicy.updatedVisibility(
+            previous: showsShelfTopActions,
+            offsetFromTop: offsetFromTop
+        ))
+    }
+
+    private func setShelfTopActionsVisible(_ visible: Bool) {
+        guard visible != showsShelfTopActions else { return }
+        if UIAccessibility.isReduceMotionEnabled {
+            showsShelfTopActions = visible
+        } else {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                showsShelfTopActions = visible
+            }
+        }
     }
 
     private var selectionToolbar: some View {
@@ -526,13 +592,23 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             case .local(let item): requestedLocalBookID = item.id
             }
         } label: {
-            if ShelfCoverAppearanceKind.active.headerStyle == .masthead, case .online(let item) = book {
-                DengxiaHeroCard(
-                    sourceID: item.sourceID, coverURL: item.coverURL, localPath: item.localCoverPath,
-                    title: item.title, author: item.author, kicker: Self.dengxiaKicker(item),
-                    subtitle: book.subtitle, progress: Self.dengxiaProgress(item), buttonTitle: card.actionTitle
-                )
-                .contentShape(Rectangle())
+            if ShelfCoverAppearanceKind.active.headerStyle == .masthead {
+                switch book {
+                case .online(let item):
+                    DengxiaHeroCard(
+                        sourceID: item.sourceID, coverURL: item.coverURL, localPath: item.localCoverPath,
+                        title: item.title, author: item.author, kicker: Self.dengxiaKicker(item),
+                        subtitle: book.subtitle, progress: Self.dengxiaProgress(item), buttonTitle: card.actionTitle
+                    )
+                    .contentShape(Rectangle())
+                case .local(let item):
+                    DengxiaHeroCard(
+                        sourceID: "local", coverURL: nil, localPath: Self.dengxiaCoverPath(item),
+                        title: item.title, author: item.author, kicker: Self.dengxiaKicker(item),
+                        subtitle: book.subtitle, progress: Self.dengxiaProgress(item), buttonTitle: card.actionTitle
+                    )
+                    .contentShape(Rectangle())
+                }
             } else {
                 card.padding(.horizontal, 16)
             }
@@ -555,6 +631,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     private var shelfHeader: some View {
         let count = filteredBooks.count + filteredLocalBooks.count
         let showsHeaderSort = ThemePresentationDefaults.active.bookshelfSortPlacement == .header
+        let showsActions = showsShelfTopActions || isEditing
         return Group {
             switch ShelfCoverAppearanceKind.active.headerStyle {
             case .masthead:
@@ -580,11 +657,13 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                         shelfSortMenu {
                             BookshelfDengxiaHeaderIconLabel(systemImage: "arrow.up.arrow.down", iconSize: 14)
                         }
+                        .topShelfActionVisibility(showsActions)
                     }
                 } selection: {
                     shelfSelectionTrigger {
                         BookshelfDengxiaHeaderIconLabel(systemImage: "checkmark.circle", iconSize: 15)
                     }
+                    .topShelfActionVisibility(showsActions)
                 } display: {
                     shelfDisplayTrigger { mode in
                         BookshelfDengxiaHeaderIconLabel(
@@ -592,6 +671,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                             iconSize: 14
                         )
                     }
+                    .topShelfActionVisibility(showsActions)
                 }
             case .standard:
                 BookshelfStandardHeaderBar {
@@ -604,11 +684,13 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                         shelfSortMenu {
                             BookshelfStandardHeaderIconLabel(systemImage: "arrow.up.arrow.down", iconSize: 15)
                         }
+                        .topShelfActionVisibility(showsActions)
                     }
                 } selection: {
                     shelfSelectionTrigger {
                         BookshelfStandardHeaderIconLabel(systemImage: "checkmark.circle", iconSize: 15)
                     }
+                    .topShelfActionVisibility(showsActions)
                 } display: {
                     shelfDisplayTrigger { mode in
                         BookshelfStandardHeaderIconLabel(
@@ -616,6 +698,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                             iconSize: 15
                         )
                     }
+                    .topShelfActionVisibility(showsActions)
                 }
             }
         }
@@ -640,11 +723,8 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         @ViewBuilder label: () -> MenuLabel
     ) -> some View {
         Menu {
-            ForEach(BookshelfSortMode.allCases) { mode in
-                Button { bookshelfSortTypeRaw = mode.rawValue } label: {
-                    if mode == sortMode { Label(mode.title, systemImage: "checkmark") }
-                    else { Text(mode.title) }
-                }
+            BookshelfSortMode.menuItems(selected: sortMode) { mode in
+                bookshelfSortTypeRaw = mode.rawValue
             }
         } label: {
             label()
@@ -697,12 +777,24 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
 
     /// 大卡小标题：「继续阅读 · 2 小时前」。
     static func dengxiaKicker(_ item: BookshelfItemViewData) -> String {
+        let record = LastActualReadingStore.shared.latest
+        let date = record.flatMap { !$0.isLocal && $0.bookID == item.bookID ? $0.lastReadAt : nil }
+        return dengxiaKicker(date: date ?? item.updatedAt)
+    }
+
+    /// 本地书的大卡小标题：取最近一次实际阅读时间，缺省退回书上的最后阅读 / 导入时间。
+    static func dengxiaKicker(_ item: LocalBook) -> String {
+        let record = LastActualReadingStore.shared.latest
+        let date = record.flatMap { $0.isLocal && $0.bookID == item.id ? $0.lastReadAt : nil }
+            ?? item.lastReadAt ?? item.importedAt
+        return dengxiaKicker(date: date)
+    }
+
+    private static func dengxiaKicker(date: Date) -> String {
         let formatter = RelativeDateTimeFormatter()
         formatter.locale = .autoupdatingCurrent
         formatter.unitsStyle = .full
-        let record = LastActualReadingStore.shared.latest
-        let date = record.flatMap { !$0.isLocal && $0.bookID == item.bookID ? $0.lastReadAt : nil }
-        let interval = (date ?? item.updatedAt).timeIntervalSinceNow
+        let interval = date.timeIntervalSinceNow
         guard interval < -60 else { return String(localized: "继续阅读 · 刚刚") }
         return String(localized: "继续阅读 · \(formatter.localizedString(fromTimeInterval: interval))")
     }
@@ -712,6 +804,19 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         if let fraction = item.comicReadFraction { return fraction }
         guard let total = item.cachedChapterCount, total > 0, item.chapterIndex >= 0 else { return nil }
         return min(Double(item.chapterIndex + 1) / Double(total), 1)
+    }
+
+    /// 本地书阅读进度：与书架列表共用已存全书进度；PDF（页数未知）或未读时不画进度线。
+    static func dengxiaProgress(_ item: LocalBook) -> Double? {
+        guard item.format != .pdf, item.lastReadAt != nil, !item.chapters.isEmpty else { return nil }
+        return item.storedWholeBookProgress
+    }
+
+    /// 本地书封面：把书目录内的相对路径解析成绝对路径，交给与在线书相同的灯下封面组件。
+    static func dengxiaCoverPath(_ item: LocalBook) -> String? {
+        item.effectiveCoverPath.flatMap {
+            try? LocalBookFiles.resource($0, in: LocalBookFiles.directory(item.id)).path
+        }
     }
 
     private func activeCustomShelfBanner(groupName: String, count: Int) -> some View {
@@ -1269,15 +1374,25 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     }
 }
 
-
-/// 书架书封模式书名：灯下宋体，其它皮肤原样。
+/// 书架书封模式书名：灯下系统字体，其它皮肤原样。
 private struct ShelfCoverTitleFont: ViewModifier {
     func body(content: Content) -> some View {
         let appearance = ShelfCoverAppearanceKind.active
-        if appearance.usesSerifTitle {
-            content.dengxiaSerif(size: 14, bold: true)
+        if appearance.usesDengxiaTitleStyle {
+            content.dengxiaTitle(size: 14, bold: true)
         } else {
             content.appFont(size: 13, weight: appearance.titleWeight)
         }
+    }
+}
+
+private extension View {
+    /// 书架顶部的排序 / 多选 / 显示模式入口默认收起但保留占位，继续下拉后再显示。
+    @ViewBuilder
+    func topShelfActionVisibility(_ visible: Bool) -> some View {
+        self
+            .opacity(visible ? 1 : 0)
+            .allowsHitTesting(visible)
+            .accessibilityHidden(!visible)
     }
 }

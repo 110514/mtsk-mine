@@ -53,11 +53,7 @@ struct MeTabView: View {
 
             Section {
                 Group {
-                    Picker("书架排序方式", selection: $sortTypeRaw) {
-                        ForEach(BookshelfSortMode.allCases) { mode in
-                            Text(mode.title).tag(mode.rawValue)
-                        }
-                    }
+                    BookshelfSortModeMenuRow(selectionRaw: $sortTypeRaw)
                     Picker("发现页展示模式", selection: $discoverDisplayModeRaw) {
                         ForEach(DiscoverDisplayModePreference.allCases) { mode in
                             Text(mode.title).tag(mode.rawValue)
@@ -574,11 +570,7 @@ private struct BookshelfSettingsPage: View {
         Form {
             Section {
                 Toggle("开始阅读自动加入书架", isOn: $autoAddOnRead)
-                Picker("书架排序方式", selection: $sortTypeRaw) {
-                    ForEach(BookshelfSortMode.allCases) { mode in
-                        Text(mode.title).tag(mode.rawValue)
-                    }
-                }
+                BookshelfSortModeMenuRow(selectionRaw: $sortTypeRaw)
                 Picker("书架顶部续读卡", selection: $resumeCardModeRaw) {
                     ForEach(BookshelfResumeCardPreference.allCases) { mode in
                         Text(mode.title).tag(mode.rawValue)
@@ -602,7 +594,7 @@ private struct BookshelfSettingsPage: View {
             } header: {
                 Text("书架界面")
             } footer: {
-                Text("列表模式书架可左滑置顶以达到手动排序功能\n‘按更新排’需站点规则中的‘最后一章节更新时间’配合\n新章节通知：按上面的更新策略检查到新章节时发系统通知，点击直达该书")
+                Text("列表模式书架可左滑置顶以达到手动排序功能\n‘按更新时间’需站点规则中的‘最后一章节更新时间’配合\n新章节通知：按上面的更新策略检查到新章节时发系统通知，点击直达该书")
             }
         }
         .appReadableListWidth()
@@ -1601,7 +1593,7 @@ struct CloudBackupPage: View {
             .disabled(viewModel.isSyncingBackup)
         Section {
             NavigationLink {
-                ConfigTransferView()
+                ConfigTransferView(onResetAllData: { try await AppDataReset.perform(using: container) })
             } label: {
                 Label("配置管理", systemImage: "arrow.up.arrow.down.circle")
             }

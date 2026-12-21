@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 @testable import mtsk
 
 /// `ReaderDialogueHighlighter`: 中文单引号与半角单/双引号加入配对，
@@ -62,6 +63,47 @@ final class ReaderDialogueHighlighterTests: XCTestCase {
 
     func testStraightQuotesNestedInsideCurlyDouble() {
         XCTAssertEqual(texts("她说：“听 \"风声\" 就行。”"), [["听 ", "风声", " 就行。"]])
+    }
+
+    func testStraightDoubleNestedSingleKeepsInnerDialogueAndQuoteMarks() {
+        XCTAssertEqual(texts("他说：\"外层 '内层' 外层。\""), [["外层 ", "内层", " 外层。"]])
+        XCTAssertEqual(
+            texts("他说：\"外层 '内层' 外层。\"", includesQuotationMarks: true),
+            [["\"", "外层 ", "'", "内层", "'", " 外层。", "\""]]
+        )
+    }
+
+    func testCurlyDoubleNestedSingleIncludesBothQuoteLevels() {
+        XCTAssertEqual(
+            texts("“外层‘内层’外层”", includesQuotationMarks: true),
+            [["“", "外层", "‘", "内层", "’", "外层", "”"]]
+        )
+    }
+
+    func testLenticularBracketsPairAndColorNestedContent() {
+        XCTAssertEqual(texts("【系统提示】"), [["系统提示"]])
+        XCTAssertEqual(texts("【系统提示】", includesQuotationMarks: true), [["【", "系统提示", "】"]])
+        XCTAssertEqual(texts("【外【内】外】"), [["外", "内", "外"]])
+        XCTAssertEqual(
+            texts("【外【内】外】", includesQuotationMarks: true),
+            [["【", "外", "【", "内", "】", "外", "】"]]
+        )
+        XCTAssertEqual(
+            texts("她说：“听见【提示】了。”", includesQuotationMarks: true),
+            [["“", "听见", "【", "提示", "】", "了。", "”"]]
+        )
+        XCTAssertEqual(texts("【没有收尾"), [])
+    }
+
+    func testNestedSpansRetainOwnerAndDepth() {
+        let sample = "\"A 'B' C\" \"D\""
+        let source = sample as NSString
+        let spans = ReaderDialogueHighlighter.spans(in: sample, includesQuotationMarks: true)
+        XCTAssertEqual(
+            spans.map { "\(source.substring(with: $0.range)):r\($0.rootIndex)p\($0.pairIndex)d\($0.depth)" },
+            ["\":r0p0d0", "A :r0p0d0", "':r0p1d1", "B:r0p1d1", "':r0p1d1", " C:r0p0d0", "\":r0p0d0",
+             "\":r1p2d0", "D:r1p2d0", "\":r1p2d0"]
+        )
     }
 
     func testUnpairedStraightQuoteIsIgnored() {
@@ -146,5 +188,62 @@ final class ReaderDialogueHighlighterTests: XCTestCase {
 
     func testTextWithoutQuotesProducesNoDialogues() {
         XCTAssertTrue(ReaderDialogueHighlighter.dialogues(in: "平平无奇的正文。").isEmpty)
+    }
+
+    // MARK: - 单色与多色着色
+
+    private func colorCodes(_ text: String, mode: ReaderDialogueHighlightSettings.Mode) -> String {
+        let colors = ["FF0000", "00FF00", "0000FF"]
+        let settings = ReaderDialogueHighlightSettings(
+            enabled: true, mode: mode, colors: colors, includesQuotationMarks: true
+        )
+        let attributed = NSMutableAttributedString(
+            string: text, attributes: [.foregroundColor: UIColor.black]
+        )
+        ReaderDialogueHighlightRenderer.apply(to: attributed, settings: settings)
+        let palette = colors.map(ReaderAppearanceColor.uiColor)
+        let source = text as NSString
+        var result = ""
+        var location = 0
+        while location < source.length {
+            let range = source.rangeOfComposedCharacterSequence(at: location)
+            let color = attributed.attribute(.foregroundColor, at: range.location, effectiveRange: nil) as? UIColor
+            if let color, let index = palette.firstIndex(where: { $0.isEqual(color) }) {
+                result.append(["R", "G", "B"][index])
+            } else if let color, color.isEqual(UIColor.black) {
+                result.append(".")
+            } else {
+                result.append("+")
+            }
+            location += range.length
+        }
+        return result
+    }
+
+    func testSolidNestedQuotesAllUseOuterColorAndPaintBothQuoteLevels() {
+        XCTAssertEqual(colorCodes("A“B‘C’D”E", mode: .solid), ".RRRRRRR.")
+        XCTAssertEqual(colorCodes("A\"B'C'D\"E", mode: .solid), ".RRRRRRR.")
+    }
+
+    func testAlternatingNestedQuoteUsesNextColorAndRestoresOuterColor() {
+        XCTAssertEqual(colorCodes("A“B‘C’D”E“F”", mode: .alternating), ".RRGGGRR.GGG")
+        XCTAssertEqual(colorCodes("A\"B'C'D\"E\"F\"", mode: .alternating), ".RRGGGRR.GGG")
+    }
+
+    func testMixedNestedQuotesPaintQuoteMarksAndSwitchInnerColor() {
+        XCTAssertEqual(colorCodes("A“B‘C’D”E", mode: .mixed), ".RGGBRBR.")
+        XCTAssertEqual(colorCodes("A\"B'C'D\"E", mode: .mixed), ".RGGBRBR.")
+    }
+
+    func testGradientNestedQuotesPaintQuoteMarksAndShiftInnerPalette() {
+        XCTAssertEqual(colorCodes("A“B‘C’D”E", mode: .gradient), ".R+GBR+B.")
+        XCTAssertEqual(colorCodes("A\"B'C'D\"E", mode: .gradient), ".R+GBR+B.")
+    }
+
+    func testLenticularBracketsFollowAllColorModesAndPaintTheirMarks() {
+        XCTAssertEqual(colorCodes("A【B【C】D】E", mode: .solid), ".RRRRRRR.")
+        XCTAssertEqual(colorCodes("A【B【C】D】E【F】", mode: .alternating), ".RRGGGRR.GGG")
+        XCTAssertEqual(colorCodes("A【B【C】D】E", mode: .mixed), ".RGGBRBR.")
+        XCTAssertEqual(colorCodes("A【B【C】D】E", mode: .gradient), ".R+GBR+B.")
     }
 }

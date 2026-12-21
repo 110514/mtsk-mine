@@ -666,7 +666,7 @@ struct ThemeManagerView: View {
     static func builtinSubtitle(_ theme: AppTheme) -> String {
         switch theme.id {
         case AppTheme.classic.id: return "香色风格"
-        case AppTheme.dengxiaID: return "书房 · 宋体刊头 · 山水底色"
+        case AppTheme.dengxiaID: return "书房 · 山水底色"
         case AppTheme.yelanID: return "水墨 · 展开式书封"
         default: return "纸墨"
         }

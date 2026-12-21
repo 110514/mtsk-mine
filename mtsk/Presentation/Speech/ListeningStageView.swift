@@ -19,60 +19,86 @@ enum AudiobookDisplayMode: String, CaseIterable, Codable {
     case lyrics
 }
 
-// MARK: - 句内进度时钟
+// MARK: - 句内跟读着色
 
-/// 播放时间每 0.5 秒才发布一次，扫光需要连续进度：按最近一次采样加墙钟 × 语速外推，
-/// 外推最多 0.75 秒，下一次采样到达就校正，不会越跑越偏。
-struct ListeningCueClock: Equatable {
-    var sampleTime: TimeInterval = 0
-    var sampleDate = Date.distantPast
+private struct ListeningKaraokeText: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var session: ReadAloudSessionStore
+    let cue: SpeechCue
+    let pendingOpacity: Double
+    private let estimator: SpeechCueProgressEstimator
+    @State private var systemTransition: SpeechCueHighlightTransition?
 
-    func time(at date: Date, rate: Double, isPlaying: Bool) -> TimeInterval {
-        guard isPlaying, sampleDate != .distantPast else { return sampleTime }
-        return sampleTime + min(max(date.timeIntervalSince(sampleDate), 0), 0.75) * rate
+    private struct SystemSample: Equatable {
+        let position: Double
+        let isPlaying: Bool
+        let reduceMotion: Bool
     }
-}
 
-@MainActor
-enum ListeningCueProgress {
-    /// 当前句已读比例（UTF-16 长度比）。系统语音读 `willSpeakRange`，AI 音频按字权重换算时间。
-    static func fraction(for cue: SpeechCue, session: ReadAloudSessionStore, clock: ListeningCueClock, date: Date) -> Double {
-        if session.phase == .ended { return 1 }
-        if session.currentSpeechProfile.kind == .system {
-            if let range = session.activeSpeechUTF16Range,
-               let value = SpeechCueProgressEstimator.rangeFraction(cue: cue, spokenRange: range) {
-                return value
-            }
-            return 0
-        }
-        let time = clock.time(at: date, rate: Double(session.playbackRate), isPlaying: session.phase == .playing)
-        return SpeechCueProgressEstimator.timedFraction(cue: cue, playbackTime: time) ?? 0
+    init(session: ReadAloudSessionStore, cue: SpeechCue, pendingOpacity: Double) {
+        self.session = session
+        self.cue = cue
+        self.pendingOpacity = pendingOpacity
+        estimator = SpeechCueProgressEstimator(text: cue.text)
     }
-}
 
-// MARK: - 逐字扫光文本
-
-/// 已读部分用实色，未读部分半透明；两段 Text 拼接，换行与字距和普通 Text 完全一致。
-struct ListeningKaraokeText: View {
-    let text: String
-    let fraction: Double
-    let spoken: Color
-    let pending: Color
+    private var systemSample: SystemSample? {
+        guard session.currentSpeechProfile.kind == .system,
+              session.phase == .playing || session.phase == .paused else { return nil }
+        // The Reader's range falls back to the whole cue before the first system callback.
+        let position = estimator.position(in: cue.sourceUTF16Range, spokenRange: session.systemSpeechRangeInUtterance)
+        return SystemSample(position: position, isPlaying: session.phase == .playing, reduceMotion: reduceMotion)
+    }
 
     var body: some View {
-        let ns = text as NSString
-        let split = Self.splitIndex(in: ns, fraction: fraction)
-        return Text(ns.substring(to: split)).foregroundColor(spoken)
-            + Text(ns.substring(from: split)).foregroundColor(pending)
+        let sample = systemSample
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: session.phase != .playing)) { context in
+            Text(highlightedText(at: position(at: context.date, systemSample: sample)))
+        }
+        .onAppear { updateTransition(sample) }
+        .onChangeCompat(of: sample) { updateTransition($0) }
     }
 
-    /// 切分点落在完整字符上（不拆 emoji / 代理对）。
-    static func splitIndex(in text: NSString, fraction: Double) -> Int {
-        let length = text.length
-        guard length > 0 else { return 0 }
-        let raw = Int((Double(length) * min(max(fraction, 0), 1)).rounded(.down))
-        guard raw > 0, raw < length else { return min(max(raw, 0), length) }
-        return text.rangeOfComposedCharacterSequence(at: raw).location
+    private func position(at date: Date, systemSample: SystemSample?) -> Double {
+        if session.phase == .ended { return Double(estimator.characterCount) }
+        if let sample = systemSample {
+            guard let transition = systemTransition, transition.target <= sample.position, !sample.reduceMotion else {
+                return sample.position
+            }
+            return transition.position(at: date.timeIntervalSinceReferenceDate)
+        }
+        guard let time = session.cueHighlightPlaybackTime else { return 0 }
+        return estimator.position(atPlaybackTime: time, start: cue.startTime, end: cue.endTime)
+    }
+
+    private func updateTransition(_ sample: SystemSample?) {
+        guard let sample else { systemTransition = nil; return }
+        var transition = systemTransition ?? SpeechCueHighlightTransition(position: sample.position)
+        transition.update(to: sample.position, playing: sample.isPlaying, reduceMotion: sample.reduceMotion,
+                          at: Date().timeIntervalSinceReferenceDate)
+        systemTransition = transition
+    }
+
+    private func highlightedText(at position: Double) -> AttributedString {
+        let band = SpeechCueHighlightBand(position: position, count: estimator.characterCount)
+        let color = AudiobookTheme.primaryText
+        var text = AttributedString(cue.text)
+        text.foregroundColor = color.opacity(pendingOpacity)
+        if band.completedCount > 0 {
+            setColor(color, for: 0..<band.completedCount, in: &text)
+        }
+        for index in band.fading {
+            let opacity = pendingOpacity + (1 - pendingOpacity) * band.intensity(at: index)
+            setColor(color.opacity(opacity), for: index..<(index + 1), in: &text)
+        }
+        return text
+    }
+
+    private func setColor(_ color: Color, for characters: Range<Int>, in text: inout AttributedString) {
+        let range = estimator.textRange(for: characters)
+        guard let start = AttributedString.Index(range.lowerBound, within: text),
+              let end = AttributedString.Index(range.upperBound, within: text) else { return }
+        text[start..<end].foregroundColor = color
     }
 }
 
@@ -311,7 +337,6 @@ enum AnyShapeStyleCompat {
 struct ListeningCoverStage: View {
     @ObservedObject var session: ReadAloudSessionStore
     let tint: Color
-    let clock: ListeningCueClock
     let namespace: Namespace.ID
     let onOpenTranscript: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -368,21 +393,14 @@ struct ListeningCoverStage: View {
     @ViewBuilder
     private var currentLine: some View {
         if let cue = session.currentCue {
-            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: session.phase != .playing)) { context in
-                ListeningKaraokeText(
-                    text: cue.text.trimmingCharacters(in: .whitespacesAndNewlines),
-                    fraction: ListeningCueProgress.fraction(for: cue, session: session, clock: clock, date: context.date),
-                    spoken: AudiobookTheme.primaryText,
-                    pending: AudiobookTheme.primaryText.opacity(0.35)
-                )
+            ListeningKaraokeText(session: session, cue: cue, pendingOpacity: 0.35)
                 .font(.system(size: 16, weight: .medium))
                 .lineSpacing(5)
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
-            }
-            .id(cue.id)
-            .transition(.opacity)
-            .animation(AppMotion.content, value: cue.id)
+                .id(cue.id)
+                .transition(.opacity)
+                .animation(AppMotion.content, value: cue.id)
         }
     }
 
@@ -400,7 +418,6 @@ struct ListeningCoverStage: View {
 
 struct ListeningTranscriptView: View {
     @ObservedObject var session: ReadAloudSessionStore
-    let clock: ListeningCueClock
     let namespace: Namespace.ID
     let onOpenCover: () -> Void
 
@@ -479,8 +496,13 @@ struct ListeningTranscriptView: View {
                         .id(cue.id)
                         .onTapGesture {
                             AppHaptics.light()
+                            let wasCurrent = session.currentCue?.id == cue.id
                             session.seekToCue(cue)
-                            follow(proxy: proxy, to: cue.id)
+                            if wasCurrent {
+                                follow(proxy: proxy, to: cue.id)
+                            } else {
+                                endBrowsing()
+                            }
                         }
                         .contextMenu {
                             if let roleContext { roleMenu(for: cue, in: roleContext) }
@@ -500,6 +522,8 @@ struct ListeningTranscriptView: View {
                 }
                 Color.clear.frame(height: max(height * 0.45, 120))
             }
+            // Animate the outgoing and incoming cue together so they share the highlight transition.
+            .animation(AppMotion.spring, value: currentID)
         }
         .accessibilityIdentifier("speech.transcript")
         .mask(LinearGradient(stops: [
@@ -512,9 +536,9 @@ struct ListeningTranscriptView: View {
         .onAppear {
             if let currentID { DispatchQueue.main.async { proxy.scrollTo(currentID, anchor: Self.anchor) } }
         }
-        .onChangeCompat(of: session.currentCue?.id) { id in
+        .onChangeCompat(of: currentID) { id in
             guard !isBrowsing, let id else { return }
-            withAnimation(AppMotion.hero) { proxy.scrollTo(id, anchor: Self.anchor) }
+            follow(proxy: proxy, to: id)
         }
         .onChangeCompat(of: session.currentChapterIndex) { _ in
             isBrowsing = false
@@ -556,14 +580,8 @@ struct ListeningTranscriptView: View {
         let text = cue.text.trimmingCharacters(in: .whitespacesAndNewlines)
         Group {
             if isCurrent {
-                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: session.phase != .playing)) { context in
-                    ListeningKaraokeText(
-                        text: text,
-                        fraction: ListeningCueProgress.fraction(for: cue, session: session, clock: clock, date: context.date),
-                        spoken: AudiobookTheme.primaryText,
-                        pending: AudiobookTheme.primaryText.opacity(0.38)
-                    )
-                }
+                ListeningKaraokeText(session: session, cue: cue, pendingOpacity: 0.38)
+                    .id(cue.id)
             } else {
                 Text(text).foregroundColor(AudiobookTheme.primaryText.opacity(Self.opacity(forDistance: distance)))
             }
@@ -583,7 +601,6 @@ struct ListeningTranscriptView: View {
         }
         .padding(.horizontal, AppSpacing.compact)
         .contentShape(Rectangle())
-        .animation(AppMotion.spring, value: isCurrent)
     }
 
     static func opacity(forDistance distance: Int) -> Double {
@@ -604,9 +621,14 @@ struct ListeningTranscriptView: View {
         }
     }
 
-    private func follow(proxy: ScrollViewProxy, to id: String) {
+    private func endBrowsing() {
         resumeTask?.cancel()
-        withAnimation(AppMotion.standard) { isBrowsing = false }
+        resumeTask = nil
+        if isBrowsing { withAnimation(AppMotion.standard) { isBrowsing = false } }
+    }
+
+    private func follow(proxy: ScrollViewProxy, to id: String) {
+        endBrowsing()
         withAnimation(AppMotion.hero) { proxy.scrollTo(id, anchor: Self.anchor) }
     }
 

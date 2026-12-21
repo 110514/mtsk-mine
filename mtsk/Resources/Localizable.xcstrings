@@ -9678,24 +9678,24 @@
         }
       }
     },
-    "列表模式书架可左滑置顶以达到手动排序功能\n‘按更新排’需站点规则中的‘最后一章节更新时间’配合" : {
+    "列表模式书架可左滑置顶以达到手动排序功能\n‘按更新时间’需站点规则中的‘最后一章节更新时间’配合" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "In list mode, swipe left on a book to pin it and order the shelf by hand.\n“Sort by update” needs the site rule's “last chapter update time”."
+            "value" : "In list mode, swipe left on a book to pin it and order the shelf by hand.\n“Sort by update time” needs the site rule's “last chapter update time”."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "列表模式书架可左滑置顶以达到手动排序功能\n‘按更新排’需站点规则中的‘最后一章节更新时间’配合"
+            "value" : "列表模式书架可左滑置顶以达到手动排序功能\n‘按更新时间’需站点规则中的‘最后一章节更新时间’配合"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "列表模式書架可左滑置頂以達到手動排序功能\n『按更新排』需站點規則中的『最後一章節更新時間』配合"
+            "value" : "列表模式書架可左滑置頂以達到手動排序功能\n『按更新時間』需站點規則中的『最後一章節更新時間』配合"
           }
         }
       }
@@ -19595,24 +19595,24 @@
         }
       }
     },
-    "按更新排" : {
+    "按更新时间" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Sort by update"
+            "value" : "Sort by update time"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "按更新排"
+            "value" : "按更新时间"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "按更新排"
+            "value" : "按更新時間"
           }
         }
       }
@@ -19639,7 +19639,7 @@
         }
       }
     },
-    "按添加时间排" : {
+    "按添加时间" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -19650,13 +19650,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "按添加时间排"
+            "value" : "按添加时间"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "按新增時間排"
+            "value" : "按新增時間"
           }
         }
       }
@@ -19683,7 +19683,7 @@
         }
       }
     },
-    "按阅读时间排" : {
+    "按阅读时间" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -19694,13 +19694,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "按阅读时间排"
+            "value" : "按阅读时间"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "按閱讀時間排"
+            "value" : "按閱讀時間"
           }
         }
       }
@@ -36663,29 +36663,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "閱讀 HTTP TTS"
-          }
-        }
-      }
-    },
-    "阅读到 %@" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Read to %@"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "阅读到 %@"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "閱讀到 %@"
           }
         }
       }
