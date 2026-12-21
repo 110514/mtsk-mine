@@ -176,18 +176,45 @@ final class OpenAICompatibleTTSProvider: TTSProvider, Sendable {
         ]
     }
 
-    private func fetchRemoteVoices() async throws -> [TTSVoice] {
+    /// Server-advertised model ids (`GET /v1/models`, OpenAI list shape).
+    /// Empty when the service does not expose the endpoint; callers keep
+    /// the free-text model field as fallback.
+    func models() async throws -> [String] {
+        guard let url = Self.remoteListURL(from: baseURL, path: "models") else { return [] }
+        let json = try await fetchJSON(url: url)
+        let rawList = (json["data"] as? [Any]) ?? (json["models"] as? [Any]) ?? []
+        var seen = Set<String>()
+        var models: [String] = []
+        for item in rawList {
+            let id: String
+            if let dict = item as? [String: Any] {
+                id = (dict["id"] as? String) ?? (dict["name"] as? String) ?? ""
+            } else if let string = item as? String {
+                id = string
+            } else {
+                continue
+            }
+            let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedID.isEmpty, seen.insert(trimmedID).inserted else { continue }
+            models.append(trimmedID)
+        }
+        return models
+    }
+
+    static func remoteListURL(from baseURL: String, path: String) -> URL? {
         let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+        guard !trimmed.isEmpty else { return nil }
         var cleanBase = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if cleanBase.hasSuffix("/audio/speech") {
             cleanBase = String(cleanBase.dropLast("/audio/speech".count))
         }
         let urlString = cleanBase.hasSuffix("/v1")
-            ? "\(cleanBase)/audio/voices"
-            : "\(cleanBase)/v1/audio/voices"
-        guard let url = URL(string: urlString) else { return [] }
+            ? "\(cleanBase)/\(path)"
+            : "\(cleanBase)/v1/\(path)"
+        return URL(string: urlString)
+    }
 
+    private func fetchJSON(url: URL) async throws -> [String: Any] {
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = "GET"
         urlRequest.timeoutInterval = 15
@@ -195,12 +222,17 @@ final class OpenAICompatibleTTSProvider: TTSProvider, Sendable {
         if !apiKey.isEmpty {
             urlRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
-
         let (data, response) = try await urlSession.data(for: urlRequest)
         guard let httpResponse = response as? HTTPURLResponse,
               (200...299).contains(httpResponse.statusCode),
               let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return [] }
+        else { return [:] }
+        return json
+    }
+
+    private func fetchRemoteVoices() async throws -> [TTSVoice] {
+        guard let url = Self.remoteListURL(from: baseURL, path: "audio/voices") else { return [] }
+        let json = try await fetchJSON(url: url)
 
         let rawList = (json["data"] as? [Any]) ?? (json["voices"] as? [Any]) ?? []
         var seen = Set<String>()

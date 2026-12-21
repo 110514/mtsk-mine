@@ -25,6 +25,55 @@ struct OpenAICompatibleTTSProviderTests {
 
         #expect(recorder.requestedVoices == ["demo"])
     }
+
+    @Test
+    func modelsFetchesServerModelList() async throws {
+        DemoOnlyTTSURLProtocol.handler = { request in
+            let url = try #require(request.url)
+            guard url.path == "/v1/models" else {
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            let data = Data(#"{"data":[{"id":"tts-1"},{"id":"nano-tts"},{"id":"tts-1"}]}"#.utf8)
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+        }
+        defer { DemoOnlyTTSURLProtocol.handler = nil }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DemoOnlyTTSURLProtocol.self]
+        let provider = OpenAICompatibleTTSProvider(
+            baseURL: "https://tts.example",
+            apiKeyProvider: { "fixture" },
+            urlSession: URLSession(configuration: configuration)
+        )
+
+        #expect(try await provider.models() == ["tts-1", "nano-tts"])
+    }
+
+    @Test
+    func loginUISelectAndButtonActionParse() {
+        let rule = LegadoHTTPTTSRule(
+            id: 1,
+            name: "fixture",
+            url: "https://tts.example/speech",
+            loginUi: """
+            [
+              {"name":"音色","type":"select","chars":["豆包","零一万物"],"default":"零一万物","action":"setVoice(result['音色'])"},
+              {"name":"保存音色","type":"button","action":"saveVoice()"},
+              {"name":"开关","type":"toggle","chars":["开","关"],"default":true}
+            ]
+            """
+        )
+        let fields = rule.parseLoginUIFields()
+        #expect(fields.count == 3)
+        #expect(fields[0].isSelect)
+        #expect(fields[0].chars == ["豆包", "零一万物"])
+        #expect(fields[0].defaultValue == "零一万物")
+        #expect(fields[0].action == "setVoice(result['音色'])")
+        #expect(fields[1].isButton)
+        #expect(fields[1].action == "saveVoice()")
+        #expect(fields[2].isSelect)
+        #expect(fields[2].defaultValue == "true")
+    }
 }
 
 private final class DemoOnlyTTSRecorder: @unchecked Sendable {

@@ -6,6 +6,9 @@
 //
 
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 struct VoicePackLoginSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -63,8 +66,22 @@ struct VoicePackLoginSheet: View {
                         ForEach(fields) { field in
                             if field.isButton {
                                 Button(field.name) {
-                                    submitLogin()
+                                    runFieldAction(field)
                                 }
+                                .disabled(isExecuting)
+                            } else if field.isSelect {
+                                Picker(field.name, selection: selectionBinding(for: field)) {
+                                    if let current = fieldValues[field.name],
+                                       !current.isEmpty,
+                                       !field.chars.contains(current) {
+                                        Text(current).tag(current)
+                                    }
+                                    ForEach(field.chars, id: \.self) { option in
+                                        Text(option).tag(option)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .disabled(isExecuting)
                             } else if field.isPassword {
                                 SecureField(field.name, text: binding(for: field.name))
                                     .textInputAutocapitalization(.never)
@@ -147,13 +164,87 @@ struct VoicePackLoginSheet: View {
     }
 
     private func loadExistingLoginInfo() {
+        var values: [String: String] = [:]
         let raw = profile.loadCredential("loginInfo")
-        guard !raw.isEmpty,
-              let data = raw.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
+        if !raw.isEmpty,
+           let data = raw.data(using: .utf8),
+           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+            values = dict
+        }
+        // Unsaved fields fall back to the loginUi `default` (for select /
+        // toggle rows, the first candidate), matching the book-source sheet.
+        for field in fields where !field.isButton {
+            if values[field.name] == nil {
+                if let fallback = field.defaultValue, !fallback.isEmpty {
+                    values[field.name] = fallback
+                } else if field.isSelect, let first = field.chars.first {
+                    values[field.name] = first
+                }
+            }
+        }
+        fieldValues = values
+    }
+
+    private func selectionBinding(for field: LegadoLoginUIField) -> Binding<String> {
+        Binding(
+            get: { fieldValues[field.name] ?? field.defaultValue ?? field.chars.first ?? "" },
+            set: { newValue in
+                let previousValue = fieldValues[field.name] ?? field.defaultValue ?? field.chars.first ?? ""
+                fieldValues[field.name] = newValue
+                guard newValue != previousValue,
+                      let action = field.action?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !action.isEmpty else {
+                    return
+                }
+                runFieldAction(field, triggeredBySelection: true)
+            }
+        )
+    }
+
+    /// Custom buttons and select/toggle linkage run their own `action`
+    /// (Android `handleButtonClick`); only a button without an action
+    /// falls back to submitting the login form.
+    private func runFieldAction(_ field: LegadoLoginUIField, triggeredBySelection: Bool = false) {
+        guard let action = field.action?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !action.isEmpty else {
+            if !triggeredBySelection {
+                submitLogin()
+            }
             return
         }
-        fieldValues = dict
+        isExecuting = true
+        feedbackMessage = nil
+        isError = false
+
+        let capturedProfile = profile
+        let values = fieldValues
+        Task {
+            do {
+                let provider = HTTPTTSProvider(profile: capturedProfile)
+                let url = try await provider.executeLoginButtonActionAsync(
+                    formValues: values,
+                    action: action
+                )
+                await MainActor.run {
+                    isExecuting = false
+                    isError = false
+                    if let url {
+                        feedbackMessage = String(localized: "已打开链接：\(url.absoluteString)")
+                        #if canImport(UIKit)
+                        UIApplication.shared.open(url)
+                        #endif
+                    } else if !triggeredBySelection {
+                        feedbackMessage = String(localized: "操作已执行。")
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    isExecuting = false
+                    isError = true
+                    feedbackMessage = error.localizedDescription
+                }
+            }
+        }
     }
 
     private func submitLogin() {

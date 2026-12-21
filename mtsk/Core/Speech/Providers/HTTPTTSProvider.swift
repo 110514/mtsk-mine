@@ -243,6 +243,84 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
         }
     }
 
+    /// Executes a `loginUi` button / select `action` with the current form
+    /// values as `result`, mirroring Android `handleButtonClick` (and the
+    /// book-source login sheet): a custom action is not a login submission,
+    /// so `login()` is not implicitly invoked. The login script's top-level
+    /// declarations are evaluated first so the action can call its helpers.
+    /// Returns a URL when the action is (or evaluates to) a link to open.
+    func executeLoginButtonAction(formValues: [String: String], action: String) throws -> URL? {
+        guard let rule = profile.voicePackConfig?.httpRule else {
+            throw TTSServiceError.unconfigured("该语音包缺少 HTTP TTS 规则配置")
+        }
+        let trimmedAction = action.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAction.isEmpty else { return nil }
+        if let url = URL(string: trimmedAction),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            return url
+        }
+
+        let source = makeLegadoSource(from: rule)
+        seedCookieManagerCredentialsIfNeeded(sourceKey: source.bookSourceUrl)
+        // Scripts read the form through `result` and commonly through
+        // `source.getLoginInfoMap()`; seed the latter with the current
+        // (possibly unsaved) form values, as the book-source sheet does.
+        if let infoData = try? JSONSerialization.data(withJSONObject: formValues, options: [.sortedKeys]),
+           let infoJSON = String(data: infoData, encoding: .utf8) {
+            _ = cookieManager.putLoginInfo(for: source.bookSourceUrl, info: infoJSON)
+        }
+
+        var loginScript = ""
+        if let loginUrl = rule.loginUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !loginUrl.isEmpty,
+           Self.looksLikeJavaScriptLogin(loginUrl) {
+            loginScript = (try? LegadoRuleAnalyzer.androidLoginJs(loginUrl)) ?? ""
+        }
+        let script = "@js:\n" + loginScript + "\n" + trimmedAction
+        let params = LegadoRuntimeParams(
+            key: nil,
+            page: 1,
+            baseURL: source.bookSourceUrl,
+            book: ["name": rule.name],
+            chapter: [:],
+            filters: [:],
+            source: source,
+            extras: ["loginData": formValues]
+        )
+        let output: Any
+        do {
+            output = try makeAnalyzer().evaluateLegadoJS(
+                script: script,
+                result: formValues,
+                params: params,
+                executionContext: .baseSource
+            )
+        } catch let error as TTSServiceError {
+            throw error
+        } catch {
+            throw TTSServiceError.synthesisFailed("语音包按钮脚本执行失败: \(error.localizedDescription)")
+        }
+        syncCookieManagerCredentialsBackToProfileStore(sourceKey: source.bookSourceUrl)
+        if let text = (output as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !text.isEmpty,
+           let url = URL(string: text),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            return url
+        }
+        return nil
+    }
+
+    func executeLoginButtonActionAsync(
+        formValues: [String: String],
+        action: String
+    ) async throws -> URL? {
+        try await runOffCooperativePool {
+            try self.executeLoginButtonAction(formValues: formValues, action: action)
+        }
+    }
+
     static func looksLikeJavaScriptLogin(_ loginUrl: String) -> Bool {
         let trimmed = loginUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowered = trimmed.lowercased()

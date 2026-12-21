@@ -14,11 +14,23 @@ struct LegadoLoginUIField: Codable, Equatable, Identifiable, Sendable {
     let name: String
     let type: String
     let action: String?
+    /// loginUi `chars`: candidate values for `select` / `toggle` rows.
+    let chars: [String]
+    /// loginUi `default`: initial value / initial selection.
+    let defaultValue: String?
 
-    init(name: String, type: String = "text", action: String? = nil) {
+    init(
+        name: String,
+        type: String = "text",
+        action: String? = nil,
+        chars: [String] = [],
+        defaultValue: String? = nil
+    ) {
         self.name = name
         self.type = type
         self.action = action
+        self.chars = chars
+        self.defaultValue = defaultValue
     }
 
     var isPassword: Bool {
@@ -27,6 +39,11 @@ struct LegadoLoginUIField: Codable, Equatable, Identifiable, Sendable {
 
     var isButton: Bool {
         type.lowercased() == "button"
+    }
+
+    var isSelect: Bool {
+        let lowered = type.lowercased()
+        return (lowered == "select" || lowered == "toggle") && !chars.isEmpty
     }
 }
 
@@ -192,7 +209,24 @@ struct LegadoHTTPTTSRule: Codable, Equatable, Sendable {
             }
             let type = (item["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "text"
             let action = item["action"] as? String
-            return LegadoLoginUIField(name: name, type: type, action: action)
+            let chars = ((item["chars"] as? [Any]) ?? []).compactMap { value -> String? in
+                if let text = value as? String { return text }
+                if let number = value as? NSNumber { return number.stringValue }
+                return nil
+            }
+            let defaultValue: String?
+            if let text = item["default"] as? String {
+                defaultValue = text
+            } else if let raw = item["default"], CFGetTypeID(raw as CFTypeRef) == CFBooleanGetTypeID() {
+                defaultValue = (raw as? Bool) == true ? "true" : "false"
+            } else if let number = item["default"] as? NSNumber {
+                defaultValue = number.stringValue
+            } else {
+                defaultValue = nil
+            }
+            return LegadoLoginUIField(
+                name: name, type: type, action: action, chars: chars, defaultValue: defaultValue
+            )
         }
     }
 

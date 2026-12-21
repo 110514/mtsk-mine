@@ -46,6 +46,9 @@ struct TTSConfigSettingsView: View {
     @State private var draftEnableContinuousSynthesis: Bool = true
     @State private var draftEnableAdaptiveDirector: Bool = false
 
+    @State private var remoteModels: [String] = []
+    @State private var isFetchingModels = false
+    @State private var modelFetchMessage: String?
     @State private var isTestingConnection = false
     @State private var testResultMessage: String = ""
     @State private var showTestResult = false
@@ -478,6 +481,38 @@ struct TTSConfigSettingsView: View {
                         .multilineTextAlignment(.trailing)
                 }
 
+                if draftKind == .openAICompatible {
+                    if !remoteModels.isEmpty {
+                        Picker("服务端模型", selection: draftFieldBinding(\.model)) {
+                            if !draft.model.isEmpty, !remoteModels.contains(draft.model) {
+                                Text(draft.model).tag(draft.model)
+                            }
+                            ForEach(remoteModels, id: \.self) { model in
+                                Text(model).tag(model)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                    }
+                    Button {
+                        fetchRemoteModels()
+                    } label: {
+                        if isFetchingModels {
+                            HStack {
+                                ProgressView()
+                                Text("正在获取模型列表…")
+                            }
+                        } else {
+                            Text(remoteModels.isEmpty ? "获取模型列表" : "重新获取模型列表")
+                        }
+                    }
+                    .disabled(isFetchingModels)
+                    if let modelFetchMessage {
+                        Text(modelFetchMessage)
+                            .appChromeFont(size: 11)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 HStack {
                     Text("音色标识")
                         .frame(width: 80, alignment: .leading)
@@ -611,6 +646,29 @@ struct TTSConfigSettingsView: View {
 
     private func draftVoiceBinding() -> Binding<String> {
         draftFieldBinding(\.voice)
+    }
+
+    /// BYOK: pull `GET /v1/models` from the draft endpoint so the model
+    /// can be picked instead of typed; failure keeps the text field.
+    private func fetchRemoteModels() {
+        let endpoint = draft.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let apiKey = currentDraftCredential("apiKey", kind: .openAICompatible)
+        isFetchingModels = true
+        modelFetchMessage = nil
+        Task {
+            let provider = OpenAICompatibleTTSProvider(
+                baseURL: endpoint.isEmpty ? "https://api.openai.com/v1" : endpoint,
+                apiKeyProvider: { apiKey }
+            )
+            let models = (try? await provider.models()) ?? []
+            await MainActor.run {
+                isFetchingModels = false
+                remoteModels = models
+                modelFetchMessage = models.isEmpty
+                    ? String(localized: "未获取到模型列表，可继续手动填写模型名称。")
+                    : String(localized: "已获取 \(models.count) 个模型，可在上方选择。")
+            }
+        }
     }
 
     private func draftCredentialBinding(kind: TTSProviderKind, id: String) -> Binding<String> {
