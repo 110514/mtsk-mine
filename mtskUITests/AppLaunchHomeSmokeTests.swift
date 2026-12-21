@@ -35,15 +35,26 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
             "App did not reach runningForeground after cold launch"
         )
 
-        // 给启动后的首帧渲染留出时间：白屏时这里会超时。
-        let rootAppeared = app.descendants(matching: .any)["home.dock"].firstMatch
-            .waitForExistence(timeout: 25)
-            || app.descendants(matching: .any)["root.drawer.button"].firstMatch.waitForExistence(timeout: 10)
+        // 新首页（Dock）只在 iOS 26+ 渲染（对应 App 侧 HomeDockSettings.systemSupportsNewUI）。
+        // 支持的模拟器上必须出现 Dock：缺失就是新首页回归（白屏或 Dock 未渲染），
+        // 不能再拿旧抽屉/模式切换控件兜底，否则回归会被当成通过。
+        let dock = app.descendants(matching: .any)["home.dock"].firstMatch
+        if systemSupportsHomeDock {
+            guard dock.waitForExistence(timeout: 25) else {
+                attachScreenshot(named: "Home dock missing")
+                XCTFail("Home dock did not render on iOS 26+ (white screen or new home UI regression)")
+                return
+            }
+            return
+        }
+
+        // 系统本身不支持 Dock（iOS < 26）时，才回退到旧首页控件判断根界面已渲染。
+        let rootAppeared = app.descendants(matching: .any)["root.drawer.button"].firstMatch.waitForExistence(timeout: 25)
             || app.descendants(matching: .any)["home.mode.picker"].firstMatch.waitForExistence(timeout: 10)
 
         XCTAssertTrue(
             rootAppeared,
-            "Home root did not render: no dock, no drawer button, no mode picker (white screen?)"
+            "Home root did not render: no drawer button, no mode picker (white screen?)"
         )
     }
 
@@ -55,9 +66,16 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
             "App did not reach runningForeground after cold launch"
         )
 
+        // 只有系统确实不支持 Dock 时才跳过；支持的模拟器上 Dock 缺失就是回归，必须断言失败。
+        guard systemSupportsHomeDock else {
+            throw XCTSkip("Home dock requires iOS 26+; current system does not support the new home UI")
+        }
+
         let dock = app.descendants(matching: .any)["home.dock"].firstMatch
         guard dock.waitForExistence(timeout: 25) else {
-            throw XCTSkip("Home dock not present (new UI disabled or unsupported system)")
+            attachScreenshot(named: "Home dock missing")
+            XCTFail("Home dock not present on iOS 26+ (new home UI regression)")
+            return
         }
 
         for identifier in ["home.dock.bookshelf", "home.dock.discover", "home.dock.search", "home.dock.add"] {
@@ -66,5 +84,20 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
                 "Missing dock item: \(identifier)"
             )
         }
+    }
+
+    /// 当前系统是否支持新首页（底部 Dock）：与 App 侧 `HomeDockSettings.systemSupportsNewUI` 一致。
+    private var systemSupportsHomeDock: Bool {
+        if #available(iOS 26.0, *) { return true }
+        return false
+    }
+
+    /// 显式保留截图：断言失败时 tearDown 也会补一张，这里确保缺失现场一定留档。
+    @MainActor
+    private func attachScreenshot(named name: String) {
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 }
