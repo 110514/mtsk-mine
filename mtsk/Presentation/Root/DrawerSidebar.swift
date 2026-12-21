@@ -155,8 +155,8 @@ struct DrawerSidebar: View {
             }
             .accessibilityIdentifier("drawer.menu.scroll")
         }
-        // 整片抽屉是一整块液态玻璃，透出后面书架。
-        .drawerGlassBackground()
+        // 经典主题保持原有香色配色：不透明深色抽屉底，与原有配色一致。
+        .background(XiangseStyle.drawerBackground)
         .ignoresSafeArea()
     }
 
@@ -165,14 +165,14 @@ struct DrawerSidebar: View {
             HStack(spacing: AppSpacing.small) {
                 Text(title(for: item))
                     .appFont(size: 18)
-                    // 玻璃底上透出浅色书架，用语义色自动适配。
-                    .foregroundStyle(Color.primary.opacity(0.92))
+                    .foregroundStyle(Color.white.opacity(0.92))
                     .lineLimit(1)
                     .truncationMode(.middle)
+                // 参考截图：「默认书架 (4本) ✓」，勾紧跟文字、白色。
                 if isChecked(item) {
                     Image(systemName: "checkmark")
                         .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(Color.primary.opacity(0.92))
+                        .foregroundStyle(Color.white.opacity(0.92))
                 }
                 Spacer(minLength: 0)
                 if item == .announcement, lastReadAnnouncementID != AppAnnouncements.current.id {
@@ -239,7 +239,7 @@ struct DrawerSidebar: View {
             }
             .accessibilityIdentifier("drawer.menu.scroll")
         }
-        // 与经典抽屉一致：整片液态玻璃透出后面的浅色书架（灯下透出山水纸底）。
+        // 纸墨抽屉：整片液态玻璃透出后面的浅色书架（灯下透出山水纸底）；经典主题仍用原香色深底。
         .drawerGlassBackground()
         .ignoresSafeArea()
     }
@@ -354,11 +354,12 @@ struct DrawerSidebar: View {
     }
 }
 
-/// 抽屉行按下：行底微微提亮。整块抽屉是一整片连续玻璃，不铺一行行不透明色块把玻璃盖住。
+/// 抽屉行按下：行底提亮一档（UIKit 深色列表选中态）。
 private struct DrawerRowButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .background(Color.primary.opacity(configuration.isPressed ? 0.07 : 0))
+            .background(configuration.isPressed ? Color.white.opacity(0.08) : Color.clear)
+            .background(XiangseStyle.drawerRow)
     }
 }
 
