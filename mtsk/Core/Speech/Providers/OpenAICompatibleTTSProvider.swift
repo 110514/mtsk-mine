@@ -143,7 +143,14 @@ final class OpenAICompatibleTTSProvider: TTSProvider, Sendable {
     }
 
     func voices() async throws -> [TTSVoice] {
-        [
+        // Prefer the server's own voice list (GET /v1/audio/voices) so
+        // self-hosted OpenAI-compatible TTS services can expose their
+        // voices for selection. Any failure falls back to the built-in
+        // OpenAI voices below.
+        if let remote = try? await fetchRemoteVoices(), !remote.isEmpty {
+            return remote
+        }
+        return [
             TTSVoice(id: "alloy", name: "Alloy (中性平衡)", language: "通用", gender: "中性"),
             TTSVoice(id: "echo", name: "Echo (沉稳男声)", language: "通用", gender: "男"),
             TTSVoice(id: "fable", name: "Fable (富有表现力)", language: "通用", gender: "男"),
@@ -151,5 +158,53 @@ final class OpenAICompatibleTTSProvider: TTSProvider, Sendable {
             TTSVoice(id: "nova", name: "Nova (活力女声)", language: "通用", gender: "女"),
             TTSVoice(id: "shimmer", name: "Shimmer (清晰清脆女声)", language: "通用", gender: "女")
         ]
+    }
+
+    private func fetchRemoteVoices() async throws -> [TTSVoice] {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        var cleanBase = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if cleanBase.hasSuffix("/audio/speech") {
+            cleanBase = String(cleanBase.dropLast("/audio/speech".count))
+        }
+        let urlString = cleanBase.hasSuffix("/v1")
+            ? "\(cleanBase)/audio/voices"
+            : "\(cleanBase)/v1/audio/voices"
+        guard let url = URL(string: urlString) else { return [] }
+
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = "GET"
+        urlRequest.timeoutInterval = 15
+        let apiKey = apiKeyProvider().trimmingCharacters(in: .whitespacesAndNewlines)
+        if !apiKey.isEmpty {
+            urlRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+
+        let (data, response) = try await urlSession.data(for: urlRequest)
+        guard let httpResponse = response as? HTTPURLResponse,
+              (200...299).contains(httpResponse.statusCode),
+              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return [] }
+
+        let rawList = (json["data"] as? [Any]) ?? (json["voices"] as? [Any]) ?? []
+        var seen = Set<String>()
+        var voices: [TTSVoice] = []
+        for item in rawList {
+            let id: String
+            let name: String
+            if let dict = item as? [String: Any] {
+                id = (dict["id"] as? String) ?? (dict["voice"] as? String) ?? ""
+                name = (dict["name"] as? String) ?? id
+            } else if let string = item as? String {
+                id = string
+                name = string
+            } else {
+                continue
+            }
+            let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedID.isEmpty, seen.insert(trimmedID).inserted else { continue }
+            voices.append(TTSVoice(id: trimmedID, name: name.isEmpty ? trimmedID : name, language: "通用", gender: "通用"))
+        }
+        return voices
     }
 }
