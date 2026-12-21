@@ -11,7 +11,7 @@ extension DrawerSidebar {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("我的书架").dengxiaSerif(size: 22, bold: true).foregroundStyle(InkPaper.ink)
+                    Text("我的书架").dengxiaTitle(size: 22, bold: true).foregroundStyle(InkPaper.ink)
                         .accessibilityAddTraits(.isHeader)
                     Text("\(defaultShelfCount + customShelfCounts.values.reduce(0, +)) 本藏书")
                         .appFont(size: 12).foregroundStyle(InkPaper.inkSecondary)

@@ -551,34 +551,91 @@ enum ConfigTransferService {
         }
     }
 
-    /// 清除清单里所有已登记开关的自定义值，让它们回到 App 初始默认值。
+    /// 清除清单里所有已登记开关的自定义值，让它们回到 App 当前默认值。
+    /// 新安装下改为开启的键写入当前默认值，其余键删除后使用运行时兜底值。
     ///
-    /// 只删除配置白名单里的键：书籍、书源、进度、书签、登录凭据等其它 UserDefaults
-    /// 数据不受影响。返回实际被清除的键数量。
+    /// 只处理配置白名单里的键：书籍、书源、进度、书签、登录凭据等其它 UserDefaults
+    /// 数据不受影响。返回实际被重置的键数量。
     @discardableResult
     static func resetToDefaults(in defaults: UserDefaults) -> Int {
         WebDAVCredentialStore.rememberLegacyScope(in: defaults)
-        var removed = 0
+        let replacements = AppInstallDefaults.currentValues
+        var changed = 0
         for item in ConfigTransferCatalog.switches {
-            guard defaults.object(forKey: item.key) != nil else { continue }
-            defaults.removeObject(forKey: item.key)
-            removed += 1
+            let current = defaults.object(forKey: item.key).flatMap(ConfigTransferValue.init(rawObject:))
+            if let replacement = replacements[item.key] {
+                guard current != replacement else { continue }
+                replacement.write(to: defaults, forKey: item.key)
+                changed += 1
+            } else {
+                guard current != nil else { continue }
+                defaults.removeObject(forKey: item.key)
+                changed += 1
+            }
         }
         if defaults.object(forKey: DiscoverDisplayModePreference.legacyBoolKey) != nil {
             defaults.removeObject(forKey: DiscoverDisplayModePreference.legacyBoolKey)
-            removed += 1
+            changed += 1
         }
         defaults.synchronize()
 
-        if removed > 0 {
+        if changed > 0 {
             NotificationCenter.default.post(
                 name: .appConfigurationDidReset,
                 object: nil,
                 userInfo: [defaultsUserInfoKey: defaults]
             )
         }
+        return changed
+    }
+    /// 把偏好恢复成新安装状态，但保留书籍内容、凭据和官方试听额度。
+    /// 调用方随后退出 App，让所有内存中的设置仓库在下次冷启动按默认值重建。
+    @discardableResult
+    static func resetAllSettingsToInstallDefaults(
+        in defaults: UserDefaults,
+        domainName: String = Bundle.main.bundleIdentifier ?? ""
+    ) -> Int {
+        // 在清空偏好前记录当前 WebDAV 账号范围，并随「仅重置设置」保留；
+        // 否则重置后先用空地址/用户名初始化会把范围记为空，原账号再也迁移不到旧密码。
+        WebDAVCredentialStore.rememberLegacyScope(in: defaults)
+        let domain = !domainName.isEmpty ? defaults.persistentDomain(forName: domainName) : nil
+        let keys = Set(domain?.keys ?? defaults.dictionaryRepresentation().keys)
+        var removed = 0
+        for key in keys where !isPreservedContentKey(key) {
+            guard defaults.object(forKey: key) != nil else { continue }
+            defaults.removeObject(forKey: key)
+            removed += 1
+        }
+        defaults.removeObject(forKey: AppInstallDefaults.profileKey)
+        AppInstallDefaults.applyIfNeeded(defaults: defaults, legacyInstallExists: false)
+        defaults.synchronize()
+        if defaults === UserDefaults.standard, let cacheDefaults = UserDefaults(suiteName: "xbs.jscache") {
+            cacheDefaults.removePersistentDomain(forName: "xbs.jscache")
+            cacheDefaults.synchronize()
+        }
+        NotificationCenter.default.post(
+            name: .appConfigurationDidReset,
+            object: nil,
+            userInfo: [defaultsUserInfoKey: defaults]
+        )
         return removed
     }
+
+    private static func isPreservedContentKey(_ key: String) -> Bool {
+        if key == "tr_speechHTTPAuthToken"
+            || key == "mtsk.search.history"
+            || key == "reader.bookmarks"
+            || key == "mtsk.detailRequestURL.v1"
+            || key == "com.mtsk.speech.official_listening_quota.v1"
+            || key == WebDAVCredentialStore.legacyScopeKey {
+            return true
+        }
+        return key.hasPrefix("rss.")
+            || key.hasPrefix("mtsk.cookie.")
+            || key.hasPrefix("mtsk.opaque.cookie.")
+            || key.hasPrefix("mtsk.login.")
+    }
+
     private static func isWebDAVAccountSetting(_ key: String) -> Bool {
         key == "webdav.endpoint" || key == "webdav.username"
     }

@@ -65,6 +65,12 @@ struct mtskApp: App {
         #endif
         ReaderPopGestureMode.migrateComicPopGestureIfNeeded()
         DiscoverDisplayModePreference.migrateLegacyIfNeeded()
+        if !isUITesting, processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            AppInstallDefaults.applyIfNeeded(
+                defaults: .standard,
+                legacyInstallExists: Self.testDatabaseExists("mtsk.sqlite")
+            )
+        }
         let enableWidgets = (!isUITesting && processInfo.environment["XCTestConfigurationFilePath"] == nil)
             || processInfo.arguments.contains("-ui-test-widgets")
         let widgets = enableWidgets ? ReadingWidgetPublisher() : nil

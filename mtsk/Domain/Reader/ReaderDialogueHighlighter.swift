@@ -82,17 +82,17 @@ public struct ReaderDialogueHighlightSettings: Codable, Hashable, Sendable {
 
 /// 对话引号识别。
 ///
-/// 每种引号成对参与配对，闭合只关闭同族最近的未闭合开引号：
-/// - `“”`、`「」`、`『』`：原有的三种中文双引号，行为保持不变；
-/// - `‘’`：中文单引号（新增）；
-/// - `"`、`'`：半角双引号和半角单引号（新增），两者共用一个族。
+/// 每种引号成对参与配对：中文双引号 `“”`、`「」`、`『』`、`【】` 各自成族；中文单引号 `‘’`
+/// 与半角单引号 `'` 各自根据已打开的同类引号判断开闭；半角双引号 `"` 与 `'` 优先嵌套，
+/// 只有在没有可配对的同类闭合引号时才按跨类引号收尾，兼容 `他喊 "hello'` 这类写法。
 ///
-/// 中文单引号和半角引号的同一码元既可能是开引号也可能是闭引号，
-/// 扫描时逐个判定角色：同类开引号已悬空时视为闭引号，否则视为开引号。
-/// 因此落单的撇号、落单的半角引号不会被误判成对话。
+/// 配对结果保留嵌套关系。外层引号拥有嵌套层级之外的内容，内层引号拥有自己的内容与引号，
+/// 供单色按外层颜色、多色为内层换色以及所有层级的引号着色使用。
 enum ReaderDialogueHighlighter {
     private enum QuoteFamily: Equatable {
-        case curlyDouble, corner, cornerDouble, curlySingle, straight
+        case curlyDouble, corner, cornerDouble, lenticular, curlySingle, straightDouble, straightSingle
+
+        var isStraight: Bool { self == .straightDouble || self == .straightSingle }
 
         /// 开引号与闭引号使用不同的码元：明确的开引号或明确的闭引号。
         init?(openingOnly scalar: UnicodeScalar) {
@@ -100,6 +100,7 @@ enum ReaderDialogueHighlighter {
             case 0x201C: self = .curlyDouble // “
             case 0x300C: self = .corner // 「
             case 0x300E: self = .cornerDouble // 『
+            case 0x3010: self = .lenticular // 【
             default: return nil
             }
         }
@@ -109,6 +110,7 @@ enum ReaderDialogueHighlighter {
             case 0x201D: self = .curlyDouble // ”
             case 0x300D: self = .corner // 」
             case 0x300F: self = .cornerDouble // 』
+            case 0x3011: self = .lenticular // 】
             default: return nil
             }
         }
@@ -117,10 +119,27 @@ enum ReaderDialogueHighlighter {
         init?(ambiguous scalar: UnicodeScalar) {
             switch scalar.value {
             case 0x2018, 0x2019: self = .curlySingle // ‘ ’
-            case 0x0022, 0x0027: self = .straight // " '
+            case 0x0022: self = .straightDouble // "
+            case 0x0027: self = .straightSingle // '
             default: return nil
             }
         }
+    }
+
+    private struct ScannedQuote {
+        enum Kind {
+            case opening(QuoteFamily)
+            case closing(QuoteFamily)
+            case ambiguous(QuoteFamily)
+        }
+
+        let location: Int
+        let kind: Kind
+    }
+
+    private struct OpenQuote {
+        let location: Int
+        let family: QuoteFamily
     }
 
     private struct MatchedPair {
@@ -134,24 +153,73 @@ enum ReaderDialogueHighlighter {
         }
     }
 
-    /// 引号码元。引号内容按它切块，避免「同时着色引号」时框进别的引号。
-    private static let delimiters = CharacterSet(charactersIn: "“”「」『』‘’\"'")
+    private final class Node {
+        let pair: MatchedPair
+        var children: [Node] = []
+        var pairIndex = 0
+        var depth = 0
+
+        init(pair: MatchedPair) {
+            self.pair = pair
+        }
+    }
+
+    /// 一个带所属对话与嵌套层级的着色范围。
+    /// `pairIndex` 按引号打开顺序递增，`depth` 从最外层 0 开始，`rootIndex` 是最外层对话序号。
+    struct Span {
+        let range: NSRange
+        let pairIndex: Int
+        let depth: Int
+        let rootIndex: Int
+    }
 
     /// The returned UTF-16 ranges contain the text inside completed pairs.
     static func ranges(in text: String) -> [NSRange] {
         dialogues(in: text).flatMap { $0 }
     }
 
-    /// A completed outer quote is one dialogue, even when inner quotes split its text into runs.
-    /// 每个元素是一条对话的可着色片段，按文本顺序排列。
+    /// A completed outer quote is one dialogue; nested quotes remain part of its spans.
+    /// 每个元素是一条最外层对话的可着色片段，按文本顺序排列。
     static func dialogues(in text: String, includesQuotationMarks: Bool = false) -> [[NSRange]] {
-        // 先标出词内撇号：`I'm`、`don't`、`It’s` 里的撇号是正文而不是引号。
-        // 半角单引号和半角双引号同族，若把词内撇号当闭引号，`He said "I'm here."`
-        // 会在 `I'm` 处提前收尾，只高亮 `I`。
-        let wordApostrophes = Self.wordApostropheLocations(in: text)
+        var grouped: [[NSRange]] = []
+        for span in spans(in: text, includesQuotationMarks: includesQuotationMarks) {
+            if span.rootIndex == grouped.count {
+                grouped.append([span.range])
+            } else {
+                grouped[span.rootIndex].append(span.range)
+            }
+        }
+        return grouped
+    }
 
-        var openings: [(location: Int, family: QuoteFamily)] = []
-        var matched: [MatchedPair] = []
+    /// 按所属引号对拆分后的着色范围，供渲染器按单色/多色方案分别上色。
+    static func spans(in text: String, includesQuotationMarks: Bool = false) -> [Span] {
+        let wordApostrophes = Self.wordApostropheLocations(in: text)
+        let scanned = Self.scan(text, wordApostrophes: wordApostrophes)
+        let roots = Self.buildTree(from: Self.matchedPairs(in: scanned))
+        let delimiterLocations = scanned.map(\.location)
+
+        var spans: [Span] = []
+        var rootIndex = 0
+        for root in roots {
+            let content = Self.collectSpans(
+                in: root, delimiterLocations: delimiterLocations, rootIndex: rootIndex, includesQuotationMarks: false
+            )
+            guard !content.isEmpty else { continue }
+            if includesQuotationMarks {
+                spans.append(contentsOf: Self.collectSpans(
+                    in: root, delimiterLocations: delimiterLocations, rootIndex: rootIndex, includesQuotationMarks: true
+                ))
+            } else {
+                spans.append(contentsOf: content)
+            }
+            rootIndex += 1
+        }
+        return spans
+    }
+
+    private static func scan(_ text: String, wordApostrophes: Set<Int>) -> [ScannedQuote] {
+        var scanned: [ScannedQuote] = []
         var location = 0
         for scalar in text.unicodeScalars {
             defer { location += scalar.utf16.count }
@@ -159,61 +227,188 @@ enum ReaderDialogueHighlighter {
             guard scalar.utf16.count == 1 else { continue }
 
             if let family = QuoteFamily(openingOnly: scalar) {
-                openings.append((location, family))
-                continue
-            }
-            if let family = QuoteFamily(closingOnly: scalar) {
-                match(family, closingAt: location, openings: &openings, matched: &matched)
-                continue
-            }
-            guard let family = QuoteFamily(ambiguous: scalar) else { continue }
-            // 词内撇号按普通正文处理：既不关闭悬空的开引号，也不开启新的配对。
-            guard !wordApostrophes.contains(location) else { continue }
-            // 同类已有悬空开引号时，这个码元当闭引号用；否则它就是开引号。
-            if openings.contains(where: { $0.family == family }) {
-                match(family, closingAt: location, openings: &openings, matched: &matched)
-            } else {
-                openings.append((location, family))
+                scanned.append(ScannedQuote(location: location, kind: .opening(family)))
+            } else if let family = QuoteFamily(closingOnly: scalar) {
+                scanned.append(ScannedQuote(location: location, kind: .closing(family)))
+            } else if let family = QuoteFamily(ambiguous: scalar), !wordApostrophes.contains(location) {
+                scanned.append(ScannedQuote(location: location, kind: .ambiguous(family)))
             }
         }
-
-        let source = text as NSString
-        return matched.compactMap { pair in
-            var ranges = Self.strip(pair.content, in: source, wordApostrophes: wordApostrophes)
-            guard !ranges.isEmpty else { return nil }
-            if includesQuotationMarks {
-                // 只补这一对引号：内部引号已被剔出分块，整体扩两格会把别处的引号一起着色。
-                ranges.insert(NSRange(location: pair.openingLocation, length: 1), at: 0)
-                ranges.append(NSRange(location: pair.closingLocation, length: 1))
-            }
-            return ranges
-        }
+        return scanned
     }
 
-    /// 用同族最近的悬空开引号收尾，并把被它覆盖的内层配对裁掉。
-    private static func match(
-        _ family: QuoteFamily,
+    private static func matchedPairs(in scanned: [ScannedQuote]) -> [MatchedPair] {
+        var openings: [OpenQuote] = []
+        var matched: [MatchedPair] = []
+
+        for (index, token) in scanned.enumerated() {
+            switch token.kind {
+            case .opening(let family):
+                openings.append(OpenQuote(location: token.location, family: family))
+            case .closing(let family):
+                completePair(of: family, closingAt: token.location, openings: &openings, matched: &matched)
+            case .ambiguous(let family):
+                if family.isStraight {
+                    // 半角符号没有开闭字形：先让同类引号闭合，再决定另一类是内层开引号还是跨类收尾。
+                    guard let topIndex = openings.lastIndex(where: { $0.family.isStraight }) else {
+                        openings.append(OpenQuote(location: token.location, family: family))
+                        continue
+                    }
+                    if openings[topIndex].family == family {
+                        completePair(at: topIndex, closingAt: token.location, openings: &openings, matched: &matched)
+                    } else if nextStraightFamily(after: index, in: scanned) == family {
+                        openings.append(OpenQuote(location: token.location, family: family))
+                    } else {
+                        completePair(at: topIndex, closingAt: token.location, openings: &openings, matched: &matched)
+                    }
+                } else if let matchIndex = openings.lastIndex(where: { $0.family == family }) {
+                    completePair(at: matchIndex, closingAt: token.location, openings: &openings, matched: &matched)
+                } else {
+                    openings.append(OpenQuote(location: token.location, family: family))
+                }
+            }
+        }
+        return matched
+    }
+
+    private static func nextStraightFamily(after tokenIndex: Int, in scanned: [ScannedQuote]) -> QuoteFamily? {
+        for token in scanned[(tokenIndex + 1)...] {
+            switch token.kind {
+            case .ambiguous(let family) where family.isStraight:
+                return family
+            default:
+                continue
+            }
+        }
+        return nil
+    }
+
+    private static func completePair(
+        of family: QuoteFamily,
         closingAt location: Int,
-        openings: inout [(location: Int, family: QuoteFamily)],
+        openings: inout [OpenQuote],
         matched: inout [MatchedPair]
     ) {
         guard let matchIndex = openings.lastIndex(where: { $0.family == family }) else { return }
-        let opening = openings[matchIndex]
-        openings.removeSubrange(matchIndex...)
+        completePair(at: matchIndex, closingAt: location, openings: &openings, matched: &matched)
+    }
+
+    /// 用最近的悬空开引号收尾，并丢弃被它跨过的未闭合开引号。
+    private static func completePair(
+        at openingIndex: Int,
+        closingAt location: Int,
+        openings: inout [OpenQuote],
+        matched: inout [MatchedPair]
+    ) {
+        let opening = openings[openingIndex]
+        openings.removeSubrange(openingIndex...)
         let pair = MatchedPair(openingLocation: opening.location, closingLocation: location)
         // 空引号对不算对话，开闭之间必须有内容。
         guard pair.content.length > 0 else { return }
-        // A completed outer pair already covers its completed inner pairs.
-        while let last = matched.last, last.openingLocation > pair.openingLocation {
-            matched.removeLast()
-        }
         matched.append(pair)
+    }
+
+    /// 将已完成的配对按文本包含关系还原为嵌套树，最外层对话保持打开顺序。
+    private static func buildTree(from matched: [MatchedPair]) -> [Node] {
+        let sorted = matched
+            .filter { $0.content.length > 0 }
+            .sorted {
+                $0.openingLocation == $1.openingLocation
+                    ? $0.closingLocation > $1.closingLocation
+                    : $0.openingLocation < $1.openingLocation
+            }
+        var roots: [Node] = []
+        var ancestors: [Node] = []
+        for pair in sorted {
+            let node = Node(pair: pair)
+            while let parent = ancestors.last,
+                  !(pair.openingLocation > parent.pair.openingLocation && pair.closingLocation < parent.pair.closingLocation) {
+                ancestors.removeLast()
+            }
+            if let parent = ancestors.last {
+                parent.children.append(node)
+            } else {
+                roots.append(node)
+            }
+            ancestors.append(node)
+        }
+
+        var nextIndex = 0
+        func number(_ node: Node, depth: Int) {
+            node.pairIndex = nextIndex
+            nextIndex += 1
+            node.depth = depth
+            for child in node.children {
+                number(child, depth: depth + 1)
+            }
+        }
+        for root in roots {
+            number(root, depth: 0)
+        }
+        return roots
+    }
+
+    /// 只输出属于指定引号对的区间；嵌套子对话由自己的节点递归输出，外层跳过子对话范围。
+    private static func collectSpans(
+        in node: Node,
+        delimiterLocations: [Int],
+        rootIndex: Int,
+        includesQuotationMarks: Bool
+    ) -> [Span] {
+        var spans: [Span] = []
+        var cursor = node.pair.openingLocation
+        for child in node.children {
+            appendOwnedSpans(
+                from: cursor, to: child.pair.openingLocation, node: node,
+                delimiterLocations: delimiterLocations, rootIndex: rootIndex,
+                includesQuotationMarks: includesQuotationMarks, to: &spans
+            )
+            spans.append(contentsOf: collectSpans(
+                in: child, delimiterLocations: delimiterLocations, rootIndex: rootIndex,
+                includesQuotationMarks: includesQuotationMarks
+            ))
+            cursor = child.pair.closingLocation + 1
+        }
+        appendOwnedSpans(
+            from: cursor, to: node.pair.closingLocation + 1, node: node,
+            delimiterLocations: delimiterLocations, rootIndex: rootIndex,
+            includesQuotationMarks: includesQuotationMarks, to: &spans
+        )
+        return spans
+    }
+
+    private static func appendOwnedSpans(
+        from start: Int,
+        to end: Int,
+        node: Node,
+        delimiterLocations: [Int],
+        rootIndex: Int,
+        includesQuotationMarks: Bool,
+        to spans: inout [Span]
+    ) {
+        var cursor = start
+        func appendRange(_ range: NSRange) {
+            spans.append(Span(range: range, pairIndex: node.pairIndex, depth: node.depth, rootIndex: rootIndex))
+        }
+        func appendPlainText(until stop: Int) {
+            if stop > cursor {
+                appendRange(NSRange(location: cursor, length: stop - cursor))
+            }
+        }
+        for location in delimiterLocations where location >= start && location < end {
+            appendPlainText(until: location)
+            if includesQuotationMarks {
+                appendRange(NSRange(location: location, length: 1))
+            }
+            cursor = location + 1
+        }
+        appendPlainText(until: end)
     }
 
     /// 词内撇号的位置（UTF-16 坐标）：前后都是字母的 `'` 或 `’`。
     ///
-    /// 英文缩写 `I'm`、`don't`、`It’s` 里的撇号属于正文。半角单引号与半角双引号
-    /// 同族，若不排除，`"I'm here."` 会在 `I'm` 处提前闭合，只高亮 `I`。
+    /// 英文缩写 `I'm`、`don't`、`It’s` 里的撇号属于正文。半角单引号与半角双引号同族时，
+    /// 若不排除，`"I'm here."` 会在 `I'm` 处提前闭合，只高亮 `I`。
     /// 这些位置既不参与配对，也不当作分段点（分段会把它从高亮里切掉）。
     private static func wordApostropheLocations(in text: String) -> Set<Int> {
         // 先把每个字素簇连同它的 UTF-16 起点排好，再逐个检查撇号的左右邻居。
@@ -234,39 +429,6 @@ enum ReaderDialogueHighlighter {
             locations.insert(unit.location)
         }
         return locations
-    }
-
-    /// 把一段内容按引号码元切开，并剔除空块（并排引号、开头就是引号等情况）。
-    /// 词内撇号不算分段点，否则 `I'm` 会被切成 `I` 和 `m`。
-    private static func strip(_ content: NSRange, in source: NSString, wordApostrophes: Set<Int>) -> [NSRange] {
-        // 先收集内容区间里的分段点，再按点切分——比在扫描中就地跳转更不容易漏段。
-        var breakpoints: [Int] = []
-        var cursor = content.location
-        let end = content.location + content.length
-        while cursor < end {
-            let found = source.rangeOfCharacter(
-                from: delimiters,
-                range: NSRange(location: cursor, length: end - cursor)
-            )
-            guard found.location != NSNotFound else { break }
-            if !wordApostrophes.contains(found.location) {
-                breakpoints.append(found.location)
-            }
-            cursor = found.location + 1
-        }
-
-        var ranges: [NSRange] = []
-        var start = content.location
-        for point in breakpoints {
-            if point > start {
-                ranges.append(NSRange(location: start, length: point - start))
-            }
-            start = point + 1
-        }
-        if end > start {
-            ranges.append(NSRange(location: start, length: end - start))
-        }
-        return ranges
     }
 }
 

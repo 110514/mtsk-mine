@@ -81,10 +81,10 @@ final class ReaderTiledBackgroundTests: XCTestCase {
     }
 
     func testNonDivisibleTilingAt2xAnd3xPreservesBoundariesOpaqueBaseAndPartialLastTile() throws {
-        let tile = makeTileImage(scale: 1)
         let targetSize = CGSize(width: 20, height: 15) // 2.5 x 2.5 tiles
 
         for scale in [CGFloat(2), CGFloat(3)] {
+            let tile = makeTileImage(scale: scale)
             let rendered = try XCTUnwrap(
                 ReaderAppearanceLibrary.makeTiledBackgroundImage(
                     tile: tile,

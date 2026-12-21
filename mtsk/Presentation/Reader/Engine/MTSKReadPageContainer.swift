@@ -274,6 +274,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     private var reducedMotionSwipeTracker = ReaderPageTurnPolicy.ReducedMotionSwipe.Tracker()
     private var lastAnimatesSwipes: Bool?
     private var isReducedMotionSwipeActive = false
+    private var isBoundaryPanActive = false
     private var lastBoundaryRequestTime: Date = .distantPast
 
     public override func viewDidLoad() {
@@ -481,6 +482,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
         pageScrollView?.isScrollEnabled = animatesSwipes
         boundaryPanGesture?.isEnabled = animatesSwipes
+        if !animatesSwipes { isBoundaryPanActive = false }
         if transitionStyle == .pageCurl {
             for gesture in gestureRecognizers
                 where gesture is UIPanGestureRecognizer && gesture !== pageTurnPanGesture && gesture !== boundaryPanGesture
@@ -645,7 +647,15 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     }
 
     @objc func handleBoundaryPan(_ gesture: UIPanGestureRecognizer) {
-        guard gesture.state == .ended || gesture.state == .cancelled else { return }
+        switch gesture.state {
+        case .began, .changed:
+            isBoundaryPanActive = true
+            return
+        case .ended, .cancelled, .failed:
+            isBoundaryPanActive = false
+        default:
+            return
+        }
         // A missing neighbor may arrive during a boundary drag, without a
         // UIPageViewController transition (and thus without a finish callback).
         DispatchQueue.main.async { [weak self] in self?.refreshAdjacentBoundaryIfPossible() }
@@ -756,9 +766,9 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
               let model = visible.pageModel, model.chapterIndex == currentChapterIndex,
               model.pageIndex == currentPageIndex else { return }
         let pans = gestureRecognizers
-            + [pageTurnPanGesture].compactMap { $0 }
+            + [pageTurnPanGesture, boundaryPanGesture].compactMap { $0 }
             + view.subviews.compactMap { $0 as? UIScrollView }.map(\.panGestureRecognizer)
-        guard !isReducedMotionSwipeActive,
+        guard !isReducedMotionSwipeActive, !isBoundaryPanActive,
               !pans.contains(where: { $0.state == .began || $0.state == .changed }) else { return }
         needsAdjacentBoundaryRefresh = false
         // UIKit can remember a nil neighbor queried before prefetch finished.
@@ -1102,9 +1112,9 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     private var isPageTurnTouchActive: Bool {
         let scrollViews = view.subviews.compactMap { $0 as? UIScrollView }
         if scrollViews.contains(where: { $0.isTracking || $0.isDragging || $0.isDecelerating }) { return true }
-        if isReducedMotionSwipeActive { return true }
+        if isReducedMotionSwipeActive || isBoundaryPanActive { return true }
         let pans = gestureRecognizers
-            + [pageTurnPanGesture].compactMap { $0 }
+            + [pageTurnPanGesture, boundaryPanGesture].compactMap { $0 }
             + scrollViews.map(\.panGestureRecognizer)
         return pans.contains { $0.state == .began || $0.state == .changed }
     }

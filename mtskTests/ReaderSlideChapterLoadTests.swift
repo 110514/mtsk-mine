@@ -604,6 +604,9 @@ final class ReaderSlideChapterLoadTests: XCTestCase {
 
         // 2. 拖动中预排到达并取消：刷新相邻页边界但不上报新页码、不发起章节请求。
         delegate.onReport = { _, _ in XCTFail("取消不得提交新页码") }
+        pan.mockTranslation = CGPoint(x: -16, y: 0)
+        pan.state = .began
+        container.handleBoundaryPan(pan)
         container.setAdjacentPages([1: models(chapter: 1, count: 2)])
         XCTAssertTrue(container.needsAdjacentBoundaryRefresh)
         pan.state = .cancelled
@@ -611,6 +614,7 @@ final class ReaderSlideChapterLoadTests: XCTestCase {
         let flushed = expectation(description: "boundary refresh flushed after cancel")
         DispatchQueue.main.async { flushed.fulfill() }
         wait(for: [flushed], timeout: 2)
+        XCTAssertFalse(container.needsAdjacentBoundaryRefresh)
         XCTAssertEqual(nextCount, 1)
         XCTAssertEqual(container.currentChapterIndex, 0)
         XCTAssertEqual(container.currentPageIndex, 2)

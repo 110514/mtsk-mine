@@ -212,15 +212,8 @@ public struct MTSKChapterTitleBlock: Equatable {
             (bodyFontSize * scale).rounded() + CGFloat(style.sizeOffset - standard.sizeOffset) * MTSKChapterTitleStyle.pointsPerSizeStep,
             bodyFontSize
         )
-        // 灯下：正文用系统字体时，章首标题换成宋体（已下载才用）。先换字族再按「标题字重」取字面，
-        // 这样字重设置照样生效。
-        var titleFontName = fontName
-        if fontName.isEmpty, ReaderChromeAppearanceKind.active.usesSerifChapterTitle,
-           let serifName = DengxiaSerif.installedName(bold: false) {
-            titleFontName = serifName
-        }
         let resolved = ReaderFontWeightResolver.resolvedFont(
-            name: titleFontName,
+            name: fontName,
             size: titleFontSize,
             weight: max(max(fontWeight + 1, 2) + (style.weight - standard.weight), 0)
         )

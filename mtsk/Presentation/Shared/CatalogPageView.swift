@@ -1728,7 +1728,7 @@ struct CatalogPageView: View {
             withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) { action() }
         } label: {
             Text(title)
-                .dengxiaSerif(size: isSelected ? 20 : 16, bold: isSelected)
+                .dengxiaTitle(size: isSelected ? 20 : 16, bold: isSelected)
                 .foregroundStyle(isSelected ? InkPaper.ink : InkPaper.inkTertiary)
                 .frame(minHeight: 40)
                 .contentShape(Rectangle())

@@ -25,7 +25,9 @@ final class BookDetailViewModel: ObservableObject {
 
     /// Use list metadata for the header while the detail request is pending.
     var displayDetail: BookDetailModel? {
-        detail ?? (errorMessage == nil ? fallbackDetail() : nil)
+        let base = detail ?? (errorMessage == nil ? fallbackDetail() : nil)
+        guard !isLocalBook, let base, let customIntro = bookExtra?.customIntro else { return base }
+        return base.replacingDescription(customIntro)
     }
 
     var currentSourceID: String {
@@ -432,13 +434,26 @@ final class BookDetailViewModel: ObservableObject {
             report = output.1
             await checkBookshelfStatus()
             if let detail {
-                if restoredCachedDetail, let list = chapterListViewModel, list.detail != detail {
+                let cachedList = chapterListViewModel
+                let replacesCachedCatalog = restoredCachedDetail && cachedList.map { $0.detail != detail } == true
+                let previousChapters = cachedList?.chapters
+                let previousCatalog = cachedList?.catalogSnapshot
+                if replacesCachedCatalog {
                     // 快照里的详情不含原始 HTML；联网补全后重建目录视图，避免目录规则缺上下文。
                     chapterListViewModelKey = nil
                 }
                 restoredCachedDetail = false
                 await updateCurrentSourceType(sourceID: detail.sourceID)
-                prepareChapterListViewModel(for: detail, initialProgress: currentProgress)
+                prepareChapterListViewModel(
+                    for: detail,
+                    initialChapters: replacesCachedCatalog ? previousChapters : nil,
+                    initialCatalogSnapshot: replacesCachedCatalog ? previousCatalog : nil,
+                    initialProgress: currentProgress
+                )
+                if replacesCachedCatalog, let list = chapterListViewModel {
+                    // 旧目录只用于维持页面稳定，新实例仍要用补全后的详情重新加载目录。
+                    prefetchPreparedChapterList(list, reloadSeededCatalog: true)
+                }
                 backfillShelfMetadata(from: detail)
                 await persistCachedDetailSnapshot(detail)
             }
@@ -630,6 +645,19 @@ final class BookDetailViewModel: ObservableObject {
         syncLocalBookSnapshot()
     }
 
+    /// 在线书把用户修改的简介保存在书架扩展资料中；清空后记录为空串，不再回退到书源简介。
+    func updateOnlineIntroduction(_ text: String) async throws {
+        guard !isLocalBook else { throw LocalBookImportError.invalid("当前书籍不是在线书。") }
+        guard isInBookshelf else { throw LocalBookImportError.invalid("请先将书籍加入书架。") }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : text
+        let expectedBookID = bookID
+        let updated = try await bookExtraRepository.update(bookID: expectedBookID) { entry in
+            entry.customIntro = value
+        }
+        guard bookID == expectedBookID else { return }
+        bookExtra = updated
+    }
+
     func applyMatchedLocalCover(_ data: Data, from item: SearchBookItem) async throws {
         let detail: BookDetailModel?
         do {
@@ -651,14 +679,16 @@ final class BookDetailViewModel: ObservableObject {
         let author = SearchBookCoversUseCase.isUnknownAuthor(detail?.author)
             ? firstNonEmpty([item.author])
             : firstNonEmpty([detail?.author, item.author])
+        let title = firstNonEmpty([detail?.displayTitle, item.bookName])
         guard let info = LocalBookMatchedInfo(
+            title: title,
             author: author,
             category: firstNonEmpty([detail?.category, item.category]),
             introduction: firstNonEmpty([detail?.desc, item.desc])
         ) else {
             throw LocalBookImportError.invalid("未获取到书籍信息，请选择其他封面或关闭「匹配信息」。")
         }
-        try await editLocalBook(title: nil, coverData: data, matchedInfo: info)
+        try await editLocalBook(title: info.title, coverData: data, matchedInfo: info)
     }
 
     private func editLocalBook(title: String?, coverData: Data?, removeCustomCover: Bool = false,
@@ -1423,10 +1453,14 @@ final class BookDetailViewModel: ObservableObject {
         ].joined(separator: "\u{1f}")
     }
 
-    private func prefetchPreparedChapterList(_ viewModel: ChapterListViewModel) {
+    private func prefetchPreparedChapterList(_ viewModel: ChapterListViewModel, reloadSeededCatalog: Bool = false) {
         chapterListPrefetchTask?.cancel()
         chapterListPrefetchTask = Task { [weak self, weak viewModel] in
-            await viewModel?.loadIfNeeded()
+            if reloadSeededCatalog {
+                await viewModel?.load()
+            } else {
+                await viewModel?.loadIfNeeded()
+            }
             // 目录脚本可能按书改了类型（听书分类的书是音频），载入后重新判定。
             guard let self, !Task.isCancelled, let sourceID = self.detail?.sourceID else { return }
             let expectedMode = self.currentStoredReadingModeOverride()
@@ -1449,7 +1483,7 @@ final class BookDetailViewModel: ObservableObject {
     }
 
     private func mergedDetail(_ fetched: BookDetailModel) -> BookDetailModel {
-        fetched.filled(from: item)
+        fetched.filled(from: item).keepingListCover(item.cover, sourceID: item.sourceID)
     }
 
     private func legadoBookContext(from item: SearchBookItem) -> [String: String] {

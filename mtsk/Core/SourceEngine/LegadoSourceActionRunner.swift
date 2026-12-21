@@ -466,6 +466,12 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
             }
             let resolvedDetailRequestURL = detailRequestURL.isEmpty ? response.finalURL : detailRequestURL
             let detailResolution = detailURLResolution(from: resolvedDetailRequestURL, baseURL: response.finalURL)
+            // 搜索结果的请求选项要留存：书架/历史只用去掉选项的展示地址重新拉详情。
+            await DetailRequestURLStore.shared.record(
+                sourceID: source.alias,
+                detailURL: detailResolution.displayURL,
+                requestURL: detailResolution.requestURL
+            )
             let cover = searchBookCover(rule.coverUrl, baseURL: response.finalURL, node: node, params: itemParams, analyzer: tools.ruleAnalyzer, state: itemState)
             let infoHtml = normalizedChapterURLMatchText(response.finalURL) == normalizedChapterURLMatchText(detailResolution.displayURL)
                 ? response.text
@@ -631,6 +637,7 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
         let shushanV6 = ShushanLoginProfile.isV6(legado)
         let qingtian = QingtianLoginProfile.matches(source: legado)
         var pendingRuntimeKinds: [(kind: String, urls: [String])] = []
+        var pendingDetailRequestURLs: [(displayURL: String, requestURL: String)] = []
         let items = try nodes.enumerated().compactMap { nodeIndex, node -> SearchBookItem? in
             let itemSession = bookRuleSession(
                 node: node,
@@ -671,6 +678,9 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                 detailRequestURL = parsedDetailRequestURL
             }
             let detailResolution = detailURLResolution(from: detailRequestURL, baseURL: response.finalURL)
+            if let requestURL = detailResolution.requestURL {
+                pendingDetailRequestURLs.append((detailResolution.displayURL, requestURL))
+            }
             let itemKind = BookRuntimeKindStore.searchResultType(
                 bookType: itemParams.modelObjects.book.value(forKey: "type"),
                 shushanV6: shushanV6,
@@ -713,6 +723,13 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                 sourceType: entry.kind,
                 sourceID: source.alias,
                 urls: entry.urls
+            )
+        }
+        for entry in pendingDetailRequestURLs {
+            await DetailRequestURLStore.shared.record(
+                sourceID: source.alias,
+                detailURL: entry.displayURL,
+                requestURL: entry.requestURL
             )
         }
         let ruleSource = usesRuleExplore ? "ruleExplore" : "bookWorldAction"

@@ -314,6 +314,16 @@ struct LegadoAnalyzeURLRuntime {
             }
         }
 
+        // 聚合源的 data 桥地址（书山聚合、大灰狼聚合等）靠 URL 选项里的 type 让响应按字节
+        // 返回十六进制串，详情/目录脚本再用 hexDecodeToString(result) 还原 JSON。从书架、历史
+        // 等入口重新请求时只剩去掉选项的展示地址，type 丢失后响应变成普通文本，脚本对空串
+        // JSON.parse 会抛 Unexpected EOF。规则本身明确需要十六进制响应时，补回二进制响应模式。
+        if !binaryResponseMode,
+           resolvedURL.lowercased().hasPrefix("data:"),
+           Self.sourceRulesDecodeHexResponse(source) {
+            binaryResponseMode = true
+        }
+
         // Android AnalyzeUrl selects BackstageWebView only from the URL option
         // `webView`. ContentRule.webJs/sourceRegex reach that WebView through
         // getStrResponseAwait(jsStr:sourceRegex:) and are ignored for plain
@@ -648,6 +658,33 @@ struct LegadoAnalyzeURLRuntime {
     private func isBinaryResponseType(_ rawType: String) -> Bool {
         let type = rawType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !type.isEmpty
+    }
+
+    /// 书源规则是否按十六进制读取响应体（`java.hexDecodeToString(result)` / `hexDecode(result)` 等）。
+    /// 用于识别依赖 `type` 选项返回十六进制字节串的 data 桥书源。
+    static func sourceRulesDecodeHexResponse(_ source: LegadoBookSource) -> Bool {
+        var fields: [String?] = []
+        if let rule = source.ruleBookInfo {
+            fields += [
+                rule.`init`, rule.name, rule.author, rule.intro, rule.kind, rule.lastChapter,
+                rule.updateTime, rule.coverUrl, rule.tocUrl, rule.wordCount, rule.canReName,
+                rule.downloadUrls
+            ]
+        }
+        if let rule = source.ruleToc {
+            fields += [
+                rule.preUpdateJs, rule.chapterList, rule.chapterName, rule.chapterUrl, rule.formatJs,
+                rule.isVolume, rule.isVip, rule.isPay, rule.updateTime, rule.nextTocUrl
+            ]
+        }
+        if let rule = source.ruleContent {
+            fields += [
+                rule.content, rule.subContent, rule.callBackJs, rule.title, rule.nextContentUrl,
+                rule.webJs, rule.sourceRegex, rule.replaceRegex, rule.imageStyle, rule.imageDecode,
+                rule.payAction
+            ]
+        }
+        return fields.compactMap { $0 }.contains { $0.contains("hexDecode") }
     }
 
     private func multipartComponents(

@@ -401,7 +401,7 @@ struct SourceCoverPickerSheet: View {
             if onMatchCover != nil {
                 Toggle("匹配信息", isOn: $matchInfo)
                     .font(.subheadline)
-                    .accessibilityHint("选择封面时同时更新作者、标签和简介")
+                    .accessibilityHint("选择封面时同时更新书名、作者、标签和简介")
                     .accessibilityIdentifier("bookshelf.coverPicker.matchInfo")
             }
 

@@ -77,9 +77,9 @@ final class XBSPagedList<Item: Identifiable & Hashable>: ObservableObject {
 
 // MARK: - 书单
 
-struct XBSBookListHomeView<Detail: View>: View {
+struct XBSBookListHomeView: View {
     let context: XBSCommunityContext
-    let detailFactory: (SearchBookItem) -> Detail
+    let onSelectBook: (SearchBookItem) -> Void
     @StateObject private var pager = XBSPagedList<XBSBookList>()
     @State private var selectedCategory: String?
     @State private var keyword = ""
@@ -110,7 +110,7 @@ struct XBSBookListHomeView<Detail: View>: View {
             Section {
                 ForEach(pager.items) { list in
                     NavigationLink {
-                        XBSBookListDetailView(context: context, list: list, detailFactory: detailFactory)
+                        XBSBookListDetailView(context: context, list: list, onSelectBook: onSelectBook)
                     } label: {
                         XBSBookListRow(sourceID: context.normalized.alias, list: list)
                     }
@@ -154,10 +154,10 @@ struct XBSBookListHomeView<Detail: View>: View {
     }
 }
 
-struct XBSBookListDetailView<Detail: View>: View {
+struct XBSBookListDetailView: View {
     let context: XBSCommunityContext
     let list: XBSBookList
-    let detailFactory: (SearchBookItem) -> Detail
+    let onSelectBook: (SearchBookItem) -> Void
     @StateObject private var pager = XBSPagedList<SearchBookItem>()
 
     var body: some View {
@@ -174,12 +174,12 @@ struct XBSBookListDetailView<Detail: View>: View {
                     emptyMessage: String(localized: "书单里没有书"),
                     isLoadingMore: pager.isLoading && !pager.items.isEmpty,
                     canLoadMore: !pager.reachedEnd,
-                    detailFactory: detailFactory,
                     onLoadMore: { await pager.loadMore() },
                     onReachEnd: { item in if item.id == pager.items.last?.id { await pager.loadMore() } },
                     onRetry: { Task { await reload() } },
                     secondaryActionTitle: nil,
-                    onSecondaryAction: nil
+                    onSecondaryAction: nil,
+                    onSelectBook: onSelectBook
                 )
             }
         }
@@ -398,9 +398,9 @@ private struct XBSPagerFooter: View {
 }
 
 /// 发现页顶部的「书单」「书评」入口：只对配了这些动作的原生香色书源显示。
-struct XBSCommunityEntryBar<Detail: View>: View {
+struct XBSCommunityEntryBar: View {
     let alias: String?
-    let detailFactory: (SearchBookItem) -> Detail
+    let onSelectBook: (SearchBookItem) -> Void
     @EnvironmentObject private var container: DependencyContainer
     @State private var context: XBSCommunityContext?
 
@@ -410,7 +410,7 @@ struct XBSCommunityEntryBar<Detail: View>: View {
                 HStack(spacing: AppSpacing.standard) {
                     if context.source.supportsBookLists {
                         NavigationLink {
-                            XBSBookListHomeView(context: context, detailFactory: detailFactory)
+                            XBSBookListHomeView(context: context, onSelectBook: onSelectBook)
                         } label: {
                             Label("书单", systemImage: "list.bullet.rectangle")
                         }

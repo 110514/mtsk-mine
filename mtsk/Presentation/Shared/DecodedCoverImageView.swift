@@ -23,8 +23,29 @@ enum RecentCoverImages {
         return cache
     }()
 
-    static func store(_ image: UIImage, forKey key: String) {
-        cache.setObject(image, forKey: key as NSString, cost: cost(of: image))
+    /// 同一个封面（书源 + 网址 / 本地路径）最近显示过的图，不带显示尺寸。
+    /// 列表里 73×98 的封面点进详情页后要立刻以 124×172 等尺寸显示：首帧先复用这张图放大铺满，
+    /// 后台仍按新尺寸重新解码替换，避免先闪回占位封面再淡入。
+    static let reuseCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 120
+        cache.totalCostLimit = byteLimit / 2
+        return cache
+    }()
+
+    static func store(_ image: UIImage, forKey key: String, reuseKey: String? = nil) {
+        let cost = cost(of: image)
+        cache.setObject(image, forKey: key as NSString, cost: cost)
+        if let reuseKey, !reuseKey.isEmpty {
+            reuseCache.setObject(image, forKey: reuseKey as NSString, cost: cost)
+        }
+    }
+
+    /// 先取这个封面位原尺寸的图；没有再看同一个封面在其他尺寸下最近显示过的图。
+    static func recentImage(forKey key: String, reuseKey: String) -> UIImage? {
+        if let exact = cache.object(forKey: key as NSString) { return exact }
+        guard !reuseKey.isEmpty else { return nil }
+        return reuseCache.object(forKey: reuseKey as NSString)
     }
 
     /// 位图实际占用：行字节 × 高；拿不到 CGImage 时按像素尺寸 × 4 估算。
@@ -36,11 +57,25 @@ enum RecentCoverImages {
 
     static func removeAll() {
         cache.removeAllObjects()
+        reuseCache.removeAllObjects()
     }
 
     static func key(sourceID: String, coverURL: String?, localPath: String?, width: CGFloat, height: CGFloat) -> String {
         remoteKey(sourceID: sourceID, coverURL: coverURL, width: width, height: height)
             + "|" + (localPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+    }
+
+    /// 跨尺寸复用用的键：不含尺寸。
+    /// 有远程地址时，本地路径只是这张远程图落的缓存文件（网络缓存），与详情页的 nil 路径是同封面；
+    /// 自选封面和本地书文件才是另一张图，按路径区分。两者都没有时返回空串（不参与复用）。
+    static func reuseKey(sourceID: String, coverURL: String?, localPath: String?) -> String {
+        let url = coverURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let path = localPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !url.isEmpty, path.isEmpty || (!isCustomCover(path) && localBookID(path) == nil) {
+            return "remote|\(sourceID)|\(url)"
+        }
+        if url.isEmpty, path.isEmpty { return "" }
+        return "local|\(sourceID)|\(url)|\(path)"
     }
 
     /// 不含本地路径的那部分：书源、网址、尺寸。
@@ -96,6 +131,22 @@ enum RecentCoverImages {
     }
 }
 
+/// 网络或磁盘取回的封面从占位淡入的统一节奏，在线书与本地书共用。
+enum CoverImageFadeIn {
+    static let minimumPlaceholderDuration: TimeInterval = 0.12
+
+    /// 占位已经显示一会儿才值得淡入；经典主题和减弱动态效果下直接替换。
+    static func apply(placeholderSince: TimeInterval?, update: () -> Void) {
+        if AppSkinBehavior.active.coverFadeIn, !AppMotion.reduceMotionEnabled,
+           let placeholderSince,
+           ProcessInfo.processInfo.systemUptime - placeholderSince >= minimumPlaceholderDuration {
+            withAnimation(.easeOut(duration: 0.28), update)
+        } else {
+            update()
+        }
+    }
+}
+
 struct DecodedCoverImageView<Placeholder: View>: View {
     let sourceID: String
     let coverURL: String?
@@ -136,8 +187,9 @@ struct DecodedCoverImageView<Placeholder: View>: View {
         self.placeholder = placeholder
         // 从阅读器返回时详情页/发现页的视图会重建，@State 清空，首帧先画占位再异步取图，
         // 看起来像「刷新」了一下。这个封面位最近显示过的图首帧直接用，后台照常再取一次。
+        // 列表（73×98）进详情页（尺寸不同）时原尺寸查不到，复用同一个封面最近显示过的图。
         let key = Self.recentKey(sourceID: sourceID, coverURL: coverURL, localPath: localPath, width: width, height: height)
-        if let recent = Self.recentImages.object(forKey: key as NSString) {
+        if let recent = Self.recentImage(forKey: key, reuseKey: Self.reuseKey(sourceID: sourceID, coverURL: coverURL, localPath: localPath)) {
             _loadedImage = State(initialValue: recent)
             _shownKey = State(initialValue: key)
         }
@@ -149,8 +201,20 @@ struct DecodedCoverImageView<Placeholder: View>: View {
         RecentCoverImages.key(sourceID: sourceID, coverURL: coverURL, localPath: localPath, width: width, height: height)
     }
 
+    private static func reuseKey(sourceID: String, coverURL: String?, localPath: String?) -> String {
+        RecentCoverImages.reuseKey(sourceID: sourceID, coverURL: coverURL, localPath: localPath)
+    }
+
+    private static func recentImage(forKey key: String, reuseKey: String) -> UIImage? {
+        RecentCoverImages.recentImage(forKey: key, reuseKey: reuseKey)
+    }
+
     private var recentKey: String {
         Self.recentKey(sourceID: sourceID, coverURL: coverURL, localPath: localPath, width: width, height: height)
+    }
+
+    private var reuseKey: String {
+        Self.reuseKey(sourceID: sourceID, coverURL: coverURL, localPath: localPath)
     }
 
     private var canKeepDisplayedImage: Bool {
@@ -163,7 +227,7 @@ struct DecodedCoverImageView<Placeholder: View>: View {
     var body: some View {
         Group {
             // SwiftUI 复用视图时，首帧早于 .task 执行，不能短暂显示另一本书的封面。
-            if let loadedImage = canKeepDisplayedImage ? loadedImage : Self.recentImages.object(forKey: recentKey as NSString) {
+            if let loadedImage = canKeepDisplayedImage ? loadedImage : Self.recentImage(forKey: recentKey, reuseKey: reuseKey) {
                 if AppBookCoverAppearanceKind.active.usesInkCover && showsSpine {
                     // 新版：真封面也有一道书脊，和占位封面同一种「立在纸上的书」质感；加载完淡入。
                     Image(uiImage: loadedImage)
@@ -202,7 +266,7 @@ struct DecodedCoverImageView<Placeholder: View>: View {
         loadID = currentID
         // 同一封面位重新加载时保留正在显示的图（有变化时下面会换掉）；换了封面才清空，回到占位。
         if shownKey != recentKey {
-            let recent = Self.recentImages.object(forKey: recentKey as NSString)
+            let recent = Self.recentImage(forKey: recentKey, reuseKey: reuseKey)
             if recent != nil || !canKeepDisplayedImage {
                 loadedImage = recent
                 shownKey = recent == nil ? nil : recentKey
@@ -266,12 +330,11 @@ struct DecodedCoverImageView<Placeholder: View>: View {
     @MainActor
     private func commit(_ image: UIImage, loadID: UUID) {
         guard !Task.isCancelled, self.loadID == loadID else { return }
-        RecentCoverImages.store(image, forKey: recentKey)
+        RecentCoverImages.store(image, forKey: recentKey, reuseKey: reuseKey)
         shownKey = recentKey
         // 新版：网络/磁盘取回的封面从占位淡入；内存里已有的（首帧前就拿到）不做动画。经典原样替换。
-        if AppSkinBehavior.active.coverFadeIn, !AppMotion.reduceMotionEnabled, loadedImage == nil,
-           let placeholderSince, ProcessInfo.processInfo.systemUptime - placeholderSince >= 0.12 {
-            withAnimation(.easeOut(duration: 0.28)) { loadedImage = image }
+        if loadedImage == nil {
+            CoverImageFadeIn.apply(placeholderSince: placeholderSince) { loadedImage = image }
         } else {
             loadedImage = image
         }

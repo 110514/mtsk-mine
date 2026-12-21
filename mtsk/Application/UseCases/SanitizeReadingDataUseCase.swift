@@ -199,7 +199,7 @@ enum ReadingDataHealth {
            !ReaderCatalogCoordinator.isLikelyReadableChapterTitle(trimmedTitle) {
             return String(localized: "继续阅读")
         }
-        return trimmedTitle.isEmpty ? String(localized: "继续阅读") : String(localized: "阅读到 \(trimmedTitle)")
+        return trimmedTitle.isEmpty ? String(localized: "继续阅读") : trimmedTitle
     }
 
     static func needsProgressRepair(_ entry: ReadingProgressEntry, cachedEntry: ChapterCacheEntry?) -> Bool {

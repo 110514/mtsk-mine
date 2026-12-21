@@ -202,7 +202,7 @@ actor SQLiteSourceSwitchMigrationRepository: SourceSwitchMigrationRepositoryProt
             bindings: [
                 .text(entry.bookID),
                 optionalText(entry.customCover),
-                optionalText(entry.customIntro),
+                entry.customIntro.map { SQLiteValue.text($0) } ?? SQLiteValue.null,
                 optionalText(entry.groupID),
                 .integer(entry.stopUpdate ? 1 : 0),
                 .integer(Int64(max(entry.totalChapterNum, 0))),

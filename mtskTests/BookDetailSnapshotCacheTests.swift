@@ -66,4 +66,25 @@ struct BookDetailSnapshotCacheTests {
         #expect(extra.detailSnapshot == nil)
         #expect(extra.fanjianMode == 2)
     }
+
+    @Test func detailKeepsListCoverInsteadOfDifferentDetailCoverURL() {
+        let detail = makeDetail()
+        let kept = detail.keepingListCover(" https://list.example/thumb.jpg ", sourceID: "s1")
+        #expect(kept.cover == "https://list.example/thumb.jpg")
+        #expect(kept.title == detail.title)
+        #expect(kept.author == detail.author)
+        #expect(kept.desc == detail.desc)
+        #expect(kept.chapterListUrl == detail.chapterListUrl)
+        #expect(kept.infoHtml == detail.infoHtml)
+    }
+
+    @Test func detailUsesFetchedCoverWithoutUsableListCover() {
+        let detail = makeDetail()
+        #expect(detail.keepingListCover(nil, sourceID: "s1").cover == detail.cover)
+        #expect(detail.keepingListCover("   ", sourceID: "s1").cover == detail.cover)
+        // 换源后的详情属于别的书源，不能沿用旧列表封面。
+        #expect(detail.keepingListCover("https://list.example/thumb.jpg", sourceID: "s2").cover == detail.cover)
+        // 列表封面与详情封面一致时原样返回。
+        #expect(detail.keepingListCover("https://example.com/cover.jpg", sourceID: "s1") == detail)
+    }
 }

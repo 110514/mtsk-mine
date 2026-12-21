@@ -1,11 +1,14 @@
 import Foundation
 
 struct LocalBookMatchedInfo: Sendable {
+    let title: String?
     let author: String?
     let tags: [String]
     let introduction: String?
 
-    init?(author: String?, category: String?, introduction: String?) {
+    init?(title: String? = nil, author: String?, category: String?, introduction: String?) {
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = trimmedTitle?.isEmpty == false ? trimmedTitle : nil
         let trimmedAuthor = author?.trimmingCharacters(in: .whitespacesAndNewlines)
         // 空作者视为缺失，避免把本地原有的作者覆盖成空串。
         self.author = (trimmedAuthor?.isEmpty == false && !SearchBookCoversUseCase.isUnknownAuthor(trimmedAuthor))
@@ -14,7 +17,7 @@ struct LocalBookMatchedInfo: Sendable {
         let separators = CharacterSet(charactersIn: ",，|/、·").union(.whitespacesAndNewlines)
         tags = (category ?? "").components(separatedBy: separators).filter { !$0.isEmpty && seen.insert($0).inserted }
         self.introduction = introduction?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? introduction : nil
-        if self.author == nil && tags.isEmpty && self.introduction == nil { return nil }
+        if self.title == nil && self.author == nil && tags.isEmpty && self.introduction == nil { return nil }
     }
 }
 

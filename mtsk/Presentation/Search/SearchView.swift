@@ -37,6 +37,7 @@ struct SearchView<Detail: View>: View {
     @State private var selectedOriginsBook: SearchBookItem?
     @State private var diagnosticReport: SourceRunReport?
     @State private var activeDetailItem: SearchBookItem?
+    @Namespace private var detailZoomNamespace
 
     init(viewModel: SearchViewModel, currentSourceID: String? = nil, initialQuery: String? = nil, initialScope: SearchScope? = nil,
          detailFactory: @escaping (SearchBookItem) -> Detail,
@@ -124,7 +125,9 @@ struct SearchView<Detail: View>: View {
         .modifier(SearchDetailPush(
             item: $activeDetailItem,
             detailFactory: detailFactory,
-            pushDetailLegacy: pushDetailLegacy
+            pushDetailLegacy: pushDetailLegacy,
+            zoomNamespace: detailZoomNamespace,
+            zoomID: \.searchResultID
         ))
         .background((InkPaper.pageCanvas).ignoresSafeArea())
         .hidesNavigationBarCompat()
@@ -590,6 +593,7 @@ struct SearchView<Detail: View>: View {
                                     selectedOriginsBook = originItem
                                 }
                             )
+                            .appZoomSource(id: item.searchResultID, in: detailZoomNamespace)
                         }
                         .buttonStyle(AppRowHighlightButtonStyle())
                         .accessibilityIdentifier("search.result.\(item.bookName)")
@@ -847,6 +851,7 @@ private struct SearchOriginsSheet<Detail: View>: View {
     let detailFactory: (SearchBookItem) -> Detail
     @State private var candidates: [SearchBookItem]
     @State private var selectedCandidate: SearchBookItem?
+    @Namespace private var detailZoomNamespace
 
     init(
         book: SearchBookItem,
@@ -955,6 +960,7 @@ private struct SearchOriginsSheet<Detail: View>: View {
                                 Spacer()
                             }
                             .padding(.vertical, AppSpacing.xSmall)
+                            .appZoomSource(id: candidate.stableID, in: detailZoomNamespace)
                         }
                         .buttonStyle(AppRowHighlightButtonStyle())
                         .contextMenu {
@@ -974,7 +980,12 @@ private struct SearchOriginsSheet<Detail: View>: View {
                     Text("可选书源来源（共 \(candidates.count) 个）")
                 }
             }
-            .modifier(SearchDetailPush(item: $selectedCandidate, detailFactory: detailFactory))
+            .modifier(SearchDetailPush(
+                item: $selectedCandidate,
+                detailFactory: detailFactory,
+                zoomNamespace: detailZoomNamespace,
+                zoomID: \.stableID
+            ))
             .listStyle(.insetGrouped)
             .navigationTitle("选择书源")
             .navigationBarTitleDisplayMode(.inline)
@@ -1006,11 +1017,18 @@ private struct SearchDetailPush<Detail: View>: ViewModifier {
     @Binding var item: SearchBookItem?
     let detailFactory: (SearchBookItem) -> Detail
     var pushDetailLegacy: ((SearchBookItem) -> Void)? = nil
+    let zoomNamespace: Namespace.ID
+    let zoomID: KeyPath<SearchBookItem, String>
+
+    private func destination(_ value: SearchBookItem) -> some View {
+        detailFactory(value)
+            .appZoomDestination(id: value[keyPath: zoomID], in: zoomNamespace)
+    }
 
     func body(content: Content) -> some View {
         if #available(iOS 17.0, *) {
             content.navigationDestination(item: $item) { value in
-                detailFactory(value)
+                destination(value)
             }
         } else if let pushDetailLegacy, #available(iOS 16.0, *) {
             content.onChange(of: item) { newValue in
@@ -1024,7 +1042,7 @@ private struct SearchDetailPush<Detail: View>: ViewModifier {
                 NavigationLink(
                     destination: Group {
                         if let value = item {
-                            detailFactory(value)
+                            destination(value)
                         } else {
                             EmptyView()
                         }

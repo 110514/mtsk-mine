@@ -9,7 +9,7 @@ import SwiftUI
 
 /// 听书播放器（听书舞台）：
 /// - 封面 / 文稿两种视图，封面在两者之间做 matched geometry 形变，不再 3D 翻转
-/// - 当前句逐字扫光（系统朗读按 willSpeakRange，AI 听书按字权重估算）
+/// - 当前句连续着色（系统朗读按 willSpeakRange，AI 听书按播放时间和字权重估算）
 /// - 背景取封面主色缓慢流动；系统朗读与 AI 听书共用界面，只在音色胶囊上区分
 /// - 切换视图、打开设置都不重启播放
 struct AudioBookPlayerModalView: View {
@@ -25,7 +25,6 @@ struct AudioBookPlayerModalView: View {
     @State private var isShowingSettings = false
     @State private var listeningRequest: SpeechListeningRequest?
     @State private var isShowingDirectory = false
-    @State private var clock = ListeningCueClock()
     @State private var sourceToastScope: UUID?
     @State private var sourceToastScopeKey: String?
     @Namespace private var coverNamespace
@@ -48,7 +47,6 @@ struct AudioBookPlayerModalView: View {
                         ListeningCoverStage(
                             session: sessionStore,
                             tint: tint,
-                            clock: clock,
                             namespace: coverNamespace,
                             onOpenTranscript: { switchMode(.lyrics) }
                         )
@@ -56,7 +54,6 @@ struct AudioBookPlayerModalView: View {
                     } else {
                         ListeningTranscriptView(
                             session: sessionStore,
-                            clock: clock,
                             namespace: coverNamespace,
                             onOpenCover: { switchMode(.cover) }
                         )
@@ -81,16 +78,6 @@ struct AudioBookPlayerModalView: View {
                 }
                 .padding(.bottom, AppSpacing.small)
             }
-        }
-        .onAppear {
-            // onChangeCompat 不投递初值；暂停中打开时 ticker 已停，不在这里取样当前句会一直显示未读。
-            clock = ListeningCueClock(sampleTime: sessionStore.currentTime, sampleDate: Date())
-        }
-        .onChangeCompat(of: sessionStore.currentTime) { time in
-            clock = ListeningCueClock(sampleTime: time, sampleDate: Date())
-        }
-        .onChangeCompat(of: sessionStore.isPlaying) { _ in
-            clock = ListeningCueClock(sampleTime: sessionStore.currentTime, sampleDate: Date())
         }
         .task(id: sessionStore.foregroundSourceID) {
             await refreshSourceToastScope()

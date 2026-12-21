@@ -52,8 +52,8 @@ actor Database {
     /// 阅读统计 PR2：只加新表，记每天每本书每种媒介的阅读秒数。
     private static let readingDailyStatsMigrationID = "016_reading_daily_stats"
 
-    private let dbPointer: OpaquePointer?
-    private let unavailableMessage: String?
+    private var dbPointer: OpaquePointer?
+    private var unavailableMessage: String?
 
     init(filename: String = "mtsk.sqlite") {
         let url = Self.databaseURL(filename: filename)
@@ -88,6 +88,15 @@ actor Database {
 
     deinit {
         sqlite3_close(dbPointer)
+    }
+
+    /// 全量重置先关闭数据库，防止旧连接在本地文件删除后继续写入。
+    func closeForAppReset() {
+        guard let pointer = dbPointer else { return }
+        sqlite3_exec(pointer, "PRAGMA wal_checkpoint(TRUNCATE);", nil, nil, nil)
+        sqlite3_close(pointer)
+        dbPointer = nil
+        unavailableMessage = "database closed for app reset"
     }
 
     func execute(_ sql: String, bindings: [SQLiteValue] = []) throws {

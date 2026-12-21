@@ -1,6 +1,6 @@
 # 红笺墨语协作开发指南
 
-本指南适用于[红笺墨语](https://github.com/cloudmantou/mtsk-open-source)。提交前请阅读[仓库维护说明](docs/REPOSITORY_MAINTENANCE.md)，合并权限和本地审计流程以该说明和仓库规则为准。
+本指南适用于[红笺墨语](https://github.com/cloudmantou/mtsk-open-source)。提交前请阅读[仓库维护说明](docs/REPOSITORY_MAINTENANCE.md)，合并权限和分支保护规则以该说明和 GitHub 当前设置为准。
 
 ## 第一次参与
 

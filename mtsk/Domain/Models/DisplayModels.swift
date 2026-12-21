@@ -386,6 +386,52 @@ struct BookDetailModel: Codable, Hashable, Sendable {
         )
     }
 
+    /// 展示时用用户保存的简介覆盖书源简介；原始详情仍用于缓存和换源。
+    func replacingDescription(_ description: String?) -> BookDetailModel {
+        BookDetailModel(
+            sourceID: sourceID,
+            sourceName: sourceName,
+            title: title,
+            bookName: bookName,
+            author: author,
+            cover: cover,
+            desc: description,
+            category: category,
+            status: status,
+            lastChapterTitle: lastChapterTitle,
+            updateTime: updateTime,
+            chapterListUrl: chapterListUrl,
+            url: url,
+            infoHtml: infoHtml,
+            tocHtml: tocHtml
+        )
+    }
+
+    /// 沿用列表已显示的封面地址：同一个书源下，发现/搜索列表已经显示了封面时，
+    /// 详情接口即便返回另一个地址（聚合源常见：签名参数、CDN 主机或尺寸不同）也不再切换，
+    /// 直接命中已缓存/正在显示的那张图，避免进入详情页后再次加载封面。
+    func keepingListCover(_ listCover: String?, sourceID listSourceID: String) -> BookDetailModel {
+        let trimmed = listCover?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard sourceID == listSourceID, !trimmed.isEmpty, cover != trimmed else { return self }
+        return BookDetailModel(
+            sourceID: sourceID,
+            sourceName: sourceName,
+            title: title,
+            bookName: bookName,
+            author: author,
+            cover: trimmed,
+            desc: desc,
+            category: category,
+            status: status,
+            lastChapterTitle: lastChapterTitle,
+            updateTime: updateTime,
+            chapterListUrl: chapterListUrl,
+            url: url,
+            infoHtml: infoHtml,
+            tocHtml: tocHtml
+        )
+    }
+
     /// 用发现/搜索页的条目补详情接口没给出的字段：空串、空白与 nil 一样视为缺失。
     /// 书源规则解析不到封面时返回的是 ""，不是 nil，`??` 会让它盖掉发现页已有的封面。
     func filled(from item: SearchBookItem) -> BookDetailModel {

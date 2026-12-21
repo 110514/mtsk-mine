@@ -261,9 +261,10 @@ struct RootView: View {
     private var visibleHomeModes: [HomeMode] {
         showHomeReadingStats ? [.bookshelf, .discover, .stats] : [.bookshelf, .discover]
     }
-    @Namespace private var dengxiaModeNamespace
     /// 书架删除先确认：移出会连带删掉阅读进度、书签和自定义封面，没有撤销。
     @State private var pendingBookshelfDeletion: BookshelfItemViewData?
+    /// 发现页各入口共用的详情面板；支持右滑和下拉收起，关闭后回到发现页当前浏览位置。
+    @State private var discoverDetailBook: SearchBookItem?
     /// 过滤规则被自动停用的提示。多半发生在阅读页里：主页那条 toast 在导航栈内容里，
     /// 会被推入的阅读页盖住，所以单独挂在导航栈外层。
     @State private var filterRuleToast: String?
@@ -280,6 +281,7 @@ struct RootView: View {
     @State private var historyLocalOpeningBookID: String?
     @State private var historyTrialReaderItem: ReadingHistoryItem?
     @State private var historyDetailItem: ReadingHistoryItem?
+    @Namespace private var historyDetailZoomNamespace
     @State private var pendingExternalBackup: PendingExternalBackup?
     @State private var pendingExternalLayoutPreset: PendingExternalLayoutPreset?
     @State private var queuedExternalLayoutTrial: ReaderCustomLayoutPreset?
@@ -776,6 +778,13 @@ struct RootView: View {
     .fullScreenCover(item: $historyLocalReader, onDismiss: { historyRefreshRevision += 1 }) { presentation in
         localReader(for: presentation)
     }
+    .sheet(item: $discoverDetailBook) { item in
+        CompatibleNavigationRoot {
+            makeBookDetailView(item, allowsRootFullScreenBack: true, presentsReadersFullScreen: true)
+        }
+        .environmentObject(container)
+        .environmentObject(container.sourceAuthCoordinator)
+    }
     // 本地阅读器以全屏模态覆盖根视图时，播放页由本地阅读器自己按会话状态呈现；
     // 这里在本地阅读器打开期间让出 cover，避免两个 fullScreenCover 冲突（深链/实时活动“回到播放页”）。
     .fullScreenCover(isPresented: readAloudFullPlayerBinding) {
@@ -941,7 +950,10 @@ struct RootView: View {
         .onAppear { PerfTrace.markOnce("coldStart.rootAppear") }
         .sheet(item: $pendingConfigurationImport, onDismiss: processExternalSourceFilesIfNeeded) { pending in
             NavigationView {
-                ConfigTransferView(initialFileURL: pending.url)
+                ConfigTransferView(
+                    initialFileURL: pending.url,
+                    onResetAllData: { try await AppDataReset.perform(using: container) }
+                )
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button(String(localized: "关闭")) { pendingConfigurationImport = nil }
@@ -1051,11 +1063,6 @@ struct RootView: View {
         return ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
                 homeHeader(menuWidth: menuWidth, screenWidth: screenSize.width)
-                if HomeHeaderAppearanceKind.active.showsHeaderDivider {
-                    Divider()
-                        .overlay(Color(.separator))
-                        .inkHairlineIfRefined()
-                }
 
                 ZStack {
                     BookshelfHomePane(
@@ -1129,7 +1136,7 @@ struct RootView: View {
                             onManageSources: { navigationCoordinator.present(.siteManager) },
                             onOpenSourceSettings: { navigationCoordinator.present(.sourceDetail(alias: $0)) },
                             onSearch: { query, sourceID in presentSearch(query: query, sourceID: sourceID) },
-                            detailFactory: { makeBookDetailView($0) }
+                            onSelectBook: { discoverDetailBook = $0 }
                         )
                     }
 
@@ -1210,9 +1217,7 @@ struct RootView: View {
     private func homeHeader(menuWidth: CGFloat, screenWidth: CGFloat) -> some View {
         let metrics = RootHomeHeaderMetrics(screenWidth: screenWidth)
 
-        if HomeHeaderAppearanceKind.active.headerStyle == .dengxia {
-            dengxiaHomeHeader(metrics: metrics, menuWidth: menuWidth)
-        } else if homeMode == .discover {
+        if homeMode == .discover {
             discoverHomeHeader(metrics: metrics)
         } else {
             ZStack {
@@ -1237,47 +1242,6 @@ struct RootView: View {
             .padding(.top, metrics.bookshelfTopPadding)
             .padding(.bottom, metrics.bookshelfBottomPadding)
         }
-    }
-
-    private func dengxiaHomeHeader(metrics: RootHomeHeaderMetrics, menuWidth: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            Button {
-                if homeMode != .bookshelf {
-                    homeMode = .bookshelf
-                    Task { @MainActor in
-                        await Task.yield()
-                        toggleDrawer(menuWidth: menuWidth)
-                    }
-                } else {
-                    toggleDrawer(menuWidth: menuWidth)
-                }
-            } label: {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 19, weight: .regular))
-                    .foregroundStyle(InkPaper.ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityLabel("打开菜单")
-            .accessibilityIdentifier("root.drawer.button")
-            Spacer(minLength: 8)
-            dengxiaModeSwitch
-            Spacer(minLength: 8)
-            Button { presentSearch() } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 18, weight: .regular))
-                    .foregroundStyle(InkPaper.ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityLabel("搜索")
-            .accessibilityIdentifier("root.search.button")
-        }
-        .frame(minHeight: 50)
-        .padding(.horizontal, 10)
-        .padding(.top, 2)
     }
 
     @ViewBuilder
@@ -1349,41 +1313,6 @@ struct RootView: View {
     /// 纸墨的顶栏按钮底；灯下不铺底，只留图标和字。
     private static var inkHeaderFill: Color {
         HomeHeaderAppearanceKind.active.headerButtonFill
-    }
-
-    /// 「书架 / 发现 / 统计」胶囊：选中项白底轻投影。
-    private var dengxiaModeSwitch: some View {
-        let modes = visibleHomeModes
-        let horizontalPadding: CGFloat = modes.count > 2 ? 14 : 20
-        return HStack(spacing: 0) {
-            ForEach(modes) { mode in
-                let selected = homeMode == mode
-                Button {
-                    withAnimation(AppSkinTokens.active.standard.animation) { homeMode = mode }
-                } label: {
-                    Text(mode.title)
-                        .appFont(size: 15, weight: selected ? .medium : .regular)
-                        .foregroundStyle(selected ? InkPaper.ink : InkPaper.inkSecondary)
-                        .padding(.horizontal, horizontalPadding)
-                        .frame(height: 34)
-                        .background {
-                            if selected {
-                                Capsule().fill(InkPaper.surface)
-                                    .shadow(color: .black.opacity(0.10), radius: 1.5, x: 0, y: 1)
-                                    .matchedGeometryEffect(id: "dengxia.mode", in: dengxiaModeNamespace)
-                            }
-                        }
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("home.mode.\(mode.accessibilityKey)")
-            }
-        }
-        .padding(3)
-        .background(Capsule().fill(InkPaper.surface.opacity(0.6)))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("home.mode.picker")
     }
 
     private func inkHeaderCircle(_ systemImage: String, label: String, identifier: String,
@@ -2660,7 +2589,9 @@ struct RootView: View {
         _ item: SearchBookItem,
         preferredBookID: String? = nil,
         autoPresentSourceSwitch: Bool = false,
-        onSourceSwitchCompleted: ((PreparedSourceSwitch) -> Void)? = nil
+        onSourceSwitchCompleted: ((PreparedSourceSwitch) -> Void)? = nil,
+        allowsRootFullScreenBack: Bool = false,
+        presentsReadersFullScreen: Bool = false
     ) -> BookDetailView {
         BookDetailView(
             viewModel: BookDetailViewModel(
@@ -2684,7 +2615,9 @@ struct RootView: View {
             onSourceSwitchCompleted: onSourceSwitchCompleted,
             authorSearchFactory: { author in
                 AnyView(makeAuthorSearchView(author: author))
-            }
+            },
+            allowsRootFullScreenBack: allowsRootFullScreenBack,
+            presentsReadersFullScreen: presentsReadersFullScreen
         )
     }
 
@@ -2866,13 +2799,15 @@ struct RootView: View {
             onOpenStats: {
                 historyStatsPresentationID = UUID()
             },
-            refreshRevision: historyRefreshRevision
+            refreshRevision: historyRefreshRevision,
+            detailZoomNamespace: historyDetailZoomNamespace
         )
         .compatibleNavigationDestination(item: $historyTrialReaderItem) { item in
             makeHistoryTrialReaderView(for: item)
         }
         .compatibleNavigationDestination(item: $historyDetailItem) { item in
             makeHistoryDetailView(for: item)
+                .appZoomDestination(id: item.id, in: historyDetailZoomNamespace)
         }
         .compatibleNavigationDestination(item: $historyStatsPresentationID) { _ in
             ReadingStatsPage(
@@ -3263,6 +3198,24 @@ extension View {
         }
     }
 
+    /// 卡片式详情里的阅读器改用全屏模态，其余页面仍按导航栈推入。
+    @ViewBuilder
+    func compatibleReaderDestination<Item: Identifiable, Destination: View>(
+        item: Binding<Item?>,
+        usesFullScreenCover: Bool,
+        @ViewBuilder destination: @escaping (Item) -> Destination
+    ) -> some View {
+        if usesFullScreenCover {
+            self.fullScreenCover(item: item) { value in
+                destination(value)
+            }
+        } else {
+            self.compatibleNavigationDestination(item: item) { value in
+                destination(value)
+            }
+        }
+    }
+
     @ViewBuilder
     func compatibleNavigationDestination<Item, Destination: View>(
         item: Binding<Item?>,
@@ -3490,11 +3443,11 @@ private extension UIView {
 }
 #endif
 
-/// 发现页顶栏书源名：纸墨圆体粗字，灯下宋体。
+/// 发现页顶栏书源名：纸墨圆体粗字，灯下系统字体。
 private struct InkDiscoverTitleFont: ViewModifier {
     func body(content: Content) -> some View {
-        if HomeHeaderAppearanceKind.active.usesSerifDiscoverTitle {
-            content.dengxiaSerif(size: 17, bold: true)
+        if HomeHeaderAppearanceKind.active.usesDengxiaDiscoverTitleStyle {
+            content.dengxiaTitle(size: 17, bold: true)
         } else {
             content.appFont(size: 15.5, weight: .semibold)
         }

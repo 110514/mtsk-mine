@@ -130,21 +130,21 @@ struct AppEnvironment: Sendable {
 }
 
 enum BookshelfSortMode: String, CaseIterable, Identifiable {
+    case mixed = "3"
     case readingTime = "0"
     case addedTime = "1"
     case updateTime = "2"
-    case mixed = "3"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .readingTime:
-            return String(localized: "按阅读时间排")
+            return String(localized: "按阅读时间")
         case .addedTime:
-            return String(localized: "按添加时间排")
+            return String(localized: "按添加时间")
         case .updateTime:
-            return String(localized: "按更新排")
+            return String(localized: "按更新时间")
         case .mixed:
             return String(localized: "综合排序")
         }
