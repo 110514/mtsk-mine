@@ -26,7 +26,7 @@ final class LocalBookEditorScroll: NSObject, ObservableObject {
             options = [.beginFromCurrentState, .allowUserInteraction, UIView.AnimationOptions(rawValue: curve << 16)]
         }
 
-        @MainActor func animate(_ changes: () -> Void) {
+        @MainActor func animate(_ changes: @escaping () -> Void) {
             if !UIAccessibility.isReduceMotionEnabled {
                 UIView.animate(withDuration: duration, delay: 0, options: options, animations: changes)
             } else {

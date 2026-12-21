@@ -357,7 +357,10 @@ struct ShelfCustomRowValues: Equatable, Sendable {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return "" }
         if field == .author, text == "未知作者" || text == String(localized: "未知作者") { return "" }
+        let hasReadingPrefix = field == .latestChapter
+            && (ShelfCustomField.readingPosition.prefix.map(text.hasPrefix) ?? false)
         guard style.showsPrefix, let prefix = field.prefix, !text.hasPrefix(prefix),
+              !hasReadingPrefix,
               text != String(localized: "未开始阅读"), text != String(localized: "继续阅读") else { return text }
         return "\(prefix) \(text)"
     }

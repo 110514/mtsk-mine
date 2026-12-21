@@ -75,8 +75,10 @@ struct ShelfLayoutLibraryView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("返回") { dismiss() }
                 }
-                if !working.saved.isEmpty {
-                    ToolbarItem(placement: .navigationBarTrailing) { EditButton() }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    if !working.saved.isEmpty {
+                        EditButton()
+                    }
                 }
             }
             .alert("更新同名样式？", isPresented: Binding(get: { overwriteTarget != nil },

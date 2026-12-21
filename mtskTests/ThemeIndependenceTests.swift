@@ -82,7 +82,9 @@ final class ThemeIndependenceTests: XCTestCase {
         let last = LastActualReadingRecord(bookID: pinned.id, sourceID: "", mediaKind: "text", isLocal: true)
         XCTAssertEqual(ShelfResumeBook.latest(online: [online], local: [latest, pinned], lastReading: last)?.id,
                        .local(pinned.id))
-        XCTAssertNil(ShelfResumeBook.latest(online: [online], local: [latest], lastReading: last))
+        XCTAssertEqual(ShelfResumeBook.latest(online: [online], local: [latest], lastReading: last)?.id,
+                       .local(latest.id))
+        XCTAssertNil(ShelfResumeBook.latest(online: [], local: [unread], lastReading: last))
         let remote = LastActualReadingRecord(bookID: online.bookID, sourceID: online.sourceID,
                                              mediaKind: "text", isLocal: false)
         XCTAssertEqual(ShelfResumeBook.latest(online: [online], local: [latest], lastReading: remote)?.id,

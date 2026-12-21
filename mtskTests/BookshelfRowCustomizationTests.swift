@@ -134,7 +134,8 @@ final class BookshelfRowCustomizationTests: XCTestCase {
         XCTAssertEqual(percentage.frame.maxX, canvasWidth, accuracy: 0.01)
         XCTAssertEqual(percentage.frame.midY, title.frame.midY, accuracy: 0.01)
         XCTAssertEqual(percentage.frame.width, shortPercentage.frame.width, accuracy: 0.01)
-        XCTAssertLessThan(title.frame.width, idealWidth(longValues.text(for: .title, style: config.style(for: .title))))
+        let titleStyle = config.style(for: .title)
+        XCTAssertLessThan(title.frame.width, idealWidth(longValues.text(for: .title, style: titleStyle), style: titleStyle))
         XCTAssertGreaterThanOrEqual(percentage.frame.minX - title.frame.maxX, 12 - 0.01)
         XCTAssertEqual(title.text, longValues.title, "省略交给标签，不截断原始文本")
         let author = block(.author, in: result)!
@@ -710,6 +711,7 @@ final class BookshelfRowCustomizationTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testValidV2AndLegacyLayoutsPassImportValidation() throws {
         let validV2 = try makeValidV2ImportRecord()
         let validLegacy = validLegacyLayoutJSON()
@@ -743,6 +745,7 @@ final class BookshelfRowCustomizationTests: XCTestCase {
         XCTAssertEqual(loadedLegacy.current.lines.count, 3)
     }
 
+    @MainActor
     func testInvalidImportIsRejectedAndPreservesSavedStyles() throws {
         let validLibraryRaw = try makeValidV2ImportRecord()
         let suiteName = "bookshelf.customization.import.reject.\(UUID().uuidString)"

@@ -39,6 +39,7 @@ enum ReaderDialogueHighlightRenderer {
                 }
                 grouped[span.pairIndex, default: []].append(span.range)
             }
+            var gradientRampsByShift: [Int: [UIColor]] = settings.mode == .gradient ? [0: palette] : [:]
             for pairIndex in order {
                 let depth = depths[pairIndex] ?? 0
                 let characters = visibleCharacters(in: grouped[pairIndex] ?? [], source: source)
@@ -46,7 +47,14 @@ enum ReaderDialogueHighlightRenderer {
                 let denominator = max(last, 1)
                 let colors: [UIColor]
                 if settings.mode == .gradient {
-                    colors = rotated(palette, by: depth)
+                    let shift = stops.isEmpty ? 0 : depth % stops.count
+                    if let cached = gradientRampsByShift[shift] {
+                        colors = cached
+                    } else {
+                        let ramp = gradientRamp(between: rotated(stops, by: shift))
+                        gradientRampsByShift[shift] = ramp
+                        colors = ramp
+                    }
                 } else {
                     colors = palette
                 }

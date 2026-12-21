@@ -87,9 +87,9 @@ final class ConfigTransferServiceTests: XCTestCase {
         ])
         XCTAssertThrowsError(try ConfigTransferService.validate(invalidPackage))
 
-        // 5. resetToDefaults 同时清理旧键
+        // 5. resetToDefaults 同时清理旧键，并写入新安装默认值
         let removed = ConfigTransferService.resetToDefaults(in: defaults)
-        XCTAssertEqual(removed, 1)
+        XCTAssertEqual(removed, 1 + AppInstallDefaults.currentValues.count)
         XCTAssertNil(defaults.object(forKey: DiscoverDisplayModePreference.legacyBoolKey))
     }
 
@@ -405,7 +405,7 @@ final class ConfigTransferServiceTests: XCTestCase {
 
         let removed = ConfigTransferService.resetToDefaults(in: defaults)
 
-        XCTAssertEqual(removed, 3)
+        XCTAssertEqual(removed, 3 + AppInstallDefaults.currentValues.count)
         XCTAssertNil(defaults.object(forKey: "bs_autoAddOnRead"))
         XCTAssertNil(defaults.object(forKey: "tr_fontSize"))
         XCTAssertNil(defaults.object(forKey: "webdav.endpoint"))
@@ -426,6 +426,7 @@ final class ConfigTransferServiceTests: XCTestCase {
     }
 
     func testResetToDefaultsDoesNotNotifyWhenNothingIsConfigured() {
+        _ = AppInstallDefaults.applyIfNeeded(defaults: defaults, legacyInstallExists: false)
         let counter = NotificationFlag()
         let observer = NotificationCenter.default.addObserver(
             forName: .appConfigurationDidReset, object: nil, queue: nil
@@ -609,7 +610,7 @@ final class ConfigTransferServiceTests: XCTestCase {
         XCTAssertNil(target.object(forKey: key))
 
         let removed = ConfigTransferService.resetToDefaults(in: defaults)
-        XCTAssertEqual(removed, 1)
+        XCTAssertEqual(removed, 1 + AppInstallDefaults.currentValues.count)
         XCTAssertNil(defaults.object(forKey: key))
     }
 
