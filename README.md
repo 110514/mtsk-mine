@@ -52,7 +52,7 @@ open mtsk.xcodeproj
 
 在 Xcode 中选择 `mtsk` scheme 和 iOS 模拟器，等 Swift Package 依赖解析完成后按 ⌘R 运行。按 ⌘U 可运行单元测试。
 
-公开源码可直接构建。官方模型需要维护者的本机服务配置，省略时该功能会提示服务不可用。贡献代码请提交 Pull Request，由维护者在本地审计后合并。详见[仓库维护说明](docs/REPOSITORY_MAINTENANCE.md)。
+公开源码可直接构建。官方模型需要维护者的本机服务配置，省略时该功能会提示服务不可用。贡献代码请提交 Pull Request，由 `cloudmantou` 或 `entyr233` 合并到 `main`，本地审计为可选。详见[仓库维护说明](docs/REPOSITORY_MAINTENANCE.md)。
 
 ## 开源许可
 
