@@ -17,7 +17,7 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
     var capabilities: TTSProviderCapabilities {
         TTSProviderCapabilities(
             supportsStreaming: false,
-            supportsVoiceList: !(profile.voicePackConfig?.availableVoices.isEmpty ?? true),
+            supportsVoiceList: profile.voicePackConfig?.supportsVoiceSelection ?? false,
             supportsVoiceClone: false,
             supportsSSML: false,
             supportsEmotion: false,
@@ -76,9 +76,8 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
     }
 
     func voices() async throws -> [TTSVoice] {
-        let available = profile.voicePackConfig?.availableVoices ?? []
-        if !available.isEmpty {
-            return available.map {
+        if let config = profile.voicePackConfig, config.supportsVoiceSelection {
+            return config.availableVoices.map {
                 TTSVoice(
                     id: $0.id,
                     name: $0.name,
@@ -234,6 +233,20 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
             let analyzer = makeAnalyzer()
             try analyzer.evaluateSourceLogin(from: params)
             syncCookieManagerCredentialsBackToProfileStore(sourceKey: source.bookSourceUrl)
+        }
+    }
+
+    func performFormAction(_ row: LegadoLoginUIRow, values: [String: String],
+                           using service: LegadoAccessActionService) async throws -> URL? {
+        guard let rule = profile.voicePackConfig?.httpRule else {
+            throw TTSServiceError.unconfigured("缺少语音包规则")
+        }
+        return try await runOffCooperativePool {
+            let source = self.makeLegadoSource(from: rule)
+            self.seedCookieManagerCredentialsIfNeeded(sourceKey: source.bookSourceUrl)
+            let url = try service.performLoginButtonAction(source: source, row: row, values: values)
+            self.syncCookieManagerCredentialsBackToProfileStore(sourceKey: source.bookSourceUrl)
+            return url
         }
     }
 

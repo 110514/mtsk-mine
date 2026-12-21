@@ -9,27 +9,6 @@
 import CryptoKit
 import Foundation
 
-struct LegadoLoginUIField: Codable, Equatable, Identifiable, Sendable {
-    var id: String { name }
-    let name: String
-    let type: String
-    let action: String?
-
-    init(name: String, type: String = "text", action: String? = nil) {
-        self.name = name
-        self.type = type
-        self.action = action
-    }
-
-    var isPassword: Bool {
-        type.lowercased() == "password"
-    }
-
-    var isButton: Bool {
-        type.lowercased() == "button"
-    }
-}
-
 /// Compatible with Android Legado `HttpTTS` entity.
 struct LegadoHTTPTTSRule: Codable, Equatable, Sendable {
     var id: Int64
@@ -178,22 +157,301 @@ struct LegadoHTTPTTSRule: Codable, Equatable, Sendable {
         return nil
     }
 
-    func parseLoginUIFields() -> [LegadoLoginUIField] {
-        guard let raw = loginUi?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
-              let data = raw.data(using: .utf8),
-              let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+    func parseLoginUIFields() -> [LegadoLoginUIRow] {
+        guard let loginUi, let rows = try? JSONDecoder().decode([LegadoLoginUIRow].self, from: Data(loginUi.utf8)) else {
             return []
         }
-        return array.compactMap { item in
-            guard let name = (item["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !name.isEmpty else {
-                return nil
-            }
-            let type = (item["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "text"
-            let action = item["action"] as? String
-            return LegadoLoginUIField(name: name, type: type, action: action)
+        return rows.filter { trimmedNonEmptyString($0.name) != nil }
+    }
+
+    /// True when the rule template/script reads the runtime `voice` variable injected by `HTTPTTSProvider`.
+    var supportsVoiceSelection: Bool {
+        var fragments = Self.extractDynamicScriptFragments(from: url)
+        if let header {
+            fragments.append(contentsOf: Self.extractDynamicScriptFragments(from: header))
         }
+        if let jsLib, !jsLib.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            fragments.append(jsLib)
+        }
+        return fragments.contains { Self.scriptReferencesRuntimeVoice($0) }
+    }
+
+    private static func extractDynamicScriptFragments(from raw: String) -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        if trimmed.lowercased().hasPrefix("@js:") {
+            let start = trimmed.index(trimmed.startIndex, offsetBy: 4)
+            return [String(trimmed[start...])]
+        }
+
+        var fragments: [String] = []
+        let chars = Array(trimmed)
+        let count = chars.count
+        var index = 0
+
+        while index < count {
+            if Self.matchesCaseInsensitive("<js>", in: chars, at: index) {
+                let bodyStart = index + 4
+                var cursor = bodyStart
+                var foundEnd = false
+                while cursor < count {
+                    if Self.matchesCaseInsensitive("</js>", in: chars, at: cursor) {
+                        fragments.append(String(chars[bodyStart..<cursor]))
+                        index = cursor + 5
+                        foundEnd = true
+                        break
+                    }
+                    cursor += 1
+                }
+                if !foundEnd {
+                    fragments.append(String(chars[bodyStart..<count]))
+                    break
+                }
+                continue
+            }
+
+            if index + 1 < count, chars[index] == "{", chars[index + 1] == "{" {
+                let bodyStart = index + 2
+                var cursor = bodyStart
+                var foundEnd = false
+                while cursor + 1 < count {
+                    if chars[cursor] == "}", chars[cursor + 1] == "}" {
+                        fragments.append(String(chars[bodyStart..<cursor]))
+                        index = cursor + 2
+                        foundEnd = true
+                        break
+                    }
+                    cursor += 1
+                }
+                if !foundEnd {
+                    break
+                }
+                continue
+            }
+
+            index += 1
+        }
+        return fragments
+    }
+
+    private static func matchesCaseInsensitive(_ target: String, in chars: [Character], at start: Int) -> Bool {
+        let targetChars = Array(target)
+        guard start + targetChars.count <= chars.count else { return false }
+        for offset in 0..<targetChars.count {
+            if chars[start + offset].lowercased() != targetChars[offset].lowercased() {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func isJSIdentifierStart(_ ch: Character) -> Bool {
+        ch.isLetter || ch == "_" || ch == "$"
+    }
+
+    private static func isJSIdentifierPart(_ ch: Character) -> Bool {
+        ch.isLetter || ch.isNumber || ch == "_" || ch == "$"
+    }
+
+    /// 模板插值与普通表达式共享作用域，字符串正文和注释不参与音色判断。
+    private static func scriptReferencesRuntimeVoice(_ script: String) -> Bool {
+        struct Token { let text: String; let isIdentifier: Bool }
+        struct ScopeFrame { let isFunction: Bool; var shadowsVoice: Bool; let isObjectLiteral: Bool }
+
+        let chars = Array(script)
+        let end = chars.count
+        var tokens: [Token] = []
+        var inTemplate = false
+        var interpolationDepths: [Int] = []
+        var braceDepth = 0
+        var i = 0
+
+        while i < end {
+            let ch = chars[i]
+            if ch == "`" {
+                inTemplate.toggle()
+                i += 1
+                continue
+            }
+            if inTemplate {
+                if ch == "\\" { i += 2; continue }
+                if ch == "$", i + 1 < end, chars[i + 1] == "{" {
+                    interpolationDepths.append(braceDepth)
+                    tokens.append(Token(text: "(", isIdentifier: false))
+                    inTemplate = false
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            if ch == "}", interpolationDepths.last == braceDepth {
+                interpolationDepths.removeLast()
+                tokens.append(Token(text: ")", isIdentifier: false))
+                inTemplate = true
+                i += 1
+                continue
+            }
+            if ch == "{" { braceDepth += 1 }
+            if ch == "}" { braceDepth -= 1 }
+            if ch.isWhitespace { i += 1; continue }
+            if ch == "/", i + 1 < end, chars[i + 1] == "/" {
+                i += 2
+                while i < end, chars[i] != "\n", chars[i] != "\r" { i += 1 }
+                continue
+            }
+            if ch == "/", i + 1 < end, chars[i + 1] == "*" {
+                i += 2
+                while i + 1 < end, !(chars[i] == "*" && chars[i + 1] == "/") { i += 1 }
+                i = min(end, i + 2)
+                continue
+            }
+            if ch == "'" || ch == "\"" {
+                let q = ch; i += 1
+                while i < end {
+                    if chars[i] == "\\" { i += 2; continue }
+                    if chars[i] == q { i += 1; break }
+                    i += 1
+                }
+                continue
+            }
+            if isJSIdentifierStart(ch) {
+                let s = i; i += 1
+                while i < end, isJSIdentifierPart(chars[i]) { i += 1 }
+                tokens.append(Token(text: String(chars[s..<i]), isIdentifier: true))
+            } else {
+                tokens.append(Token(text: String(ch), isIdentifier: false))
+                i += 1
+            }
+        }
+
+        var scopes: [ScopeFrame] = [ScopeFrame(isFunction: true, shadowsVoice: false, isObjectLiteral: false)]
+        var pendingFuncShadow: Bool?
+        var varKind: String?
+        var varDeclDepth = 0
+        var expectBinding = false
+        var parenDepth = 0
+        var bracketDepth = 0
+        var ternaryDepth = 0
+        // 在读取参数前识别箭头函数，避免把名为 voice 的形参当作外层变量。
+        var openParens: [Int] = []
+        var arrowAt: [Int: Int] = [:]
+        for index in tokens.indices {
+            if tokens[index].text == "(" { openParens.append(index) }
+            let start = tokens[index].text == ")" ? openParens.popLast() : index
+            if let start, index + 2 < tokens.count,
+               tokens[index + 1].text == "=", tokens[index + 2].text == ">" {
+                arrowAt[start] = index + 2
+            }
+        }
+
+        func markVarShadow(hoistToFunction: Bool) {
+            if hoistToFunction, let fnIdx = scopes.lastIndex(where: { $0.isFunction }) {
+                scopes[fnIdx].shadowsVoice = true
+            } else if !scopes.isEmpty {
+                scopes[scopes.count - 1].shadowsVoice = true
+            }
+        }
+
+        func isShadowed() -> Bool { scopes.contains(where: { $0.shadowsVoice }) }
+
+        var idx = 0
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            let prev = idx > 0 ? tokens[idx - 1] : nil
+            let next = idx + 1 < tokens.count ? tokens[idx + 1] : nil
+
+            // Function declaration / expression parameter shadowing
+            if tok.isIdentifier, tok.text == "function", prev?.text != "." {
+                var c = idx + 1
+                if c < tokens.count, tokens[c].isIdentifier { c += 1 }
+                if c < tokens.count, tokens[c].text == "(" {
+                    var pd = 0; var shadows = false
+                    while c < tokens.count {
+                        let pt = tokens[c]
+                        if pt.text == "(" { pd += 1 }
+                        else if pt.text == ")" { pd -= 1; if pd == 0 { break } }
+                        else if pd == 1, pt.isIdentifier, pt.text == "voice" { shadows = true }
+                        c += 1
+                    }
+                    pendingFuncShadow = shadows
+                    idx = c + 1
+                    continue
+                }
+            }
+
+            if let arrow = arrowAt[idx] {
+                let shadows = tokens[idx..<arrow].contains { $0.text == "voice" }
+                idx = arrow + 1
+                if idx < tokens.count, tokens[idx].text == "{" {
+                    pendingFuncShadow = shadows
+                } else if shadows {
+                    // 表达式体结束后仍须检查外部变量。
+                    var depth = 0
+                    while idx < tokens.count {
+                        let text = tokens[idx].text
+                        if depth == 0, [",", ";", ")", "]", "}"].contains(text) { break }
+                        if ["(", "[", "{"].contains(text) { depth += 1 }
+                        if [")", "]", "}"].contains(text) { depth -= 1 }
+                        idx += 1
+                    }
+                }
+                continue
+            }
+
+            if tok.text == "{" {
+                let isFn = pendingFuncShadow != nil
+                let isObj = !isFn && (prev == nil || ["=", "(", ",", ":", "?", "return", "["].contains(prev?.text ?? ""))
+                scopes.append(ScopeFrame(isFunction: isFn, shadowsVoice: pendingFuncShadow ?? false, isObjectLiteral: isObj))
+                pendingFuncShadow = nil
+                idx += 1
+                continue
+            }
+            if tok.text == "}" {
+                if scopes.count > 1 { scopes.removeLast() }
+                if varKind != nil, scopes.count < varDeclDepth { varKind = nil; expectBinding = false }
+                idx += 1
+                continue
+            }
+            if tok.text == "?" { ternaryDepth += 1 }
+            else if tok.text == ":", ternaryDepth > 0, !(scopes.last?.isObjectLiteral == true && next != nil) { ternaryDepth -= 1 }
+
+            if tok.isIdentifier, ["var", "let", "const"].contains(tok.text), prev?.text != "." {
+                varKind = tok.text
+                varDeclDepth = scopes.count
+                parenDepth = 0; bracketDepth = 0
+                expectBinding = true
+                idx += 1
+                continue
+            }
+            if let kind = varKind, scopes.count == varDeclDepth {
+                if tok.text == "(" { parenDepth += 1 }
+                else if tok.text == ")", parenDepth > 0 { parenDepth -= 1 }
+                else if tok.text == "[" { bracketDepth += 1 }
+                else if tok.text == "]", bracketDepth > 0 { bracketDepth -= 1 }
+                else if parenDepth == 0, bracketDepth == 0 {
+                    if tok.text == ";" { varKind = nil; expectBinding = false; idx += 1; continue }
+                    if tok.text == "," { expectBinding = true; idx += 1; continue }
+                    if expectBinding, tok.isIdentifier {
+                        if tok.text == "voice" { markVarShadow(hoistToFunction: kind == "var") }
+                        expectBinding = false
+                        idx += 1
+                        continue
+                    }
+                }
+            }
+
+            if tok.isIdentifier, tok.text == "voice", !isShadowed() {
+                let isProp = (prev?.text == ".")
+                let isKey = (next?.text == ":" && scopes.last?.isObjectLiteral == true && ternaryDepth == 0)
+                if !isProp && !isKey {
+                    return true
+                }
+            }
+            idx += 1
+        }
+
+        return false
     }
 
     var contentDigest: String {
@@ -358,6 +616,16 @@ struct TTSVoicePackConfig: Codable, Equatable, Sendable {
         self.httpRule = httpRule
         self.availableVoices = availableVoices
         self.offlinePack = offlinePack
+    }
+
+    /// True when switching `profile.voice` actually changes synthesis output.
+    /// For HTTP TTS rules, the rule template/script must reference the runtime `voice` variable.
+    var supportsVoiceSelection: Bool {
+        guard !availableVoices.isEmpty else { return false }
+        if let httpRule {
+            return httpRule.supportsVoiceSelection
+        }
+        return true
     }
 
     var contentFingerprint: String {
