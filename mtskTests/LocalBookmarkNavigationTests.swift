@@ -10,6 +10,7 @@
 
 import Foundation
 import UIKit
+import WebKit
 import XCTest
 @testable import mtsk
 
@@ -80,6 +81,31 @@ private struct UnlockedLocalBookmarkBackupClient: PremiumStoreClient {
 
     func transactionUpdates() -> AsyncStream<PremiumTransactionDelivery> {
         AsyncStream { $0.finish() }
+    }
+}
+
+@MainActor
+private final class OriginalEPUBReadinessNoOpMessageHandler: NSObject, WKScriptMessageHandler {
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {}
+}
+
+@MainActor
+private final class OriginalEPUBReadinessLoadDelegate: NSObject, WKNavigationDelegate {
+    var continuation: CheckedContinuation<Void, Error>?
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        continuation?.resume()
+        continuation = nil
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        continuation?.resume(throwing: error)
+        continuation = nil
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        continuation?.resume(throwing: error)
+        continuation = nil
     }
 }
 
@@ -1233,6 +1259,38 @@ final class LocalBookmarkNavigationTests: XCTestCase {
             XCTFail("Expected mixed chapter with unsettled images to fail readiness check")
         }
 
+        // 对照 1：首屏无可读文字且目标图全部失败，即便误标为 mixed/targetImagesReady 也必须进入失败重试态。
+        let blankViewportBrokenImage = LocalEPUBReadySignal(
+            navigationRevision: 1,
+            documentURL: docURL,
+            fragment: nil,
+            contentKind: .mixed,
+            hasVisibleImage: false,
+            targetImagesReady: true,
+            timedOut: false,
+            failedImageCount: 1,
+            failureReason: "图片加载失败或已损坏，请重试或返回目录",
+            hasViewportText: false
+        )
+        XCTAssertEqual(
+            LocalEPUBReadinessPolicy.evaluate(blankViewportBrokenImage),
+            .failed("图片加载失败或已损坏，请重试或返回目录")
+        )
+
+        // 对照 2：首屏正文可读时，允许损坏的装饰/配图降级放行。
+        let readableViewportBrokenImage = LocalEPUBReadySignal(
+            navigationRevision: 1,
+            documentURL: docURL,
+            fragment: nil,
+            contentKind: .mixed,
+            hasVisibleImage: false,
+            targetImagesReady: true,
+            timedOut: false,
+            failedImageCount: 1,
+            hasViewportText: true
+        )
+        XCTAssertEqual(LocalEPUBReadinessPolicy.evaluate(readableViewportBrokenImage), .ready)
+
         let timedOutText = LocalEPUBReadySignal(
             navigationRevision: 1,
             documentURL: docURL,
@@ -1276,5 +1334,130 @@ final class LocalBookmarkNavigationTests: XCTestCase {
             usesOriginalEPUB: true,
             selectionChapterIndex: 10
         ))
+    }
+
+    func testOriginalEPUBViewportReadinessFailsWhenFirstScreenHasFullViewportBrokenImageAndBodyTextBelow() async throws {
+        let html = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml">
+        <head><meta charset="utf-8"/><title>Broken Cover</title></head>
+        <body style="margin:0;padding:0;">
+          <img src="missing-cover.png" alt="封面" style="display:block;width:100vw;height:120vh;"/>
+          <p style="font-size:18px;line-height:1.8;padding:16px;">下方超过一屏才出现的正文段落，不应让空白首屏被判为已就绪。</p>
+        </body>
+        </html>
+        """
+        let signal = try await evaluateOriginalEPUBReadiness(xhtml: html, fileName: "broken-cover.xhtml")
+        XCTAssertFalse(signal.hasViewportText)
+        XCTAssertEqual(signal.contentKind, .imageOnly)
+        XCTAssertFalse(signal.hasVisibleImage)
+        XCTAssertEqual(signal.failedImageCount, 1)
+        XCTAssertFalse(signal.targetImagesReady)
+        XCTAssertEqual(
+            LocalEPUBReadinessPolicy.evaluate(signal),
+            .failed("图片加载失败或已损坏，请重试或返回目录")
+        )
+    }
+
+    func testOriginalEPUBViewportReadinessDegradesBrokenDecorativeImageWhenFirstScreenTextIsReadable() async throws {
+        let html = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml">
+        <head><meta charset="utf-8"/><title>Readable Mixed</title></head>
+        <body style="margin:0;padding:16px;">
+          <p style="font-size:18px;line-height:1.8;">首屏直接可见的正文内容，即使插图损坏也应允许降级继续阅读。</p>
+          <img src="missing-deco.png" alt="装饰图" style="display:block;width:120px;height:80px;"/>
+        </body>
+        </html>
+        """
+        let signal = try await evaluateOriginalEPUBReadiness(xhtml: html, fileName: "readable-mixed.xhtml")
+        XCTAssertTrue(signal.hasViewportText)
+        XCTAssertEqual(signal.contentKind, .mixed)
+        XCTAssertFalse(signal.hasVisibleImage)
+        XCTAssertEqual(signal.failedImageCount, 1)
+        XCTAssertTrue(signal.targetImagesReady)
+        XCTAssertEqual(LocalEPUBReadinessPolicy.evaluate(signal), .ready)
+    }
+
+    private func evaluateOriginalEPUBReadiness(xhtml: String, fileName: String) async throws -> LocalEPUBReadySignal {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("epub-viewport-readiness-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent(fileName)
+        try Data(xhtml.utf8).write(to: fileURL)
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        let messageHandler = OriginalEPUBReadinessNoOpMessageHandler()
+        config.userContentController.add(messageHandler, contentWorld: .defaultClient, name: "localProgress")
+        config.userContentController.add(messageHandler, contentWorld: .defaultClient, name: "localTap")
+        config.userContentController.addUserScript(WKUserScript(
+            source: LocalEPUBReadinessBridge.observationScript,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true,
+            in: .defaultClient
+        ))
+
+        let frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let window: UIWindow
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            window = UIWindow(windowScene: scene)
+            window.frame = frame
+        } else {
+            window = UIWindow(frame: frame)
+        }
+        let rootVC = UIViewController()
+        let webView = WKWebView(frame: frame, configuration: config)
+        webView.autoresizingMask = []
+        let delegate = OriginalEPUBReadinessLoadDelegate()
+        webView.navigationDelegate = delegate
+        rootVC.view.frame = frame
+        rootVC.view.addSubview(webView)
+        window.rootViewController = rootVC
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+        webView.frame = frame
+        webView.layoutIfNeeded()
+
+        defer {
+            webView.navigationDelegate = nil
+            webView.stopLoading()
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: "localProgress", contentWorld: .defaultClient)
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: "localTap", contentWorld: .defaultClient)
+            window.isHidden = true
+            window.rootViewController = nil
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            delegate.continuation = continuation
+            webView.loadFileURL(fileURL, allowingReadAccessTo: dir)
+        }
+
+        let arguments: [String: Any] = [
+            "revision": 1,
+            "fragment": "",
+            "css": "",
+            "progression": 0.0,
+            "preservePosition": false,
+            "isolatesFootnote": false,
+            "adaptsWideTables": false,
+            "fixedLayout": false,
+            "tableScrollLabel": "可横向滚动的表格"
+        ]
+        let rawResult = try await webView.callAsyncJavaScript(
+            LocalEPUBReadinessBridge.applyPositionScript,
+            arguments: arguments,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        let payload = try XCTUnwrap(rawResult as? [String: Any])
+        return LocalEPUBReadinessBridge.makeReadySignal(
+            from: payload,
+            navigationRevision: 1,
+            documentURL: fileURL,
+            fragment: nil
+        )
     }
 }
