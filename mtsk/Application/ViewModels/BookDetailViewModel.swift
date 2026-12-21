@@ -75,6 +75,10 @@ final class BookDetailViewModel: ObservableObject {
     /// Set by factories with container access; detail failures land in
     /// exports when present.
     private let appLogger: AppLogger?
+    private let sourceDefaultTypeLookup: (@Sendable (String) async -> String?)?
+    private let readingModeOverrideStore: BookReadingModeOverrideStore
+    private let runtimeKindStore: BookRuntimeKindStore
+    private var readingModeResolutionVersion: UInt64 = 0
     private var chapterListViewModelKey: String?
     private var chapterListPrefetchTask: Task<Void, Never>?
     private var hasLoadedRemoteDetail = false
@@ -98,22 +102,30 @@ final class BookDetailViewModel: ObservableObject {
         appLogger: AppLogger? = nil,
         comicProgressRepository: (any ComicReadingProgressRepositoryProtocol)? = nil,
         localBook: LocalBook? = nil,
-        localLibrary: LocalBookLibrary? = nil
+        localLibrary: LocalBookLibrary? = nil,
+        readingModeOverrideStore: BookReadingModeOverrideStore? = nil,
+        runtimeKindStore: BookRuntimeKindStore? = nil,
+        sourceDefaultTypeLookup: (@Sendable (String) async -> String?)? = nil
     ) {
         let isLocal = localBook != nil
         let resolvedBookID = localBook?.detailBookID ?? trimmedNonEmptyString(preferredBookID) ?? item.id
         let initialURLs: [String?] = [item.detailUrl, item.url]
-        let initialOverride = isLocal ? BookReadingModeOverride.auto : BookReadingModeOverrideStore.shared.mode(
+        let resolvedOverrideStore = readingModeOverrideStore ?? .shared
+        let resolvedRuntimeKindStore = runtimeKindStore ?? .shared
+        let initialOverride = isLocal ? BookReadingModeOverride.auto : resolvedOverrideStore.mode(
             sourceID: item.sourceID,
             bookID: resolvedBookID,
             urls: initialURLs
         )
         self.item = item
         self.bookID = resolvedBookID
+        self.readingModeOverrideStore = resolvedOverrideStore
+        self.runtimeKindStore = resolvedRuntimeKindStore
+        self.sourceDefaultTypeLookup = sourceDefaultTypeLookup
         self.readingModeOverride = initialOverride
         self.localBook = localBook
         self.localLibrary = localLibrary
-        self.currentSourceType = isLocal ? "text" : (BookRuntimeKindStore.shared.sourceType(
+        self.currentSourceType = isLocal ? "text" : (resolvedRuntimeKindStore.sourceType(
             sourceID: item.sourceID,
             bookID: resolvedBookID,
             urls: initialURLs
@@ -398,7 +410,7 @@ final class BookDetailViewModel: ObservableObject {
         do {
             if isBookWorldPlaceholderURL(item.detailUrl) {
                 detail = fallbackDetail()
-                currentSourceType = item.sourceType ?? "text"
+                await updateCurrentSourceType(sourceID: item.sourceID)
                 errorMessage = "这个分类结果缺少详情链接，暂时只能展示列表信息。"
                 await checkBookshelfStatus()
                 return
@@ -821,6 +833,7 @@ final class BookDetailViewModel: ObservableObject {
         sourceID: String,
         catalog: ChapterCatalogSnapshot
     ) {
+        _ = nextReadingModeResolutionVersion()
         self.currentSourceType = targetSourceType
         self.detail = prepared.targetDetail
         self.bookID = prepared.targetBookID
@@ -868,6 +881,7 @@ final class BookDetailViewModel: ObservableObject {
         guard sourceSwitchOperationID == operationID else { return false }
         guard let catalog = try? await ChapterCatalogSnapshot.prepare(chapters: conflict.prepared.targetChapters),
               sourceSwitchOperationID == operationID else { return false }
+        _ = nextReadingModeResolutionVersion()
         self.bookID = conflict.targetBookID
         self.detail = targetDetail
         self.currentSourceType = targetSourceType
@@ -945,6 +959,7 @@ final class BookDetailViewModel: ObservableObject {
         let targetProgress = try? await progressRepository.fetch(bookID: prepared.targetBookID)
         let targetExtra = try? await bookExtraRepository.fetch(bookID: prepared.targetBookID)
         let catalog = try? await ChapterCatalogSnapshot.prepare(chapters: prepared.targetChapters)
+        _ = nextReadingModeResolutionVersion()
         self.currentSourceType = targetSourceType
         self.detail = prepared.targetDetail
         self.bookID = prepared.targetBookID
@@ -1254,18 +1269,29 @@ final class BookDetailViewModel: ObservableObject {
         }
     }
 
-    /// 手动切换单书阅读模式：仅写入独立 override 存储，不修改书源规则、不清除阅读进度。
-    func setReadingModeOverride(_ mode: BookReadingModeOverride) async {
-        guard !isLocalBook else { return }
-        let sourceID = currentSourceID
-        BookReadingModeOverrideStore.shared.set(
-            mode,
-            sourceID: sourceID,
-            bookID: bookID,
-            urls: readingModeOverrideURLs
-        )
-        readingModeOverride = mode
+    @discardableResult
+    private func nextReadingModeResolutionVersion() -> UInt64 {
+        readingModeResolutionVersion &+= 1
+        return readingModeResolutionVersion
+    }
+
+    @discardableResult
+    private func applyReadingModeResolution(
+        expectedMode: BookReadingModeOverride,
+        sourceID: String,
+        alwaysRebuildCatalog: Bool
+    ) async -> Bool {
+        let version = nextReadingModeResolutionVersion()
+        readingModeOverride = expectedMode
         let resolved = await resolveSourceType(sourceID: sourceID)
+        guard readingModeResolutionVersion == version,
+              currentSourceID == sourceID,
+              currentStoredReadingModeOverride() == expectedMode else {
+            return false
+        }
+        guard alwaysRebuildCatalog || resolved != currentSourceType else {
+            return true
+        }
         let previousChapters = chapterListViewModel?.chapters
         let previousSnapshot = chapterListViewModel?.catalogSnapshot
         currentSourceType = resolved
@@ -1279,7 +1305,39 @@ final class BookDetailViewModel: ObservableObject {
                 isPersistedBookshelfEntry: isInBookshelf
             )
         }
+        return true
+    }
+
+    /// 手动切换书源级阅读模式：仅写入独立 override 存储，不修改书源规则、不清除阅读进度。
+    func setReadingModeOverride(_ mode: BookReadingModeOverride) async {
+        guard !isLocalBook else { return }
+        let sourceID = currentSourceID
+        readingModeOverrideStore.set(
+            mode,
+            sourceID: sourceID,
+            bookID: bookID,
+            urls: readingModeOverrideURLs
+        )
+        guard await applyReadingModeResolution(
+            expectedMode: mode,
+            sourceID: sourceID,
+            alwaysRebuildCatalog: true
+        ) else {
+            return
+        }
         postBookshelfDidChange()
+    }
+
+    /// 响应其他页面或备份恢复造成的书源级阅读模式变化，同步存活详情页状态。
+    func syncReadingModeOverrideFromStore() async {
+        guard !isLocalBook else { return }
+        let stored = currentStoredReadingModeOverride()
+        guard stored != readingModeOverride else { return }
+        _ = await applyReadingModeResolution(
+            expectedMode: stored,
+            sourceID: currentSourceID,
+            alwaysRebuildCatalog: false
+        )
     }
 
     private var readingModeOverrideURLs: [String?] {
@@ -1287,7 +1345,7 @@ final class BookDetailViewModel: ObservableObject {
     }
 
     private func currentStoredReadingModeOverride() -> BookReadingModeOverride {
-        BookReadingModeOverrideStore.shared.mode(
+        readingModeOverrideStore.mode(
             sourceID: currentSourceID,
             bookID: bookID,
             urls: readingModeOverrideURLs
@@ -1301,14 +1359,18 @@ final class BookDetailViewModel: ObservableObject {
     ) async -> String {
         let resolvedBookID = targetBookID ?? bookID
         let resolvedURLs = targetURLs ?? [detail?.chapterListUrl, detail?.url, item.detailUrl, item.url]
-        if let perBook = BookRuntimeKindStore.shared.sourceType(
+        if let perBook = runtimeKindStore.sourceType(
             sourceID: sourceID,
             bookID: resolvedBookID,
             urls: resolvedURLs
         ) {
             return perBook
         }
-        if let stored = try? await sourceRepository.fetchSource(alias: sourceID) {
+        if let sourceDefaultTypeLookup {
+            if let lookedUp = await sourceDefaultTypeLookup(sourceID) {
+                return lookedUp
+            }
+        } else if let stored = try? await sourceRepository.fetchSource(alias: sourceID) {
             return stored.normalized.sourceType
         }
         if sourceID == item.sourceID {
@@ -1318,12 +1380,24 @@ final class BookDetailViewModel: ObservableObject {
     }
 
     private func updateCurrentSourceType(sourceID: String) async {
-        readingModeOverride = BookReadingModeOverrideStore.shared.mode(
+        let version = nextReadingModeResolutionVersion()
+        let expectedMode = readingModeOverrideStore.mode(
             sourceID: sourceID,
             bookID: bookID,
             urls: readingModeOverrideURLs
         )
-        currentSourceType = await resolveSourceType(sourceID: sourceID)
+        readingModeOverride = expectedMode
+        let resolved = await resolveSourceType(sourceID: sourceID)
+        guard readingModeResolutionVersion == version,
+              currentSourceID == sourceID,
+              readingModeOverrideStore.mode(
+                  sourceID: sourceID,
+                  bookID: bookID,
+                  urls: readingModeOverrideURLs
+              ) == expectedMode else {
+            return
+        }
+        currentSourceType = resolved
     }
 
     private func prepareChapterListViewModel(
@@ -1389,7 +1463,15 @@ final class BookDetailViewModel: ObservableObject {
             }
             // 目录脚本可能按书改了类型（听书分类的书是音频），载入后重新判定。
             guard let self, !Task.isCancelled, let sourceID = self.detail?.sourceID else { return }
+            let expectedMode = self.currentStoredReadingModeOverride()
+            let version = self.readingModeResolutionVersion
             let resolved = await self.resolveSourceType(sourceID: sourceID)
+            guard !Task.isCancelled,
+                  self.readingModeResolutionVersion == version,
+                  self.currentSourceID == sourceID,
+                  self.currentStoredReadingModeOverride() == expectedMode else {
+                return
+            }
             if resolved != self.currentSourceType {
                 self.currentSourceType = resolved
                 if let detail = self.detail {
@@ -1735,13 +1817,16 @@ final class BookDetailViewModel: ObservableObject {
     /// 只有目录直接命中缓存（脚本没跑、持久的类型记录可能已被挤掉）时才单独跑一次目录开头。
     func resolveRuntimeMediaTypeBeforeOpening() async {
         guard let detail else { return }
-        let manualOverride = BookReadingModeOverrideStore.shared.mode(
-            sourceID: detail.sourceID,
+        let sourceID = detail.sourceID
+        let previousOverride = readingModeOverride
+        let manualOverride = readingModeOverrideStore.mode(
+            sourceID: sourceID,
             bookID: bookID,
             urls: readingModeOverrideURLs
         )
         readingModeOverride = manualOverride
         if let manualType = manualOverride.sourceTypeValue {
+            _ = nextReadingModeResolutionVersion()
             if currentSourceType != manualType {
                 currentSourceType = manualType
                 chapterListViewModelKey = nil
@@ -1749,17 +1834,25 @@ final class BookDetailViewModel: ObservableObject {
             }
             return
         }
+        if previousOverride != .auto {
+            guard await applyReadingModeResolution(
+                expectedMode: .auto,
+                sourceID: sourceID,
+                alwaysRebuildCatalog: false
+            ) else {
+                return
+            }
+        }
         guard supportsTextReader else { return }
         let tocURL = resolvedChapterListURL(for: detail)
         let urls = [detail.chapterListUrl, detail.url, item.detailUrl, tocURL]
-        let kinds = BookRuntimeKindStore.shared
-        if kinds.sourceType(sourceID: detail.sourceID, bookID: bookID, urls: urls) == nil,
-           !kinds.wasChecked(sourceID: detail.sourceID, urls: urls) {
-            guard let stored = try? await sourceRepository.fetchSource(alias: detail.sourceID),
+        let kinds = runtimeKindStore
+        if kinds.sourceType(sourceID: sourceID, bookID: bookID, urls: urls) == nil,
+           !kinds.wasChecked(sourceID: sourceID, urls: urls) {
+            guard let stored = try? await sourceRepository.fetchSource(alias: sourceID),
                   let rule = stored.normalized.legadoSource?.ruleToc?.chapterList,
                   rule.contains("book.type") else { return }
             let useCase = fetchChapterListUseCase
-            let sourceID = detail.sourceID
             let bookContext = legadoBookContext(from: detail, url: tocURL)
             let join = Task {
                 try? await useCase.readerOpeningCatalogResult(
@@ -1782,8 +1875,12 @@ final class BookDetailViewModel: ObservableObject {
                 if checked { kinds.markChecked(sourceID: sourceID, urls: urls) }
             }
         }
-        let resolved = await resolveSourceType(sourceID: detail.sourceID)
-        guard resolved != currentSourceType else { return }
+        let version = nextReadingModeResolutionVersion()
+        let resolved = await resolveSourceType(sourceID: sourceID)
+        guard readingModeResolutionVersion == version,
+              currentSourceID == sourceID,
+              currentStoredReadingModeOverride() == .auto,
+              resolved != currentSourceType else { return }
         currentSourceType = resolved
         chapterListViewModelKey = nil
         prepareChapterListViewModel(for: detail, initialChapters: chapterListViewModel?.chapters, initialCatalogSnapshot: chapterListViewModel?.catalogSnapshot, initialProgress: currentProgress)

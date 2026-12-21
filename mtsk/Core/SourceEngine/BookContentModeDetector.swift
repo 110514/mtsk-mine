@@ -36,7 +36,7 @@ struct BookContentDetectionInput: Sendable, Equatable {
 
 /// 多级阅读模式解析命中来源。
 enum BookContentModeResolutionSource: String, Sendable, Equatable {
-    /// 用户手动指定阅读模式（最高优先级，预留给单书手动模式覆盖）。
+    /// 用户手动指定阅读模式（最高优先级，书源级手动模式覆盖）。
     case manualOverride
     /// 已根据实际正文内容确认并缓存的类型。
     case confirmedContent

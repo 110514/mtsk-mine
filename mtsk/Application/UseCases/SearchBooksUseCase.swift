@@ -1474,7 +1474,7 @@ struct SourceCheckService {
         }
 
         let nextChapterURL = readableChapters.dropFirst().first?.url ?? firstChapter.url
-        let runtimeKind = await BookRuntimeKindStore.shared.sourceType(
+        let runtimeKind = await BookRuntimeKindStore.shared.automaticSourceType(
             sourceID: source.alias, urls: [item.detailUrl, detail.url, chapterListURL]
         )
         let itemKind = (item.sourceType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1502,22 +1502,12 @@ struct SourceCheckService {
             contentOutput = try await runChapterContentForProbe()
         }
         try Task.checkCancellation()
-        let readable: Bool
-        switch kind {
-        case "audio", "video":
-            let url = URL(string: contentOutput.0.cleanContent.trimmingCharacters(in: .whitespacesAndNewlines))
-            readable = ["http", "https"].contains(url?.scheme?.lowercased() ?? "") && url?.host?.isEmpty == false
-        case "comic":
-            if case .success(let images) = ComicImageListExtractor.extract(
-                from: contentOutput.0.rawContent, chapterURL: contentOutput.0.finalURL ?? firstChapter.url
-            ) {
-                readable = !images.isEmpty
-            } else {
-                readable = false
-            }
-        default:
-            readable = ReadingDataHealth.isReadableChapterContent(contentOutput.0, requestedURL: firstChapter.url)
-        }
+        let readable = Self.isProbeChapterContentReadable(
+            contentOutput.0,
+            report: contentOutput.1,
+            chapterURL: firstChapter.url,
+            expectedKind: kind
+        )
         guard readable else {
             collector.report(stage: "\(stagePrefix).chapterContent", outcome: .fail, message: "正文为空或不可读")
             return ["\(groupPrefix)正文失效"]
@@ -1525,6 +1515,51 @@ struct SourceCheckService {
         collector.report(stage: "\(stagePrefix).chapterContent", outcome: .success)
 
         return []
+    }
+
+    static func isProbeChapterContentReadable(
+        _ content: ChapterContentModel,
+        report: SourceRunReport? = nil,
+        chapterURL: String,
+        expectedKind: String
+    ) -> Bool {
+        let normalizedKind = expectedKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalizedKind {
+        case "audio", "video":
+            let url = URL(string: content.cleanContent.trimmingCharacters(in: .whitespacesAndNewlines))
+            return ["http", "https"].contains(url?.scheme?.lowercased() ?? "") && url?.host?.isEmpty == false
+        case "comic":
+            if case .success(let images) = ComicImageListExtractor.extract(
+                from: content.rawContent, chapterURL: content.finalURL ?? chapterURL
+            ) {
+                return !images.isEmpty
+            }
+            return false
+        default:
+            if ReadingDataHealth.isReadableChapterContent(content, requestedURL: chapterURL) {
+                return true
+            }
+            guard let detected = BookContentModeDetector.detect(
+                content: content,
+                chapterURL: chapterURL,
+                report: report
+            ) else {
+                return false
+            }
+            switch detected {
+            case .audio, .video:
+                return true
+            case .comic:
+                if case .success(let images) = ComicImageListExtractor.extract(
+                    from: content.rawContent, chapterURL: content.finalURL ?? chapterURL
+                ) {
+                    return !images.isEmpty
+                }
+                return false
+            case .text, .file:
+                return false
+            }
+        }
     }
 
     private func hasSearchRule(_ source: StoredSource) -> Bool {

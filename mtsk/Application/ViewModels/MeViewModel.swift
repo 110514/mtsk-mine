@@ -2886,6 +2886,10 @@ final class MeViewModel: ObservableObject {
             userDefaults.removeObject(forKey: ReaderLongPressSelectionPreference.legacyTrialStorageKey)
         }
         speechProfiles?.restoreLegacySpeechSettings(keys: speechKeys)
+        if userDefaults === UserDefaults.standard,
+           ordinarySettings.contains(where: { $0.key == BookReadingModeOverrideStore.storageKey }) {
+            BookReadingModeOverrideStore.shared.reloadFromDefaults()
+        }
         return globalAppearanceFallback
     }
 
