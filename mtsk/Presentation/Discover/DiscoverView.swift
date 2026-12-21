@@ -389,11 +389,6 @@ struct DiscoverView: View {
         return values.prefix(3).joined(separator: " · ")
     }
 
-    /// 入口上显示当前已选条件；没有可摘要的值就只显示「筛选」。
-    private var controlsSummary: String {
-        activeControlsSummary ?? String(localized: "筛选")
-    }
-
     /// 书源自带的控件（搜索、刷新、登录、各类下拉）放在底部弹窗里，页面本身只留列表。
     /// 下拉选择后保持打开、立刻刷新下面的书；按钮和文本提交后自动收起，结果直接可见。
     private var controlsSheet: some View {

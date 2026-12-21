@@ -159,8 +159,6 @@ private struct RootHomeHeaderMetrics {
     var textButtonSpacing: CGFloat { isCompactPhone ? 8 : 14 }
     var folderIconSize: CGFloat { isCompactPhone ? 21 : 22 }
     var actionIconSize: CGFloat { isCompactPhone ? 20 : 21 }
-    var backIconSize: CGFloat { isCompactPhone ? 19 : 20 }
-    var textButtonSize: CGFloat { isCompactPhone ? 16 : 17 }
     var discoverTitleSize: CGFloat { isCompactPhone ? 17 : 18 }
     /// 香色首页导航栏：UIKit 标准 44pt，图标贴边 8pt（加 44pt 点击区后视觉边距约 16pt）。
     var bookshelfHorizontalPadding: CGFloat { 8 }
@@ -2471,10 +2469,6 @@ struct RootView: View {
                     homeMode = .bookshelf
                 }
             }
-    }
-
-    private func showRootToast(_ message: String) {
-        appState.showToast(message)
     }
 
     private func loadDiscoverUITestFixture() async {

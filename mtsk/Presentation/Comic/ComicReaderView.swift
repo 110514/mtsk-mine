@@ -271,10 +271,6 @@ import UIKit
         }
     }
 
-    private func refreshEngineContent() {
-        // 模式切换由 id 重建引擎；章节内容由会话缓冲驱动。
-    }
-
     // MARK: - 工具栏（参考漫画阅读页：深色顶栏导航 + 深色底栏四 tab + 右下进度浮标）
 
     /// chrome 常深色，不跟随系统浅色/深色模式；色板与文字阅读器共享。

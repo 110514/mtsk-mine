@@ -185,8 +185,6 @@ enum BookDetailAppearanceKind: Equatable {
 
     // MARK: 头部（左封面、右侧标签 / 书名 / 作者）
 
-    var heroAlignment: VerticalAlignment { .bottom }
-
     /// 夜阑的封面是铺开的，不用这里的预设（`yelanHero` 自己按屏宽算）。
     var heroCoverPreset: AppBookCoverPreset {
         switch self {
@@ -204,8 +202,6 @@ enum BookDetailAppearanceKind: Equatable {
     }
     var heroCoverShadowRadius: CGFloat { self == .dengxia ? 10 : 16 }
     var heroCoverShadowY: CGFloat { self == .dengxia ? 6 : 10 }
-
-    var usesPlainHeroTags: Bool { self == .dengxia }
 
     var usesDengxiaTitleStyle: Bool { self == .dengxia }
 
@@ -325,9 +321,6 @@ enum ShelfListAppearanceKind: Equatable {
 
     /// 列表底透明，透出首页的宣纸（灯下）。
     var hasTransparentBackground: Bool { self == .dengxia }
-
-    /// 「停更」「N 章未读」只留文字，不铺胶囊底（灯下）。
-    var usesPlainTags: Bool { self == .dengxia }
 
     /// 书名使用灯下的系统字体样式。
     var usesDengxiaTitleStyle: Bool { self == .dengxia }

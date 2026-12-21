@@ -1010,10 +1010,6 @@ struct SourceCheckResult: Codable, Hashable, Identifiable {
         case .skipped, .cancelled: return false
         }
     }
-
-    var resolvedCheckMode: SourceCheckMode {
-        checkMode ?? .full
-    }
 }
 
 struct SourceCheckOptions: Codable, Hashable, Sendable {
