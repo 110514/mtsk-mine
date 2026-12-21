@@ -46,7 +46,7 @@ enum ReaderDialogueHighlightRenderer {
                 let denominator = max(last, 1)
                 let colors: [UIColor]
                 if settings.mode == .gradient {
-                    colors = rotated(palette, by: depth)
+                    colors = depth == 0 ? palette : gradientRamp(between: rotated(stops, by: depth))
                 } else {
                     colors = palette
                 }

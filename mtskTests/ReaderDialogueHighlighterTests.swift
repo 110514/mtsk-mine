@@ -221,23 +221,23 @@ final class ReaderDialogueHighlighterTests: XCTestCase {
     }
 
     func testSolidNestedQuotesAllUseOuterColorAndPaintBothQuoteLevels() {
-        XCTAssertEqual(colorCodes("A“B‘C’D”E", mode: .solid), ".RRRRRRR.")
-        XCTAssertEqual(colorCodes("A\"B'C'D\"E", mode: .solid), ".RRRRRRR.")
+        XCTAssertEqual(colorCodes("甲“乙‘丙’丁”戊", mode: .solid), ".RRRRRRR.")
+        XCTAssertEqual(colorCodes("甲\"乙'丙'丁\"戊", mode: .solid), ".RRRRRRR.")
     }
 
     func testAlternatingNestedQuoteUsesNextColorAndRestoresOuterColor() {
-        XCTAssertEqual(colorCodes("A“B‘C’D”E“F”", mode: .alternating), ".RRGGGRR.GGG")
-        XCTAssertEqual(colorCodes("A\"B'C'D\"E\"F\"", mode: .alternating), ".RRGGGRR.GGG")
+        XCTAssertEqual(colorCodes("甲“乙‘丙’丁”戊“己”", mode: .alternating), ".RRGGGRR.GGG")
+        XCTAssertEqual(colorCodes("甲\"乙'丙'丁\"戊\"己\"", mode: .alternating), ".RRGGGRR.GGG")
     }
 
     func testMixedNestedQuotesPaintQuoteMarksAndSwitchInnerColor() {
-        XCTAssertEqual(colorCodes("A“B‘C’D”E", mode: .mixed), ".RGGBRBR.")
-        XCTAssertEqual(colorCodes("A\"B'C'D\"E", mode: .mixed), ".RGGBRBR.")
+        XCTAssertEqual(colorCodes("甲“乙‘丙’丁”戊", mode: .mixed), ".RGGBRBR.")
+        XCTAssertEqual(colorCodes("甲\"乙'丙'丁\"戊", mode: .mixed), ".RGGBRBR.")
     }
 
     func testGradientNestedQuotesPaintQuoteMarksAndShiftInnerPalette() {
-        XCTAssertEqual(colorCodes("A“B‘C’D”E", mode: .gradient), ".R+GBR+B.")
-        XCTAssertEqual(colorCodes("A\"B'C'D\"E", mode: .gradient), ".R+GBR+B.")
+        XCTAssertEqual(colorCodes("甲“乙‘丙’丁”戊", mode: .gradient), ".R+GBR+B.")
+        XCTAssertEqual(colorCodes("甲\"乙'丙'丁\"戊", mode: .gradient), ".R+GBR+B.")
     }
 
     func testLenticularBracketsFollowAllColorModesAndPaintTheirMarks() {
