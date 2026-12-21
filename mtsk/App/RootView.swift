@@ -2787,7 +2787,6 @@ struct RootView: View {
             viewModel: ReadingHistoryViewModel(
                 progressRepository: container.progressRepository,
                 sourceRepository: container.sourceRepository,
-                bookExtraRepository: container.bookExtraRepository,
                 localBookLibrary: localBookLibrary
             ),
             onOpenBook: { item in
