@@ -16,6 +16,7 @@ final class OpenAICompatibleTTSProvider: TTSProvider, Sendable {
 
     let baseURL: String
     let defaultModel: String
+    let configuredVoice: String
     let apiKeyProvider: @Sendable () -> String
     private let urlSession: URLSession
 
@@ -24,6 +25,7 @@ final class OpenAICompatibleTTSProvider: TTSProvider, Sendable {
         displayName: String = "OpenAI 兼容协议",
         baseURL: String = "https://api.openai.com/v1",
         defaultModel: String = "tts-1",
+        configuredVoice: String = "",
         apiKeyProvider: @escaping @Sendable () -> String,
         urlSession: URLSession = .shared
     ) {
@@ -31,6 +33,7 @@ final class OpenAICompatibleTTSProvider: TTSProvider, Sendable {
         self.displayName = displayName
         self.baseURL = baseURL
         self.defaultModel = defaultModel
+        self.configuredVoice = configuredVoice.trimmingCharacters(in: .whitespacesAndNewlines)
         self.apiKeyProvider = apiKeyProvider
         self.urlSession = urlSession
         self.credentialSchema = TTSProviderKind.openAICompatible.defaultCredentialSchema
@@ -56,6 +59,7 @@ final class OpenAICompatibleTTSProvider: TTSProvider, Sendable {
             displayName: profile.name,
             baseURL: profile.endpoint.isEmpty ? "https://api.openai.com/v1" : profile.endpoint,
             defaultModel: profile.model,
+            configuredVoice: profile.voice,
             apiKeyProvider: { [profile] in
                 profile.loadCredential("apiKey", from: secureStore)
             },
@@ -100,7 +104,10 @@ final class OpenAICompatibleTTSProvider: TTSProvider, Sendable {
         urlRequest.timeoutInterval = 30
 
         let selectedModel = defaultModel.isEmpty ? "tts-1" : defaultModel
-        let selectedVoice = (request.voice?.isEmpty ?? true) ? "alloy" : request.voice!
+        let requestedVoice = request.voice?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let selectedVoice = !requestedVoice.isEmpty
+            ? requestedVoice
+            : (!configuredVoice.isEmpty ? configuredVoice : "alloy")
 
         let payload: [String: Any] = [
             "model": selectedModel,
@@ -137,8 +144,17 @@ final class OpenAICompatibleTTSProvider: TTSProvider, Sendable {
     }
 
     func testConnection() async throws {
+        // A self-hosted service may only accept its custom voices. Prefer
+        // the configured selection; when none is selected, use a voice the
+        // server actually advertises instead of assuming OpenAI's "alloy".
+        let voice: String?
+        if !configuredVoice.isEmpty {
+            voice = configuredVoice
+        } else {
+            voice = (try? await fetchRemoteVoices())?.first?.id
+        }
         _ = try await synthesize(
-            TTSSynthesisRequest(text: "测试", profileID: UUID())
+            TTSSynthesisRequest(text: "测试", voice: voice, profileID: UUID())
         )
     }
 
