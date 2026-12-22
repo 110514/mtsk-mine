@@ -443,6 +443,7 @@ enum ConfigTransferCatalog {
 
     private static let interfaceSwitches: [ConfigTransferSwitch] = [
         ConfigTransferSwitch("home.showReadingStatsTab", .bool, "首页显示阅读统计", .interface),
+        ConfigTransferSwitch("home.showReadingProgressCard", .bool, "首页显示阅读进度", .interface),
         ConfigTransferSwitch("sourceCheck.showBanner", .bool, "显示书源检测横幅", .interface),
         ConfigTransferSwitch("discover.displayMode", .string, "发现页展示模式", .interface,
                              validator: stringIn(["followTheme", "list", "curated"])),
