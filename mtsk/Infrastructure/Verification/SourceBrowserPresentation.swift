@@ -22,7 +22,15 @@ struct SourceBrowserOptions: Sendable {
     init(json: String = "") {
         guard let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        isCustom = !object.isEmpty
+        // Only layout/presentation keys switch to the custom sheet. Web-page
+        // configuration such as userAgent must keep the default presentation
+        // (system pageSheet / commentSheet) unchanged.
+        let layoutKeys: Set<String> = [
+            "heightPercentage", "setHalfExpandedRatio", "widthPercentage",
+            "maxWidth", "expandedCornersRadius", "isHideable",
+            "dismissOnTouchOutside", "webViewInitialScale"
+        ]
+        isCustom = object.keys.contains { layoutKeys.contains($0) }
         func number(_ key: String) -> CGFloat? {
             if let value = object[key] as? NSNumber { return CGFloat(value.doubleValue) }
             if let value = object[key] as? String, let number = Double(value) { return CGFloat(number) }
