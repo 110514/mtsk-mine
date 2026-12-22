@@ -18,7 +18,7 @@
 #   ./tools/setup_local_xcode.sh --check    # 只体检，不动系统
 #   ./tools/setup_local_xcode.sh --os       # 只做系统升级（需重启）
 #   ./tools/setup_local_xcode.sh --xcode   # 只装 Xcode
-#   ./tools/setup_local_xcode.sh            # 全流程
+#   ./tools/setup_local_xcode.sh            # 只检查当前环境
 
 set -euo pipefail
 
@@ -26,12 +26,13 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 TARGET_OS="macOS Tahoe 26.7.4"
+TARGET_OS_VERSION="26.7.4"
 XCODE_VERSION="27.2"
 
 DO_CHECK=0
 DO_OS=0
 DO_XCODE=0
-[ $# -eq 0 ] && { DO_CHECK=1; DO_OS=1; DO_XCODE=1; }
+[ $# -eq 0 ] && DO_CHECK=1
 
 for arg in "$@"; do
   case "$arg" in
@@ -138,7 +139,7 @@ do_os() {
 
   info "下载 $TARGET_OS 安装包…"
   softwareupdate --fetch-full-installer \
-    --installer-package "macOS Tahoe 26.7.4,17.9GB" \
+    --full-installer-version "$TARGET_OS_VERSION" \
     --verbose || die "下载失败（检查网络）"
 
   echo
@@ -176,7 +177,7 @@ do_xcode() {
     echo "  3. 下载得到的 Xcode_${XCODE_VERSION}.xip 双击解压（会解到 /Applications）"
     echo
     echo "如果嫌麻烦，用命令行工具下载（需先装 xcodes）："
-    echo "  curl -fsSL https://raw.githubusercontent.com/xcodesorg/xcodes/main/install.sh | bash"
+    echo "  安装说明：https://github.com/XcodesOrg/xcodes#installation"
     echo "  xcodes install $XCODE_VERSION"
     echo "  xcodes select $XCODE_VERSION"
     echo

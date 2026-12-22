@@ -122,13 +122,19 @@ struct LegadoLoginUIRow: Decodable, Hashable, Identifiable, Sendable {
         if let text = try? container.decodeIfPresent(String.self, forKey: .defaultValue) {
             self.defaultValue = text
         } else if let number = try? container.decodeIfPresent(Double.self, forKey: .defaultValue) {
-            self.defaultValue = number == number.rounded() ? String(Int(number)) : String(number)
+            self.defaultValue = Int(exactly: number).map(String.init) ?? String(number)
         } else if let flag = try? container.decodeIfPresent(Bool.self, forKey: .defaultValue) {
             self.defaultValue = flag ? "true" : "false"
         } else {
             self.defaultValue = nil
         }
         self.chars = ((try? container.decodeIfPresent([String].self, forKey: .chars)) ?? nil) ?? []
+    }
+
+    var isButton: Bool { type.lowercased() == "button" }
+
+    var isSelect: Bool {
+        ["select", "toggle"].contains(type.lowercased()) && !chars.isEmpty
     }
 
     /// 输入类行（非按钮 / 占位说明）才有可编辑的值。

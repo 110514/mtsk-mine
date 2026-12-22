@@ -1117,7 +1117,7 @@ final class LocalBackupSelectiveArchiveTests: XCTestCase {
                 offset: 0, createdAt: now, updatedAt: now, locator: nil, isInBookshelf: false
             )
         )
-        let extrasRepo = try XCTUnwrap(sourceFixture.container.backupBookDataStore?.bookExtras)
+        let extrasRepo = sourceFixture.container.backupBookDataStore.bookExtras
         try await extrasRepo.save(BookExtraEntry(bookID: "src::book-a", customCover: coverAName, customIntro: "简介A", groupID: nil, stopUpdate: false, totalChapterNum: 10, lastCheckTime: now, customTag: nil, extraJSON: nil))
         try await extrasRepo.save(BookExtraEntry(bookID: "src::book-b", customCover: coverAName, customIntro: "简介B", groupID: nil, stopUpdate: false, totalChapterNum: 20, lastCheckTime: now, customTag: nil, extraJSON: nil))
         try await extrasRepo.save(BookExtraEntry(bookID: "src::history-only", customCover: "https://example.com/h.jpg", customIntro: "历史简介", groupID: nil, stopUpdate: false, totalChapterNum: 5, lastCheckTime: now, customTag: nil, extraJSON: nil))
@@ -1137,7 +1137,7 @@ final class LocalBackupSelectiveArchiveTests: XCTestCase {
         // 2. 空白设备恢复：使用本机新生成的 UUID.jpg 文件名且可读出图片
         let report = try await targetFixture.coordinator.executeRestore(prepared: prepared, selectedItems: [.bookshelf])
         XCTAssertEqual(report.outcome, .completed)
-        let targetExtras = try XCTUnwrap(targetFixture.container.backupBookDataStore?.bookExtras)
+        let targetExtras = targetFixture.container.backupBookDataStore.bookExtras
         let restoredA = try await targetExtras.fetch(bookID: "src::book-a")
         let restoredB = try await targetExtras.fetch(bookID: "src::book-b")
         let restoredCoverA = try XCTUnwrap(restoredA?.customCover)
@@ -1386,6 +1386,7 @@ final class LocalBackupSelectiveArchiveTests: XCTestCase {
         XCTAssertNotNil(split.dayLayoutJSON)
     }
 
+    @MainActor
     func testSelectiveLocalProgressRestoreReportsMissingBookAndRecoversAfterImport() async throws {
         let baseDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("local-progress-missing-\(UUID().uuidString)", isDirectory: true)

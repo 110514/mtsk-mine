@@ -161,7 +161,7 @@ case "$MODE" in
       echo "用法：DEVICE_ID=<你的设备 id> $0 --device"
       exit 1
     fi
-    echo "· 真机构建 + 安装（设备 ${DEVICE_ID}）…"
+    echo "· 真机构建（设备 ${DEVICE_ID}）…"
     xcodebuild -project "$PROJECT" -scheme "$SCHEME" \
       -configuration Debug \
       -destination "id=$DEVICE_ID" \
