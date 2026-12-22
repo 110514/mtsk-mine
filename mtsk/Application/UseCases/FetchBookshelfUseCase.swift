@@ -45,8 +45,10 @@ struct FetchBookshelfUseCase {
         guard !progressEntries.isEmpty else { return [] }
 
         // 临时行先带上书自己记的封面路径（本地书的封面只有它），不查文件是否还在：补全时再核对。
-        var output = progressEntries.map {
-            makeBookshelfItem(from: $0, cachedCoverPath: $0.entry.coverLocalPath, catalog: nil, bookExtra: nil, sourceType: nil)
+        let parts = progressEntries.map { parsedEntryParts(from: $0.entry) }
+        var output = progressEntries.enumerated().map { index, progress in
+            makeBookshelfItem(from: progress, parts: parts[index], cachedCoverPath: progress.entry.coverLocalPath,
+                              catalog: nil, sourceType: nil, provisional: true)
         }
         if let onProvisional {
             let provisional = output
@@ -61,7 +63,7 @@ struct FetchBookshelfUseCase {
             func scheduleNext() {
                 guard let (index, entry) = iterator.next() else { return }
                 group.addTask {
-                    await self.enrichedItem(index: index, entry: entry, sourceTypes: sourceTypes)
+                    await self.enrichedItem(index: index, entry: entry, parts: parts[index], sourceTypes: sourceTypes)
                 }
             }
 
@@ -79,15 +81,17 @@ struct FetchBookshelfUseCase {
     }
 
     func itemForResuming(_ entry: ReadingProgressEntry) async -> BookshelfItemViewData {
-        let snapshot = BookshelfProgressSnapshot(entry: entry, comic: nil)
+        let extra = try? await bookExtraRepository?.fetch(bookID: entry.bookID)
+        let snapshot = BookshelfProgressSnapshot(entry: entry, comic: nil, extra: extra)
         let types = BookshelfSourceTypeLookup(repository: sourceRepository)
-        return await enrichedItem(index: 0, entry: snapshot, sourceTypes: types).item
+        return await enrichedItem(index: 0, entry: snapshot, parts: parsedEntryParts(from: entry), sourceTypes: types).item
     }
 
-    private func enrichedItem(index: Int, entry progress: BookshelfProgressSnapshot, sourceTypes: BookshelfSourceTypeLookup) async -> BookshelfEnrichment {
+    private func enrichedItem(
+        index: Int, entry progress: BookshelfProgressSnapshot,
+        parts: BookshelfEntryParts, sourceTypes: BookshelfSourceTypeLookup
+    ) async -> BookshelfEnrichment {
         let entry = progress.entry
-        let parts = parsedEntryParts(from: entry)
-
         async let coverPath = resolveCoverPath(
             localPath: entry.coverLocalPath,
             remoteURL: entry.coverURL
@@ -98,12 +102,10 @@ struct FetchBookshelfUseCase {
             detailURL: parts.detailURL,
             chapterURL: entry.chapterURL
         )
-        async let bookExtra = fetchBookExtra(bookID: entry.bookID)
         async let sourceType = sourceTypes.value(alias: parts.sourceID)
 
         let cachedCoverPath = await coverPath
         let catalogSummary = await catalog
-        let extra = await bookExtra
         let declaredSourceType = await sourceType
         // 书源默认类型之外叠加自动识别结果（手动模式 > 已确认正文类型 > 目录脚本声明），
         // 否则聚合源里的漫画/听书在书架上仍按文字书处理。
@@ -117,9 +119,9 @@ struct FetchBookshelfUseCase {
             index: index,
             item: makeBookshelfItem(
                 from: progress,
+                parts: parts,
                 cachedCoverPath: cachedCoverPath,
                 catalog: catalogSummary,
-                bookExtra: extra,
                 sourceType: resolvedSourceType
             )
         )
@@ -127,13 +129,13 @@ struct FetchBookshelfUseCase {
 
     private func makeBookshelfItem(
         from progress: BookshelfProgressSnapshot,
+        parts: BookshelfEntryParts,
         cachedCoverPath: String,
         catalog: BookshelfCatalogSummary?,
-        bookExtra: BookExtraEntry?,
-        sourceType: String?
+        sourceType: String?,
+        provisional: Bool = false
     ) -> BookshelfItemViewData {
         let entry = progress.entry
-        let parts = parsedEntryParts(from: entry)
         let declaredComic = BookSourceKind.isComic(sourceType)
         // Mixed sources can save comic and text positions for the same book. The
         // matching atomic write identifies a comic read even if the source is text.
@@ -142,9 +144,8 @@ struct FetchBookshelfUseCase {
                 && (declaredComic || position.updatedAt == entry.updatedAt) ? position : nil
         }
         let chapterIndex = comic?.chapterIndex ?? entry.locator?.chapterIndex ?? 0
-        let totalChapterNum = bookExtra?.totalChapterNum ?? 0
+        let totalChapterNum = progress.totalChapterNum
         let cachedChapterCount = catalog?.chapterCount ?? 0
-        let groupID = if let bookExtra { bookExtra.groupID } else { progress.groupID }
         let unread = Self.unreadChapterCount(
             totalChapterNum: totalChapterNum,
             cachedChapterCount: cachedChapterCount,
@@ -179,11 +180,11 @@ struct FetchBookshelfUseCase {
             sourceID: parts.sourceID,
             sourceType: sourceType,
             detailURL: parts.detailURL,
-            title: bookExtra?.customTitle ?? (entry.bookTitle.isEmpty ? "未命名书籍" : entry.bookTitle),
+            title: progress.customTitle ?? (entry.bookTitle.isEmpty ? "未命名书籍" : entry.bookTitle),
             originalTitle: entry.bookTitle,
             author: entry.author.isEmpty ? "未知作者" : entry.author,
             coverURL: entry.coverURL.isEmpty ? nil : entry.coverURL,
-            localCoverPath: customCoverPath(bookExtra) ?? (cachedCoverPath.isEmpty ? nil : cachedCoverPath),
+            localCoverPath: (provisional ? nil : customCoverPath(progress.customCover)) ?? (cachedCoverPath.isEmpty ? nil : cachedCoverPath),
             progressText: ReadingDataHealth.progressText(
                 chapterURL: entry.chapterURL,
                 chapterTitle: entry.chapterTitle,
@@ -193,7 +194,7 @@ struct FetchBookshelfUseCase {
             chapterTitle: entry.chapterTitle,
             chapterIndex: chapterIndex,
             cachedChapters: nil,
-            isUpdatePaused: bookExtra?.stopUpdate ?? false,
+            isUpdatePaused: progress.stopUpdate,
             createdAt: entry.createdAt,
             updatedAt: entry.updatedAt,
             unreadChapterCount: unread,
@@ -203,7 +204,7 @@ struct FetchBookshelfUseCase {
             latestCachedChapterTitle: catalog?.latestChapterTitle,
             cachedChapterListURL: catalog?.catalogURL,
             cachedCatalogRevision: catalog?.cacheRevision,
-            groupID: groupID,
+            groupID: progress.groupID,
             storedWholeBookProgress: storedWholeBookProgress
         )
     }
@@ -222,8 +223,8 @@ struct FetchBookshelfUseCase {
         return max(remaining - (hasReadCurrentChapter ? 1 : 0), 0)
     }
 
-    private func customCoverPath(_ extra: BookExtraEntry?) -> String? {
-        guard let name = extra?.customCover, let url = BookCustomCoverFiles.url(for: name),
+    private func customCoverPath(_ name: String?) -> String? {
+        guard let name, let url = BookCustomCoverFiles.url(for: name),
               FileManager.default.fileExists(atPath: url.path) else { return nil }
         return url.path
     }
@@ -291,6 +292,8 @@ struct FetchBookshelfUseCase {
               fetchedAts.contains(where: { abs($0 - stored.cacheFetchedAt) < 0.001 }) else { return false }
         let storedKey = normalizedChapterURLMatchText(stored.cacheChapterListURL)
         for candidate in directCandidates {
+            // 同一个目录刚通过时间戳校验，无需再读一次。
+            if candidate == stored.cacheChapterListURL { return true }
             guard let rows = try? await repository.chapterListFetchedAt(sourceID: sourceID, chapterListURL: candidate),
                   !rows.isEmpty else { continue }
             return normalizedChapterURLMatchText(candidate) == storedKey
@@ -360,11 +363,6 @@ struct FetchBookshelfUseCase {
                   !ReadingDataHealth.urlsMatch(candidate, chapter.url) else { return nil }
             return candidate
         }.first
-    }
-
-    private func fetchBookExtra(bookID: String) async -> BookExtraEntry? {
-        guard let bookExtraRepository else { return nil }
-        return try? await bookExtraRepository.fetch(bookID: bookID)
     }
 
     private struct BookshelfEntryParts {

@@ -1001,10 +1001,6 @@ struct SourceCheckResult: Codable, Hashable, Identifiable {
         case .skipped, .cancelled: return false
         }
     }
-
-    var resolvedCheckMode: SourceCheckMode {
-        checkMode ?? .full
-    }
 }
 
 struct SourceCheckOptions: Codable, Hashable, Sendable {
@@ -1288,6 +1284,10 @@ struct SourceCheckService {
                     failureGroups.append("搜索失效")
                     collector.report(stage: "search", outcome: .fail, message: "搜索结果为空")
                 }
+            } else if firstDiscoveryAction(in: source)?.canRun == true {
+                // 发现专用源：没有搜索规则但有可用发现入口，属于健康源。
+                // 搜索阶段按跳过处理，不写失败组，避免全量检测+自动禁用时误伤。
+                collector.report(stage: "search", outcome: .skipped, message: "无搜索规则，走发现入口")
             } else {
                 failureGroups.append("搜索链接规则为空")
                 collector.report(stage: "search", outcome: .fail, message: "搜索链接规则为空")
@@ -1365,8 +1365,8 @@ struct SourceCheckService {
             return failureResult(source: source, keyword: keyword, group: "搜索失效", stages: collector.snapshot())
         }
         guard let discoveryAction = firstDiscoveryAction(in: source), discoveryAction.canRun else {
-            collector.report(stage: "discovery", outcome: .fail, message: "搜索链接规则为空")
-            return failureResult(source: source, keyword: keyword, group: "搜索链接规则为空", stages: collector.snapshot())
+            collector.report(stage: "discovery", outcome: .fail, message: "发现规则为空")
+            return failureResult(source: source, keyword: keyword, group: "发现规则为空", stages: collector.snapshot())
         }
         let output = try await runner.runBookWorld(
             source: normalized,
@@ -1424,7 +1424,7 @@ struct SourceCheckService {
             return []
         }
         let normalized = source.normalized
-        let searchBookContext = legadoBookContext(from: item)
+        let searchBookContext = SourceProbeBookContext.search(item)
         let detailOutput = try await runner.runBookDetail(
             source: normalized,
             inputURL: item.detailUrl,
@@ -1445,7 +1445,7 @@ struct SourceCheckService {
             return ["\(groupPrefix)目录失效"]
         }
 
-        let bookContext = legadoBookContext(from: item, detail: detail, chapterListURL: chapterListURL)
+        let bookContext = SourceProbeBookContext.catalog(searchBookContext, detail: detail, chapterListURL: chapterListURL)
         let chapterOutput = try await runner.runChapterList(
             source: normalized,
             inputURL: chapterListURL,
@@ -1596,86 +1596,6 @@ struct SourceCheckService {
         return candidates
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty } ?? defaultKeyword
-    }
-
-    private func legadoBookContext(from item: SearchBookItem) -> [String: String] {
-        var book = [
-            "bookUrl": item.detailUrl,
-            "bookName": item.bookName,
-            "name": item.bookName,
-            "title": item.bookName,
-            "author": item.author ?? ""
-        ]
-        if let detailRequestUrl = item.detailRequestUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !detailRequestUrl.isEmpty {
-            book["detailRequestUrl"] = detailRequestUrl
-        }
-        if let cover = item.cover?.trimmingCharacters(in: .whitespacesAndNewlines), !cover.isEmpty {
-            book["coverUrl"] = cover
-            book["cover"] = cover
-        }
-        if let desc = item.desc?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
-            book["intro"] = desc
-            book["desc"] = desc
-        }
-        if let category = item.category?.trimmingCharacters(in: .whitespacesAndNewlines), !category.isEmpty {
-            book["kind"] = category
-            book["category"] = category
-        }
-        if let lastChapterTitle = item.lastChapterTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !lastChapterTitle.isEmpty {
-            book["latestChapterTitle"] = lastChapterTitle
-            book["lastChapterTitle"] = lastChapterTitle
-        }
-        if let infoHtml = item.infoHtml?.trimmingCharacters(in: .whitespacesAndNewlines), !infoHtml.isEmpty {
-            book["infoHtml"] = infoHtml
-        }
-        return book.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    }
-
-    private func legadoBookContext(
-        from item: SearchBookItem,
-        detail: BookDetailModel,
-        chapterListURL: String
-    ) -> [String: String] {
-        var book = legadoBookContext(from: item)
-        let detailURL = (detail.url ?? item.detailUrl).trimmingCharacters(in: .whitespacesAndNewlines)
-        if !detailURL.isEmpty {
-            book["bookUrl"] = detailURL
-            book["url"] = detailURL
-        }
-        let tocURL = chapterListURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !tocURL.isEmpty {
-            book["tocUrl"] = tocURL
-            book["chapterListUrl"] = tocURL
-        }
-        let title = detail.displayTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !title.isEmpty {
-            book["bookName"] = title
-            book["name"] = title
-            book["title"] = title
-        }
-        if let author = detail.author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
-            book["author"] = author
-        }
-        if let cover = detail.cover?.trimmingCharacters(in: .whitespacesAndNewlines), !cover.isEmpty {
-            book["coverUrl"] = cover
-            book["cover"] = cover
-        }
-        if let desc = detail.desc?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
-            book["intro"] = desc
-            book["desc"] = desc
-        }
-        if let category = detail.category?.trimmingCharacters(in: .whitespacesAndNewlines), !category.isEmpty {
-            book["kind"] = category
-            book["category"] = category
-        }
-        if let lastChapterTitle = detail.lastChapterTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !lastChapterTitle.isEmpty {
-            book["latestChapterTitle"] = lastChapterTitle
-            book["lastChapterTitle"] = lastChapterTitle
-        }
-        if let infoHtml = detail.infoHtml?.trimmingCharacters(in: .whitespacesAndNewlines), !infoHtml.isEmpty {
-            book["infoHtml"] = infoHtml
-        }
-        return book.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     private func failureGroup(for error: Error, fallback: String) -> String {

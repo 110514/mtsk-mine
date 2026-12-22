@@ -47,13 +47,15 @@ actor SQLiteBookExtraRepository: BookExtraRepositoryProtocol {
         }
     }
 
-    private nonisolated static func saveStatement(_ entry: BookExtraEntry) -> SQLiteStatement {
-        SQLiteStatement(
-            """
+    nonisolated static func saveStatement(_ entry: BookExtraEntry, insertOnly: Bool = false) -> SQLiteStatement {
+        let insert = """
             INSERT INTO book_extra (
                 book_id, custom_cover, custom_intro, group_id, stop_update,
                 total_chapter_num, last_check_time, custom_tag, extra_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+        let sql = insertOnly ? insert : """
+            \(insert)
             ON CONFLICT(book_id) DO UPDATE SET
                 custom_cover = excluded.custom_cover,
                 custom_intro = excluded.custom_intro,
@@ -63,7 +65,9 @@ actor SQLiteBookExtraRepository: BookExtraRepositoryProtocol {
                 last_check_time = excluded.last_check_time,
                 custom_tag = excluded.custom_tag,
                 extra_json = excluded.extra_json;
-            """,
+            """
+        return SQLiteStatement(
+            sql,
             bindings: [
                 .text(entry.bookID),
                 optionalText(entry.customCover),
@@ -218,6 +222,16 @@ actor SQLiteBookmarkRepository: BookmarkRepositoryProtocol {
         return rows.map(makeBookmarkEntry(from:))
     }
 
+    func fetchAll() async throws -> [BookmarkEntry] {
+        let rows = try await database.query(
+            """
+            SELECT * FROM bookmarks
+            ORDER BY updated_at DESC;
+            """
+        )
+        return rows.map(makeBookmarkEntry(from:))
+    }
+
     func removeBook(bookID: String) async throws {
         try await database.execute(
             "DELETE FROM bookmarks WHERE book_id = ?;",
@@ -347,6 +361,16 @@ actor SQLiteBookAnnotationRepository: BookAnnotationRepositoryProtocol {
             ORDER BY chapter_index ASC, utf16_location ASC, updated_at DESC;
             """,
             bindings: [.text(bookID)]
+        )
+        return rows.map(Self.makeEntry(from:))
+    }
+
+    func fetchAll() async throws -> [BookAnnotationEntry] {
+        let rows = try await database.query(
+            """
+            SELECT * FROM book_annotations
+            ORDER BY book_id ASC, chapter_index ASC, utf16_location ASC, updated_at DESC;
+            """
         )
         return rows.map(Self.makeEntry(from:))
     }

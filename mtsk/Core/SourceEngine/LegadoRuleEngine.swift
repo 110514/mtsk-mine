@@ -7039,7 +7039,7 @@ final class LegadoRuleAnalyzer {
         (function(__legadoBindings, __legadoPublicGlobal) {
           var __legadoPublicNames = [
             "key", "page", "index", "baseUrl", "book", "chapter", "chapters", "filters", "title",
-            "content", "src", "rssArticle", "nextChapterUrl", "speakText", "speakSpeed", "source", "requestInfo",
+            "content", "src", "rssArticle", "nextChapterUrl", "speakText", "speakSpeed", "voice", "source", "requestInfo",
             "responseUrl", "responseURL", "redirectUrl", "redirectURL", "queryInfo", "cookie", "cache",
             "java", "__legadoContentWasSet", "__legadoInitialResult",
             "__normalizeAndroidLegacyJSLib", "__promoteAndroidLegacyJSLibLexicals"
@@ -7104,6 +7104,9 @@ final class LegadoRuleAnalyzer {
         var speakSpeed = (__legadoRuntimeParams.speakSpeed !== undefined && __legadoRuntimeParams.speakSpeed !== null && isFinite(Number(__legadoRuntimeParams.speakSpeed)))
           ? Number(__legadoRuntimeParams.speakSpeed)
           : 10;
+        var voice = (__legadoRuntimeParams.voice !== undefined && __legadoRuntimeParams.voice !== null)
+          ? String(__legadoRuntimeParams.voice)
+          : "";
         if (Array.prototype.toArray === undefined) {
           Object.defineProperty(Array.prototype, "toArray", {
             value: function() { return this.slice(); },
@@ -11873,6 +11876,7 @@ final class LegadoRuleAnalyzer {
           get nextChapterUrl() { return nextChapterUrl; }, set nextChapterUrl(value) { nextChapterUrl = value; },
           get speakText() { return speakText; }, set speakText(value) { speakText = value; },
           get speakSpeed() { return speakSpeed; }, set speakSpeed(value) { speakSpeed = value; },
+          get voice() { return voice; }, set voice(value) { voice = value; },
           get source() { return source; }, set source(value) { source = value; },
           get infoMap() { return infoMap; }, set infoMap(value) { infoMap = value; },
           get __exploreState() { return __exploreState; }, set __exploreState(value) { __exploreState = value; },
@@ -11912,6 +11916,7 @@ final class LegadoRuleAnalyzer {
           __legadoGlobal.baseUrl = baseUrl;
           __legadoGlobal.speakText = speakText;
           __legadoGlobal.speakSpeed = speakSpeed;
+          __legadoGlobal.voice = voice;
           if (typeof __legadoGlobal.__legadoBeginJSLibEvaluation !== "function") {
             __legadoGlobal.__legadoBeginJSLibEvaluation = function() {
               var keys = Object.getOwnPropertyNames(this);

@@ -35,12 +35,6 @@ struct SourceActionRunner: SourceActionRunning, LegadoChapterRuleVariableCarryin
     private let logger: AppLogger
     private let legadoRunner: LegadoSourceActionRunner
 
-    // MARK: - Static compiled regex for chapter sorting
-    private static let arabicChapterRegex = try! NSRegularExpression(pattern: #"第?\s*(\d{1,7})\s*[章节回卷话集部篇]"#)
-    private static let chineseChapterRegex = try! NSRegularExpression(pattern: #"第\s*([零〇一二三四五六七八九十百千万两]{1,12})\s*[章节回卷话集部篇]"#)
-    private static let leadingNumberRegex = try! NSRegularExpression(pattern: #"^(\d{1,7})(?:[\.、\s]|$)"#)
-    private static let urlChapterRegex = try! NSRegularExpression(pattern: #"/(\d+)(?:_\d+)?\.(?:html|htm)(?:\?|$)"#)
-
     init(
         environment: AppEnvironment,
         requestBuilder: RequestBuilder,
@@ -386,7 +380,7 @@ struct SourceActionRunner: SourceActionRunning, LegadoChapterRuleVariableCarryin
             }
         }
 
-        items = normalizeChapterOrderIfNeeded(items)
+        items = ChapterListOrderNormalizer.normalizeDescendingOnly(items)
 
         let reportMessage: String = {
             var segments = ["chapters=\(items.count)", "pages=\(visited.count)"]
@@ -943,101 +937,6 @@ struct SourceActionRunner: SourceActionRunning, LegadoChapterRuleVariableCarryin
         return false
     }
 
-    private func normalizeChapterOrderIfNeeded(_ items: [ChapterItem]) -> [ChapterItem] {
-        guard items.count >= 5 else { return items }
-
-        let keyed = items.enumerated().compactMap { index, item -> (Int, Int)? in
-            guard let key = chapterSortKey(for: item), key > 0 else { return nil }
-            return (index, key)
-        }
-        guard keyed.count >= max(4, items.count / 3) else {
-            return items
-        }
-
-        var ascending = 0
-        var descending = 0
-        for idx in 1 ..< keyed.count {
-            let previous = keyed[idx - 1].1
-            let current = keyed[idx].1
-            if current > previous {
-                ascending += 1
-            } else if current < previous {
-                descending += 1
-            }
-        }
-
-        guard descending >= max(3, ascending * 2) else {
-            return items
-        }
-
-        return Array(items.reversed()).enumerated().map { index, item in
-            ChapterItem(
-                sourceID: item.sourceID,
-                title: item.title,
-                url: item.url,
-                baseUrl: item.baseUrl,
-                detailUrl: item.detailUrl,
-                bookUrl: item.bookUrl,
-                index: index,
-                isVolume: item.isVolume,
-                ruleVariables: item.ruleVariables
-            )
-        }
-    }
-
-    private func chapterSortKey(for item: ChapterItem) -> Int? {
-        chapterNumberFromTitle(item.title) ?? chapterNumberFromURL(item.url)
-    }
-
-    private func chapterNumberFromTitle(_ rawTitle: String) -> Int? {
-        let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return nil }
-
-        if let match = Self.arabicChapterRegex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
-           let range = Range(match.range(at: 1), in: title),
-           let value = Int(title[range]), value > 0 {
-            return value
-        }
-
-        if let match = Self.chineseChapterRegex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
-           let range = Range(match.range(at: 1), in: title),
-           let value = chineseNumeralValue(String(title[range])),
-           value > 0 {
-            return value
-        }
-
-        if let match = Self.leadingNumberRegex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
-           let range = Range(match.range(at: 1), in: title),
-           let value = Int(title[range]), value > 0 {
-            return value
-        }
-
-        return nil
-    }
-
-    private func chapterNumberFromURL(_ rawURL: String) -> Int? {
-        let lower = rawURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lower.isEmpty else { return nil }
-
-        if let match = Self.urlChapterRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
-           let range = Range(match.range(at: 1), in: lower),
-           let value = Int(lower[range]), value > 0 {
-            return value
-        }
-
-        guard let components = URLComponents(string: lower) else { return nil }
-        let queryKeys = Set(["chapterid", "chapter_id", "cid", "chapter", "readid", "id"])
-        for item in components.queryItems ?? [] {
-            if queryKeys.contains(item.name.lowercased()),
-               let value = item.value,
-               let number = Int(value),
-               number > 0 {
-                return number
-            }
-        }
-        return nil
-    }
-
     private func chapterListBookID(from rawURL: String) -> String? {
         guard let components = URLComponents(string: rawURL) else {
             return nil
@@ -1140,47 +1039,6 @@ struct SourceActionRunner: SourceActionRunning, LegadoChapterRuleVariableCarryin
         current.host = source.host
         current.port = source.port
         return current.url?.absoluteString
-    }
-
-    private func chineseNumeralValue(_ text: String) -> Int? {
-        let digits: [Character: Int] = [
-            "零": 0, "〇": 0,
-            "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
-            "五": 5, "六": 6, "七": 7, "八": 8, "九": 9
-        ]
-        let units: [Character: Int] = ["十": 10, "百": 100, "千": 1_000]
-
-        var total = 0
-        var section = 0
-        var number = 0
-        var consumed = false
-
-        for char in text {
-            if let digit = digits[char] {
-                number = digit
-                consumed = true
-                continue
-            }
-            if let unit = units[char] {
-                let base = number == 0 ? 1 : number
-                section += base * unit
-                number = 0
-                consumed = true
-                continue
-            }
-            if char == "万" {
-                let base = section + number
-                total += (base == 0 ? 1 : base) * 10_000
-                section = 0
-                number = 0
-                consumed = true
-                continue
-            }
-            return nil
-        }
-
-        guard consumed else { return nil }
-        return total + section + number
     }
 
     @MainActor

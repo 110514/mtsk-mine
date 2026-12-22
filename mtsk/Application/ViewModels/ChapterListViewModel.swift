@@ -804,4 +804,5 @@ final class ChapterListViewModel: ObservableObject {
         }
         return book.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
+
 }

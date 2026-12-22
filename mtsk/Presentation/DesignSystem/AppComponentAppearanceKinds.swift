@@ -375,6 +375,15 @@ enum HomeHeaderAppearanceKind: Equatable {
 
     static var active: HomeHeaderAppearanceKind { HomeHeaderAppearanceKind(AppSkinLayout.active.homeHeader) }
 
+    enum HeaderStyle: Equatable { case standard, dengxia }
+
+    var headerStyle: HeaderStyle {
+        switch self {
+        case .classic, .ink: return .standard
+        case .dengxia: return .dengxia
+        }
+    }
+
     /// 发现页头用纸墨控件；经典用系统文字按钮样式。
     var usesInkControls: Bool { self != .classic }
 
@@ -390,6 +399,9 @@ enum HomeHeaderAppearanceKind: Equatable {
 
     /// 发现页顶栏书源名使用灯下的系统字体样式。
     var usesDengxiaDiscoverTitleStyle: Bool { self == .dengxia }
+
+    /// 沉浸式大标题用宋体（灯下）；其余主题用圆体粗字。
+    var usesSerifHomeTitle: Bool { self == .dengxia }
 }
 
 // MARK: - 阅读器外框 readerChrome（PR-T10）
@@ -413,12 +425,8 @@ enum ReaderChromeAppearanceKind: Equatable {
 
     // MARK: 玻璃底（inkGlass）
 
-    /// 玻璃底不铺系统毛玻璃，是一张几乎不透明的纸（灯下）。
+    /// 玻璃底不铺系统玻璃，是一张几乎不透明的纸（灯下）。
     var usesOpaquePaperGlass: Bool { self == .dengxia }
-    var glassRimWidth: CGFloat { self == .dengxia ? 0.5 : 0.7 }
-    var glassShadowOpacity: Double { self == .dengxia ? 0.07 : 0.14 }
-    var glassShadowRadius: CGFloat { self == .dengxia ? 16 : 20 }
-    var glassShadowY: CGFloat { self == .dengxia ? 6 : 8 }
 
     // MARK: 按压与面板
 

@@ -165,35 +165,16 @@ struct UnifiedToolButton: View {
 // MARK: - 圆形顶栏按钮背景
 
 private struct AppCircularTopBarButtonBackgroundModifier: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let enabled: Bool
     let interactive: Bool
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if !enabled {
-            content
-        } else if reduceTransparency {
-            content.background {
-                ZStack {
-                    Color(.secondarySystemBackground)
-                    InkPaper.canvas
-                    InkPaper.surface
-                }
-                .compositingGroup()
-                .clipShape(Circle())
-            }
-        } else if #available(iOS 26.0, *) {
-            content.appGlass(in: Circle(), interactive: interactive)
+        if enabled {
+            // 统一走全 App 的 appGlass：iOS 26 原生玻璃 / iOS 18–25 超薄材质 / 更低与「降低透明度」用纸面实底。
+            content.appGlass(in: Circle(), interactive: interactive, opaqueFallback: InkPaper.surface)
         } else {
-            content.background {
-                Circle()
-                    .fill(InkPaper.surface.opacity(0.6))
-                    .background {
-                        Circle()
-                            .fill(.ultraThinMaterial)
-                    }
-            }
+            content
         }
     }
 }
@@ -205,6 +186,7 @@ extension View {
     func appCircularTopBarButtonBackground(enabled: Bool = true, interactive: Bool = false) -> some View {
         modifier(AppCircularTopBarButtonBackgroundModifier(enabled: enabled, interactive: interactive))
     }
+
 }
 
 // MARK: - 兼容性扩展
@@ -218,5 +200,10 @@ extension View {
         } else {
             self.navigationBarHidden(hidden)
         }
+    }
+
+    /// 沉浸式顶栏：隐藏系统导航栏背景，内容延伸到栏下。
+    func immersiveNavigationBarCompat() -> some View {
+        modifier(ImmersiveNavigationModifier())
     }
 }

@@ -491,7 +491,56 @@ enum ConfigTransferService {
         var undo: [String: ConfigTransferValue?] = [:]
         var written = 0
         var skipped = 0
+
+        // 安全约束：统一经由 `WebDAVConnectionChangeGuard` 计算连接变更并前置暂停自动上传与清理旧调度时间。
+        let preImportAutoSync = defaults.object(forKey: "webdav.autoSync").flatMap(ConfigTransferValue.init(rawObject:))
+        let preImportLastAutoSyncAt = defaults.object(forKey: "webdav.lastAutoSyncAt").flatMap(ConfigTransferValue.init(rawObject:))
+        let preImportEndpoint = defaults.object(forKey: "webdav.endpoint").flatMap(ConfigTransferValue.init(rawObject:))
+        let preImportUsername = defaults.object(forKey: "webdav.username").flatMap(ConfigTransferValue.init(rawObject:))
+        let incomingEndpoint = targets.first(where: { $0.item.key == "webdav.endpoint" }).flatMap { entry -> String? in
+            if case .string(let s) = entry.value { return s }; return nil
+        }
+        let incomingUsername = targets.first(where: { $0.item.key == "webdav.username" }).flatMap { entry -> String? in
+            if case .string(let s) = entry.value { return s }; return nil
+        }
+        let touchesWebDAVAccount = targets.contains(where: { Self.isWebDAVAccountSetting($0.item.key) })
+        let webDAVPlan = touchesWebDAVAccount
+            ? WebDAVConnectionChangeGuard.evaluate(endpoint: incomingEndpoint, username: incomingUsername, in: defaults)
+            : nil
+        let webDAVTargetChanged = webDAVPlan?.targetChanged == true
+
+        if webDAVTargetChanged {
+            undo["webdav.autoSync"] = preImportAutoSync
+            undo["webdav.lastAutoSyncAt"] = preImportLastAutoSyncAt
+            let hadNonFalseAutoSync = defaults.object(forKey: "webdav.autoSync") as? Bool != false
+            let hadLastSync = defaults.object(forKey: "webdav.lastAutoSyncAt") != nil
+            _ = WebDAVConnectionChangeGuard.applyConnectionChange(
+                endpoint: incomingEndpoint,
+                username: incomingUsername,
+                writeFalseAutoSyncWhenUnset: true,
+                in: defaults,
+                scheduleWhenStandard: false
+            )
+            if hadNonFalseAutoSync { written += 1 }
+            if hadLastSync { written += 1 }
+        }
+
         for entry in targets {
+            // 连接目标已实质变更时，自动上传已前置关闭且新地址/用户名已按统一顺序写入，忽略同包 `webdav.autoSync`。
+            if webDAVTargetChanged && entry.item.key == "webdav.autoSync" {
+                skipped += 1
+                continue
+            }
+            if webDAVTargetChanged && (entry.item.key == "webdav.endpoint" || entry.item.key == "webdav.username") {
+                let prior = entry.item.key == "webdav.endpoint" ? preImportEndpoint : preImportUsername
+                if prior != entry.value {
+                    undo[entry.item.key] = prior
+                    written += 1
+                } else {
+                    skipped += 1
+                }
+                continue
+            }
             let current = defaults.object(forKey: entry.item.key).flatMap(ConfigTransferValue.init(rawObject:))
             let isDiscoverMode = entry.item.key == DiscoverDisplayModePreference.discoverModeStorageKey
             let legacyKey = DiscoverDisplayModePreference.legacyBoolKey
@@ -519,7 +568,7 @@ enum ConfigTransferService {
         }
         defaults.synchronize()
 
-        if written > 0 {
+        if written > 0 || webDAVTargetChanged {
             NotificationCenter.default.post(
                 name: .appConfigurationDidImport,
                 object: nil,
@@ -530,15 +579,23 @@ enum ConfigTransferService {
     }
 
     /// 撤销一次导入：把每个键还原成导入前的值；原本不存在的键则移除。
+    /// 先恢复服务器/用户名等其他键，最后再恢复 `webdav.autoSync`，避免自动备份开关在新地址仍未回退时被重新打开。
     static func revert(undoSnapshot: [String: ConfigTransferValue?], in defaults: UserDefaults) {
         if undoSnapshot.keys.contains(where: Self.isWebDAVAccountSetting) {
             WebDAVCredentialStore.rememberLegacyScope(in: defaults)
         }
-        for (key, value) in undoSnapshot {
+        for (key, value) in undoSnapshot where key != "webdav.autoSync" {
             if let value {
                 value.write(to: defaults, forKey: key)
             } else {
                 defaults.removeObject(forKey: key)
+            }
+        }
+        if let autoSyncEntry = undoSnapshot["webdav.autoSync"] {
+            if let autoSyncEntry {
+                autoSyncEntry.write(to: defaults, forKey: "webdav.autoSync")
+            } else {
+                defaults.removeObject(forKey: "webdav.autoSync")
             }
         }
         defaults.synchronize()
