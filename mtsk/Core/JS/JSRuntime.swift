@@ -3404,7 +3404,7 @@ final class JSRuntime: @unchecked Sendable {
             UIPasteboard.general.string = text
             #endif
         }
-        let nativeStartBrowser: @convention(block) (String, String) -> Void = { url, title in
+        let nativeStartBrowser: @convention(block) (String, String, String) -> Void = { url, title, userAgent in
             self.emitLog("[startBrowser] host=\(URL(string: url)?.host ?? "local")")
             // Legado 的 startBrowser 进入应用内 WebView，用户完成登录/验证后
             // 仍然要把当前页面的 Cookie 留在书源 CookieStore 中。跳 Safari
@@ -3413,7 +3413,8 @@ final class JSRuntime: @unchecked Sendable {
                 url: url,
                 title: title.isEmpty ? "书源网页" : title,
                 html: nil,
-                javaScript: nil
+                javaScript: nil,
+                browserOptions: userAgent.isEmpty ? "" : "{\"userAgent\":\(String(reflecting: userAgent))}"
             )
         }
         let nativeShowBrowser: @convention(block) (String, String, String, String) -> Void = { url, html, javaScript, options in
@@ -3426,14 +3427,15 @@ final class JSRuntime: @unchecked Sendable {
                 browserOptions: options
             )
         }
-        let nativeStartBrowserAwait: @convention(block) (String, String, Bool) -> JSValue? = { url, title, refetchAfterSuccess in
+        let nativeStartBrowserAwait: @convention(block) (String, String, Bool, String) -> JSValue? = { url, title, refetchAfterSuccess, userAgent in
             self.emitLog("[startBrowserAwait] host=\(URL(string: url)?.host ?? "local"), refetch=\(refetchAfterSuccess)")
             // 对标 Android SourceVerificationHelp.getVerificationResult(useBrowser=true)
             return self.presentSourceBrowserAndWait(
                 url: url,
                 title: String(title),
                 verificationEnable: true,
-                refetchAfterSuccess: Bool(refetchAfterSuccess)
+                refetchAfterSuccess: Bool(refetchAfterSuccess),
+                userAgent: userAgent.isEmpty ? nil : userAgent
             )
         }
         let nativeGetVerificationCode: @convention(block) (String) -> String = { imageUrl in
@@ -4029,7 +4031,8 @@ final class JSRuntime: @unchecked Sendable {
         url: String,
         title: String,
         verificationEnable: Bool,
-        refetchAfterSuccess: Bool
+        refetchAfterSuccess: Bool,
+        userAgent: String? = nil
     ) -> JSValue? {
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -4067,7 +4070,8 @@ final class JSRuntime: @unchecked Sendable {
                 sourceKey: sourceKey,
                 sourceName: sourceName,
                 verificationEnable: verificationEnable,
-                refetchAfterSuccess: refetchAfterSuccess
+                refetchAfterSuccess: refetchAfterSuccess,
+                userAgent: userAgent
             )
             box.set(result)
         }
@@ -4168,7 +4172,8 @@ final class JSRuntime: @unchecked Sendable {
         sourceKey: String,
         sourceName: String,
         verificationEnable: Bool,
-        refetchAfterSuccess: Bool
+        refetchAfterSuccess: Bool,
+        userAgent: String? = nil
     ) async -> SourceBrowserAwaitResult {
         await withCheckedContinuation { continuation in
             let continuationBox = SourceBrowserContinuationBox(continuation)
@@ -4185,6 +4190,11 @@ final class JSRuntime: @unchecked Sendable {
                 sourceName: sourceName,
                 verificationEnable: verificationEnable,
                 refetchAfterSuccess: refetchAfterSuccess,
+                presentationOptions: {
+                    var options = SourceBrowserOptions()
+                    options.userAgent = userAgent
+                    return options
+                }(),
                 httpHandler: { [weak self] rawURL in
                     guard let self else {
                         return SourceBrowserHTTPResult(body: "", headers: [:], statusCode: nil, finalURL: rawURL)
