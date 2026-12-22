@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import mtsk
 
@@ -113,5 +114,46 @@ final class SourceImportBatchTests: XCTestCase {
         XCTAssertEqual(merged.updatedCount, 1)
         XCTAssertEqual(merged.failedCount, 1)
         XCTAssertEqual(merged.reports.map(\.sourceAlias), ["a", "b"])
+    }
+
+    func testXBSImportCanonicalizesComicAndVideoSourceType() throws {
+        // 香色导出的漫画/视频源可能把 sourceType 写成数字或 image/manga/picture 别名；
+        // 不归一的话 BookSource 解码会失败，或入库时被 SourceNormalizer 降级成文本源。
+        let cases: [(Any, String)] = [
+            (2, "comic"), (4, "video"),
+            ("image", "comic"), ("manga", "comic"), ("picture", "comic"),
+            ("Comic", "comic"), ("2", "comic"), ("4", "video"), ("video", "video")
+        ]
+        let normalizer = SourceNormalizer()
+        for (rawType, expected) in cases {
+            let object: [String: Any] = [
+                "sourceName": "香色 \(expected) 源",
+                "sourceUrl": "https://example.com/\(expected)",
+                "sourceType": rawType,
+                "chapterContent": ["content": "content"]
+            ]
+            let importObject = XBSImportCompatibility.decodableCopy(of: object)
+            XCTAssertEqual(importObject["sourceType"] as? String, expected, "sourceType=\(rawType)")
+
+            let source = try LegadoSourceAdapter.decodeBookSource(from: importObject)
+            XCTAssertEqual(source.sourceType, expected, "sourceType=\(rawType)")
+            let normalized = normalizer.normalize(alias: "站点", source: source)
+            XCTAssertEqual(normalized.sourceType, expected, "入库 sourceType 不应降级：\(rawType)")
+        }
+    }
+
+    func testLegadoComicAndVideoSourcesKeepContentKind() throws {
+        let normalizer = SourceNormalizer()
+        for (bookSourceType, expected) in [(2, "comic"), (4, "video")] {
+            let object: [String: Any] = [
+                "bookSourceName": "阅读 \(expected) 源",
+                "bookSourceUrl": "https://example.com/\(expected)",
+                "bookSourceType": bookSourceType
+            ]
+            let source = try LegadoSourceAdapter.decodeBookSource(from: object)
+            XCTAssertEqual(source.sourceType, expected)
+            let normalized = normalizer.normalize(alias: "站点", source: source)
+            XCTAssertEqual(normalized.sourceType, expected)
+        }
     }
 }

@@ -1813,18 +1813,10 @@ final class BookDetailViewModel: ObservableObject {
         guard supportsTextReader else { return }
         let tocURL = resolvedChapterListURL(for: detail)
         let urls = [detail.chapterListUrl, detail.url, item.detailUrl, tocURL]
-        let resolver = BookMediaTypeAutoResolver(
-            sourceRepository: sourceRepository,
-            fetchChapterListUseCase: fetchChapterListUseCase,
-            runtimeKindStore: runtimeKindStore
-        )
-        await resolver.detectScriptDeclaredTypeIfNeeded(
-            sourceID: sourceID,
-            bookID: bookID,
-            urls: urls,
-            chapterListURL: tocURL,
-            bookContext: legadoBookContext(from: detail, url: tocURL)
-        )
+        await BookMediaTypeAutoResolver(sourceRepository: sourceRepository, fetchChapterListUseCase: fetchChapterListUseCase,
+                                        runtimeKindStore: runtimeKindStore)
+            .detectScriptDeclaredTypeIfNeeded(sourceID: sourceID, bookID: bookID, urls: urls, chapterListURL: tocURL,
+                                              bookContext: legadoBookContext(from: detail, url: tocURL))
         let version = nextReadingModeResolutionVersion()
         let resolved = await resolveSourceType(sourceID: sourceID)
         guard readingModeResolutionVersion == version,

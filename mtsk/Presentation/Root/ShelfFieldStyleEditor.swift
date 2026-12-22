@@ -8,6 +8,7 @@ private struct ShelfStyleWidthKey: PreferenceKey {
 
 struct ShelfFieldStyleEditor: View {
     let field: ShelfCustomField
+    let mode: ShelfCustomizationMode
     let configuration: BookshelfRowCustomizationConfiguration
     let sample: ShelfPreviewSample
     let save: (ShelfFieldStyle) -> Void
@@ -19,8 +20,9 @@ struct ShelfFieldStyleEditor: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     init(configuration: BookshelfRowCustomizationConfiguration, field: ShelfCustomField,
-         sample: ShelfPreviewSample, save: @escaping (ShelfFieldStyle) -> Void) {
+         mode: ShelfCustomizationMode = .list, sample: ShelfPreviewSample, save: @escaping (ShelfFieldStyle) -> Void) {
         self.field = field
+        self.mode = mode
         self.configuration = configuration
         self.sample = sample
         self.save = save
@@ -39,7 +41,7 @@ struct ShelfFieldStyleEditor: View {
                         ShelfCustomizationHairline()
                         ShelfStyleNumber(title: String(localized: "字号"), value: $style.fontSize,
                                          range: ShelfFieldStyle.fontSizeRange,
-                                         resetValue: field.defaultStyle.fontSize)
+                                         resetValue: field.defaultStyle(for: mode).fontSize)
                         ShelfCustomizationHairline()
                         weightControls
                         ShelfStyleNumber(title: String(localized: "字重微调"), value: $style.weightDelta,
@@ -102,16 +104,27 @@ struct ShelfFieldStyleEditor: View {
         .sheet(isPresented: $showsFontPicker) { ShelfFieldFontPicker(selectedFontName: $style.fontName) }
     }
 
-    private func fieldPreview(width: CGFloat) -> some View {
+    private func previewConfiguration() -> BookshelfRowCustomizationConfiguration {
         var preview = configuration
         preview.setStyle(style, for: field)
+        return preview
+    }
+
+    @ViewBuilder
+    private func fieldPreview(width: CGFloat) -> some View {
+        let preview = previewConfiguration()
         // 选中缺失内容时仍能看到这个字段的字体效果。
         let example: ShelfPreviewSample = sample.values.text(for: field, style: style).isEmpty ? .regular : sample
-        let presentation = ShelfCustomRowMetrics.presentation(
-            viewportWidth: width, size: typeSize, configuration: preview, values: example.values
-        )
-        return ShelfLayoutPreview(width: width, presentation: presentation, sample: example)
-            .allowsHitTesting(false)
+        if mode == .cover {
+            ShelfCoverSinglePreview(viewportWidth: width, configuration: preview, sample: example)
+                .allowsHitTesting(false)
+        } else {
+            let presentation = ShelfCustomRowMetrics.presentation(
+                viewportWidth: width, size: typeSize, configuration: preview, values: example.values
+            )
+            ShelfLayoutPreview(width: width, presentation: presentation, sample: example)
+                .allowsHitTesting(false)
+        }
     }
 
     private var fontButton: some View {
@@ -185,6 +198,38 @@ struct ShelfFieldStyleEditor: View {
     }
 
     @ViewBuilder private var fieldOptions: some View {
+        if mode == .cover {
+            ShelfCustomizationHairline()
+            HStack {
+                Text("对齐方式").foregroundStyle(ShelfCustomizationTheme.text)
+                Spacer()
+                Picker("对齐方式", selection: choice(\.align)) {
+                    ForEach(ShelfFieldAlignment.allCases, id: \.self) { alignment in
+                        Text(alignment.title).tag(alignment)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 190)
+                .accessibilityIdentifier("bookshelf.customization.style.align")
+            }
+            if field.supportsMaxLines {
+                ShelfCustomizationHairline()
+                HStack {
+                    Text("最多行数").foregroundStyle(ShelfCustomizationTheme.text)
+                    Spacer()
+                    Picker("最多行数", selection: choice(\.maxLines)) {
+                        ForEach(Array(ShelfFieldStyle.maxLinesRange), id: \.self) { lines in
+                            Text("\(lines) 行").tag(lines)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 190)
+                    .accessibilityIdentifier("bookshelf.customization.style.maxLines")
+                }
+            }
+        }
         if let prefix = field.prefix {
             ShelfCustomizationHairline()
             Toggle("显示「\(prefix)」前缀", isOn: choice(\.showsPrefix))
@@ -234,10 +279,11 @@ struct ShelfFieldStyleEditor: View {
     }
 
     private func restoreStyle() {
-        guard style != field.defaultStyle else { return }
+        let defaultStyle = field.defaultStyle(for: mode)
+        guard style != defaultStyle else { return }
         restoreUndo = style
         AppHaptics.selection()
-        withAnimation(AppMotion.spring) { style = field.defaultStyle }
+        withAnimation(AppMotion.spring) { style = defaultStyle }
     }
 
     private func undoRestore() {

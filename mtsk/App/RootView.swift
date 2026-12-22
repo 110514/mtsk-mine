@@ -330,8 +330,7 @@ struct RootView: View {
     @StateObject private var localBookLibrary: LocalBookLibrary
     @State private var showsDocumentImport = false
     @State private var showsWiFiTransfer = false
-    @State private var showsQRSourceScanner = false
-    @State private var externalSourceFiles: [(url: URL, didAccess: Bool)] = []
+    @State private var externalSourceFiles = ExternalFileImportQueue()
     @State private var externalSourceImportTask: Task<Void, Never>?
     /// 从「文件」App 打开 `.mtskconfig` 时，用它拉起配置管理页并预载文件。
     @State private var pendingConfigurationImport: PendingConfigurationImport?
@@ -779,21 +778,6 @@ struct RootView: View {
                 }
             }, onCancel: { showsDocumentImport = false })
     }
-    .sheet(isPresented: $showsQRSourceScanner) {
-        SourceQRCodeScannerSheet { scannedText in
-            navigationCoordinator.resetPath()
-            navigationCoordinator.present(.siteManager)
-            Task { @MainActor in
-                appState.showToast(String(localized: "正在解析二维码书源…"))
-                guard let parsed = await sourceLibraryViewModel.importFromScannedText(scannedText) else { return }
-                if parsed {
-                    sourceLibraryViewModel.isExternalImportPreviewPending = true
-                } else {
-                    appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "二维码书源解析失败"))
-                }
-            }
-        }
-    }
     .sheet(isPresented: $showsWiFiTransfer) {
         LocalWiFiTransferSheet(
             initialTab: .book,
@@ -1211,7 +1195,6 @@ struct RootView: View {
             }
 
             DrawerSidebar(
-                isCoverMode: bookshelfDisplayMode == .cover,
                 selectedShelf: selectedShelf,
                 defaultShelfCount: counts.defaultCount,
                 customGroups: customGroups,
@@ -1462,10 +1445,8 @@ struct RootView: View {
 
     private var homeImportActions: HomeImportActions {
         HomeImportActions(
-            onScanSource: { showsQRSourceScanner = true },
             onImportDocument: { showsDocumentImport = true },
-            onWiFiTransfer: { showsWiFiTransfer = true },
-            onManageSources: { navigationCoordinator.present(.siteManager) }
+            onWiFiTransfer: { showsWiFiTransfer = true }
         )
     }
 
@@ -1491,7 +1472,7 @@ struct RootView: View {
                     .frame(width: metrics.touchTarget, height: metrics.touchTarget)
                     .contentShape(Rectangle())
             }
-            .accessibilityLabel("导入与书源管理")
+            .accessibilityLabel("导入")
             .accessibilityIdentifier("root.siteManager.button")
         }
     }
@@ -1578,20 +1559,12 @@ struct RootView: View {
             navigationCoordinator.present(.siteManager)
         case .rssSubscriptions:
             navigationCoordinator.present(.meSettings(initialDestination: .rssSubscriptions))
-        case .coverMode:
-            isBookshelfEditing = false
-            let nextMode: BookshelfDisplayMode = (bookshelfDisplayMode == .cover ? .list : .cover)
-            bookshelfDisplayModeRaw = nextMode.rawValue
-            appState.showToast(String(localized: "已切换到\(nextMode.title)模式"))
         case .defaultShelf:
             homeMode = .bookshelf
             selectedShelfRaw = BookshelfShelfSelection.primary.rawValue
         case .customShelf(let group):
             homeMode = .bookshelf
             selectedShelfRaw = BookshelfShelfSelection.custom(group.id).rawValue
-        case .selectBooks:
-            homeMode = .bookshelf
-            isBookshelfEditing = true
         case .manageGroups:
             navigationCoordinator.present(.shelfGroups)
         case .shelfCustomization:
@@ -1677,8 +1650,8 @@ struct RootView: View {
                 appState.showToast(Self.unsupportedExternalFileMessage)
                 return
             }
-            guard !externalSourceFiles.contains(where: { $0.url == url }) else { return }
-            externalSourceFiles.append((url, url.startAccessingSecurityScopedResource()))
+            guard !externalSourceFiles.contains(url) else { return }
+            externalSourceFiles.append(url: url, didAccess: url.startAccessingSecurityScopedResource())
             processExternalSourceFilesIfNeeded()
             return
         }
@@ -2052,7 +2025,7 @@ struct RootView: View {
                 }
 
             Color.clear
-                .fullScreenCover(
+                .sheet(
                     item: $pendingExternalLayoutTrial,
                     onDismiss: {
                         processExternalSourceFilesIfNeeded()
@@ -2134,127 +2107,113 @@ struct RootView: View {
               !externalSourceFiles.isEmpty else { return }
         externalSourceImportTask = Task { @MainActor in
             defer { externalSourceImportTask = nil }
-            while let file = externalSourceFiles.first {
+            while !externalSourceFiles.isEmpty {
                 closeDrawer(animated: false)
                 // 在后台单次读取顶层结构完成分流，避免主线程重复读取大文件。
-                let fileURL = file.url
-                let kind = await Task.detached(priority: .userInitiated) {
-                    ExternalFileImportKind(fileURL: fileURL)
-                }.value
-                guard let kind else {
+                let snapshot = externalSourceFiles
+                guard let step = await snapshot.planNext(classify: { entry in
+                    await Task.detached(priority: .userInitiated) {
+                        ExternalFileImportKind(fileURL: entry.url)
+                    }.value
+                }) else { break }
+                externalSourceFiles.commit(step)
+                switch step {
+                case .unsupported(let file):
                     appState.showToast(Self.unsupportedExternalFileMessage)
                     if file.didAccess { file.url.stopAccessingSecurityScopedResource() }
-                    externalSourceFiles.removeFirst()
                     continue
-                }
-                switch kind {
-                case .backup:
-                    appState.showToast(String(localized: "正在校验备份文件…"))
-                    do {
-                        let data = try await BackupFileLoader.readBackupData(from: fileURL)
-                        let inspected = try await Task.detached(priority: .userInitiated) {
-                            try MeViewModel.inspectBackup(from: data)
-                        }.value
-                        pendingExternalBackup = PendingExternalBackup(
-                            fileName: fileURL.lastPathComponent,
-                            package: inspected.package,
-                            summary: inspected.summary
-                        )
-                    } catch {
-                        appState.showToast(String(localized: "读取备份失败：\(error.localizedDescription)"))
-                    }
-                case .layoutPreset:
-                    appState.showToast(String(localized: "正在解析排版方案…"))
-                    do {
-                        let transferFile = try await Task.detached(priority: .userInitiated) {
-                            try ReaderLayoutPresetTransferFile.readTransferFile(from: fileURL)
-                        }.value
-                        pendingExternalLayoutPreset = PendingExternalLayoutPreset(transferFile: transferFile)
-                    } catch {
-                        appState.showToast(String(localized: "读取排版方案失败：\(error.localizedDescription)"))
-                    }
-                case .appTheme:
-                    // 先确认再安装：确认页会列出主题信息，或把校验问题列出来供复制给 AI。
-                    // 读取在后台进行；外部文件的安全访问在本循环末尾才结束，读完前一直有效。
-                    await skinStore.readImport(from: fileURL)
-                case .voicePack:
-                    appState.showToast("正在解析语音包…")
-                    await voicePackCoordinator.importFromFileURL(fileURL)
-                case .configuration:
-                    do {
-                        let staged = try await Task.detached(priority: .userInitiated) {
-                            try Self.stageConfigurationFileForImport(fileURL)
-                        }.value
-                        pendingConfigurationImport = PendingConfigurationImport(url: staged)
-                    } catch {
-                        appState.showToast(String(localized: "读取配置文件失败：\(error.localizedDescription)"))
-                    }
-                case .appearance:
-                    do {
-                        let isTheme = fileURL.pathExtension.lowercased() == "xms"
-                        let result = try await ReaderAppearanceLibrary.shared.importAndSelectSharedFile(fileURL)
-                        if isTheme {
-                            appState.showToast(String(localized: "主题已导入并设为当前阅读主题。"))
-                        } else if let font = result.font {
-                            appState.showToast(result.isNew ? String(localized: "已导入并应用字体：\(font.title)") : String(localized: "已切换为字体：\(font.title)"))
-                        } else {
-                            appState.showToast(String(localized: "字体已导入并设为正文字体。"))
-                        }
-                    } catch { appState.showToast(error.localizedDescription) }
-                case .source:
+                case .sourceBatch(let batchFiles):
                     // 先预览再导入：分享来的书源包常有几百上千个，与站点管理里的「导入」一致，由用户确认。
                     // 一次多选进来的其他书源文件并成同一批：一次预览、一次确认；非书源文件留在队列里按原顺序继续处理。
-                    // 预览读文件期间保持安全作用域访问：首批文件在循环末尾结束，这里并入的其余文件在预览返回后结束。
-                    var batchFiles: [(url: URL, didAccess: Bool)] = [file]
-                    var scanIndex = 1
-                    while scanIndex < externalSourceFiles.count {
-                        let queued = externalSourceFiles[scanIndex]
-                        let queuedKind = await Task.detached(priority: .userInitiated) {
-                            ExternalFileImportKind(fileURL: queued.url)
-                        }.value
-                        if queuedKind == .source {
-                            batchFiles.append(queued)
-                            externalSourceFiles.remove(at: scanIndex)
-                        } else {
-                            scanIndex += 1
-                        }
-                    }
+                    // 预览读文件期间保持安全作用域访问：整批在预览返回后统一结束。
                     let batchURLs = batchFiles.map(\.url)
                     navigationCoordinator.resetPath()
                     navigationCoordinator.present(.siteManager)
                     appState.showToast(String(localized: "正在解析共享的书源文件…"))
-                    let parsed: Bool?
-                    if batchURLs.count > 1 {
-                        parsed = await sourceLibraryViewModel.previewFileImports(at: batchURLs)
-                    } else {
-                        parsed = await sourceLibraryViewModel.previewFileImport(at: fileURL)
-                    }
+                    // 单文件与多文件都走同一个入口，由 ViewModel 按数量决定预览方式。
+                    let parsed = await sourceLibraryViewModel.previewFileImports(at: batchURLs)
                     if parsed == true {
                         sourceLibraryViewModel.isExternalImportPreviewPending = true
                     } else if parsed == false {
                         appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "书源文件解析失败"))
                     }
-                    for queued in batchFiles.dropFirst() where queued.didAccess {
-                        queued.url.stopAccessingSecurityScopedResource()
+                    batchFiles.forEach { if $0.didAccess { $0.url.stopAccessingSecurityScopedResource() } }
+                case .single(let file, let kind):
+                    let fileURL = file.url
+                    switch kind {
+                    case .source:
+                        break // planNext 已把书源文件归入 .sourceBatch。
+                    case .backup:
+                        appState.showToast(String(localized: "正在校验备份文件…"))
+                        do {
+                            let data = try await BackupFileLoader.readBackupData(from: fileURL)
+                            let inspected = try await Task.detached(priority: .userInitiated) {
+                                try MeViewModel.inspectBackup(from: data)
+                            }.value
+                            pendingExternalBackup = PendingExternalBackup(
+                                fileName: fileURL.lastPathComponent,
+                                package: inspected.package,
+                                summary: inspected.summary
+                            )
+                        } catch {
+                            appState.showToast(String(localized: "读取备份失败：\(error.localizedDescription)"))
+                        }
+                    case .layoutPreset:
+                        appState.showToast(String(localized: "正在解析排版方案…"))
+                        do {
+                            let transferFile = try await Task.detached(priority: .userInitiated) {
+                                try ReaderLayoutPresetTransferFile.readTransferFile(from: fileURL)
+                            }.value
+                            pendingExternalLayoutPreset = PendingExternalLayoutPreset(transferFile: transferFile)
+                        } catch {
+                            appState.showToast(String(localized: "读取排版方案失败：\(error.localizedDescription)"))
+                        }
+                    case .appTheme:
+                        // 先确认再安装：确认页会列出主题信息，或把校验问题列出来供复制给 AI。
+                        // 读取在后台进行；外部文件的安全访问在读完前一直有效。
+                        await skinStore.readImport(from: fileURL)
+                    case .voicePack:
+                        appState.showToast("正在解析语音包…")
+                        await voicePackCoordinator.importFromFileURL(fileURL)
+                    case .configuration:
+                        do {
+                            let staged = try await Task.detached(priority: .userInitiated) {
+                                try Self.stageConfigurationFileForImport(fileURL)
+                            }.value
+                            pendingConfigurationImport = PendingConfigurationImport(url: staged)
+                        } catch {
+                            appState.showToast(String(localized: "读取配置文件失败：\(error.localizedDescription)"))
+                        }
+                    case .appearance:
+                        do {
+                            let isTheme = fileURL.pathExtension.lowercased() == "xms"
+                            let result = try await ReaderAppearanceLibrary.shared.importAndSelectSharedFile(fileURL)
+                            if isTheme {
+                                appState.showToast(String(localized: "主题已导入并设为当前阅读主题。"))
+                            } else if let font = result.font {
+                                appState.showToast(result.isNew ? String(localized: "已导入并应用字体：\(font.title)") : String(localized: "已切换为字体：\(font.title)"))
+                            } else {
+                                appState.showToast(String(localized: "字体已导入并设为正文字体。"))
+                            }
+                        } catch { appState.showToast(error.localizedDescription) }
+                    case .publication:
+                        appState.showToast(String(localized: "正在导入 \(fileURL.lastPathComponent)…"))
+                        do {
+                            let count = localBookLibrary.books.count
+                            try await localBookLibrary.importFile(fileURL)
+                            container.logger.log("local publication import completed format=\(fileURL.pathExtension.lowercased()) duplicate=\(localBookLibrary.books.count == count)", category: "storage")
+                            homeMode = .bookshelf
+                            selectedShelfRaw = BookshelfShelfSelection.primary.rawValue
+                            navigationCoordinator.resetPath()
+                            appState.showToast(localBookLibrary.books.count == count ? String(localized: "本地书架已存在这本书。") : String(localized: "已导入本地书架，可离线阅读。"))
+                        } catch {
+                            container.logger.log("local publication import failed: \(error.localizedDescription)", category: "storage", level: .error)
+                            let message = "\(fileURL.lastPathComponent)：\(error.localizedDescription)"
+                            localBookLibrary.errorMessage = [localBookLibrary.errorMessage, message].compactMap { $0 }.joined(separator: "\n")
+                        }
                     }
-                case .publication:
-                    appState.showToast(String(localized: "正在导入 \(fileURL.lastPathComponent)…"))
-                    do {
-                        let count = localBookLibrary.books.count
-                        try await localBookLibrary.importFile(fileURL)
-                        container.logger.log("local publication import completed format=\(fileURL.pathExtension.lowercased()) duplicate=\(localBookLibrary.books.count == count)", category: "storage")
-                        homeMode = .bookshelf
-                        selectedShelfRaw = BookshelfShelfSelection.primary.rawValue
-                        navigationCoordinator.resetPath()
-                        appState.showToast(localBookLibrary.books.count == count ? String(localized: "本地书架已存在这本书。") : String(localized: "已导入本地书架，可离线阅读。"))
-                    } catch {
-                        container.logger.log("local publication import failed: \(error.localizedDescription)", category: "storage", level: .error)
-                        let message = "\(fileURL.lastPathComponent)：\(error.localizedDescription)"
-                        localBookLibrary.errorMessage = [localBookLibrary.errorMessage, message].compactMap { $0 }.joined(separator: "\n")
-                    }
+                    if file.didAccess { file.url.stopAccessingSecurityScopedResource() }
                 }
-                if file.didAccess { file.url.stopAccessingSecurityScopedResource() }
-                externalSourceFiles.removeFirst()
                 if pendingExternalBackup != nil || pendingConfigurationImport != nil
                     || pendingExternalLayoutPreset != nil {
                     break
@@ -2964,10 +2923,8 @@ struct RootView: View {
                 return
             }
             let resolvedSourceType = BookRuntimeKindStore.shared.resolvedSourceType(
-                sourceID: sourceID,
-                bookID: bookID,
-                urls: [detailURL, chapterURL].compactMap { $0 },
-                fallbackSourceType: item.sourceType
+                sourceID: sourceID, bookID: bookID,
+                urls: [detailURL, chapterURL].compactMap { $0 }, fallbackSourceType: item.sourceType
             )
             let kind = ReaderDestinationKind(sourceType: resolvedSourceType)
             if kind == .text, !chapterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -3201,24 +3158,10 @@ struct RootView: View {
                 viewModel: ReadingStatsViewModel(repository: container.readingStatsRepository)
             )
             .hidesNavigationBarCompat(false)
-        case .meDestination(let destination):
-            MeDestinationPage(
-                destination: destination,
-                viewModel: makeMeViewModel(),
-                localLibrary: localBookLibrary,
-                sourceLibrary: sourceLibraryViewModel,
-                onNavigate: { navigationCoordinator.push($0) }
-            )
-            .environmentObject(container)
-        case .meExtra(let extra):
-            MeExtraRoutePage(
-                extra: extra,
-                viewModel: makeMeViewModel(),
-                localLibrary: localBookLibrary,
-                sourceLibrary: sourceLibraryViewModel,
-                onNavigate: { navigationCoordinator.push($0) }
-            )
-            .environmentObject(container)
+        case .meDestination, .meExtra:
+            MeRoutePage(route: route, viewModel: makeMeViewModel(), localLibrary: localBookLibrary,
+                        sourceLibrary: sourceLibraryViewModel, onNavigate: { navigationCoordinator.push($0) })
+                .environmentObject(container)
         default:
             EmptyView()
         }

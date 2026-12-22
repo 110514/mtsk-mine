@@ -30,10 +30,7 @@ struct BookshelfSortModeMenuRow: View {
     }
 
     private var selection: Binding<BookshelfSortMode> {
-        Binding(
-            get: { selectedMode },
-            set: { selectionRaw = $0.rawValue }
-        )
+        Binding(get: { selectedMode }, set: { selectionRaw = $0.rawValue })
     }
 
     var body: some View {

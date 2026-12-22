@@ -202,35 +202,27 @@ final class BookshelfViewModel: ObservableObject {
         }
     }
 
-    /// 这本书的阅读类型还没被自动识别过（无手动模式 / 已确认正文 / 脚本声明缓存），
-    /// 且默认会落到文字阅读器：打开前需先跑一次书源脚本类型探测。
+    /// 这本书的阅读类型还没被自动识别过，且默认会落到文字阅读器：打开前需先跑一次书源脚本类型探测。
     func needsMediaTypeResolution(for item: BookshelfItemViewData) -> Bool {
         guard sourceRepository != nil else { return false }
         let store = BookRuntimeKindStore.shared
-        if item.cachedReadingSourceType(using: store) != nil { return false }
-        if store.wasChecked(sourceID: item.sourceID, urls: item.readingModeLookupURLs) { return false }
-        return ReaderDestinationKind(sourceType: item.sourceType) == .text
+        return item.cachedReadingSourceType(using: store) == nil
+            && !store.wasChecked(sourceID: item.sourceID, urls: item.readingModeLookupURLs)
+            && ReaderDestinationKind(sourceType: item.sourceType) == .text
     }
 
-    /// 打开阅读器前补跑目录脚本的类型声明（聚合源里按书标成漫画 / 听书的书），
-    /// 与详情页「开始阅读」共用 `BookMediaTypeAutoResolver` 的判定；普通书源只查一次规则，不发请求。
+    /// 打开阅读器前补跑目录脚本的类型声明（聚合源里按书标成漫画 / 听书的书），与详情页「开始阅读」共用判定；
+    /// 普通书源只查一次规则，不发请求。
     func resolveMediaTypeBeforeOpening(_ item: BookshelfItemViewData) async -> BookshelfItemViewData {
         guard needsMediaTypeResolution(for: item), let sourceRepository else { return item }
-        let resolver = BookMediaTypeAutoResolver(
-            sourceRepository: sourceRepository,
-            fetchChapterListUseCase: fetchChapterListUseCase
-        )
-        // 先看规则：只有目录规则里写了 book.type 的聚合源才需要取详情补上下文、跑目录开头。
+        let resolver = BookMediaTypeAutoResolver(sourceRepository: sourceRepository, fetchChapterListUseCase: fetchChapterListUseCase)
         guard await resolver.sourceDeclaresBookType(sourceID: item.sourceID) else { return item }
-        var tocURL = (item.cachedChapterListURL ?? item.detailURL ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var tocURL = (item.cachedChapterListURL ?? item.detailURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !tocURL.isEmpty else { return item }
         var bookContext = scriptBookContext(item: item, detail: nil, tocURL: tocURL)
         var lookupURLs = item.readingModeLookupURLs
         if let detailURL = item.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines), !detailURL.isEmpty,
-           let (detail, _) = try? await fetchBookDetailUseCase.execute(
-               sourceID: item.sourceID, detailURL: detailURL, book: bookContext
-           ) {
+           let (detail, _) = try? await fetchBookDetailUseCase.execute(sourceID: item.sourceID, detailURL: detailURL, book: bookContext) {
             let resolvedTOC = preferredChapterListURL(for: detail, fallback: detailURL)
             if !resolvedTOC.isEmpty { tocURL = resolvedTOC }
             bookContext = scriptBookContext(item: item, detail: detail, tocURL: tocURL)
@@ -238,45 +230,19 @@ final class BookshelfViewModel: ObservableObject {
             lookupURLs = [item.detailURL, detail.chapterListUrl, detail.url, resolvedTOC, item.cachedChapterListURL]
         }
         await resolver.detectScriptDeclaredTypeIfNeeded(
-            sourceID: item.sourceID,
-            bookID: item.bookID,
-            urls: lookupURLs,
-            chapterListURL: tocURL,
-            bookContext: bookContext
+            sourceID: item.sourceID, bookID: item.bookID, urls: lookupURLs, chapterListURL: tocURL, bookContext: bookContext
         )
         return item
     }
 
-    /// 书源目录脚本用的 `book` 上下文（对齐详情页 `BookDetailViewModel.legadoBookContext` 的主要字段）。
-    private func scriptBookContext(
-        item: BookshelfItemViewData,
-        detail: BookDetailModel?,
-        tocURL: String
-    ) -> [String: String] {
-        let fallbackTitle = (item.originalTitle ?? item.title).trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = (detail?.displayTitle ?? fallbackTitle).trimmingCharacters(in: .whitespacesAndNewlines)
-        var book: [String: String] = [
-            "bookUrl": detail?.url ?? item.detailURL ?? tocURL,
-            "tocUrl": tocURL
-        ]
-        if !title.isEmpty {
-            book["bookName"] = title
-            book["name"] = title
-            book["title"] = title
+    private func scriptBookContext(item: BookshelfItemViewData, detail: BookDetailModel?, tocURL: String) -> [String: String] {
+        var book = ["bookUrl": detail?.url ?? item.detailURL ?? tocURL, "tocUrl": tocURL]
+        for (key, raw) in [("author", detail?.author), ("infoHtml", detail?.infoHtml), ("tocHtml", detail?.tocHtml)] {
+            if let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty { book[key] = value }
         }
-        if let author = detail?.author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
-            book["author"] = author
-        }
-        if let infoHtml = detail?.infoHtml?.trimmingCharacters(in: .whitespacesAndNewlines), !infoHtml.isEmpty {
-            book["infoHtml"] = infoHtml
-        }
-        if let tocHtml = detail?.tocHtml?.trimmingCharacters(in: .whitespacesAndNewlines), !tocHtml.isEmpty {
-            book["tocHtml"] = tocHtml
-        }
-        if let category = detail?.category?.trimmingCharacters(in: .whitespacesAndNewlines), !category.isEmpty {
-            book["kind"] = category
-            book["category"] = category
-        }
+        let title = (detail?.displayTitle ?? item.originalTitle ?? item.title).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty { for key in ["bookName", "name", "title"] { book[key] = title } }
+        if let kind = detail?.category?.trimmingCharacters(in: .whitespacesAndNewlines), !kind.isEmpty { book["kind"] = kind; book["category"] = kind }
         return book.filter { !$0.value.isEmpty }
     }
 

@@ -364,14 +364,11 @@ struct ReaderInteractionPanelView: View {
 
         Menu {
             ForEach(availableActions) { action in
-                Toggle(isOn: Binding(
-                    get: { !isUnsupportedInCurrentContext && selected == action },
-                    set: { isOn in
-                        guard isOn, binding.wrappedValue != action.rawValue else { return }
-                        AppHaptics.light()
-                        binding.wrappedValue = action.rawValue
-                    }
-                )) {
+                Toggle(isOn: .radio(isOn: !isUnsupportedInCurrentContext && selected == action) {
+                    guard binding.wrappedValue != action.rawValue else { return }
+                    AppHaptics.light()
+                    binding.wrappedValue = action.rawValue
+                }) {
                     Text(action.shortTitle)
                 }
             }

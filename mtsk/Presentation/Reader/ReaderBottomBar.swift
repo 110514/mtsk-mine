@@ -15,6 +15,17 @@ struct ReaderBottomBarLayout {
     var panelAnchorHeight: CGFloat { toolbarHeight }
 }
 
+extension View {
+    /// 底栏底色只铺工具栏与底部安全区，进度行收起时不遮挡后面的面板。
+    func readerBottomBarBackground(_ layout: ReaderBottomBarLayout, safeBottomInset: CGFloat) -> some View {
+        background(alignment: .bottom) {
+            layout.background
+                .frame(height: layout.toolbarHeight + safeBottomInset)
+                .ignoresSafeArea(edges: .bottom)
+        }
+    }
+}
+
 /// 底栏控件：工具栏行固定，进度行常驻并向下滑入工具栏后方收起。
 /// 进度行不再按面板状态插入/移除，展开与收起随面板开合事务即时发生。
 struct ReaderBottomControls: View {
@@ -45,19 +56,8 @@ struct ReaderBottomControls: View {
         stepper
             .frame(height: layout.progressHeight)
             .padding(.horizontal, layout.isInk ? 8 : 0)
-            .background(layout.isInk ? Color.clear : ReadingChromeStyle.controlBackground)
-            .overlay(alignment: .top) {
-                if !layout.isInk { ReadingChromeStyle.subtleFill.frame(height: 1) }
-            }
             .overlay(alignment: .bottom) {
                 if !layout.isInk { ReadingChromeStyle.wellFill.frame(height: 1) }
-            }
-            .overlay(alignment: .top) {
-                if layout.isInk {
-                    ReadingChromeStyle.onChrome(0.07).frame(height: 0.5)
-                } else {
-                    Color.black.opacity(0.50).frame(height: 1)
-                }
             }
     }
 

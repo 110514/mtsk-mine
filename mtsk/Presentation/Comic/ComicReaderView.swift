@@ -353,12 +353,7 @@ import UIKit
         .padding(.leading, viewportSafeAreaInsets.leading)
         .padding(.trailing, viewportSafeAreaInsets.trailing)
         .padding(.bottom, comicSafeAreaBottomInset)
-        // 只铺底栏带状区域与底部安全区，进度行收起时不遮挡后方的面板。
-        .background(alignment: .bottom) {
-            layout.background
-                .frame(height: layout.toolbarHeight + comicSafeAreaBottomInset)
-                .ignoresSafeArea(edges: .bottom)
-        }
+        .readerBottomBarBackground(layout, safeBottomInset: comicSafeAreaBottomInset)
     }
 
     private var readerChapterStepper: ReaderBottomChapterStepper {

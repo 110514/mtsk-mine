@@ -21,8 +21,8 @@ final class DrawerMenuConfigurationTests: XCTestCase {
             "defaultShelf", "customShelf.tech", "customShelf.novel", "manageGroups", "shelfCustomization"
         ])
         XCTAssertEqual(config.sections[1].entries.map(\.id), [
-            "readingHistory", "siteManager", "rssSubscriptions", "cloudBackup",
-            "readingStats", "cacheManagement", "themeManager"
+            "readingStats", "readingHistory", "siteManager", "themeManager",
+            "rssSubscriptions", "cloudBackup", "cacheManagement"
         ])
         XCTAssertEqual(config.sections[2].entries.map(\.id), ["settings", "about"])
 
@@ -39,6 +39,36 @@ final class DrawerMenuConfigurationTests: XCTestCase {
         XCTAssertFalse(DrawerMenuConfiguration.fixedEntryIDs.contains("announcement"))
         XCTAssertFalse(DrawerMenuConfiguration.fixedEntryIDs.contains("configTransfer"))
         XCTAssertFalse(DrawerMenuConfiguration.fixedEntryIDs.contains("sourceDebugger"))
+    }
+
+    func testLegacyDefaultToolOrderMigratesToNewOrderAndKeepsToggles() {
+        let legacyJSON = """
+        {
+          "sections": [
+            {
+              "section": "tools",
+              "entries": [
+                { "id": "readingHistory", "isEnabled": true },
+                { "id": "siteManager", "isEnabled": true },
+                { "id": "rssSubscriptions", "isEnabled": true },
+                { "id": "cloudBackup", "isEnabled": true },
+                { "id": "readingStats", "isEnabled": true },
+                { "id": "cacheManagement", "isEnabled": false },
+                { "id": "themeManager", "isEnabled": false }
+              ]
+            }
+          ]
+        }
+        """
+        let migrated = DrawerMenuConfiguration.decoded(from: legacyJSON)
+        let tools = migrated.sections.first(where: { $0.section == .tools })?.entries ?? []
+        XCTAssertEqual(tools.map(\.id), [
+            "readingStats", "readingHistory", "siteManager", "themeManager",
+            "rssSubscriptions", "cloudBackup", "cacheManagement"
+        ])
+        XCTAssertTrue(migrated.isEnabled(DrawerMenuEntryID.readingStats))
+        XCTAssertFalse(migrated.isEnabled(DrawerMenuEntryID.cacheManagement))
+        XCTAssertFalse(migrated.isEnabled(DrawerMenuEntryID.themeManager))
     }
 
     func testSettingsAlwaysEnabledWhileAboutCanBeDisabled() {
@@ -64,7 +94,8 @@ final class DrawerMenuConfigurationTests: XCTestCase {
         rows = config.flatRows
 
         XCTAssertEqual(config.sections.first(where: { $0.section == .tools })?.entries.map(\.id), [
-            "readingHistory", "siteManager", "rssSubscriptions", "cloudBackup", "readingStats", "cacheManagement"
+            "readingStats", "readingHistory", "siteManager",
+            "rssSubscriptions", "cloudBackup", "cacheManagement"
         ])
         XCTAssertEqual(config.sections.first(where: { $0.section == .more })?.entries.map(\.id), [
             "settings", "themeManager", "about"
@@ -79,8 +110,8 @@ final class DrawerMenuConfigurationTests: XCTestCase {
             toOffset: cloudIndex
         ))
         XCTAssertEqual(config.sections.first(where: { $0.section == .tools })?.entries.map(\.id), [
-            "readingHistory", "siteManager", "rssSubscriptions", "settings", "cloudBackup",
-            "readingStats", "cacheManagement"
+            "readingStats", "readingHistory", "siteManager", "rssSubscriptions",
+            "settings", "cloudBackup", "cacheManagement"
         ])
         XCTAssertEqual(config.sections.first(where: { $0.section == .more })?.entries.map(\.id), [
             "themeManager", "about"
@@ -192,5 +223,6 @@ final class DrawerMenuConfigurationTests: XCTestCase {
         XCTAssertEqual(DrawerMenuItem(menuEntryID: "customShelf.tech", customGroups: [techGroup]), .customShelf(techGroup))
         XCTAssertNil(DrawerMenuItem(menuEntryID: "announcement", customGroups: []))
         XCTAssertNil(DrawerMenuItem(menuEntryID: "customShelf.missing", customGroups: [techGroup]))
+        XCTAssertEqual(DrawerMenuItem(menuEntryID: DrawerMenuEntryID.cacheManagement, customGroups: [])?.title, "存储与缓存")
     }
 }

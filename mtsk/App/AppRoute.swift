@@ -140,24 +140,16 @@ enum AppRoute: Hashable, Codable, Sendable {
         case .readingStats:
             self = .readingStats
         case .meRouteDestination:
-            let raw = try container.decode(String.self, forKey: .meDestination)
-            guard let destination = MeDestination(rawValue: raw) else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .meDestination, in: container,
-                    debugDescription: "未知的设置页目的地：\(raw)"
-                )
-            }
-            self = .meDestination(destination)
+            self = .meDestination(try Self.decodeRaw(MeDestination.self, from: container, forKey: .meDestination, label: "设置页目的地"))
         case .meExtra:
-            let raw = try container.decode(String.self, forKey: .extraRoute)
-            guard let route = MeExtraRoute(rawValue: raw) else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .extraRoute, in: container,
-                    debugDescription: "未知的设置页二级页面：\(raw)"
-                )
-            }
-            self = .meExtra(route)
+            self = .meExtra(try Self.decodeRaw(MeExtraRoute.self, from: container, forKey: .extraRoute, label: "设置页二级页面"))
         }
+    }
+
+    private static func decodeRaw<T: RawRepresentable>(_ type: T.Type, from container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys, label: String) throws -> T where T.RawValue == String {
+        let raw = try container.decode(String.self, forKey: key)
+        guard let value = T(rawValue: raw) else { throw DecodingError.dataCorruptedError(forKey: key, in: container, debugDescription: "未知的\(label)：\(raw)") }
+        return value
     }
 
     func encode(to encoder: Encoder) throws {
@@ -219,11 +211,9 @@ enum AppRoute: Hashable, Codable, Sendable {
         case .readingStats:
             try container.encode(Kind.readingStats, forKey: .kind)
         case .meDestination(let destination):
-            try container.encode(Kind.meRouteDestination, forKey: .kind)
-            try container.encode(destination.rawValue, forKey: .meDestination)
+            try container.encode(Kind.meRouteDestination, forKey: .kind); try container.encode(destination.rawValue, forKey: .meDestination)
         case .meExtra(let route):
-            try container.encode(Kind.meExtra, forKey: .kind)
-            try container.encode(route.rawValue, forKey: .extraRoute)
+            try container.encode(Kind.meExtra, forKey: .kind); try container.encode(route.rawValue, forKey: .extraRoute)
         }
     }
 

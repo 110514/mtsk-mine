@@ -42,6 +42,10 @@ struct ReaderLivePreviewContext: Equatable {
     var currentPageNumber: Int
     var totalPageCount: Int
     var bookProgress: Double
+    /// 书名：用于「书名（每章首页）」页眉/页脚模块预览。
+    var bookTitle: String = ""
+    var chapterIndex: Int = 0
+    var chapterCount: Int = 1
 
     static func sample(
         referenceViewportSize: CGSize,
@@ -74,7 +78,10 @@ struct ReaderLivePreviewContext: Equatable {
             turnPageType: turnPageType,
             currentPageNumber: 1,
             totalPageCount: 6,
-            bookProgress: 0.368
+            bookProgress: 0.368,
+            bookTitle: "红笺旧事",
+            chapterIndex: 6,
+            chapterCount: 24
         )
     }
     /// Resolves a valid positive preview viewport size without imposing artificial
@@ -611,6 +618,7 @@ struct ReaderLivePreviewView: View {
                         displayPageIndex: resolvedPage.pageIndex,
                         displayTotalPages: resolvedPage.totalPages,
                         bookProgress: context.bookProgress,
+                        bookTitle: context.bookTitle,
                         isScrollMode: context.turnPageType == 3,
                         isFullscreen: isFullscreen,
                         activeSection: activeSection,
@@ -1153,6 +1161,7 @@ private struct MTSKPreviewPageCanvasView: View {
     let displayPageIndex: Int
     let displayTotalPages: Int
     let bookProgress: Double
+    let bookTitle: String
     let isScrollMode: Bool
     let isFullscreen: Bool
     let activeSection: ReaderTypographySection
@@ -1165,6 +1174,10 @@ private struct MTSKPreviewPageCanvasView: View {
 
     private var chapterPageText: String {
         ReaderPageInfoText.chapterPage(pageIndex: displayPageIndex, totalPages: displayTotalPages)
+    }
+
+    private var chapterProgressText: String {
+        ReaderPageInfoText.chapterProgress(pageIndex: displayPageIndex, totalPages: max(displayTotalPages, 1))
     }
 
     private var bookProgressText: String {
@@ -1218,7 +1231,10 @@ private struct MTSKPreviewPageCanvasView: View {
                 textColor: theme.subTextColor,
                 viewportLayout: output.viewportLayout,
                 ignoresSafeArea: false,
-                showsAccessibilityIdentifiers: false
+                showsAccessibilityIdentifiers: false,
+                chapterProgressText: chapterProgressText,
+                bookTitle: bookTitle,
+                isChapterFirstPage: displayPageIndex == 0
             )
             .frame(width: referenceSize.width, height: referenceSize.height)
 

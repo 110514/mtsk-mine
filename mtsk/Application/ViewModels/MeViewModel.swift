@@ -508,7 +508,8 @@ struct BackupPackage: Codable, Sendable {
             if setting.key == BookReadingModeOverrideStore.storageKey {
                 return BookReadingModeOverrideStore.isValidBackupJSON(setting.value)
             }
-            if setting.key == BookshelfRowCustomizationStore.storageKey {
+            if setting.key == BookshelfRowCustomizationStore.storageKey
+                || setting.key == BookshelfRowCustomizationStore.coverStorageKey {
                 return BookshelfRowCustomizationStore.isValidImportRecord(setting.value)
             }
             if setting.key == "discover.displayMode" {
@@ -727,6 +728,7 @@ enum BackupConstants {
         "autoRead": .bool,
         "bs_sortType": .string,
         BookshelfRowCustomizationStore.storageKey: .string,
+        BookshelfRowCustomizationStore.coverStorageKey: .string,
         "bs_updateType": .string,
         "bs_showUpdateBadge": .bool,
         ReadingStatsHomePreference.key: .bool,
@@ -848,19 +850,10 @@ enum MeDestination: String, CaseIterable, Identifiable, Hashable, Codable, Senda
     }
 }
 
-/// 设置页的二级页面（iOS 16.x 根栈 path 驱动时经根路由值注册推入）。
-/// 这些页面原来挂在设置页的隐藏 `NavigationLink` 上；在 `NavigationStack(path:)`
-/// 里混用会导致布局环 / 卡死（见 `RootNavigationMechanism`）。
+/// 设置页二级页面（iOS 16.x 根栈 path 驱动时经根路由值注册推入；混用隐藏 NavigationLink 会布局环 / 卡死）。
 enum MeExtraRoute: String, Hashable, Codable, Sendable {
-    case themeManager
-    case appIconSettings
-    case ttsConfig
-    case readerInteraction
-    case voicePackManager
-    case configTransfer
-    case cloudBackupSources
-    case cloudBackupBookshelf
-    case cloudBackupReadingHistory
+    case themeManager, appIconSettings, ttsConfig, readerInteraction, voicePackManager, configTransfer
+    case cloudBackupSources, cloudBackupBookshelf, cloudBackupReadingHistory
 
     var backupCategory: BackupContentCategory? {
         switch self {

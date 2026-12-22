@@ -102,8 +102,8 @@ extension AppSkinTokens {
 extension AppSkinBehavior {
     static let dengxia: AppSkinBehavior = {
         var b = refined
-        // 从书里回来时书架要立刻可读，不逐个浮入。
-        b.staggeredShelfAppear = false
+        // 书架首次出现时与纸墨一样逐行浮入；从书里回来时 hasRevealedRows 已置位，不再重播。
+        b.staggeredShelfAppear = true
         return b
     }()
 }

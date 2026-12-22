@@ -74,15 +74,8 @@ enum SiteManagerSectionIndex {
     static let titles = ["TOP", "小说", "漫画", "音频", "视频"]
     static let letters = ["Top", "小", "漫", "音", "视"]
 
-    static func title(for section: Int) -> String {
-        guard section >= 0, section < titles.count else { return "" }
-        return titles[section]
-    }
-
-    static func letter(for section: Int) -> String {
-        guard section >= 0, section < letters.count else { return "" }
-        return letters[section]
-    }
+    static func title(for section: Int) -> String { titles.indices.contains(section) ? titles[section] : "" }
+    static func letter(for section: Int) -> String { letters.indices.contains(section) ? letters[section] : "" }
 }
 
 /// 点按悬浮索引栏后让表格滚到对应分节。`id` 区分同一分节的重复点按。

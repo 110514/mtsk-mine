@@ -18,8 +18,7 @@ struct MeTabView: View {
     let localLibrary: LocalBookLibrary?
     /// 书源调试器注入的共享书源状态：与站点管理页同一实例，检测进度和导入结果跨入口一致。
     let sourceLibrary: SourceLibraryViewModel
-    /// iOS 16.x（path 驱动根栈）上的二级页面推入入口：走根路由值注册，
-    /// 页面内不再挂隐藏 `NavigationLink`（混用会让设置页点按即卡死）。
+    /// iOS 16.x（path 驱动根栈）上的二级页面推入入口：走根路由值注册，页面内不再挂隐藏 `NavigationLink`（混用会让设置页点按即卡死）。
     var onNavigate: ((AppRoute) -> Void)? = nil
     @State private var selectedDestination: MeDestination?
     @State private var showsDictionaryRules = false
@@ -60,24 +59,14 @@ struct MeTabView: View {
         RootNavigationMechanism.usesPathDrivenStack && onNavigate != nil
     }
 
-    private func openRoute(_ route: AppRoute) {
-        if let onNavigate = onNavigate {
-            onNavigate(route)
-        }
-    }
+    private func openRoute(_ route: AppRoute) { onNavigate?(route) }
 
     private func openDestination(_ destination: MeDestination) {
-        if usesRootRouteNavigation {
-            openRoute(.meDestination(destination))
-        } else {
-            selectedDestination = destination
-        }
+        if usesRootRouteNavigation { openRoute(.meDestination(destination)) } else { selectedDestination = destination }
     }
 
     private func openExtraRoute(_ route: MeExtraRoute) {
-        if usesRootRouteNavigation {
-            openRoute(.meExtra(route))
-        }
+        if usesRootRouteNavigation { openRoute(.meExtra(route)) }
     }
 
     var body: some View {
@@ -118,31 +107,8 @@ struct MeTabView: View {
                     .onChangeCompat(of: updateTypeRaw) { _ in
                         BookshelfBackgroundRefreshScheduler.shared.scheduleFromCurrentSettings()
                     }
-                    if usesRootRouteNavigation {
-                        Button {
-                            openDestination(.shelfCustomization)
-                        } label: {
-                            HStack {
-                                Text("书架自定义")
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(AppRowHighlightButtonStyle())
+                    settingsRow(title: String(localized: "书架自定义"), destination: .shelfCustomization)
                         .accessibilityIdentifier("settings.bookshelf.customization")
-                    } else {
-                        NavigationLink {
-                            BookshelfCustomizationView()
-                        } label: {
-                            Text("书架自定义")
-                        }
-                        .accessibilityIdentifier("settings.bookshelf.customization")
-                    }
                     Toggle("新章节通知", isOn: $notifyOnUpdate)
                         .accessibilityIdentifier("settings.bookshelf.notifyOnUpdate")
                         .onChangeCompat(of: notifyOnUpdate) { enabled in
@@ -171,22 +137,8 @@ struct MeTabView: View {
             Section {
                 settingsRow(title: String(localized: "文本阅读"), destination: .readerSettings)
                 settingsRow(title: String(localized: "漫画阅读"), destination: .comicReaderSettings)
-                if usesRootRouteNavigation {
-                    Button {
-                        openExtraRoute(.ttsConfig)
-                    } label: {
-                        ttsSettingsRowLabel
-                    }
-                    .buttonStyle(AppRowHighlightButtonStyle())
-                    .accessibilityIdentifier("settings.tts")
-                } else {
-                    NavigationLink {
-                        TTSConfigSettingsView()
-                    } label: {
-                        ttsSettingsRowLabel
-                    }
-                    .accessibilityIdentifier("settings.tts")
-                }
+                MeRouteRow(usesRootRoute: usesRootRouteNavigation, identifier: "settings.tts",
+                           action: { openExtraRoute(.ttsConfig) }, label: { ttsSettingsRowLabel }, destination: { TTSConfigSettingsView() })
                 settingsRow(title: String(localized: "阅读统计"), destination: .readingStats)
                 settingsRow(title: String(localized: "RSS 订阅"), destination: .rssSubscriptions)
                 settingsRow(title: String(localized: "书源调试器"), destination: .sourceDebugger)
@@ -228,11 +180,8 @@ struct MeTabView: View {
         }
         .onAppear {
             guard let initialDestination = initialDestination else { return }
-            if usesRootRouteNavigation {
-                openRoute(.meDestination(initialDestination))
-            } else if selectedDestination == nil {
-                selectedDestination = initialDestination
-            }
+            if usesRootRouteNavigation { openRoute(.meDestination(initialDestination)) }
+            else if selectedDestination == nil { selectedDestination = initialDestination }
         }
         .alert("提示", isPresented: Binding(
             get: { selectedDestination != .cloudBackup && viewModel.actionMessage != nil },
@@ -260,12 +209,9 @@ struct MeTabView: View {
 
     private var ttsSettingsRowLabel: some View {
         HStack {
-            Text("听书设置")
-                .foregroundStyle(.primary)
+            Text("听书设置").foregroundStyle(.primary)
             Spacer()
-            Text(ttsProfiles.activeProfile.name)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            Text(ttsProfiles.activeProfile.name).foregroundStyle(.secondary).lineLimit(1)
         }
     }
 
@@ -294,102 +240,59 @@ struct MeTabView: View {
 
     @ViewBuilder
     private func destinationView(for destination: MeDestination) -> some View {
-        MeDestinationPage(
-            destination: destination,
-            viewModel: viewModel,
-            localLibrary: localLibrary,
-            sourceLibrary: sourceLibrary,
-            onNavigate: onNavigate
-        )
+        MeRoutePage(route: .meDestination(destination), viewModel: viewModel, localLibrary: localLibrary,
+                    sourceLibrary: sourceLibrary, onNavigate: onNavigate)
     }
 }
 
-/// 设置页一级目的地页面（`MeDestination`）。`MeTabView` 的二级推入与
-/// `RootView` 的 iOS 16 path 根路由共用这一份内容。
-struct MeDestinationPage: View {
-    let destination: MeDestination
-    @ObservedObject var viewModel: MeViewModel
-    let localLibrary: LocalBookLibrary?
-    let sourceLibrary: SourceLibraryViewModel
-    var onNavigate: ((AppRoute) -> Void)? = nil
-    @EnvironmentObject private var container: DependencyContainer
+/// 设置页路由行：iOS 16.x path 驱动根栈上经根路由值推入（按钮 + 行高亮），其余系统沿用页面内 NavigationLink。
+private struct MeRouteRow<Label: View, Destination: View>: View {
+    let usesRootRoute: Bool; var identifier: String? = nil; let action: () -> Void
+    @ViewBuilder let label: () -> Label; @ViewBuilder let destination: () -> Destination
 
-    private var readerInteractionAction: (() -> Void)? {
-        guard let onNavigate = onNavigate else { return nil }
-        return { onNavigate(.meExtra(.readerInteraction)) }
-    }
-
-    @ViewBuilder
     var body: some View {
-        Group {
-            switch destination {
-            case .readerSettings:
-                ReaderSettingsPage(onOpenInteraction: readerInteractionAction)
-            case .searchSettings:
-                SearchSettingsPage()
-            case .bookshelfSettings:
-                BookshelfSettingsPage()
-            case .shelfCustomization:
-                BookshelfCustomizationView()
-            case .comicReaderSettings:
-                ComicReaderSettingsPage()
-            case .rssSubscriptions:
-                RSSSubscriptionsPage(container: container)
-            case .sourceDebugger:
-                SourceDebuggerSettingsPage(container: container, library: sourceLibrary)
-            case .cacheManagement:
-                CacheManagementPage(viewModel: viewModel)
-            case .cloudBackup:
-                CloudBackupPage(viewModel: viewModel, localLibrary: localLibrary, onNavigate: onNavigate)
-            case .about:
-                AboutPage(viewModel: viewModel)
-            case .readingStats:
-                ReadingStatsPage(viewModel: ReadingStatsViewModel(repository: container.readingStatsRepository))
-            }
+        if usesRootRoute {
+            Button(action: action, label: label).buttonStyle(AppRowHighlightButtonStyle()).accessibilityIdentifier(identifier ?? "")
+        } else {
+            NavigationLink(destination: destination, label: label).accessibilityIdentifier(identifier ?? "")
         }
-        .navigationBarTitleDisplayMode(.inline)
-        .hidesNavigationBarCompat(false)
     }
 }
 
-/// 设置页的二级页面（`MeExtraRoute`），由 `RootView` 在 iOS 16 path 根栈上渲染。
-struct MeExtraRoutePage: View {
-    let extra: MeExtraRoute
+/// 设置页推入页：一级目的地（`MeDestination`）与二级页面（`MeExtraRoute`），`MeTabView` 二级推入与 `RootView` 的 iOS 16 path 根路由共用。
+struct MeRoutePage: View {
+    let route: AppRoute
     @ObservedObject var viewModel: MeViewModel
     let localLibrary: LocalBookLibrary?
     let sourceLibrary: SourceLibraryViewModel
     var onNavigate: ((AppRoute) -> Void)? = nil
     @EnvironmentObject private var container: DependencyContainer
 
-    private var voicePackAction: (() -> Void)? {
-        guard let onNavigate = onNavigate else { return nil }
-        return { onNavigate(.meExtra(.voicePackManager)) }
-    }
-
     var body: some View {
         Group {
-            switch extra {
-            case .themeManager:
-                ThemeManagerView(store: container.skinStore)
-            case .appIconSettings:
-                AppIconSettingsView(gate: container.premiumGate)
-            case .ttsConfig:
-                TTSConfigSettingsView(onOpenVoicePackManager: voicePackAction)
-            case .readerInteraction:
-                ReaderInteractionSettingsPage()
-            case .voicePackManager:
-                VoicePackManagerView()
-            case .configTransfer:
-                ConfigTransferView(onResetAllData: { try await AppDataReset.perform(using: container) })
-            case .cloudBackupSources, .cloudBackupBookshelf, .cloudBackupReadingHistory:
-                if let category = extra.backupCategory {
-                    CloudBackupCategoryPage(
-                        viewModel: viewModel,
-                        category: category,
-                        count: count(for: category),
-                        isActive: .constant(true)
-                    )
+            switch route {
+            case .meDestination(.readerSettings): ReaderSettingsPage(onOpenInteraction: { onNavigate?(.meExtra(.readerInteraction)) })
+            case .meDestination(.searchSettings): SearchSettingsPage()
+            case .meDestination(.bookshelfSettings): BookshelfSettingsPage()
+            case .meDestination(.shelfCustomization): BookshelfCustomizationView()
+            case .meDestination(.comicReaderSettings): ComicReaderSettingsPage()
+            case .meDestination(.rssSubscriptions): RSSSubscriptionsPage(container: container)
+            case .meDestination(.sourceDebugger): SourceDebuggerSettingsPage(container: container, library: sourceLibrary)
+            case .meDestination(.cacheManagement): CacheManagementPage(viewModel: viewModel)
+            case .meDestination(.cloudBackup): CloudBackupPage(viewModel: viewModel, localLibrary: localLibrary, onNavigate: onNavigate)
+            case .meDestination(.about): AboutPage(viewModel: viewModel)
+            case .meDestination(.readingStats): ReadingStatsPage(viewModel: ReadingStatsViewModel(repository: container.readingStatsRepository))
+            case .meExtra(.themeManager): ThemeManagerView(store: container.skinStore)
+            case .meExtra(.appIconSettings): AppIconSettingsView(gate: container.premiumGate)
+            case .meExtra(.ttsConfig): TTSConfigSettingsView(onOpenVoicePackManager: { onNavigate?(.meExtra(.voicePackManager)) })
+            case .meExtra(.readerInteraction): ReaderInteractionSettingsPage()
+            case .meExtra(.voicePackManager): VoicePackManagerView()
+            case .meExtra(.configTransfer): ConfigTransferView(onResetAllData: { try await AppDataReset.perform(using: container) })
+            case .meExtra(.cloudBackupSources), .meExtra(.cloudBackupBookshelf), .meExtra(.cloudBackupReadingHistory):
+                if case .meExtra(let extra) = route, let category = extra.backupCategory {
+                    CloudBackupCategoryPage(viewModel: viewModel, category: category, count: count(for: category), isActive: .constant(true))
                 }
+            default: EmptyView()
             }
         }
         .navigationBarTitleDisplayMode(.inline)
@@ -397,10 +300,11 @@ struct MeExtraRoutePage: View {
     }
 
     private func count(for category: BackupContentCategory) -> Int {
+        let summary = viewModel.librarySummary
         switch category {
-        case .sources: viewModel.librarySummary.sourceCount
-        case .bookshelf: viewModel.librarySummary.bookshelfCount
-        case .readingHistory: viewModel.librarySummary.readingHistoryCount
+        case .sources: return summary.sourceCount
+        case .bookshelf: return summary.bookshelfCount
+        case .readingHistory: return summary.readingHistoryCount
         }
     }
 }
@@ -417,9 +321,7 @@ private struct ReaderSettingsPage: View {
         RootNavigationMechanism.usesPathDrivenStack && onOpenInteraction != nil
     }
 
-    init(onOpenInteraction: (() -> Void)? = nil) {
-        self.onOpenInteraction = onOpenInteraction
-    }
+    init(onOpenInteraction: (() -> Void)? = nil) { self.onOpenInteraction = onOpenInteraction }
 
     @ObservedObject private var appearance = ReaderAppearanceLibrary.shared
     @ObservedObject private var presetStore = ReaderLayoutPresetStore.shared
@@ -444,9 +346,7 @@ private struct ReaderSettingsPage: View {
         HStack {
             Text("阅读交互")
             Spacer()
-            Text("滑动、点击与选字")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+            Text("滑动、点击与选字").font(.subheadline).foregroundStyle(.secondary)
         }
     }
 
@@ -623,22 +523,8 @@ private struct ReaderSettingsPage: View {
             }
 
             Section("交互") {
-                if usesRootRouteNavigation {
-                    Button {
-                        onOpenInteraction?()
-                    } label: {
-                        readerInteractionRowLabel
-                    }
-                    .buttonStyle(AppRowHighlightButtonStyle())
-                    .accessibilityIdentifier("reader.settings.interaction")
-                } else {
-                    NavigationLink {
-                        ReaderInteractionSettingsPage()
-                    } label: {
-                        readerInteractionRowLabel
-                    }
-                    .accessibilityIdentifier("reader.settings.interaction")
-                }
+                MeRouteRow(usesRootRoute: usesRootRouteNavigation, identifier: "reader.settings.interaction",
+                           action: { onOpenInteraction?() }, label: { readerInteractionRowLabel }, destination: { ReaderInteractionSettingsPage() })
             }
         }
         .appReadableListWidth()
@@ -651,7 +537,7 @@ private struct ReaderSettingsPage: View {
         .premiumPaywallSheet(feature: $paywallFeature)
         .background(
             Color.clear
-                .fullScreenCover(item: $typographyEditorPresentation) { presentation in
+                .sheet(item: $typographyEditorPresentation) { presentation in
                     ReaderUnifiedTypographyEditorView(
                         preferences: appearancePreferences,
                         presetStore: presetStore,
@@ -1208,22 +1094,10 @@ struct CloudBackupPage: View {
         CloudReadingSyncSection()
             .disabled(viewModel.isSyncingBackup)
         Section {
-            if usesRootRouteNavigation {
-                Button {
-                    onNavigate?(.meExtra(.configTransfer))
-                } label: {
-                    Label("配置管理", systemImage: "arrow.up.arrow.down.circle")
-                }
-                .buttonStyle(AppRowHighlightButtonStyle())
-                .accessibilityIdentifier("settings.configTransfer")
-            } else {
-                NavigationLink {
-                    ConfigTransferView(onResetAllData: { try await AppDataReset.perform(using: container) })
-                } label: {
-                    Label("配置管理", systemImage: "arrow.up.arrow.down.circle")
-                }
-                .accessibilityIdentifier("settings.configTransfer")
-            }
+            MeRouteRow(usesRootRoute: usesRootRouteNavigation, identifier: "settings.configTransfer",
+                       action: { onNavigate?(.meExtra(.configTransfer)) },
+                       label: { Label("配置管理", systemImage: "arrow.up.arrow.down.circle") },
+                       destination: { ConfigTransferView(onResetAllData: { try await AppDataReset.perform(using: container) }) })
         } header: {
             Text("配置")
         } footer: {
@@ -1233,32 +1107,17 @@ struct CloudBackupPage: View {
             .disabled(viewModel.isSyncingBackup)
     }
 
-    @ViewBuilder
     private func cloudBackupCategoryRow(_ category: BackupContentCategory, count: Int) -> some View {
-        if usesRootRouteNavigation {
-            Button {
-                let route: MeExtraRoute
-                switch category {
-                case .sources: route = .cloudBackupSources
-                case .bookshelf: route = .cloudBackupBookshelf
-                case .readingHistory: route = .cloudBackupReadingHistory
-                }
-                onNavigate?(.meExtra(route))
-            } label: {
-                cloudCategoryRow(category, count: count)
-            }
-            .buttonStyle(AppRowHighlightButtonStyle())
-        } else {
-            NavigationLink {
-                CloudBackupCategoryPage(
-                    viewModel: viewModel,
-                    category: category,
-                    count: count,
-                    isActive: $isCategoryPageActive
-                )
-            } label: {
-                cloudCategoryRow(category, count: count)
-            }
+        MeRouteRow(usesRootRoute: usesRootRouteNavigation, action: { onNavigate?(.meExtra(route(for: category))) },
+                   label: { cloudCategoryRow(category, count: count) },
+                   destination: { CloudBackupCategoryPage(viewModel: viewModel, category: category, count: count, isActive: $isCategoryPageActive) })
+    }
+
+    private func route(for category: BackupContentCategory) -> MeExtraRoute {
+        switch category {
+        case .sources: .cloudBackupSources
+        case .bookshelf: .cloudBackupBookshelf
+        case .readingHistory: .cloudBackupReadingHistory
         }
     }
 
@@ -2466,22 +2325,15 @@ private struct AppearanceSettingsSection: View {
         HStack(spacing: 12) {
             Text("主题广场")
             Spacer(minLength: 8)
-            if store.isReadingImport {
-                ProgressView()
-            } else if !store.installed.isEmpty {
-                Text("已导入 \(store.installed.count) 个").foregroundStyle(.secondary)
-            }
+            if store.isReadingImport { ProgressView() }
+            else if !store.installed.isEmpty { Text("已导入 \(store.installed.count) 个").foregroundStyle(.secondary) }
         }
     }
 
-    private var appIconRowLabel: some View {
-        HStack {
-            Text("应用图标")
-            PremiumFeatureBadge()
-        }
-    }
+    private var appIconRowLabel: some View { HStack { Text("应用图标"); PremiumFeatureBadge() } }
 
     var body: some View {
+        let usesRootRoute = RootNavigationMechanism.usesPathDrivenStack && openExtraRoute != nil
         Section {
             Picker("界面风格", selection: Binding(
                 get: { store.theme.id },
@@ -2517,39 +2369,10 @@ private struct AppearanceSettingsSection: View {
                 YelanAppearanceSettings()
             }
 
-            if RootNavigationMechanism.usesPathDrivenStack, let openExtraRoute = openExtraRoute {
-                Button {
-                    openExtraRoute(.themeManager)
-                } label: {
-                    themePlazaRowLabel
-                }
-                .buttonStyle(AppRowHighlightButtonStyle())
-                .accessibilityIdentifier("app.theme.installed")
-            } else {
-                NavigationLink {
-                    ThemeManagerView(store: store)
-                } label: {
-                    themePlazaRowLabel
-                }
-                .accessibilityIdentifier("app.theme.installed")
-            }
-
-            if RootNavigationMechanism.usesPathDrivenStack, let openExtraRoute = openExtraRoute {
-                Button {
-                    openExtraRoute(.appIconSettings)
-                } label: {
-                    appIconRowLabel
-                }
-                .buttonStyle(AppRowHighlightButtonStyle())
-                .accessibilityIdentifier("settings.appIcons")
-            } else {
-                NavigationLink {
-                    AppIconSettingsView(gate: premiumGate)
-                } label: {
-                    appIconRowLabel
-                }
-                .accessibilityIdentifier("settings.appIcons")
-            }
+            MeRouteRow(usesRootRoute: usesRootRoute, identifier: "app.theme.installed", action: { openExtraRoute?(.themeManager) },
+                       label: { themePlazaRowLabel }, destination: { ThemeManagerView(store: store) })
+            MeRouteRow(usesRootRoute: usesRootRoute, identifier: "settings.appIcons", action: { openExtraRoute?(.appIconSettings) },
+                       label: { appIconRowLabel }, destination: { AppIconSettingsView(gate: premiumGate) })
 
             Toggle("振动反馈", isOn: $hapticsEnabled)
                 .accessibilityIdentifier("settings.haptics.enabled")

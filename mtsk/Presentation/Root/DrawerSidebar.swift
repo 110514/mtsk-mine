@@ -15,10 +15,8 @@ enum DrawerMenuItem: Identifiable, Hashable {
     case cloudBackup
     case siteManager
     case rssSubscriptions
-    case coverMode
     case defaultShelf
     case customShelf(BookshelfCustomGroup)
-    case selectBooks
     case manageGroups
     case shelfCustomization
     case about
@@ -33,10 +31,8 @@ enum DrawerMenuItem: Identifiable, Hashable {
         case .cloudBackup: return DrawerMenuEntryID.cloudBackup
         case .siteManager: return DrawerMenuEntryID.siteManager
         case .rssSubscriptions: return DrawerMenuEntryID.rssSubscriptions
-        case .coverMode: return "coverMode"
         case .defaultShelf: return DrawerMenuEntryID.defaultShelf
         case .customShelf(let group): return DrawerMenuEntryID.customGroup(group.id)
-        case .selectBooks: return "selectBooks"
         case .manageGroups: return DrawerMenuEntryID.manageGroups
         case .shelfCustomization: return DrawerMenuEntryID.shelfCustomization
         case .about: return DrawerMenuEntryID.about
@@ -44,6 +40,43 @@ enum DrawerMenuItem: Identifiable, Hashable {
         case .readingStats: return DrawerMenuEntryID.readingStats
         case .cacheManagement: return DrawerMenuEntryID.cacheManagement
         case .themeManager: return DrawerMenuEntryID.themeManager
+        }
+    }
+
+    /// 不带数量的基础标题；侧滑菜单编辑页与抽屉行共用这一份映射。
+    var title: String {
+        switch self {
+        case .readingHistory: return String(localized: "阅读足迹")
+        case .cloudBackup: return String(localized: "云备份")
+        case .siteManager: return String(localized: "书源管理")
+        case .rssSubscriptions: return String(localized: "RSS 订阅")
+        case .defaultShelf: return String(localized: "默认书架")
+        case .customShelf(let group): return group.name
+        case .manageGroups: return String(localized: "管理分组")
+        case .shelfCustomization: return String(localized: "书架自定义")
+        case .about: return String(localized: "关于我们")
+        case .settings: return String(localized: "设置")
+        case .readingStats: return String(localized: "阅读统计")
+        case .cacheManagement: return String(localized: "存储与缓存")
+        case .themeManager: return String(localized: "主题广场")
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .readingHistory: return "clock.arrow.circlepath"
+        case .cloudBackup: return "icloud"
+        case .siteManager: return "globe"
+        case .rssSubscriptions: return "dot.radiowaves.left.and.right"
+        case .defaultShelf: return "books.vertical"
+        case .customShelf: return "folder"
+        case .manageGroups: return "folder.badge.plus"
+        case .shelfCustomization: return "textformat.size"
+        case .about: return "info.circle"
+        case .settings: return "slider.horizontal.3"
+        case .readingStats: return "chart.bar"
+        case .cacheManagement: return "externaldrive.badge.timemachine"
+        case .themeManager: return "paintpalette"
         }
     }
 
@@ -72,7 +105,6 @@ enum DrawerMenuItem: Identifiable, Hashable {
 struct DrawerSidebar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    let isCoverMode: Bool
     let selectedShelf: BookshelfShelfSelection
     let defaultShelfCount: Int
     let customGroups: [BookshelfCustomGroup]
@@ -124,21 +156,9 @@ struct DrawerSidebar: View {
         }
     }
 
-    func menuTitle(for item: DrawerMenuItem) -> String {
-        switch item {
-        case .defaultShelf: return String(localized: "默认书架")
-        case .customShelf(let group): return group.name
-        default: return title(for: item)
-        }
-    }
+    func menuTitle(for item: DrawerMenuItem) -> String { item.title }
 
-    func menuSymbol(for item: DrawerMenuItem) -> String {
-        switch item {
-        case .coverMode: return "square.grid.2x2"
-        case .selectBooks: return "checklist"
-        default: return DrawerMenuEntryMetadata.symbolName(for: item.id)
-        }
-    }
+    func menuSymbol(for item: DrawerMenuItem) -> String { item.symbolName }
 
     private var classicBody: some View {
         ZStack(alignment: .topTrailing) {
@@ -277,9 +297,6 @@ struct DrawerSidebar: View {
 
     private func inkRow(for item: DrawerMenuItem) -> some View {
         let checked = isChecked(item)
-        // 书封模式是开关：只打勾。书架是单选：用朱砂短条 + 浅色底片标出「当前所在」，不再重复打勾。
-        let isToggle = item == .coverMode
-        let marksCurrent = checked && !isToggle
         return Button { selectItem(item) } label: {
             HStack(spacing: AppSpacing.small) {
                 Text(title(for: item))
@@ -287,19 +304,13 @@ struct DrawerSidebar: View {
                     .foregroundStyle(InkPaper.drawerText.opacity(checked ? 1 : 0.88))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if checked && isToggle {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(InkPaper.accent)
-                        .transition(.scale.combined(with: .opacity))
-                }
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, AppSpacing.small + 2)
             .frame(maxWidth: .infinity, minHeight: XiangseStyle.drawerRowHeight, alignment: .leading)
             // 当前书架：仅在左缘保留一枚朱砂短条，不再铺整栏灰底。
             .overlay(alignment: .leading) {
-                if marksCurrent {
+                if checked {
                     Capsule(style: .continuous)
                         .fill(InkPaper.accent)
                         .frame(width: 3, height: 20)
@@ -328,29 +339,17 @@ struct DrawerSidebar: View {
 
     func isChecked(_ item: DrawerMenuItem) -> Bool {
         switch item {
-        case .coverMode:
-            return isCoverMode
-        case .defaultShelf:
-            return selectedShelf == .primary
-        case .customShelf(let group):
-            return selectedShelf == .custom(group.id)
-        default:
-            return false
+        case .defaultShelf: return selectedShelf == .primary
+        case .customShelf(let group): return selectedShelf == .custom(group.id)
+        default: return false
         }
     }
 
     private func title(for item: DrawerMenuItem) -> String {
         switch item {
-        case .defaultShelf:
-            return String(localized: "默认书架 (\(defaultShelfCount)本)")
-        case .customShelf(let group):
-            return "\(group.name) (\(customShelfCounts[group.id, default: 0])本)"
-        case .coverMode:
-            return String(localized: "书封模式")
-        case .selectBooks:
-            return String(localized: "多选书籍")
-        default:
-            return DrawerMenuEntryMetadata.title(for: item.id, customGroups: customGroups)
+        case .defaultShelf: return String(localized: "默认书架 (\(defaultShelfCount)本)")
+        case .customShelf(let group): return "\(group.name) (\(customShelfCounts[group.id, default: 0])本)"
+        default: return item.title
         }
     }
 }

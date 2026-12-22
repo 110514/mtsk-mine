@@ -1168,14 +1168,13 @@ struct SourceImportPreview: Hashable, Sendable {
         let status: Status
         var inputAlias: String? = nil
         var format: SourceFormat = .legado
-        /// 多文件合并预览时该条目来自第几份文件（与待确认 payload 下标一致）；单文件预览为 nil。
+        /// 多文件合并预览时该条目来自第几份文件（与待确认 payload 下标一致）及其来源文件名；单文件预览均为 nil。
         var payloadIndex: Int? = nil
-        /// 多文件合并预览时的来源文件名，用于在预览行里标注；单文件预览为 nil。
         var sourceFileName: String? = nil
         var selectionAlias: String {
             let raw = inputAlias ?? alias
-            guard let payloadIndex else { return raw }
-            return "\(payloadIndex)\(SourceImportPreview.batchSelectionSeparator)\(raw)"
+            guard let index = payloadIndex else { return raw }
+            return "\(index)\(SourceImportPreview.batchSelectionSeparator)\(raw)"
         }
     }
 
@@ -1221,54 +1220,39 @@ struct SourceImportPreview: Hashable, Sendable {
 }
 
 extension SourceImportPreview {
-    /// 多文件合并预览里「文件序号 + 文件内 alias」的组合选中键分隔符（单元分隔符，不会出现在书源 alias 里）。
+    /// 多文件合并预览里「文件序号 + 文件内 alias」组合选中键的分隔符（单元分隔符，不会出现在 alias 里）。
     static let batchSelectionSeparator: Character = "\u{1F}"
 
-    /// 把多份书源文件的预览合并成一个批量预览：条目按文件序号重新编号并记录来源文件，跳过条目合并。
-    /// 合并后的条目 id 与 `selectionAlias` 跨文件唯一，不同文件里的同名 alias 可独立勾选。
-    /// 替换规则文件不参与合并（预览界面不同，由调用方拆开处理）。
+    /// 多份书源文件的预览合并成一个批量预览：条目 id 与 `selectionAlias` 按文件序号加作用域，不同文件的同名 alias 可独立勾选。
     static func merged(_ previews: [(preview: SourceImportPreview, fileName: String?)]) -> SourceImportPreview {
-        var items: [Item] = []
-        var skipped: [Skipped] = []
+        var items: [Item] = [], skipped: [Skipped] = []
         for (index, entry) in previews.enumerated() {
-            for item in entry.preview.items {
-                var scoped = item
-                scoped.id = "\(index)|\(item.id)"
-                scoped.payloadIndex = index
-                scoped.sourceFileName = entry.fileName
-                items.append(scoped)
+            items += entry.preview.items.map { original in
+                var item = original
+                item.id = "\(index)|\(original.id)"; item.payloadIndex = index; item.sourceFileName = entry.fileName
+                return item
             }
-            skipped.append(contentsOf: entry.preview.skipped)
+            skipped += entry.preview.skipped
         }
         return SourceImportPreview(items: items, skipped: skipped)
     }
 
-    /// 把批量预览里勾选的组合键拆回「文件序号 → 该文件内的顶层 alias 集合」；
-    /// 不带作用域的键（单文件预览）归到第 0 份。
+    /// 把勾选的组合键拆回「文件序号 → 文件内 alias 集合」；不带作用域的键（单文件预览）归到第 0 份。
     static func splitBatchSelection(_ selectedKeys: Set<String>) -> [Int: Set<String>] {
         var grouped: [Int: Set<String>] = [:]
         for key in selectedKeys {
-            if let separator = key.firstIndex(of: batchSelectionSeparator),
-               let index = Int(key[..<separator]) {
-                let rawAlias = String(key[key.index(after: separator)...])
-                grouped[index, default: []].insert(rawAlias)
-            } else {
-                grouped[0, default: []].insert(key)
-            }
+            let parts = key.split(separator: batchSelectionSeparator, maxSplits: 1, omittingEmptySubsequences: false)
+            if parts.count == 2, let index = Int(parts[0]) { grouped[index, default: []].insert(String(parts[1])) }
+            else { grouped[0, default: []].insert(key) }
         }
         return grouped
     }
 }
 
 extension SourceImportReport {
-    /// 多份文件分批导入后合并报告：计数求和、明细拼接。
     func merging(_ other: SourceImportReport) -> SourceImportReport {
-        SourceImportReport(
-            importedCount: importedCount + other.importedCount,
-            updatedCount: updatedCount + other.updatedCount,
-            failedCount: failedCount + other.failedCount,
-            reports: reports + other.reports
-        )
+        .init(importedCount: importedCount + other.importedCount, updatedCount: updatedCount + other.updatedCount,
+              failedCount: failedCount + other.failedCount, reports: reports + other.reports)
     }
 }
 

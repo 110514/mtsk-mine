@@ -94,14 +94,10 @@ struct DiscoverExploreControlsView: View {
         }
         return Menu {
             ForEach(item.chars, id: \.self) { option in
-                Toggle(isOn: Binding(
-                    get: { option == current },
-                    set: { isOn in
-                        guard isOn else { return }
-                        AppHaptics.selection()
-                        onPerform(item, option, textDrafts)
-                    }
-                )) {
+                Toggle(isOn: .radio(isOn: option == current) {
+                    AppHaptics.selection()
+                    onPerform(item, option, textDrafts)
+                }) {
                     Text(option)
                 }
             }

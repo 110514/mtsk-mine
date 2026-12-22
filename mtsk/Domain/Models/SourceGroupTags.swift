@@ -33,22 +33,16 @@ enum SourceGroupTags {
     }
 
     /// 筛选菜单与设置分组弹层里标签的展示顺序：小说 → 漫画 → 音频 → 视频 → 其他，
-    /// 与列表分节顺序一致（标签可能带前缀 emoji 或空格，按关键字包含判断）；
-    /// 同一档内按本地化名称排序。
+    /// 与列表分节顺序一致（标签可能带前缀 emoji 或空格，按关键字包含判断）；同一档内按本地化名称排序。
     static func sortedForDisplay(_ tags: [String]) -> [String] {
         tags.sorted { lhs, rhs in
-            let leftRank = displayRank(lhs)
-            let rightRank = displayRank(rhs)
-            if leftRank != rightRank { return leftRank < rightRank }
-            return lhs.localizedStandardCompare(rhs) == .orderedAscending
+            let left = displayKeywords.firstIndex { lhs.contains($0) } ?? displayKeywords.count
+            let right = displayKeywords.firstIndex { rhs.contains($0) } ?? displayKeywords.count
+            return left != right ? left < right : lhs.localizedStandardCompare(rhs) == .orderedAscending
         }
     }
 
     private static let displayKeywords = ["小说", "漫画", "音频", "视频"]
-
-    private static func displayRank(_ tag: String) -> Int {
-        displayKeywords.firstIndex(where: { tag.contains($0) }) ?? displayKeywords.count
-    }
 
     /// 新建标签校验：1 至 40 字、不含分隔符。返回 nil 表示合法。
     /// 长度上限与书架自定义分组一致；分隔符一旦混入，解析就会把一个分组拆成多个。

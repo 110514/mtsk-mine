@@ -204,7 +204,6 @@ private struct ReaderScreen: View {
     @ObservedObject private var appearance = ReaderAppearanceLibrary.shared
     @State private var allowsDialogueHighlight = PremiumGate.current?.allows(.dialogueHighlight) ?? true
     @State private var appearanceManagerMode: ReaderAppearanceManagerMode?
-    @State private var bookAppearanceDraft: ReaderBookAppearanceDraft?
     @State private var wallpaperPaywallFeature: PremiumFeature?
     @State private var wallpaperActionTask: Task<Void, Never>?
     @State private var showsContentFilter = false
@@ -593,7 +592,7 @@ private struct ReaderScreen: View {
             .premiumPaywallSheet(feature: $wallpaperPaywallFeature)
             .background(
                 Color.clear
-                    .fullScreenCover(item: $typographyEditorSession) { editor in
+                    .sheet(item: $typographyEditorSession) { editor in
                         ReaderUnifiedTypographyEditorView(
                             preferences: readerPreferences,
                             presetStore: .shared,
@@ -899,10 +898,6 @@ private struct ReaderScreen: View {
         .sheet(item: $appearanceManagerMode) { mode in
             ReaderAppearanceManager(fontName: preferenceBinding(\.fontName), themeIndex: preferenceBinding(\.themeIndex),
                                     mode: mode)
-                .preferredColorScheme(readerPreferredColorScheme)
-        }
-        .sheet(item: $bookAppearanceDraft) { draft in
-            ReaderBookAppearanceEditor(draft: draft, preferences: readerPreferences, appearance: appearance)
                 .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(isPresented: $showsReviewSources) {
@@ -1505,7 +1500,7 @@ private struct ReaderScreen: View {
 
     private var readerChrome: some View {
         let topHeight = readerSafeAreaTopInset + ReadingChromeStyle.topBarHeight
-        let bottomHeight = readerSafeAreaBottomInset + readerBottomChromeHeight
+        let bottomHeight = readerSafeAreaBottomInset + readerBottomBarLayout.height
         let showsFloatingActions = !barsHidden && activePanel == nil && catalogJumpPhase == nil
         let barsYield = barsHidden || activePanel == .catalog || renderedPanel == .catalog || catalogJumpPhase != nil
         // Before the renderer is ready there is no center-tap handler to reveal
@@ -1570,25 +1565,11 @@ private struct ReaderScreen: View {
                 .accessibilityHidden(barsYield)
         }
         .overlay(alignment: .bottomTrailing) {
-            // 右下听书/夜间只在阅读菜单可见且没有卡片面板时出现：随菜单从右侧弹入，
-            // 点开面板时向右灵动收走；锚点使用完整底栏常量，不随进度行收放移动。
+            // 右下听书/夜间只在阅读菜单可见且没有卡片面板时出现；锚点使用完整底栏常量。
             ReaderFloatingActionColumn(items: readerFloatingActions)
                 .padding(.trailing, viewportSafeAreaInsets.trailing + AppSpacing.small)
                 .padding(.bottom, bottomHeight + 20)
-                .offset(x: showsFloatingActions || reduceMotion ? 0 : ReaderPanelMotion.floatingSlideDistance)
-                .opacity(showsFloatingActions ? 1 : 0)
-                .scaleEffect(
-                    showsFloatingActions || reduceMotion ? 1 : ReaderPanelMotion.floatingHiddenScale,
-                    anchor: .trailing
-                )
-                .animation(
-                    showsFloatingActions
-                        ? ReaderPanelMotion.floatingShow(reduceMotion: reduceMotion)
-                        : ReaderPanelMotion.floatingHide(reduceMotion: reduceMotion),
-                    value: showsFloatingActions
-                )
-                .allowsHitTesting(showsFloatingActions)
-                .accessibilityHidden(!showsFloatingActions)
+                .readerFloatingColumnTransition(isVisible: showsFloatingActions, reduceMotion: reduceMotion)
         }
         .ignoresSafeArea()
         // Controls declare their accessibility visibility individually so the
@@ -1813,12 +1794,7 @@ private struct ReaderScreen: View {
         .padding(.leading, viewportSafeAreaInsets.leading)
         .padding(.trailing, viewportSafeAreaInsets.trailing)
         .padding(.bottom, readerSafeAreaBottomInset)
-        // 只铺底栏所在带状区域与底部安全区，进度行收起时不会以整块底色挡住后面的面板。
-        .background(alignment: .bottom) {
-            layout.background
-                .frame(height: layout.toolbarHeight + readerSafeAreaBottomInset)
-                .ignoresSafeArea(edges: .bottom)
-        }
+        .readerBottomBarBackground(layout, safeBottomInset: readerSafeAreaBottomInset)
     }
 
     private var capabilities: ReaderCapabilities { .online }
@@ -1910,7 +1886,8 @@ private struct ReaderScreen: View {
             snapshot: pageInfoSnapshot,
             safeAreaInsets: activeWindowSafeAreaInsets,
             fontSize: CGFloat(fontSize),
-            textColor: readerSubTextColor.opacity(0.62)
+            textColor: readerSubTextColor.opacity(0.62),
+            bookTitle: ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode)
         )
         .transition(.opacity)
     }
@@ -2066,7 +2043,6 @@ private struct ReaderScreen: View {
             || bookshelfSaveError != nil
             || typographyEditorSession != nil
             || appearanceManagerMode != nil
-            || bookAppearanceDraft != nil
             || wallpaperPaywallFeature != nil
             || isShowingTTSConfigSheet
             || listeningRequest != nil
@@ -2217,6 +2193,7 @@ private struct ReaderScreen: View {
                 ? AnyView(ReaderInteractionHelpMenu(chromeStyle: .readerChrome) { openTutorialPanel() })
                 : nil,
             idealContentHeight: toolbarExtensionIdealHeight(for: panel),
+            fitsContentHeight: panel == .settings,
             isVisible: isRenderedPanelVisible,
             reduceMotion: reduceMotion,
             horizontalInsets: viewportSafeAreaInsets,
@@ -2244,11 +2221,6 @@ private struct ReaderScreen: View {
     }
 
     private var readerBottomBarLayout: ReaderBottomBarLayout { ReaderBottomBarLayout() }
-
-    /// 完整底栏高度（工具栏 + 进度行），常量；进度行收放只做视觉位移。
-    private var readerBottomChromeHeight: CGFloat {
-        readerBottomBarLayout.height
-    }
 
     /// 面板贴靠高度：工具栏顶部，不包含进度行。
     private var readerPanelAnchorHeight: CGFloat {
@@ -2342,6 +2314,8 @@ private struct ReaderScreen: View {
             fontWeight: preferenceBinding(\.fontWeight),
             horizontalPadding: preferenceBinding(\.horizontalPadding),
             lineSpacing: preferenceBinding(\.lineSpacing),
+            wordSpacing: preferenceBinding(\.wordSpacing),
+            paragraphSpacing: preferenceBinding(\.paragraphSpacing),
             brightness: brightnessController.displayedBrightness,
             followsSystemBrightness: brightnessController.followsSystemBrightness,
             selectedTheme: readerTheme,
@@ -2368,11 +2342,7 @@ private struct ReaderScreen: View {
             onBrightnessChange: { brightnessController.setManualBrightness($0) },
             onFollowsSystemBrightnessChange: { brightnessController.setFollowsSystemBrightness($0) },
             isBookAppearanceEnabled: readerPreferences.isBookAppearanceEnabled,
-            bookAppearanceStatus: readerPreferences.appearanceSchemeSummary,
-            editingScopeNotice: readerPreferences.activeEditingScopeNotice,
-            onOpenBookAppearance: readerPreferences.isBookAppearanceAvailable ? {
-                openBookAppearanceEditor()
-            } : nil
+            editingScopeNotice: readerPreferences.activeEditingScopeNotice
         )
     }
 
@@ -3831,12 +3801,6 @@ private struct ReaderScreen: View {
                 message: "如果章节、目录或换章失败，阅读器会尽量保留当前可读正文，并给出重试正文、重试目录、打开目录、复制诊断等下一步操作。"
             )
         ]
-    }
-
-    private func openBookAppearanceEditor() {
-        performWallpaperAction {
-            bookAppearanceDraft = try await readerPreferences.editBookAppearance(using: appearance)
-        }
     }
 
     private func selectReaderFont(_ option: ReaderFontOption) {
@@ -5564,23 +5528,16 @@ private struct ReaderScreen: View {
         panelContentDirection = panelNavigation.open(panel, asDetail: returningToParent || (panel.isSettingsDetail && activePanel != nil))
         let animation = panelState.openingAnimation(reduceMotion: reduceMotion, isFullScreen: false)
         ReaderPerformance.event("PanelOpen")
-        if preservesJumpBackdrop {
-            // 换源承接目录跳转时面板贴底：先把 chrome 置为隐藏，再插入面板，保证幽灵工具栏布局一次到位。
-            if !barsHidden {
-                withAnimation(readerChromeAnimation) { barsHidden = true }
-            }
-            withAnimation(animation) {
-                panelState.applyOpen(panel)
-            }
-        } else {
-            // 面板状态先落位，再按 chrome 自身曲线显隐顶底栏：
-            // 从沉浸态直接开面板时悬浮按钮不会中途闪出，顶底栏也不跟着面板弹簧抖动。
-            withAnimation(animation) {
-                panelState.applyOpen(panel)
-            }
-            if barsHidden {
-                withAnimation(readerChromeAnimation) { barsHidden = false }
-            }
+        // 面板状态先落位，再按 chrome 自身曲线切换顶底栏：
+        // 从沉浸态直接开面板时悬浮按钮不会中途闪出，顶底栏也不跟着面板弹簧抖动。
+        if preservesJumpBackdrop, !barsHidden {
+            withAnimation(readerChromeAnimation) { barsHidden = true }
+        }
+        withAnimation(animation) {
+            panelState.applyOpen(panel)
+        }
+        if !preservesJumpBackdrop, barsHidden {
+            withAnimation(readerChromeAnimation) { barsHidden = false }
         }
     }
 
@@ -5652,7 +5609,8 @@ private struct ReaderScreen: View {
             turnPageType: readerPreferences.turnPageType,
             currentPageNumber: currentPage + 1,
             totalPageCount: max(totalPages, 1),
-            bookProgress: currentToolbarProgress
+            bookProgress: currentToolbarProgress,
+            bookTitle: ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode)
         )
         typographyEditorSession = TypographyEditorSession(
             context: context,

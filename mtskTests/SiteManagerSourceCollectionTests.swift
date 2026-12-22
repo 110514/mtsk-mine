@@ -7,6 +7,7 @@ final class SiteManagerSourceCollectionTests: XCTestCase {
         name: String? = nil,
         group: String? = nil,
         sourceType: String = "text",
+        ruleEngine: String = "legado",
         weight: Int = 0
     ) -> SourceSummary {
         let action = SourceAction(
@@ -35,7 +36,7 @@ final class SiteManagerSourceCollectionTests: XCTestCase {
             sourceType: sourceType, isEnabled: true, weight: weight, miniAppVersion: nil,
             lastModifyTime: nil, httpHeaders: [:], searchBook: normalizedAction,
             bookDetail: normalizedAction, chapterList: normalizedAction,
-            chapterContent: normalizedAction, bookWorld: [:], ruleEngine: "legado", legadoSource: nil
+            chapterContent: normalizedAction, bookWorld: [:], ruleEngine: ruleEngine, legadoSource: nil
         )
         let stored = StoredSource(
             alias: alias, rawJSON: "{}", importedAt: Date(timeIntervalSince1970: 0),
@@ -74,6 +75,31 @@ final class SiteManagerSourceCollectionTests: XCTestCase {
             state: .enabled, group: .group("漫画"), query: "alp"
         )
         XCTAssertEqual(result.map(\.alias), ["a"])
+    }
+
+    /// 选中只含单一格式的分组后，分组内的格式计数只剩一种，但全库格式计数仍包含其他格式，
+    /// 顶部格式筛选行据此保持显示。
+    @MainActor
+    func testSnapshotKeepsLibraryFormatCountsWideWhenGroupHasSingleFormat() {
+        let sources = [
+            makeSummary(alias: "a", group: "番茄听书音频"),
+            makeSummary(alias: "b", group: "番茄听书音频"),
+            makeSummary(alias: "c", group: "香色站", ruleEngine: "xiangse-adapter")
+        ]
+        let cache = SiteManagerProjectionCache()
+        let snapshot = cache.snapshot(
+            owner: ObjectIdentifier(cache), revision: 1, sources: sources,
+            state: .all, format: .all, group: .group("番茄听书音频"), query: "",
+            pinned: [], newlyImported: []
+        )
+
+        XCTAssertEqual(snapshot.filteredSources.map(\.alias), ["a", "b"])
+        XCTAssertEqual(snapshot.formatCounts[.legado], 2)
+        XCTAssertNil(snapshot.formatCounts[.xiangse])
+        XCTAssertEqual(snapshot.libraryFormatCounts[.legado], 2)
+        XCTAssertEqual(snapshot.libraryFormatCounts[.xiangse], 1)
+        XCTAssertEqual(snapshot.libraryFormatCounts.filter { $0.value > 0 }.count, 2)
+        XCTAssertEqual(snapshot.displayedSiteCount, 2)
     }
 
     func testSectionModelsFollowsNovelComicAudioVideoOrder() {

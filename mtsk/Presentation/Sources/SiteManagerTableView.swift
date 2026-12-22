@@ -20,11 +20,9 @@ struct SiteManagerTableView: UIViewRepresentable {
     let pinnedTopIDs: Set<String>
     /// 日常搜索连续失败的书源，启用中的行在标题后标「搜索屡次失败」。
     var searchFailingAliases: Set<String> = []
-    /// 本页新导入的书源（退出页面即清除）：行内显示绿色「新增」标签。
+    /// 本页新导入的书源（退出页面即清除）、右侧悬浮索引栏可见时给行尾留出空间、索引栏点按后的滚动请求。
     var newlyImportedAliases: Set<String> = []
-    /// 右侧悬浮索引栏可见时给行尾留出空间，避免索引小字压住格式标签 / 开关。
     var reservesIndexSpace: Bool = false
-    /// 右侧悬浮索引栏点按后的滚动请求。
     var scrollRequest: SiteManagerTableScrollRequest? = nil
     let bottomPadding: CGFloat
 
@@ -87,18 +85,11 @@ struct SiteManagerTableView: UIViewRepresentable {
         }
         let snapshot = RenderSnapshot(self)
         if coordinator.renderSnapshot != snapshot {
-            let previous = coordinator.renderSnapshot
+            let structureChanged = coordinator.renderSnapshot?.sections.map { $0.rows.map(\.id) } != snapshot.sections.map { $0.rows.map(\.id) }
+                || coordinator.renderSnapshot?.sections.map(\.title) != snapshot.sections.map(\.title)
             coordinator.renderSnapshot = snapshot
-            let structureChanged: Bool
-            if let previous {
-                structureChanged = previous.sections.count != snapshot.sections.count
-                    || previous.sections.map(\.title) != snapshot.sections.map(\.title)
-                    || previous.sections.map({ $0.rows.map(\.id) }) != snapshot.sections.map({ $0.rows.map(\.id) })
-            } else {
-                structureChanged = true
-            }
-            // 关闭隐式动画：长按菜单收起、进入编辑态时整表 reloadData 配 SwiftUI 过渡动画会让
-            // 其他行整行闪没再出现。结构没变时只原地刷新可见 cell，不重建整表。
+            // 关闭隐式动画：长按菜单收起、进入编辑态时整表 reloadData 配 SwiftUI 过渡动画会让其他行整行闪没再出现；
+            // 结构没变时只原地刷新可见 cell，不重建整表。
             UIView.performWithoutAnimation {
                 if structureChanged {
                     tableView.reloadData()
@@ -137,10 +128,8 @@ struct SiteManagerTableView: UIViewRepresentable {
         init(_ view: SiteManagerTableView) {
             sections = view.sections.map { section in
                 Section(title: section.title, rows: section.sources.map { source in
-                    Row(id: source.id, title: SiteManagerFormatter.formatSiteTitle(for: source),
-                        enabled: source.isEnabled,
-                        searchFailing: view.searchFailingAliases.contains(source.alias),
-                        format: source.format,
+                    Row(id: source.id, title: SiteManagerFormatter.formatSiteTitle(for: source), enabled: source.isEnabled,
+                        searchFailing: view.searchFailingAliases.contains(source.alias), format: source.format,
                         isNew: view.newlyImportedAliases.contains(source.id))
                 })
             }
@@ -174,52 +163,37 @@ struct SiteManagerTableView: UIViewRepresentable {
 
         /// 不复用整表 reloadData，原地刷新可见行（编辑态切换、勾选变化、行内容变化）。
         fileprivate func refreshVisibleCells(in tableView: UITableView) {
-            for indexPath in tableView.indexPathsForVisibleRows ?? [] {
-                guard indexPath.section < parent.sections.count,
-                      indexPath.row < parent.sections[indexPath.section].sources.count,
-                      let cell = tableView.cellForRow(at: indexPath) as? SiteSourceCell else { continue }
-                configure(cell, at: indexPath)
+            for indexPath in tableView.indexPathsForVisibleRows ?? []
+            where indexPath.section < parent.sections.count && indexPath.row < parent.sections[indexPath.section].sources.count {
+                if let cell = tableView.cellForRow(at: indexPath) as? SiteSourceCell { configure(cell, at: indexPath) }
             }
         }
 
         private func configure(_ cell: SiteSourceCell, at indexPath: IndexPath) {
             let source = parent.sections[indexPath.section].sources[indexPath.row]
-            cell.onToggleChanged = { [weak self] _ in
-                self?.toggleEnabled(sourceID: source.id)
-            }
+            cell.onToggleChanged = { [weak self] _ in self?.toggleEnabled(sourceID: source.id) }
             cell.configure(
-                with: source,
-                isEditing: parent.isEditingList,
-                isSelected: parent.selectedSourceIDs.contains(source.id),
-                isSearchFailing: parent.searchFailingAliases.contains(source.alias),
-                isNew: parent.newlyImportedAliases.contains(source.id),
-                reservesIndexSpace: parent.reservesIndexSpace,
-                showsToggle: !parent.isEditingList && parent.onToggleEnabled != nil
+                with: source, isEditing: parent.isEditingList, isSelected: parent.selectedSourceIDs.contains(source.id),
+                isSearchFailing: parent.searchFailingAliases.contains(source.alias), isNew: parent.newlyImportedAliases.contains(source.id),
+                reservesIndexSpace: parent.reservesIndexSpace, showsToggle: !parent.isEditingList && parent.onToggleEnabled != nil
             )
         }
 
         private func toggleEnabled(sourceID: String) {
-            for section in parent.sections {
-                if let source = section.sources.first(where: { $0.id == sourceID }) {
-                    parent.onToggleEnabled?(source)
-                    return
-                }
+            if let source = parent.sections.lazy.flatMap(\.sources).first(where: { $0.id == sourceID }) {
+                parent.onToggleEnabled?(source)
             }
         }
 
         fileprivate func scroll(to section: Int, in tableView: UITableView) {
             guard section >= 0, section < parent.sections.count else { return }
-            let rowCount = parent.sections[section].sources.count
-            guard rowCount > 0 else {
-                let top = CGPoint(x: 0, y: -tableView.adjustedContentInset.top)
-                tableView.setContentOffset(top, animated: true)
-                return
+            guard !parent.sections[section].sources.isEmpty else {
+                return tableView.setContentOffset(CGPoint(x: 0, y: -tableView.adjustedContentInset.top), animated: true)
             }
             let indexPath = IndexPath(row: 0, section: section)
             // 等当前点击事件处理完、表格状态稳定后再滚动。
             DispatchQueue.main.async { [weak tableView] in
-                guard let tableView,
-                      indexPath.section < tableView.numberOfSections,
+                guard let tableView, indexPath.section < tableView.numberOfSections,
                       indexPath.row < tableView.numberOfRows(inSection: indexPath.section) else { return }
                 tableView.scrollToRow(at: indexPath, at: .top, animated: true)
             }
@@ -353,15 +327,12 @@ struct SiteManagerTableView: UIViewRepresentable {
 
 // MARK: - Floating Section Index Bar
 
-/// 右侧悬浮索引栏：独立叠在列表之上（不再用 UITableView 原生索引），
-/// 分节表头底色垫片不会挡住索引小字。
+/// 右侧悬浮索引栏：独立叠在列表之上（不再用 UITableView 原生索引），分节表头底色垫片不会挡住索引小字。
 struct SiteManagerIndexBar: View {
     struct Entry: Identifiable {
-        let section: Int
-        let letter: String
+        let section: Int; let letter: String
         var id: Int { section }
     }
-
     let entries: [Entry]
     let onSelect: (Int) -> Void
 
@@ -410,57 +381,34 @@ private final class SiteSourceCell: UITableViewCell {
     }()
 
     /// 格式标签（香色 / 阅读 / JS），靠右；名字过长时先截名字。
-    private let formatBadge: SiteFormatBadgeLabel = {
-        let label = SiteFormatBadgeLabel()
-        label.translatesAutoresizingMaskIntoConstraints = false
-        label.font = UIFont.systemFont(ofSize: 10.5, weight: .medium)
-        label.textAlignment = .center
-        label.layer.cornerRadius = 4
-        label.layer.masksToBounds = true
-        label.setContentCompressionResistancePriority(.required, for: .horizontal)
-        label.setContentHuggingPriority(.required, for: .horizontal)
-        return label
-    }()
+    private let formatBadge = SiteFormatBadgeLabel.make(text: "", weight: .medium)
 
     /// 新导入书源的绿色「新增」标签：和格式标签同尺寸，排在格式标签左侧。
     private let newBadge: SiteFormatBadgeLabel = {
-        let label = SiteFormatBadgeLabel()
-        label.font = UIFont.systemFont(ofSize: 10.5, weight: .semibold)
-        label.textAlignment = .center
-        label.layer.cornerRadius = 4
-        label.layer.masksToBounds = true
-        label.text = "新增"
-        label.isHidden = true
-        label.setContentCompressionResistancePriority(.required, for: .horizontal)
-        label.setContentHuggingPriority(.required, for: .horizontal)
+        let label = SiteFormatBadgeLabel.make(text: "新增", weight: .semibold); label.isHidden = true
         return label
     }()
 
-    private let badgeStack: UIStackView = {
+    /// 行尾承载：新标签、格式标签、开关；索引栏可见时整体向左让位（格式标签与开关间距 10）。
+    private let trailingStack: UIStackView = {
         let stack = UIStackView()
         stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.axis = .horizontal
-        stack.alignment = .center
-        stack.spacing = 4
+        stack.axis = .horizontal; stack.alignment = .center; stack.spacing = 4
         return stack
     }()
 
     private let toggleSwitch: UISwitch = {
         let toggle = UISwitch()
-        toggle.translatesAutoresizingMaskIntoConstraints = false
         toggle.setContentCompressionResistancePriority(.required, for: .horizontal)
         toggle.setContentHuggingPriority(.required, for: .horizontal)
         return toggle
     }()
-
     /// 开关值变化回调（由 Coordinator 绑定为按书源 id 查当前值再切换）。
     var onToggleChanged: ((Bool) -> Void)?
 
     private var checkmarkWidthConstraint: NSLayoutConstraint?
     private var checkmarkTrailingConstraint: NSLayoutConstraint?
-    private var badgeTrailingToEdgeConstraint: NSLayoutConstraint?
-    private var badgeTrailingToSwitchConstraint: NSLayoutConstraint?
-    private var switchTrailingConstraint: NSLayoutConstraint?
+    private var trailingConstraint: NSLayoutConstraint?
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -468,42 +416,35 @@ private final class SiteSourceCell: UITableViewCell {
         backgroundColor = AppSkinPalette.active.ui(.pageCanvas)
         contentView.backgroundColor = backgroundColor
 
-        badgeStack.addArrangedSubview(newBadge)
-        badgeStack.addArrangedSubview(formatBadge)
+        trailingStack.addArrangedSubview(newBadge)
+        trailingStack.addArrangedSubview(formatBadge)
+        trailingStack.addArrangedSubview(toggleSwitch)
+        trailingStack.setCustomSpacing(10, after: formatBadge)
 
         contentView.addSubview(checkmarkImageView)
         contentView.addSubview(titleLabelView)
-        contentView.addSubview(badgeStack)
-        contentView.addSubview(toggleSwitch)
+        contentView.addSubview(trailingStack)
         titleLabelView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         toggleSwitch.addTarget(self, action: #selector(toggleValueChanged), for: .valueChanged)
 
         let widthC = checkmarkImageView.widthAnchor.constraint(equalToConstant: 0)
         let trailingC = titleLabelView.leadingAnchor.constraint(equalTo: checkmarkImageView.trailingAnchor, constant: 0)
-        let badgeEdgeC = badgeStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16)
-        let badgeSwitchC = badgeStack.trailingAnchor.constraint(equalTo: toggleSwitch.leadingAnchor, constant: -10)
-        let switchTrailingC = toggleSwitch.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16)
+        let trailingEdgeC = trailingStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16)
         checkmarkWidthConstraint = widthC
         checkmarkTrailingConstraint = trailingC
-        badgeTrailingToEdgeConstraint = badgeEdgeC
-        badgeTrailingToSwitchConstraint = badgeSwitchC
-        switchTrailingConstraint = switchTrailingC
+        trailingConstraint = trailingEdgeC
 
         NSLayoutConstraint.activate([
             checkmarkImageView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
             checkmarkImageView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
             checkmarkImageView.heightAnchor.constraint(equalToConstant: 22),
             widthC,
-
             trailingC,
-            titleLabelView.trailingAnchor.constraint(lessThanOrEqualTo: badgeStack.leadingAnchor, constant: -8),
+            titleLabelView.trailingAnchor.constraint(lessThanOrEqualTo: trailingStack.leadingAnchor, constant: -8),
             titleLabelView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-
-            badgeStack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-            toggleSwitch.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-            switchTrailingC
+            trailingStack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            trailingEdgeC
         ])
-        badgeEdgeC.isActive = true
     }
 
     required init?(coder: NSCoder) {
@@ -514,15 +455,8 @@ private final class SiteSourceCell: UITableViewCell {
         onToggleChanged?(sender.isOn)
     }
 
-    func configure(
-        with source: SourceSummary,
-        isEditing: Bool,
-        isSelected: Bool,
-        isSearchFailing: Bool = false,
-        isNew: Bool = false,
-        reservesIndexSpace: Bool = false,
-        showsToggle: Bool = false
-    ) {
+    func configure(with source: SourceSummary, isEditing: Bool, isSelected: Bool, isSearchFailing: Bool = false,
+                   isNew: Bool = false, reservesIndexSpace: Bool = false, showsToggle: Bool = false) {
         let ink = AppSkinLayout.active.siteManager.isInk
         backgroundColor = ink ? InkPaper.uiCanvas : .systemBackground
         contentView.backgroundColor = backgroundColor
@@ -553,20 +487,11 @@ private final class SiteSourceCell: UITableViewCell {
         configureNewBadge(isNew: isNew, enabled: source.isEnabled)
 
         // 行尾留白：索引栏可见时多留一段，避免索引小字压住格式标签 / 开关。
-        let trailingInset: CGFloat = reservesIndexSpace ? 36 : 16
-        switchTrailingConstraint?.constant = -trailingInset
-        badgeTrailingToEdgeConstraint?.constant = -trailingInset
+        trailingConstraint?.constant = reservesIndexSpace ? -36 : -16
         let showToggle = showsToggle && !isEditing
         toggleSwitch.isHidden = !showToggle
         toggleSwitch.isOn = source.isEnabled
         toggleSwitch.accessibilityLabel = "启用\(source.name)"
-        badgeTrailingToSwitchConstraint?.isActive = false
-        badgeTrailingToEdgeConstraint?.isActive = false
-        if showToggle {
-            badgeTrailingToSwitchConstraint?.isActive = true
-        } else {
-            badgeTrailingToEdgeConstraint?.isActive = true
-        }
 
         if isEditing {
             checkmarkWidthConstraint?.constant = 22
@@ -611,12 +536,9 @@ extension SiteSourceCell {
     fileprivate func configureNewBadge(isNew: Bool, enabled: Bool) {
         newBadge.isHidden = !isNew
         guard isNew else { return }
-        let text = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.42, green: 0.84, blue: 0.55, alpha: 1)
-                : UIColor(red: 0.13, green: 0.47, blue: 0.27, alpha: 1)
-        }
-        newBadge.textColor = text.withAlphaComponent(enabled ? 1 : 0.5)
+        newBadge.textColor = UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(red: 0.42, green: 0.84, blue: 0.55, alpha: 1) : UIColor(red: 0.13, green: 0.47, blue: 0.27, alpha: 1)
+        }.withAlphaComponent(enabled ? 1 : 0.5)
         newBadge.backgroundColor = UIColor.systemGreen.withAlphaComponent(enabled ? 0.16 : 0.08)
         newBadge.accessibilityLabel = "新导入书源"
     }
@@ -625,6 +547,20 @@ extension SiteSourceCell {
 /// 带内边距的小标签。
 private final class SiteFormatBadgeLabel: UILabel {
     private let insets = UIEdgeInsets(top: 2, left: 5, bottom: 2, right: 5)
+
+    /// 格式标签与「新增」标签共用的样式：固定字号、圆角、抗压缩。
+    static func make(text: String, weight: UIFont.Weight) -> SiteFormatBadgeLabel {
+        let label = SiteFormatBadgeLabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = UIFont.systemFont(ofSize: 10.5, weight: weight)
+        label.textAlignment = .center
+        label.layer.cornerRadius = 4
+        label.layer.masksToBounds = true
+        label.text = text
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        return label
+    }
 
     override var intrinsicContentSize: CGSize {
         let size = super.intrinsicContentSize

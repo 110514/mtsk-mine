@@ -208,8 +208,7 @@ final class SourceLibraryViewModel: ObservableObject {
         let fileExtension: String?
     }
 
-    /// 待确认的导入预览：单文件只有一份 payload；
-    /// 多文件合并预览时按文件顺序与合并条目里的 `payloadIndex` 一一对应。
+    /// 待确认的导入预览：单文件只有一份 payload；多文件合并预览时按文件顺序与合并条目里的 `payloadIndex` 一一对应。
     private struct PreparedImportPreview: Sendable {
         let payloads: [PendingImportPayload]
         let preview: SourceImportPreview
@@ -672,69 +671,43 @@ final class SourceLibraryViewModel: ObservableObject {
 
     @discardableResult
     func previewFileImport(at url: URL) async -> Bool? {
-        await runImportPreview {
-            let didAccess = url.startAccessingSecurityScopedResource()
-            defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
-            let data = try await Self.loadImportData(from: url)
-            let payload = PendingImportPayload(rawData: data, fileExtension: url.pathExtension)
-            return try await previewPrepared(payload: payload)
-        }
+        await runImportPreview { try await self.previewPrepared(Self.loadPayload(from: url)) }
     }
 
-    /// 一次预览多份外部文件：多份书源文件合并成一个预览、一次确认导入；全是替换规则文件时合并规则预览。
-    /// 书源与替换规则混选时无法共用同一个确认界面，提示分开选择导入。
+    /// 一次预览多份外部文件：书源文件合并成一个预览、一次确认导入；全是替换规则文件时合并规则预览（两者混选时提示分开导入）。
     @discardableResult
     func previewFileImports(at urls: [URL]) async -> Bool? {
-        if urls.count == 1, let url = urls.first {
-            return await previewFileImport(at: url)
-        }
+        if urls.count == 1, let url = urls.first { return await previewFileImport(at: url) }
         guard !urls.isEmpty else { return false }
         return await runImportPreview {
+            var payloads: [PendingImportPayload] = []
             var sourcePreviews: [(preview: SourceImportPreview, fileName: String?)] = []
-            var sourcePayloads: [PendingImportPayload] = []
             var rulePreviews: [ReaderFilterRuleCodec.ImportPreview] = []
-            var rulePayloads: [PendingImportPayload] = []
             for url in urls {
-                let didAccess = url.startAccessingSecurityScopedResource()
-                defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
-                let data = try await Self.loadImportData(from: url)
-                let payload = PendingImportPayload(rawData: data, fileExtension: url.pathExtension)
-                let preview = try await importSourcesUseCase.previewImport(
-                    rawData: payload.rawData, fileExtension: payload.fileExtension
-                )
-                if let rules = preview.replacementRules {
-                    rulePreviews.append(rules)
-                    rulePayloads.append(payload)
-                } else {
-                    sourcePreviews.append((preview: preview, fileName: url.lastPathComponent))
-                    sourcePayloads.append(payload)
-                }
+                let payload = try await Self.loadPayload(from: url)
+                let preview = try await self.importSourcesUseCase.previewImport(rawData: payload.rawData, fileExtension: payload.fileExtension)
+                payloads.append(payload)
+                if let rules = preview.replacementRules { rulePreviews.append(rules) }
+                else { sourcePreviews.append((preview, url.lastPathComponent)) }
             }
             guard sourcePreviews.isEmpty || rulePreviews.isEmpty else {
                 throw ReaderError.invalidSource(String(localized: "书源文件与替换规则文件请分开选择导入。"))
             }
-            if !rulePreviews.isEmpty {
-                return PreparedImportPreview(
-                    payloads: rulePayloads,
-                    preview: SourceImportPreview(
-                        items: [],
-                        skipped: [],
-                        replacementRules: ReaderFilterRuleCodec.ImportPreview.merged(rulePreviews)
-                    )
-                )
-            }
-            return PreparedImportPreview(
-                payloads: sourcePayloads,
-                preview: SourceImportPreview.merged(sourcePreviews)
-            )
+            let preview = sourcePreviews.isEmpty
+                ? SourceImportPreview(items: [], skipped: [], replacementRules: .merged(rulePreviews))
+                : SourceImportPreview.merged(sourcePreviews)
+            return PreparedImportPreview(payloads: payloads, preview: preview)
         }
     }
 
-    /// 对已读入的单份 payload 生成预览并包装成待确认批次。
-    private func previewPrepared(payload: PendingImportPayload) async throws -> PreparedImportPreview {
-        let preview = try await importSourcesUseCase.previewImport(
-            rawData: payload.rawData, fileExtension: payload.fileExtension
-        )
+    private nonisolated static func loadPayload(from url: URL) async throws -> PendingImportPayload {
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+        return PendingImportPayload(rawData: try await loadImportData(from: url), fileExtension: url.pathExtension)
+    }
+
+    private func previewPrepared(_ payload: PendingImportPayload) async throws -> PreparedImportPreview {
+        let preview = try await importSourcesUseCase.previewImport(rawData: payload.rawData, fileExtension: payload.fileExtension)
         return PreparedImportPreview(payloads: [payload], preview: preview)
     }
 
@@ -785,7 +758,7 @@ final class SourceLibraryViewModel: ObservableObject {
                 let ext = SourceImportLinkParser.resolvedFileExtension(url: response.url ?? url, response: response, data: data)
                 payload = PendingImportPayload(rawData: data, fileExtension: ext)
             }
-            return try await previewPrepared(payload: payload)
+            return try await self.previewPrepared(payload)
         }
     }
 
@@ -880,20 +853,15 @@ final class SourceLibraryViewModel: ObservableObject {
 
         let isRulesImport = importPreview?.replacementRules != nil
         // 单文件预览的选中键就是文件内 alias；多文件合并预览的选中键带文件序号作用域。
-        let selectionByPayload: [Int: Set<String>] = isRulesImport
-            ? [:]
-            : SourceImportPreview.splitBatchSelection(selectedAliases)
-
+        let selectionByPayload = isRulesImport ? [:] : SourceImportPreview.splitBatchSelection(selectedAliases)
         do {
             var combined = SourceImportReport(importedCount: 0, updatedCount: 0, failedCount: 0, reports: [])
             for (index, payload) in pendingImportPayloads.enumerated() {
                 let selected = selectionByPayload[index] ?? []
                 if !isRulesImport, selected.isEmpty { continue }
-                let selectedInputAliases: Set<String>? = isRulesImport ? nil : selected
                 let report = try await importSourcesUseCase.execute(
-                    rawData: payload.rawData,
-                    fileExtension: payload.fileExtension,
-                    selectedInputAliases: selectedInputAliases
+                    rawData: payload.rawData, fileExtension: payload.fileExtension,
+                    selectedInputAliases: isRulesImport ? nil : selected
                 )
                 combined = combined.merging(report)
             }

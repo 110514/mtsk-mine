@@ -707,13 +707,9 @@ struct DiscoverView: View {
             if isLargeList {
                 Menu {
                     ForEach(viewModel.activeEntries) { entry in
-                        Toggle(isOn: Binding(
-                            get: { highlightedIDs.contains(entry.id) },
-                            set: { isOn in
-                                guard isOn else { return }
-                                handleFilterEntrySelection(entry.id)
-                            }
-                        )) {
+                        Toggle(isOn: .radio(isOn: highlightedIDs.contains(entry.id)) {
+                            handleFilterEntrySelection(entry.id)
+                        }) {
                             Text(entry.label)
                         }
                     }

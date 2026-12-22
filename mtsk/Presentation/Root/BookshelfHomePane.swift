@@ -8,27 +8,19 @@
 import SwiftUI
 
 struct HomeImportActions {
-    let onScanSource: () -> Void
     let onImportDocument: () -> Void
     let onWiFiTransfer: () -> Void
-    let onManageSources: () -> Void
 }
 
 struct HomeImportMenuItems: View {
     let actions: HomeImportActions
 
     var body: some View {
-        Button(action: actions.onScanSource) {
-            Label("扫码导入书源", systemImage: "qrcode.viewfinder")
-        }
         Button(action: actions.onImportDocument) {
             Label("导入书籍或书源", systemImage: "square.and.arrow.down")
         }
         Button(action: actions.onWiFiTransfer) {
             Label("WiFi 传书与字体", systemImage: "wifi")
-        }
-        Button(action: actions.onManageSources) {
-            Label("书源管理", systemImage: "globe")
         }
     }
 }
@@ -63,14 +55,21 @@ struct BookshelfCoverGridLayout: Equatable {
     static func resolve(
         viewportWidth: CGFloat,
         appearance: ShelfCoverAppearanceKind,
-        isAccessibilitySize: Bool
+        isAccessibilitySize: Bool,
+        booksPerRow: Int = 0
     ) -> BookshelfCoverGridLayout {
+        // booksPerRow：书封自定义的「每行书籍量」（1…5）；0 表示沿用各主题原来自动列数规则。
+        let chosenCount: Int? = booksPerRow > 0
+            ? min(max(booksPerRow, BookshelfRowCustomizationConfiguration.booksPerRowRange.lowerBound),
+                  BookshelfRowCustomizationConfiguration.booksPerRowRange.upperBound)
+            : nil
         if appearance.usesFullColorCoverGrid {
             let inset = appearance.fullColorGridPadding
             let available = max(viewportWidth - inset * 2, 1)
             let spacing: CGFloat = 14
-            let count = appearance.reducesColumnsAtAccessibilitySizes && isAccessibilitySize
-                ? 2 : max(3, Int((available + spacing) / 124))
+            let count = chosenCount
+                ?? (appearance.reducesColumnsAtAccessibilitySizes && isAccessibilitySize
+                    ? 2 : max(3, Int((available + spacing) / 124)))
             let width = max(1, floor((available - CGFloat(count - 1) * spacing) / CGFloat(count)))
             let height = max(1, (width / 0.71).rounded())
             return BookshelfCoverGridLayout(
@@ -86,7 +85,7 @@ struct BookshelfCoverGridLayout: Equatable {
             let inset = AppSpacing.standard
             let available = max(viewportWidth - inset * 2, 1)
             let spacing = appearance.standardGridColumnSpacing
-            let count = isAccessibilitySize ? 2 : max(3, Int((available + spacing) / 124))
+            let count = chosenCount ?? (isAccessibilitySize ? 2 : max(3, Int((available + spacing) / 124)))
             let width = max(1, floor((available - CGFloat(count - 1) * spacing) / CGFloat(count)))
             let aspectRatio = AppBookCoverPreset.shelfGrid.height / AppBookCoverPreset.shelfGrid.width
             let height = max(1, (width * aspectRatio).rounded())
@@ -105,6 +104,7 @@ struct BookshelfCoverGridLayout: Equatable {
 
 struct BookshelfCoverGrid<Content: View>: View {
     let viewportWidth: CGFloat
+    var booksPerRow: Int = 0
     @ViewBuilder let content: (AppBookCoverPreset) -> Content
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -116,7 +116,8 @@ struct BookshelfCoverGrid<Content: View>: View {
         let layout = BookshelfCoverGridLayout.resolve(
             viewportWidth: viewportWidth,
             appearance: appearance,
-            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize,
+            booksPerRow: booksPerRow
         )
         let columns = Array(
             repeating: GridItem(.fixed(layout.itemWidth), spacing: layout.columnSpacing, alignment: .top),
@@ -203,6 +204,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     @State private var pinnedBookIDs: [String] = BookshelfPinStore.load()
     @StateObject private var swipeSession = BookshelfSwipeSession()
     @ObservedObject private var rowCustomization = BookshelfRowCustomizationStore.shared
+    @ObservedObject private var coverCustomization = BookshelfRowCustomizationStore.forCover
     @Environment(\.dynamicTypeSize) private var rowTypeSize
     @State private var requestedLocalBookID: String?
     @State private var selectedOnlineBookIDs: Set<String> = []
@@ -279,7 +281,10 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                                                      lastReading: LastActualReadingStore.shared.latest) {
                     resumeButton(book)
                 }
-                shelfHeader
+                // 首次加载完成前不显示刊头：继续阅读大卡会插在刊头上方，提前出现会被连带从上往下推移。
+                if !isAwaitingFirstLoad {
+                    shelfHeader
+                }
                 Section {
                     let unifiedEntries = shelfEntries
                     if !unifiedEntries.isEmpty {
@@ -311,12 +316,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                             onTogglePin: { bookID in togglePin(bookID: bookID) }
                         )
                         .onAppear {
-                            guard !unifiedEntries.isEmpty,
-                                  AppSkinBehavior.active.staggeredShelfAppear, !hasRevealedRows else { return }
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                                hasRevealedRows = true
-                            }
+                            scheduleShelfRevealIfNeeded()
                         }
                     } else if isAwaitingFirstLoad {
                         BookshelfLoadingPlaceholder(displayMode: displayMode)
@@ -391,6 +391,10 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             }
         }
         .animation(.easeOut(duration: 0.2), value: isAwaitingFirstLoad)
+        // iOS 15/16 切主题不重建书架视图：从关闭浮入的主题切到灯下 / 纸墨时，补上首次浮入的一次性计时。
+        .onChangeCompat(of: AppSkinBehavior.active.staggeredShelfAppear) { _ in
+            scheduleShelfRevealIfNeeded()
+        }
         .onChangeCompat(of: readingItem?.bookID) { bookID in
             // 阅读页从系统返回手势等其他途径离开：不再保留封面截图，恢复更新点。
             guard bookID == nil, let opened = transitioningBookID,
@@ -571,6 +575,16 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             localLibrary.errorMessage = "本地阅读数据清理失败：\(error.localizedDescription)"
         }
         return true
+    }
+
+    /// 首次出现 1.2 秒后停用书架浮入，之后滚动进来的行直接显示。
+    private func scheduleShelfRevealIfNeeded() {
+        guard !shelfEntries.isEmpty,
+              AppSkinBehavior.active.staggeredShelfAppear, !hasRevealedRows else { return }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            hasRevealedRows = true
+        }
     }
 
     private func resetRevealedRow() {
@@ -859,18 +873,25 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                             .accessibilityLabel("有更新")
                     }
                 }
-            Text(item.title)
-                .appFont(size: 14, weight: .medium)
-                .foregroundStyle(InkPaper.ink)
-                .lineLimit(1)
-            Text(ShelfCoverAppearanceKind.active.showsPlainProgressText ? item.progressText
-                 : Self.dengxiaProgress(item).map { $0 >= 1 ? String(localized: "已读完") : String(localized: "读到 \(String(format: "%.1f", $0 * 100))%") } ?? item.progressText)
-                .appFont(size: 11)
-                .foregroundStyle(InkPaper.inkSecondary)
-                .lineLimit(1)
+            ShelfRowFieldsView(presentation: coverTextPresentation(for: item, preset: preset))
         }
         .frame(width: preset.width, alignment: .leading)
         return card
+    }
+
+    /// 书封卡片下方文字区：使用书封自定义配置，按当前块宽相对 3 列基准自适应缩放。
+    private func coverTextPresentation(for item: BookshelfItemViewData,
+                                       preset: AppBookCoverPreset) -> ShelfRowPresentation {
+        let appearance = ShelfCoverAppearanceKind.active
+        let referenceWidth = BookshelfCoverGridLayout.resolve(
+            viewportWidth: viewportWidth, appearance: appearance,
+            isAccessibilitySize: rowTypeSize.isAccessibilitySize, booksPerRow: 3
+        ).itemWidth
+        return ShelfCoverTextMetrics.presentation(
+            itemWidth: preset.width, referenceWidth: referenceWidth, size: rowTypeSize,
+            configuration: coverCustomization.configuration,
+            values: ShelfCustomRowValues(online: item, sourceType: resolvedSourceType(for: item))
+        )
     }
 
     private var sortMode: BookshelfSortMode {
@@ -1002,8 +1023,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             Task { @MainActor in
                 let resolved = await viewModel.resolveMediaTypeBeforeOpening(item)
                 let ready = viewModel.needsPreparationBeforeOpening(resolved)
-                    ? await viewModel.itemReadyForOpening(resolved)
-                    : resolved
+                    ? await viewModel.itemReadyForOpening(resolved) : resolved
                 transitioningBookID = nil
                 presentReader(ready)
             }
@@ -1196,16 +1216,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                     }
                 }
             }
-            Text(item.title)
-                .modifier(ShelfCoverTitleFont())
-                .foregroundStyle(InkPaper.primaryStyle)
-                .lineLimit(2)
-                .minimumScaleFactor(0.85)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(item.progressText)
-                .appFont(size: 11)
-                .foregroundStyle(InkPaper.secondaryStyle)
-                .lineLimit(1)
+            ShelfRowFieldsView(presentation: coverTextPresentation(for: item, preset: preset))
         }
         .frame(width: preset.width, alignment: .leading)
     }
@@ -1297,18 +1308,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             .background(.regularMaterial, in: Capsule())
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("bookshelf.refresh.progress")
-    }
-}
-
-/// 书架书封模式书名：灯下系统字体，其它皮肤原样。
-private struct ShelfCoverTitleFont: ViewModifier {
-    func body(content: Content) -> some View {
-        let appearance = ShelfCoverAppearanceKind.active
-        if appearance.usesDengxiaTitleStyle {
-            content.dengxiaTitle(size: 14, bold: true)
-        } else {
-            content.appFont(size: 13, weight: appearance.titleWeight)
-        }
     }
 }
 

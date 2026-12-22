@@ -322,13 +322,9 @@ struct ListeningToolbar: View {
         HStack(spacing: 0) {
             Menu {
                 ForEach(Self.speeds, id: \.self) { rate in
-                    Toggle(isOn: Binding(
-                        get: { ListeningSpeed.matches(Double(session.playbackRate), rate) },
-                        set: { isOn in
-                            guard isOn else { return }
-                            session.playbackRate = Float(rate)
-                        }
-                    )) {
+                    Toggle(isOn: .radio(isOn: ListeningSpeed.matches(Double(session.playbackRate), rate)) {
+                        session.playbackRate = Float(rate)
+                    }) {
                         Text(Self.speedTitle(rate))
                     }
                 }

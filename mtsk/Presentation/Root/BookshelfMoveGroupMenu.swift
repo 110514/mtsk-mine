@@ -51,13 +51,10 @@ struct BookshelfMoveGroupMenu: View {
 
     @ViewBuilder
     private func groupButton(title: String, groupID: String?, isCurrent: Bool) -> some View {
-        Toggle(isOn: Binding(
-            get: { isCurrent },
-            set: { isOn in
-                guard isOn, !isCurrent else { return }
-                onSelectGroup(groupID)
-            }
-        )) {
+        Toggle(isOn: .radio(isOn: isCurrent) {
+            guard !isCurrent else { return }
+            onSelectGroup(groupID)
+        }) {
             Text(title)
         }
     }

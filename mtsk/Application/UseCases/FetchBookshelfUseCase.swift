@@ -105,17 +105,12 @@ struct FetchBookshelfUseCase {
         let catalogSummary = await catalog
         let extra = await bookExtra
         let declaredSourceType = await sourceType
-        // 书源默认类型之外，还要叠加自动识别结果（手动模式 > 已确认正文类型 > 目录脚本声明），
+        // 书源默认类型之外叠加自动识别结果（手动模式 > 已确认正文类型 > 目录脚本声明），
         // 否则聚合源里的漫画/听书在书架上仍按文字书处理。
-        let lookupSourceID = parts.sourceID
-        let lookupBookID = entry.bookID
-        let lookupURLs: [String?] = [parts.detailURL, catalogSummary?.catalogURL]
-        let resolvedSourceType: String? = await MainActor.run {
+        let resolvedSourceType = await MainActor.run {
             BookRuntimeKindStore.shared.resolvedSourceType(
-                sourceID: lookupSourceID,
-                bookID: lookupBookID,
-                urls: lookupURLs,
-                fallbackSourceType: declaredSourceType
+                sourceID: parts.sourceID, bookID: entry.bookID,
+                urls: [parts.detailURL, catalogSummary?.catalogURL], fallbackSourceType: declaredSourceType
             )
         }
         return BookshelfEnrichment(

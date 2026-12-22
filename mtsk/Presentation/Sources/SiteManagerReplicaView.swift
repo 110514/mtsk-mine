@@ -64,7 +64,7 @@ struct SiteManagerReplicaView: View {
         let snapshot = listSnapshot
         let visibleSelected = visibleSelectedSources(in: snapshot.filteredSources)
         let visibleSelectedCount = visibleSelected.count
-        let indexEntries = Self.indexEntries(for: snapshot.sectionModels)
+        let indexEntries = Self.indexEntries(for: snapshot.sections)
         let showsIndexBar = !isEditingList && indexEntries.count > 1
 
         ZStack(alignment: .bottom) {
@@ -133,23 +133,18 @@ struct SiteManagerReplicaView: View {
                         filterGroup: $filterGroup,
                         availableGroups: viewModel.sourceGroups,
                         hasUngroupedSources: viewModel.hasUngroupedSources,
-                        formatCounts: projectionCache.formatCounts(
-                            owner: ObjectIdentifier(viewModel), revision: viewModel.sourcesRevision,
-                            sources: viewModel.sources, state: filterState, query: appliedSearchText, group: filterGroup
-                        ),
+                        formatCounts: snapshot.formatCounts,
+                        libraryFormatCounts: snapshot.libraryFormatCounts,
                         searchText: $searchText,
                         isEditingList: isEditingList,
                         selectedCount: visibleSelectedCount
                     )
 
                     // 提示条放进列表上方的布局流里，不再压在最底部遮挡书源行。
-                    if toastMessage == nil,
-                       let notice = viewModel.notice,
-                       notice.id != suppressedNoticeID {
+                    if toastMessage == nil, let notice = viewModel.notice, notice.id != suppressedNoticeID {
                         AppNoticeView(notice: notice)
                             .padding(.horizontal, AppSpacing.standard)
-                            .padding(.top, AppSpacing.xSmall)
-                            .padding(.bottom, AppSpacing.xSmall)
+                            .padding(.vertical, AppSpacing.xSmall)
                             .transition(.opacity)
                     }
 
@@ -158,7 +153,7 @@ struct SiteManagerReplicaView: View {
                     } else {
                         ZStack(alignment: .trailing) {
                             SiteManagerTableView(
-                                sections: snapshot.sectionModels,
+                                sections: snapshot.sections,
                                 isEditingList: isEditingList,
                                 selectedSourceIDs: Set(visibleSelected.map(\.id)),
                                 pinnedTopIDs: pinnedTopIDs,
@@ -239,13 +234,8 @@ struct SiteManagerReplicaView: View {
                             Task {
                                 let existingAliases = Set(viewModel.sources.map(\.alias))
                                 await viewModel.confirmImportPreview(selectedAliases: selectedAliases)
-                                let addedAliases = Set(viewModel.sources.map(\.alias)).subtracting(existingAliases)
-                                if !addedAliases.isEmpty {
-                                    newImportAliases.formUnion(addedAliases)
-                                }
-                                if viewModel.importPreview == nil {
-                                    isImportPreviewPresented = false
-                                }
+                                newImportAliases.formUnion(Set(viewModel.sources.map(\.alias)).subtracting(existingAliases))
+                                if viewModel.importPreview == nil { isImportPreviewPresented = false }
                                 showToast(viewModel.notice?.message ?? "导入已完成")
                             }
                         }
@@ -371,7 +361,7 @@ struct SiteManagerReplicaView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("支持香色 (.xbs) 与阅读 (.json) 书源直链、一键导入链接、二维码扫描或本地文件导入。")
+            Text("支持香色 (.xbs)、阅读 (.json) 和单文件 (.js) 书源；本地文件可一次多选，合并预览后一起导入。")
         }
         .sheet(isPresented: $isQRScannerPresented) {
             SourceQRCodeScannerSheet { scannedText in
@@ -393,14 +383,14 @@ struct SiteManagerReplicaView: View {
         .sheet(isPresented: $isLocalFilePickerPresented) {
             LocalDocumentImportPicker(
                 allowedContentTypes: supportedImportTypes,
-                allowsMultipleSelection: false,
+                allowsMultipleSelection: true,
                 onPick: { result in
                     isLocalFilePickerPresented = false
                     switch result {
                     case .success(let urls):
-                        guard let url = urls.first else { return }
+                        guard !urls.isEmpty else { return }
                         Task {
-                            guard let parsed = await viewModel.previewFileImport(at: url) else { return }
+                            guard let parsed = await viewModel.previewFileImports(at: urls) else { return }
                             if parsed {
                                 presentImportPreviewAfterModalDismissal()
                                 showToast("已解析，请确认导入")
@@ -525,29 +515,18 @@ struct SiteManagerReplicaView: View {
         }
     }
 
-    private struct ListSnapshot {
-        let filteredSources: SiteManagerSourceCollection
-        let sectionModels: [SiteManagerSectionModel]
-
-        var displayedSiteCount: Int {
-            filteredSources.count
-        }
-    }
-
-    private var listSnapshot: ListSnapshot {
-        let projection = projectionCache.project(
+    private var listSnapshot: SiteManagerProjectionCache.Snapshot {
+        projectionCache.snapshot(
             owner: ObjectIdentifier(viewModel), revision: viewModel.sourcesRevision,
             sources: viewModel.sources, state: filterState, format: filterFormat,
             group: filterGroup, query: appliedSearchText, pinned: pinnedTopIDs,
             newlyImported: newImportAliases)
-        return ListSnapshot(filteredSources: projection.sources, sectionModels: projection.sections)
     }
 
     private static func indexEntries(for sections: [SiteManagerSectionModel]) -> [SiteManagerIndexBar.Entry] {
-        sections.enumerated().compactMap { section, model in
-            guard !model.sources.isEmpty, section < SiteManagerSectionIndex.letters.count else { return nil }
-            return SiteManagerIndexBar.Entry(section: section, letter: SiteManagerSectionIndex.letter(for: section))
-        }
+        sections.indices
+            .filter { $0 < SiteManagerSectionIndex.letters.count && !sections[$0].sources.isEmpty }
+            .map { SiteManagerIndexBar.Entry(section: $0, letter: SiteManagerSectionIndex.letter(for: $0)) }
     }
 
     private var supportedImportTypes: [UTType] {

@@ -635,8 +635,7 @@ struct DiscoverCollectionListPage: View {
         // 顶栏悬浮在滚动内容上方，不铺底色：整页背景一直透到状态栏，不再出现系统导航栏的整行色块。
         .safeAreaInset(edge: .top, spacing: 0) { topBar }
         .background {
-            // 整页底与发现页当前表面保持一致：发现页透明（灯下）且首页铺山水宣纸底时继续用宣纸，
-            // 其余主题（含混搭的导入主题）铺各自色板的页面画布。
+            // 整页底与发现页当前表面一致：发现页透明（灯下）且首页铺山水宣纸底时用宣纸，其余主题（含混搭导入主题）铺各自页面画布。
             if DiscoverAppearanceKind.active.hasTransparentPageBackground,
                HomeHeaderAppearanceKind.active.usesPaperBackdrop {
                 DengxiaBackdrop()
@@ -654,33 +653,21 @@ struct DiscoverCollectionListPage: View {
 
     /// 沉浸式悬浮顶栏：返回、标题、列表/封面切换，样式随当前主题的发现页组件族取色。
     private var topBar: some View {
-        let circularButtons = DiscoverAppearanceKind.active.usesCircularCollectionTopBarButtons
+        let circular = DiscoverAppearanceKind.active.usesCircularCollectionTopBarButtons
+        let tint: Color? = circular ? nil : InkPaper.accent
         return AppTopBar(
             showsBottomDivider: false,
             background: .clear,
             leading: {
-                UnifiedBackButton(
-                    title: circularButtons ? nil : "返回",
-                    style: circularButtons ? .glassmorphic : .standard,
-                    tint: circularButtons ? nil : InkPaper.accent
-                ) {
-                    dismiss()
-                }
-                .accessibilityIdentifier("discover.collection.back")
+                UnifiedBackButton(title: circular ? nil : "返回", style: circular ? .glassmorphic : .standard, tint: tint, action: { dismiss() })
+                    .accessibilityIdentifier("discover.collection.back")
             },
-            center: {
-                AppTopBarTitleView(title: entry.label)
-            },
+            center: { AppTopBarTitleView(title: entry.label) },
             trailing: {
-                UnifiedToolButton(
-                    icon: showsGrid ? "list.bullet" : "square.grid.3x3",
-                    style: circularButtons ? .glassmorphic : .standard,
-                    tint: circularButtons ? nil : InkPaper.accent
-                ) {
-                    showsGrid.toggle()
-                }
-                .accessibilityLabel(showsGrid ? String(localized: "切换为列表") : String(localized: "切换为三列封面"))
-                .accessibilityIdentifier("discover.collection.layoutToggle")
+                UnifiedToolButton(icon: showsGrid ? "list.bullet" : "square.grid.3x3", style: circular ? .glassmorphic : .standard,
+                                  tint: tint, action: { showsGrid.toggle() })
+                    .accessibilityLabel(showsGrid ? String(localized: "切换为列表") : String(localized: "切换为三列封面"))
+                    .accessibilityIdentifier("discover.collection.layoutToggle")
             }
         )
     }

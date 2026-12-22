@@ -37,4 +37,103 @@ final class SourceImportFileTypesTests: XCTestCase {
         XCTAssertEqual(ExternalFileImportKind(fileURL: URL(fileURLWithPath: "/tmp/source.js")), .source)
         XCTAssertEqual(ExternalFileImportKind(fileURL: URL(fileURLWithPath: "/tmp/香色书源.xbs")), .source)
     }
+
+    func testQueueBatchesSelectedXBSFilesAndDoesNotOverDequeue() async {
+        // 书架多选两个 xbs：必须并成一批并一次出队；曾在清空队列后再 removeFirst 对空数组闪退。
+        let first = URL(fileURLWithPath: "/tmp/甲.xbs")
+        let second = URL(fileURLWithPath: "/tmp/乙.xbs")
+        var queue = ExternalFileImportQueue()
+        queue.append(url: first, didAccess: true)
+        queue.append(url: second, didAccess: true)
+
+        var classifiedURLs: [URL] = []
+        let step = await queue.planNext { entry in
+            classifiedURLs.append(entry.url)
+            return .source
+        }
+        guard let step, case .sourceBatch(let batch) = step else {
+            return XCTFail("两个 xbs 应并成一个书源批次")
+        }
+        XCTAssertEqual(batch.map(\.url), [first, second])
+        XCTAssertEqual(classifiedURLs, [first, second], "每个文件只应分类一次")
+
+        queue.commit(step)
+        XCTAssertTrue(queue.isEmpty, "批次内文件应全部出队")
+        let next = await queue.planNext { _ in .source }
+        XCTAssertNil(next, "空队列不应再规划出步骤")
+    }
+
+    func testQueueKeepsNonSourceFilesAfterSourceBatchInOrder() async {
+        let xbs1 = URL(fileURLWithPath: "/tmp/a.xbs")
+        let pdf = URL(fileURLWithPath: "/tmp/book.pdf")
+        let xbs2 = URL(fileURLWithPath: "/tmp/b.xbs")
+        var queue = ExternalFileImportQueue()
+        queue.append(url: xbs1, didAccess: false)
+        queue.append(url: pdf, didAccess: false)
+        queue.append(url: xbs2, didAccess: false)
+
+        let batchStep = await queue.planNext { entry in
+            entry.url.pathExtension == "xbs" ? ExternalFileImportKind.source : ExternalFileImportKind.publication
+        }
+        guard let batchStep, case .sourceBatch(let batch) = batchStep else {
+            return XCTFail("应识别出书源批次")
+        }
+        XCTAssertEqual(batch.map(\.url), [xbs1, xbs2])
+        queue.commit(batchStep)
+        XCTAssertEqual(queue.entries.map(\.url), [pdf], "非书源文件应按原顺序留在队列里")
+
+        let singleStep = await queue.planNext { _ in .publication }
+        guard let singleStep, case .single(let file, let kind) = singleStep else {
+            return XCTFail("剩余 PDF 应作为单个文件处理")
+        }
+        XCTAssertEqual(file.url, pdf)
+        XCTAssertEqual(kind, .publication)
+        queue.commit(singleStep)
+        XCTAssertTrue(queue.isEmpty)
+    }
+
+    func testQueueRemovesUnsupportedFileAndContinues() async {
+        let unsupported = URL(fileURLWithPath: "/tmp/data.unknown")
+        let backup = URL(fileURLWithPath: "/tmp/backup.mtskbackup")
+        var queue = ExternalFileImportQueue()
+        queue.append(url: unsupported, didAccess: true)
+        queue.append(url: backup, didAccess: true)
+
+        let firstStep = await queue.planNext { entry in
+            entry.url == backup ? .backup : nil
+        }
+        guard let firstStep, case .unsupported(let file) = firstStep else {
+            return XCTFail("分类结果为空的文件应返回 unsupported")
+        }
+        XCTAssertEqual(file.url, unsupported)
+        queue.commit(firstStep)
+        XCTAssertEqual(queue.entries.map(\.url), [backup])
+
+        let secondStep = await queue.planNext { _ in .backup }
+        guard let secondStep, case .single(let backupFile, let kind) = secondStep else {
+            return XCTFail("后续文件应继续被处理")
+        }
+        XCTAssertEqual(backupFile.url, backup)
+        XCTAssertEqual(kind, .backup)
+        queue.commit(secondStep)
+        XCTAssertTrue(queue.isEmpty)
+    }
+
+    func testQueuePreservesFileAppendedDuringClassification() async {
+        let xbs = URL(fileURLWithPath: "/tmp/a.xbs")
+        let late = URL(fileURLWithPath: "/tmp/late.pdf")
+        var queue = ExternalFileImportQueue()
+        queue.append(url: xbs, didAccess: false)
+
+        let snapshot = queue
+        let step = await snapshot.planNext { entry in
+            if entry.url == xbs {
+                queue.append(url: late, didAccess: true)
+            }
+            return .source
+        }
+        guard let step else { return XCTFail("应规划出书源步骤") }
+        queue.commit(step)
+        XCTAssertEqual(queue.entries.map(\.url), [late], "分类期间新打开的文件不能被提交结果覆盖")
+    }
 }

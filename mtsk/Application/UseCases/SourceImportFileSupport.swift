@@ -103,6 +103,74 @@ enum ExternalFileImportKind: Equatable, Sendable {
     }
 }
 
+/// 外部文件导入队列：集中管理「下一个处理哪个文件、哪些书源要并成一批」以及出队本身。
+/// 调用方不再自己 removeFirst，避免同一文件被重复出队（多选两个 xbs 时曾因此在空队列上 removeFirst 闪退）。
+struct ExternalFileImportQueue {
+    struct Entry: Equatable, Sendable {
+        let url: URL
+        let didAccess: Bool
+    }
+
+    enum Step {
+        /// 分类结果为空：不支持的格式。
+        case unsupported(Entry)
+        /// 单个非书源文件。
+        case single(Entry, ExternalFileImportKind)
+        /// 队首书源加上紧随其后的其它书源文件（至少 1 个）；非书源文件按原顺序留在队列里。
+        case sourceBatch([Entry])
+
+        fileprivate var consumedEntries: [Entry] {
+            switch self {
+            case .unsupported(let entry), .single(let entry, _):
+                return [entry]
+            case .sourceBatch(let batch):
+                return batch
+            }
+        }
+    }
+
+    private(set) var entries: [Entry]
+
+    init(_ entries: [Entry] = []) {
+        self.entries = entries
+    }
+
+    var isEmpty: Bool { entries.isEmpty }
+    var count: Int { entries.count }
+
+    func contains(_ url: URL) -> Bool {
+        entries.contains { $0.url == url }
+    }
+
+    mutating func append(url: URL, didAccess: Bool) {
+        entries.append(Entry(url: url, didAccess: didAccess))
+    }
+
+    /// 根据队列当前内容规划下一个待处理步骤，每个文件只分类一次。
+    /// 纯读取、不改队列：异步分类期间不会占用队列的独占访问，分类期间新追加的文件也不受影响。
+    func planNext(
+        classify: (Entry) async -> ExternalFileImportKind?
+    ) async -> Step? {
+        guard let first = entries.first else { return nil }
+        guard let kind = await classify(first) else { return .unsupported(first) }
+        guard kind == .source else { return .single(first, kind) }
+
+        var batch = [first]
+        for queued in entries.dropFirst() {
+            if await classify(queued) == .source {
+                batch.append(queued)
+            }
+        }
+        return .sourceBatch(batch)
+    }
+
+    /// 同步提交 `planNext` 的结果：移除已处理的文件，期间新追加的文件保留在原位置。
+    mutating func commit(_ step: Step) {
+        let consumed = step.consumedEntries
+        entries.removeAll { consumed.contains($0) }
+    }
+}
+
 /// Bounded, UTF-8-safe streaming top-level JSON structure inspector.
 ///
 /// Scans raw UTF-8 bytes in fixed chunks without allocating nested arrays/objects,

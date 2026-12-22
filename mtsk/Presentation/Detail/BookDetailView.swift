@@ -787,18 +787,15 @@ struct BookDetailView: View {
         Menu {
             Section("书源阅读模式") {
                 ForEach(BookReadingModeOverride.allCases) { mode in
-                    Toggle(isOn: Binding(
-                        get: { viewModel.readingModeOverride == mode },
-                        set: { isOn in
-                            guard isOn, viewModel.readingModeOverride != mode else { return }
-                            Task {
-                                await viewModel.setReadingModeOverride(mode)
-                                bookshelfNotice = mode == .auto
-                                    ? String(localized: "当前书源已恢复自动识别")
-                                    : String(localized: "当前书源已切换为\(mode.title)模式")
-                            }
+                    Toggle(isOn: .radio(isOn: viewModel.readingModeOverride == mode) {
+                        guard viewModel.readingModeOverride != mode else { return }
+                        Task {
+                            await viewModel.setReadingModeOverride(mode)
+                            bookshelfNotice = mode == .auto
+                                ? String(localized: "当前书源已恢复自动识别")
+                                : String(localized: "当前书源已切换为\(mode.title)模式")
                         }
-                    )) {
+                    }) {
                         Text(mode.title)
                     }
                     .accessibilityIdentifier("detail.readingMode.\(mode.rawValue)")
@@ -1577,8 +1574,7 @@ struct BookDetailView: View {
         sourceSwitchPresentation = SourceSwitchPresentation()
     }
 
-    /// 进入其他页面或离开本页前，未保存的内联编辑（书名/简介）直接取消并收起编辑窗口，
-    /// 避免回来时还停在编辑态、键盘/草稿残留。
+    /// 进入其他页面或离开本页前，取消未保存的内联编辑（书名/简介）并收起编辑窗口，避免回来仍停在编辑态。
     private func cancelInlineEditing() {
         guard let field = editingField else { return }
         editingField = nil

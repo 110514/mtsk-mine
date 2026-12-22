@@ -283,10 +283,7 @@ struct SourceImportPreviewRow: View {
                         .foregroundStyle(Color.secondary)
                         .lineLimit(1)
                     if let fileName = item.sourceFileName, !fileName.isEmpty {
-                        Text(fileName)
-                            .appFont(size: 11)
-                            .foregroundStyle(Color.secondary)
-                            .lineLimit(1)
+                        Text(fileName).appFont(size: 11).foregroundStyle(Color.secondary).lineLimit(1)
                     }
                 }
 

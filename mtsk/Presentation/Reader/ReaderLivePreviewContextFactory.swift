@@ -23,7 +23,8 @@ enum ReaderLivePreviewContextFactory {
         turnPageType: Int,
         currentPageNumber: Int,
         totalPageCount: Int,
-        bookProgress: Double
+        bookProgress: Double,
+        bookTitle: String = ""
     ) -> ReaderLivePreviewContext {
         let trimmedBody = bodyText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !trimmedBody.isEmpty else {
@@ -52,7 +53,8 @@ enum ReaderLivePreviewContextFactory {
             turnPageType: turnPageType,
             currentPageNumber: max(1, currentPageNumber),
             totalPageCount: max(1, totalPageCount),
-            bookProgress: clampedProgress
+            bookProgress: clampedProgress,
+            bookTitle: bookTitle
         )
     }
 

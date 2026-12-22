@@ -276,19 +276,20 @@ struct TTSConfigSettingsView: View {
     private var voicePackSection: some View {
         Section(header: Text("语音包")) {
             if usesRootRouteNavigation {
-                Button {
-                    onOpenVoicePackManager?()
-                } label: {
-                    voicePackRowLabel
-                }
-                .buttonStyle(AppRowHighlightButtonStyle())
+                Button { onOpenVoicePackManager?() } label: { voicePackRowLabel }
+                    .buttonStyle(AppRowHighlightButtonStyle())
             } else {
-                NavigationLink {
-                    VoicePackManagerView()
-                } label: {
-                    voicePackRowLabel
-                }
+                NavigationLink { VoicePackManagerView() } label: { voicePackRowLabel }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func voicePackLink(_ title: String) -> some View {
+        if usesRootRouteNavigation {
+            Button(title) { onOpenVoicePackManager?() }
+        } else {
+            NavigationLink(title) { VoicePackManagerView() }
         }
     }
 
@@ -297,17 +298,12 @@ struct TTSConfigSettingsView: View {
             settingsIcon("waveform.and.mic", isSelected: store.activeProfile.isImportedVoicePack)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("语音包管理")
-                    .appChromeFont(size: 15, weight: .medium)
-                    .foregroundStyle(InkPaper.primaryText)
+                Text("语音包管理").appChromeFont(size: 15, weight: .medium).foregroundStyle(InkPaper.primaryText)
                 if store.activeProfile.isImportedVoicePack {
-                    Text("当前使用：\(store.activeProfile.name)")
-                        .appChromeFont(size: 12)
-                        .foregroundStyle(XiangseStyle.readerAccent)
+                    Text("当前使用：\(store.activeProfile.name)").appChromeFont(size: 12).foregroundStyle(XiangseStyle.readerAccent)
                 } else {
                     Text("已导入 \(store.importedVoicePacks.count) 个 · 支持 Legado httpTTS、链接、剪贴板")
-                        .appChromeFont(size: 12)
-                        .foregroundStyle(InkPaper.secondaryText)
+                        .appChromeFont(size: 12).foregroundStyle(InkPaper.secondaryText)
                 }
             }
 
@@ -316,9 +312,7 @@ struct TTSConfigSettingsView: View {
             if !allowsCustomThirdParty {
                 PremiumFeatureBadge()
             } else if store.activeProfile.isImportedVoicePack {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(XiangseStyle.readerAccent)
-                    .appChromeFont(size: 18)
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(XiangseStyle.readerAccent).appChromeFont(size: 18)
             }
         }
     }
@@ -451,25 +445,9 @@ struct TTSConfigSettingsView: View {
                                 .lineLimit(2)
                         }
                     }
-                    if usesRootRouteNavigation {
-                        Button("切换 / 管理语音包") {
-                            onOpenVoicePackManager?()
-                        }
-                    } else {
-                        NavigationLink("切换 / 管理语音包") {
-                            VoicePackManagerView()
-                        }
-                    }
+                    voicePackLink("切换 / 管理语音包")
                 } else {
-                    if usesRootRouteNavigation {
-                        Button("选择或导入语音包") {
-                            onOpenVoicePackManager?()
-                        }
-                    } else {
-                        NavigationLink("选择或导入语音包") {
-                            VoicePackManagerView()
-                        }
-                    }
+                    voicePackLink("选择或导入语音包")
                 }
             }
         } else {

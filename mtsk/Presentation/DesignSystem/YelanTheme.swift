@@ -110,8 +110,8 @@ extension AppSkinLayout {
 extension AppSkinBehavior {
     static let yelan: AppSkinBehavior = {
         var behavior = refined
-        // 从书里回来时书架要立刻可读，不逐个浮入。
-        behavior.staggeredShelfAppear = false
+        // 书架首次出现时与纸墨、灯下一样逐行浮入；从书里回来时 hasRevealedRows 已置位，不再重播。
+        behavior.staggeredShelfAppear = true
         return behavior
     }()
 }

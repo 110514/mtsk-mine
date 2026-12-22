@@ -274,13 +274,9 @@ struct AudioBookPlayerView: View {
         HStack(spacing: 0) {
             Menu {
                 ForEach(Self.speeds, id: \.self) { rate in
-                    Toggle(isOn: Binding(
-                        get: { ListeningSpeed.matches(Double(viewModel.playbackRate), rate) },
-                        set: { isOn in
-                            guard isOn else { return }
-                            viewModel.setRate(Float(rate))
-                        }
-                    )) {
+                    Toggle(isOn: .radio(isOn: ListeningSpeed.matches(Double(viewModel.playbackRate), rate)) {
+                        viewModel.setRate(Float(rate))
+                    }) {
                         Text(ListeningToolbar.speedTitle(rate))
                     }
                 }

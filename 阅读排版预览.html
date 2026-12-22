@@ -112,7 +112,7 @@ input[type=range]{accent-color:var(--accent)}
   --fy:0px;
 }
 .pg-bar{position:absolute;left:0;right:0;display:flex;align-items:center;justify-content:space-between;gap:12px;white-space:nowrap;color:var(--sub,rgba(0,0,0,.45));font-family:var(--read);z-index:2}
-.pg-header{top:calc(56px + var(--h-top,0px));padding:0 var(--h-left,20px);font-size:var(--h-size,12px);font-weight:var(--h-weight,400);letter-spacing:.1px;line-height:1.4}
+.pg-header{top:calc(56px + var(--h-top,0px));padding:0 var(--h-right,20px) 0 var(--h-left,20px);font-size:var(--h-size,12px);font-weight:var(--h-weight,400);letter-spacing:.1px;line-height:1.4}
 .pg-bar-group{display:flex;align-items:center;gap:6px;flex:0 0 auto}
 .pg-bar.compact{gap:6px}
 .pg-bar.compact .pg-bar-group{gap:3px}
@@ -237,15 +237,17 @@ input[type=range]{accent-color:var(--accent)}
 .qp-cell:not(:nth-child(3n+1))::before{content:"";position:absolute;left:0;top:22%;bottom:22%;width:.5px;background:var(--hairline,rgba(29,27,24,.08))}
 .qp-cell:nth-child(n+4)::after{content:"";position:absolute;left:8px;right:8px;top:0;height:.5px;background:var(--hairline,rgba(29,27,24,.08))}
 .qp-cell-title{font-size:11.5px;font-weight:500;line-height:14px;color:var(--chrome-sub,rgba(29,27,24,.56))}
-.qp-cell-ctl{display:flex;align-items:center;gap:1px;height:36px}
-.cswitch{width:44px;height:26px;border-radius:13px;background:rgba(120,120,128,.28);position:relative;transition:background .2s}
-.cswitch::after{content:"";position:absolute;left:2px;top:2px;width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25);transition:transform .2s}
-.cswitch.on{background:var(--accent)}
-.cswitch.on::after{transform:translateX(18px)}
-.cbtn{width:36px;height:36px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:var(--fill-strong,rgba(29,27,24,.11));font-size:18px;font-weight:500;line-height:1;color:var(--chrome-text,rgba(29,27,24,.92));transition:transform .12s,background .12s}
-.cbtn:active{transform:scale(.93);background:rgba(127,127,127,.2)}
+.qp-cell-ctl{display:flex;align-items:center;justify-content:center;gap:2px;height:36px}
+.cval{height:36px}
+.val-editing{background:rgba(219,89,60,.14) !important;box-shadow:inset 0 0 0 1.5px var(--accent) !important}
+.inline-input{width:100%;border:0;outline:none;background:transparent;text-align:center;font:inherit;color:inherit;padding:0;margin:0;font-variant-numeric:tabular-nums;-webkit-appearance:none}
+.cval{display:inline-flex;align-items:center;justify-content:center}
+.cval.val-editing{min-width:36px}
+.cval .inline-input{width:36px}
+.cbtn{width:34px;height:34px;border-radius:0;flex:none;display:flex;align-items:center;justify-content:center;background:transparent;font-size:18px;font-weight:500;line-height:1;color:var(--chrome-text,rgba(29,27,24,.92));transition:transform .12s,opacity .12s}
+.cbtn:active{transform:scale(.93);opacity:.65;background:transparent}
 .cbtn[disabled]{opacity:.25;pointer-events:none}
-.cval{min-width:30px;text-align:center;font-size:16px;font-weight:600;color:var(--chrome-text,rgba(29,27,24,.92));font-variant-numeric:tabular-nums}
+.cval{width:36px;min-width:36px;flex:none;text-align:center;font-size:16px;font-weight:600;color:var(--chrome-text,rgba(29,27,24,.92));font-variant-numeric:tabular-nums}
 .qp-body .theme-strip{margin:0;padding-top:14px;border-top:.5px solid var(--hairline,rgba(29,27,24,.08))}
 .qp-pills{display:flex;gap:8px;margin:0}
 .qp-pill{
@@ -310,28 +312,19 @@ input[type=range]{accent-color:var(--accent)}
 .tchip.on .nm{color:var(--accent);font-weight:600}
 
 /* ============ 共用步进行 ============ */
-.srow{display:flex;align-items:center;gap:10px;min-height:46px}
-.srow-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
-.srow-title{font-size:15px;font-weight:400;color:var(--row-text,rgba(29,27,24,.92));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.srow-sub{font-size:11.5px;color:var(--row-sub,rgba(29,27,24,.56));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.srow.disabled .srow-title,.srow.disabled .srow-sub{opacity:.42}
-.srow-ctl{display:flex;align-items:center;gap:8px;flex:none}
-.srow-val{
-  min-width:52px;height:34px;padding:0 8px;border-radius:10px;display:flex;align-items:center;justify-content:center;
-  background:var(--fill,rgba(29,27,24,.06));font-size:15px;font-weight:500;color:var(--row-text,rgba(29,27,24,.92));
-  font-variant-numeric:tabular-nums;
-}
-.srow-val.editing{background:rgba(219,89,60,.14);box-shadow:inset 0 0 0 1px var(--accent)}
-.stepper{display:flex;align-items:center;background:var(--fill-strong,rgba(29,27,24,.11));border-radius:12px;height:36px;overflow:hidden}
-.sbtn{width:40px;height:36px;display:flex;align-items:center;justify-content:center;font-size:19px;font-weight:500;color:var(--row-text,rgba(29,27,24,.92));line-height:1;transition:background .12s,transform .12s}
-.sbtn:active{background:rgba(127,127,127,.18);transform:scale(.94)}
-.sbtn[disabled]{opacity:.25;pointer-events:none}
-.stepper .div{width:.5px;height:18px;background:var(--row-text,rgba(29,27,24,.92));opacity:.16}
-.sreset{
-  height:30px;padding:0 8px;border-radius:15px;background:rgba(219,89,60,.14);color:var(--accent);
-  font-size:12px;font-weight:600;display:flex;align-items:center;justify-content:center;
-}
-.sreset:active{opacity:.7}
+/* 排版设置：三列紧凑托盘（同快捷面板的圆形加减号风格），无归零，数字定宽不推动按钮 */
+.ed-tray{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));background:var(--fill,rgba(29,27,24,.06));border-radius:16px;margin:4px 0 8px}
+.ed-cell{min-width:0;position:relative;display:flex;flex-direction:column;align-items:center;gap:4px;padding:9px 1px 8px}
+.ed-cell:not(:nth-child(3n+1))::before{content:"";position:absolute;left:0;top:22%;bottom:22%;width:.5px;background:var(--hairline,rgba(29,27,24,.10))}
+.ed-cell:nth-child(n+4)::after{content:"";position:absolute;left:8px;right:8px;top:0;height:.5px;background:var(--hairline,rgba(29,27,24,.10))}
+.ed-cell-title{font-size:11.5px;font-weight:500;line-height:14px;color:var(--row-sub,rgba(29,27,24,.56));white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.ed-cell-ctl{display:flex;align-items:center;justify-content:center;gap:2px;height:36px}
+.ed-num{width:36px;flex:none;height:36px;display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:600;color:var(--row-text,rgba(29,27,24,.92));font-variant-numeric:tabular-nums;text-align:center;cursor:text}
+.ed-btn{width:34px;height:34px;border-radius:0;flex:none;display:flex;align-items:center;justify-content:center;background:transparent;font-size:18px;font-weight:500;line-height:1;color:var(--row-text,rgba(29,27,24,.92));transition:transform .12s,opacity .12s}
+.ed-btn:active{transform:scale(.93);opacity:.65}
+.ed-btn[disabled]{opacity:.25;pointer-events:none}
+.ed-cell.disabled .ed-cell-title,.ed-cell.disabled .ed-num{opacity:.42}
+.ed-cell.disabled .ed-num{pointer-events:none}
 
 /* ============ 排版编辑器（全屏） ============ */
 #editor{
@@ -356,7 +349,7 @@ input[type=range]{accent-color:var(--accent)}
 .ed-title .t{font-size:16px;font-weight:600;line-height:22px}
 .ed-title .s{font-size:11.5px;font-weight:500;color:var(--e-sub,rgba(29,27,24,.58));line-height:15px}
 .ed-preview{
-  position:relative;flex:none;height:336px;overflow:hidden;background:var(--paper,#F6F0E4);
+  position:relative;flex:none;height:336px;overflow:hidden;background:rgba(0,0,0,.16);
   transition:background .25s;
 }
 .ed-preview.mode-fit{background:rgba(0,0,0,.16)}
@@ -367,11 +360,12 @@ input[type=range]{accent-color:var(--accent)}
   position:absolute;left:0;top:0;width:393px;height:852px;transform-origin:top left;
   transition:transform .28s cubic-bezier(.32,.72,.28,1);
   background:var(--paper,#F6F0E4);
+  border-radius:0;overflow:hidden;
+  box-shadow:0 3px 10px rgba(0,0,0,.2);
 }
 .ed-preview.mode-fit #edPreviewStage{
-  border-radius:10px;overflow:hidden;
+  border-radius:0;overflow:hidden;
   box-shadow:0 3px 10px rgba(0,0,0,.2);
-  border:1px solid rgba(29,27,24,.14);
 }
 #edPreviewStage .pg-canvas{box-shadow:none}
 .ed-modebar{flex:none;display:flex;align-items:center;justify-content:center;gap:4px;height:40px;padding:6px 14px 0}
@@ -448,8 +442,13 @@ input[type=range]{accent-color:var(--accent)}
   box-shadow:inset 0 0 0 1px rgba(219,89,60,.5);cursor:grab;touch-action:none;user-select:none;white-space:nowrap;
 }
 .slot-chip:active{cursor:grabbing}
-.slot-chip.dragging{opacity:.35}
-.slot-chip.ghost{position:fixed;z-index:9999;pointer-events:none;opacity:.92;box-shadow:0 6px 16px rgba(0,0,0,.25),inset 0 0 0 1px rgba(219,89,60,.6)}
+.slot-chip.dragging{opacity:.24;box-shadow:none;background:rgba(219,89,60,.08);color:rgba(219,89,60,.55)}
+/* iOS 风格拖拽：浮起（放大 + 柔和投影 + 白底）→ 跟随手指 → 落位回弹 */
+.slot-chip.ghost{position:fixed;left:0;top:0;z-index:9999;pointer-events:none;opacity:1;background:#fff;color:var(--accent);transform-origin:center center;will-change:transform;box-shadow:0 12px 26px rgba(0,0,0,.24),0 3px 8px rgba(0,0,0,.16),inset 0 0 0 1.5px rgba(219,89,60,.65)}
+#editor[data-dark="true"] .slot-chip.ghost{background:#38332E}
+.drop-caret{position:fixed;z-index:9998;width:2.5px;border-radius:2px;background:var(--accent);box-shadow:0 0 0 2px rgba(219,89,60,.18);pointer-events:none;display:none}
+.slot-chip.landed{animation:chipLand .24s cubic-bezier(.2,.8,.2,1)}
+@keyframes chipLand{0%{transform:scale(.9)}60%{transform:scale(1.05)}100%{transform:scale(1)}}
 .chip-x{width:22px;height:22px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:14px;line-height:1;color:inherit;opacity:.7}
 .chip-x:active{opacity:1;background:rgba(219,89,60,.2)}
 .slot-add{
@@ -740,8 +739,8 @@ input[type=range]{accent-color:var(--accent)}
     <div class="state-row"><span>段距 / 缩进</span><span id="stPara">14 / 2 字</span></div>
     <div class="state-row"><span>左右边距</span><span id="stPad">20</span></div>
     <div class="state-row"><span>标题对齐 / 字重</span><span id="stTitle">靠左 / 加粗</span></div>
-    <div class="state-row"><span>页眉</span><span id="stHeader">左 章节标题 / 右 空</span></div>
-    <div class="state-row"><span>页脚</span><span id="stFooter">左 空 / 右 章节页码</span></div>
+    <div class="state-row"><span>页眉</span><span id="stHeader">左 书名、章节标题 / 右 空</span></div>
+    <div class="state-row"><span>页脚</span><span id="stFooter">左 空 / 右 章节页码、全书进度</span></div>
     <div class="state-sep"></div>
     <div class="state-row"><span>当前页</span><span id="stPage">1 / 2</span></div>
     <div class="state-row"><span>数据来源</span><span id="stSource">已生效设置</span></div>
@@ -792,12 +791,12 @@ const DEFAULTS = {
   themeId: 'xuan',
   fontSize: 20, fontWeight: 0, lineSpacing: 10, paragraphSpacing: 14, wordSpacing: 0,
   headIndent: 2, alignment: 3, typeset: 0,
-  titleSizeOffset: 1, titleWeight: 3, titleLineSpacing: 10, titleTop: 0, titleBottom: 14, titleWordSpacing: 0, titleAlignment: 0,
+  titleSizeOffset: 1, titleWeight: 5, titleLineSpacing: 10, titleTop: 0, titleBottom: 14, titleWordSpacing: 0, titleAlignment: 0,
   horizontalPadding: 20, topMargin: 0, bottomMargin: 0,
-  headerLeading: ['chapterTitle'], headerTrailing: [],
-  headerFontSize: 12, headerFontWeight: 0, headerTop: 0, headerLeftFollows: true, headerLeft: 20,
-  footerLeading: [], footerTrailing: ['chapterPage'],
-  footerFontSize: 11, footerFontWeight: 0, footerBottom: 0, footerLeft: 20, footerRight: 20, footerFollows: true
+  headerLeading: ['bookTitle', 'chapterTitle'], headerTrailing: [],
+  headerFontSize: 12, headerFontWeight: 0, headerTop: 0, headerLeftFollows: true, headerVerticalFollows: true, headerLeft: 0, headerRight: 0, headerBottom: 0,
+  footerLeading: [], footerTrailing: ['chapterPage', 'bookProgress'],
+  footerFontSize: 11, footerFontWeight: 0, footerBottom: 0, footerTop: 0, footerLeft: 0, footerRight: 0, footerFollows: true, footerVerticalFollows: true
 };
 
 /* ---------- 页眉 / 页脚模块（书名仅在每章首页显示；同侧不重复，左右与页眉页脚之间可重复） ---------- */
@@ -832,8 +831,8 @@ const PRESETS = {
   default3: { name:'宽松排版', desc:'舒展的行段间距，适合长时间阅读', values:{ lineSpacing:14, paragraphSpacing:18, horizontalPadding:20, topMargin:0, bottomMargin:0, titleLineSpacing:14, titleBottom:18 } }
 };
 
-const WEIGHT_NUM = {'-3':200,'-2':200,'-1':300,'0':400,'1':500,'2':600,'3':700,'4':800,'5':900,'6':900};
-const WEIGHT_DESC = {'-3':'极细','-2':'纤细','-1':'偏细','0':'标准','1':'中等','2':'半粗','3':'加粗','4':'特粗','5':'浓重','6':'极黑'};
+const WEIGHT_NUM = {'-3':100,'-2':200,'-1':300,'0':400,'1':440,'2':480,'3':540,'4':600,'5':700,'6':800};
+const WEIGHT_DESC = {'-3':'极细','-2':'纤细','-1':'偏细','0':'标准','1':'微粗','2':'稍粗','3':'中粗','4':'半粗','5':'加粗','6':'特粗'};
 const wNum = v => WEIGHT_NUM[String(Math.round(v))] || 400;
 const wDesc = v => WEIGHT_DESC[String(Math.round(v))] || '标准';
 const titleSize = s => Math.max(s.fontSize, Math.round(s.fontSize * 1.45) + (s.titleSizeOffset - 1) * 2);
@@ -984,8 +983,8 @@ class PageView {
     // 页眉/页脚栏全部清空时释放对应留白；否则即使当前页无可见模块也保留占位
     const hasHeader = s.headerLeading.length + s.headerTrailing.length > 0;
     const hasFooter = s.footerLeading.length + s.footerTrailing.length > 0;
-    c.setProperty('--body-top', hasHeader ? '80px' : '58px');
-    c.setProperty('--body-bottom', hasFooter ? '48px' : '26px');
+    c.setProperty('--body-top', ((hasHeader ? 80 : 58) + (hasHeader ? (s.headerVerticalFollows ? s.bottomMargin : s.headerBottom) : 0)) + 'px');
+    c.setProperty('--body-bottom', ((hasFooter ? 48 : 26) + (hasFooter ? (s.footerVerticalFollows ? s.topMargin : s.footerTop) : 0)) + 'px');
     c.setProperty('--m-top', s.topMargin + 'px');
     c.setProperty('--m-bottom', s.bottomMargin + 'px');
     c.setProperty('--fs', s.fontSize + 'px');
@@ -1003,16 +1002,18 @@ class PageView {
     c.setProperty('--tws', s.titleWordSpacing + 'px');
     c.setProperty('--ta', ['left','center','right'][clamp(s.titleAlignment, 0, 2)]);
     // 页眉 / 页脚位置与字号（模块内容由 renderBars 按左右槽位渲染）
-    const hLeft = clamp(s.headerLeftFollows ? s.horizontalPadding : s.headerLeft, 0, 200);
+    const hLeft = clamp(s.headerLeftFollows ? s.horizontalPadding : s.headerLeft, -200, 200);
     c.setProperty('--h-left', hLeft + 'px');
-    c.setProperty('--h-top', s.headerTop + 'px');
+    const hRight = clamp(s.headerLeftFollows ? s.horizontalPadding : s.headerRight, -200, 200);
+    c.setProperty('--h-right', hRight + 'px');
+    c.setProperty('--h-top', (s.headerVerticalFollows ? s.topMargin : s.headerTop) + 'px');
     c.setProperty('--h-size', s.headerFontSize + 'px');
     c.setProperty('--h-weight', wNum(s.headerFontWeight));
-    const fLeft = clamp(s.footerFollows ? s.horizontalPadding : s.footerLeft, 0, 200);
-    const fRight = clamp(s.footerFollows ? s.horizontalPadding : s.footerRight, 0, 200);
+    const fLeft = clamp(s.footerFollows ? s.horizontalPadding : s.footerLeft, -200, 200);
+    const fRight = clamp(s.footerFollows ? s.horizontalPadding : s.footerRight, -200, 200);
     c.setProperty('--f-left', fLeft + 'px');
     c.setProperty('--f-right', fRight + 'px');
-    c.setProperty('--fb', s.footerBottom + 'px');
+    c.setProperty('--fb', (s.footerVerticalFollows ? s.bottomMargin : s.footerBottom) + 'px');
     c.setProperty('--f-size', s.footerFontSize + 'px');
     c.setProperty('--f-weight', wNum(s.footerFontWeight));
     this.measure();
@@ -1040,9 +1041,9 @@ class PageView {
       infoFirst = false; infoPage = 1; infoTotal = Math.max(this.total, 2);
     } else { infoFirst = (this.page === 0); infoPage = this.page; infoTotal = this.total; }
     const info = { isFirstPage: infoFirst, pageIndex: infoPage, totalPages: infoTotal };
-    const hLeft = clamp(s.headerLeftFollows ? s.horizontalPadding : s.headerLeft, 0, 200);
-    const fLeft = clamp(s.footerFollows ? s.horizontalPadding : s.footerLeft, 0, 200);
-    const fRight = clamp(s.footerFollows ? s.horizontalPadding : s.footerRight, 0, 200);
+    const hLeft = clamp(s.headerLeftFollows ? s.horizontalPadding : s.headerLeft, -200, 200);
+    const fLeft = clamp(s.footerFollows ? s.horizontalPadding : s.footerLeft, -200, 200);
+    const fRight = clamp(s.footerFollows ? s.horizontalPadding : s.footerRight, -200, 200);
     const h = renderBarInto(this.header, { leading: s.headerLeading, trailing: s.headerTrailing }, info,
       { fontSize: s.headerFontSize, fontWeight: wNum(s.headerFontWeight), left: hLeft, right: hLeft });
     const f = renderBarInto(this.footer, { leading: s.footerLeading, trailing: s.footerTrailing }, info,
@@ -1108,7 +1109,7 @@ class PageView {
         html += pill(W / 2, tb + Math.max(h / 2, 14), '标题下间距 ' + Math.round(h));
       }
     } else if (kind === 'header') {
-      const hLeft = clamp(s.headerLeftFollows ? s.horizontalPadding : s.headerLeft, 0, 200);
+      const hLeft = clamp(s.headerLeftFollows ? s.horizontalPadding : s.headerLeft, -200, 200);
       const hy = 56 + s.headerTop;
       html += band(0, Math.min(56, hy), W, Math.abs(hy - 56));
       html += '<div class="g-base h" style="left:0;top:56px;width:' + W + 'px"></div>';
@@ -1120,7 +1121,7 @@ class PageView {
       const fy = baseBottom + s.footerBottom;
       html += band(0, H - Math.max(baseBottom, fy) - 18, W, Math.abs(fy - baseBottom));
       html += '<div class="g-base h" style="left:0;top:' + (H - baseBottom) + 'px;width:' + W + 'px"></div>';
-      html += '<div class="g-rect" style="left:' + clamp(s.footerFollows ? s.horizontalPadding : s.footerLeft, 0, 200) + 'px;top:' + (H - fy - 18) + 'px;right:' + clamp(s.footerFollows ? s.horizontalPadding : s.footerRight, 0, 200) + 'px;height:18px"></div>';
+      html += '<div class="g-rect" style="left:' + clamp(s.footerFollows ? s.horizontalPadding : s.footerLeft, -200, 200) + 'px;top:' + (H - fy - 18) + 'px;right:' + clamp(s.footerFollows ? s.horizontalPadding : s.footerRight, -200, 200) + 'px;height:18px"></div>';
       html += pill(W / 2, H - Math.max(baseBottom, fy) - 32, '页脚下边距 ' + signed(s.footerBottom));
     }
     g.innerHTML = html;
@@ -1224,7 +1225,8 @@ function updateOverflowTip(labels){
   tip.hidden = false;
 }
 function previewInfoFirst(){
-  return (S.section === 'header' || S.section === 'footer') ? (S.previewState !== 'other') : true;
+  // 已去掉「章节首页 / 其他页」预览切换：预览统一按章节首页取数（书名在首页显示，其余页规则由阅读页实际页码决定）
+  return true;
 }
 function updatePreviewCanvas(){
   if (!S.draft) return;
@@ -1237,43 +1239,48 @@ function toast(msg){
 }
 
 /* ================= 步进行组件 ================= */
-function makeStepperRow(o){
-  const row = document.createElement('div');
-  row.className = 'srow';
-  row.innerHTML = '<div class="srow-main"><span class="srow-title"></span><span class="srow-sub" hidden></span></div>'
-    + '<div class="srow-ctl"><button class="sreset" type="button" hidden>归零</button><span class="srow-val"></span>'
-    + '<div class="stepper"><button class="sbtn" type="button" data-d="-1" aria-label="减小">−</button><div class="div"></div><button class="sbtn" type="button" data-d="1" aria-label="增大">＋</button></div></div>';
-  row.querySelector('.srow-title').textContent = o.label;
-  const subEl = row.querySelector('.srow-sub'), valEl = row.querySelector('.srow-val');
-  const minus = row.querySelector('[data-d="-1"]'), plus = row.querySelector('[data-d="1"]'), reset = row.querySelector('.sreset');
-  const sync = () => {
-    const s = o.get(), v = s[o.key];
-    const dis = o.disabled ? !!o.disabled(s) : false;
-    row.classList.toggle('disabled', dis);
-    valEl.textContent = fmtVal(v, o.decimal);
-    if (o.subtitle) { const t = o.subtitle(s) || ''; subEl.textContent = t; subEl.hidden = !t; } else { subEl.hidden = true; }
-    minus.disabled = dis || v <= o.min + 1e-6;
-    plus.disabled = dis || v >= o.max - 1e-6;
-    reset.hidden = !(o.resetValue !== undefined && !dis && Math.abs(v - o.resetValue) > 1e-6);
-  };
-  const change = (d) => {
-    const s = o.get(), cur = s[o.key];
-    let next = cur + d * o.step;
-    next = o.decimal ? Math.round(next * 10) / 10 : Math.round(next);
-    next = clamp(next, o.min, o.max);
-    if (Math.abs(next - cur) < 1e-6) return;
-    s[o.key] = next;
-    o.onChange(o.key, next, o);
-    syncRows();
-  };
-  minus.addEventListener('click', () => change(-1));
-  plus.addEventListener('click', () => change(1));
-  reset.addEventListener('click', () => {
-    const s = o.get(); s[o.key] = o.resetValue; o.onChange(o.key, o.resetValue, o); syncRows();
+/* 点击数值可在原位置直接输入：回车或失焦提交（超界钳制，非法输入还原），Esc 取消 */
+function attachInlineEdit(valEl, opts){
+  valEl.classList.add('val-editable');
+  valEl.addEventListener('click', ev => {
+    ev.stopPropagation();
+    if (opts.disabled && opts.disabled()) return;
+    if (valEl._editing) return;
+    valEl._editing = true;
+    const input = document.createElement('input');
+    input.className = 'inline-input'; input.type = 'text';
+    input.inputMode = (opts.decimal || opts.min < 0) ? 'decimal' : 'numeric';
+    input.value = fmtVal(opts.get(), opts.decimal);
+    input.setAttribute('aria-label', (opts.label || '数值') + '，可直接输入');
+    valEl.textContent = '';
+    valEl.appendChild(input);
+    valEl.classList.add('val-editing');
+    input.focus(); input.select();
+    let done = false;
+    const finish = next => {
+      if (done) return; done = true;
+      valEl._editing = false;
+      valEl.classList.remove('val-editing');
+      if (input.parentNode) input.remove();
+      if (next !== undefined) opts.set(next);
+      opts.syncText();
+    };
+    const commit = () => {
+      const raw = input.value.trim().replace(/[，,]/g, '').replace(/^＋/, '+').replace(/^[－−]/, '-');
+      const num = Number(raw);
+      if (raw === '' || !isFinite(num)) { finish(); return; }
+      let next = opts.decimal ? Math.round(num * 10) / 10 : Math.round(num);
+      next = clamp(next, opts.min, opts.max);
+      finish(next);
+    };
+    input.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); commit(); }
+      else if (e.key === 'Escape') { e.preventDefault(); finish(); }
+    });
+    input.addEventListener('blur', commit);
+    input.addEventListener('click', e => e.stopPropagation());
+    input.addEventListener('pointerdown', e => e.stopPropagation());
   });
-  rows[o.ctx].push({ el: row, sync });
-  sync();
-  return row;
 }
 function syncRows(){
   ['quick','editor'].forEach(k => {
@@ -1371,45 +1378,41 @@ function buildQuickSteppers(){
     { type:'step', key:'fontSize', label:'字号', min:14, max:52, step:1 },
     { type:'step', key:'horizontalPadding', label:'左右边距', min:0, max:120, step:2 },
     { type:'step', key:'lineSpacing', label:'行距', min:0, max:20, step:1 },
-    { type:'bold', key:'fontWeight', label:'粗体' },
+    { type:'step', key:'fontWeight', label:'字重', min:-3, max:6, step:1 },
     { type:'step', key:'wordSpacing', label:'字距', min:-2, max:6, step:0.5, decimal:true },
     { type:'step', key:'paragraphSpacing', label:'段距', min:0, max:40, step:1 }
   ].forEach(d => {
     const cell = document.createElement('div'); cell.className = 'qp-cell';
     const title = document.createElement('span'); title.className = 'qp-cell-title'; title.textContent = d.label;
     cell.appendChild(title);
-    if (d.type === 'bold') {
-      const ctl = document.createElement('div'); ctl.className = 'qp-cell-ctl';
-      const sw = document.createElement('button'); sw.type = 'button'; sw.className = 'cswitch';
-      sw.setAttribute('role', 'switch'); sw.setAttribute('aria-label', '粗体');
-      ctl.appendChild(sw); cell.appendChild(ctl);
-      const sync = () => { const on = S.applied.fontWeight >= 2; sw.classList.toggle('on', on); sw.setAttribute('aria-checked', String(on)); };
-      sw.addEventListener('click', () => { S.applied.fontWeight = S.applied.fontWeight >= 2 ? 0 : 3; syncRows(); renderReader(); });
-      rows.quick.push({ el: cell, sync }); sync();
-    } else {
-      const ctl = document.createElement('div'); ctl.className = 'qp-cell-ctl';
-      ctl.innerHTML = '<button class="cbtn" type="button" data-d="-1" aria-label="减小">−</button><span class="cval"></span><button class="cbtn" type="button" data-d="1" aria-label="增大">＋</button>';
-      cell.appendChild(ctl);
-      const minus = ctl.querySelector('[data-d="-1"]'), plus = ctl.querySelector('[data-d="1"]'), val = ctl.querySelector('.cval');
-      const sync = () => {
-        const v = S.applied[d.key];
-        val.textContent = fmtVal(v, d.decimal);
-        minus.disabled = v <= d.min + 1e-6;
-        plus.disabled = v >= d.max - 1e-6;
-      };
-      const change = dir => {
-        const cur = S.applied[d.key];
-        let next = cur + dir * d.step;
-        next = d.decimal ? Math.round(next * 10) / 10 : Math.round(next);
-        next = clamp(next, d.min, d.max);
-        if (Math.abs(next - cur) < 1e-6) return;
-        S.applied[d.key] = next;
-        syncRows(); renderReader();
-      };
-      minus.addEventListener('click', () => change(-1));
-      plus.addEventListener('click', () => change(1));
-      rows.quick.push({ el: cell, sync }); sync();
-    }
+    const ctl = document.createElement('div'); ctl.className = 'qp-cell-ctl';
+    ctl.innerHTML = '<button class="cbtn" type="button" data-d="-1" aria-label="减小">−</button><span class="cval"></span><button class="cbtn" type="button" data-d="1" aria-label="增大">＋</button>';
+    cell.appendChild(ctl);
+    const minus = ctl.querySelector('[data-d="-1"]'), plus = ctl.querySelector('[data-d="1"]'), val = ctl.querySelector('.cval');
+    const sync = () => {
+      const v = S.applied[d.key];
+      val.textContent = fmtVal(v, d.decimal);
+      minus.disabled = v <= d.min + 1e-6;
+      plus.disabled = v >= d.max - 1e-6;
+    };
+    const change = dir => {
+      const cur = S.applied[d.key];
+      let next = cur + dir * d.step;
+      next = d.decimal ? Math.round(next * 10) / 10 : Math.round(next);
+      next = clamp(next, d.min, d.max);
+      if (Math.abs(next - cur) < 1e-6) return;
+      S.applied[d.key] = next;
+      syncRows(); renderReader();
+    };
+    minus.addEventListener('click', () => change(-1));
+    plus.addEventListener('click', () => change(1));
+    attachInlineEdit(val, {
+      get: () => S.applied[d.key],
+      set: v => { S.applied[d.key] = v; syncRows(); renderReader(); },
+      min: d.min, max: d.max, decimal: !!d.decimal,
+      syncText: sync, label: d.label
+    });
+    rows.quick.push({ el: cell, sync }); sync();
     tray.appendChild(cell);
   });
   host.appendChild(tray);
@@ -1535,8 +1538,8 @@ function openPresetSheet(){
 const PRESET_KEYS = ['fontSize','fontWeight','lineSpacing','paragraphSpacing','wordSpacing','headIndent','alignment','typeset',
   'titleSizeOffset','titleWeight','titleLineSpacing','titleTop','titleBottom','titleWordSpacing','titleAlignment',
   'horizontalPadding','topMargin','bottomMargin',
-  'headerLeading','headerTrailing','headerFontSize','headerFontWeight','headerTop','headerLeftFollows','headerLeft',
-  'footerLeading','footerTrailing','footerFontSize','footerFontWeight','footerBottom','footerLeft','footerRight','footerFollows'];
+  'headerLeading','headerTrailing','headerFontSize','headerFontWeight','headerTop','headerLeftFollows','headerVerticalFollows','headerLeft','headerRight','headerBottom',
+  'footerLeading','footerTrailing','footerFontSize','footerFontWeight','footerBottom','footerTop','footerLeft','footerRight','footerFollows','footerVerticalFollows'];
 function presetFull(id){ return Object.assign(clone(DEFAULTS), PRESETS[id].values); }
 function sameVal(a, b){ return (Array.isArray(a) || Array.isArray(b)) ? JSON.stringify(a) === JSON.stringify(b) : a === b; }
 function draftMatchesPreset(id){
@@ -1568,12 +1571,18 @@ function applyPreviewTransform(){
   const st = $('#edPreviewStage'), pv = $('#edPreview');
   pv.classList.toggle('mode-fit', S.previewMode === 'fit');
   pv.classList.toggle('mode-actual', S.previewMode !== 'fit');
+  const pad = 12;
+  const availW = W - pad * 2, availH = 336 - pad * 2;
   if (S.previewMode === 'fit') {
-    const sc = Math.min((W - 28) / W, (336 - 28) / H);
+    // 整页：按真实手机截图的 393×852 比例等比缩小完整展示
+    const sc = Math.min(availW / W, availH / H);
     st.style.transform = 'translate(' + ((W - W * sc) / 2) + 'px,' + ((336 - H * sc) / 2) + 'px) scale(' + sc + ')';
   } else {
-    const fy = S.section === 'footer' ? -(H - 336) : 0;
-    st.style.transform = 'translate(0px,' + fy + 'px)';
+    // 原大：保持截图宽高比，四周留出边距且不顶到预览区边缘
+    const sc = Math.min(1, availW / W);
+    const scaledH = H * sc;
+    const ty = S.section === 'footer' ? (336 - pad - scaledH) : pad;
+    st.style.transform = 'translate(' + ((W - W * sc) / 2) + 'px,' + ty + 'px) scale(' + sc + ')';
   }
   if (S.draft) previewView.drawGuide();
 }
@@ -1700,87 +1709,128 @@ function buildBoldToggle(){
   const row = document.createElement('div'); row.className = 'toggle-row';
   row.innerHTML = '<span class="lab">粗体<span class="tl-sub">等同字重「加粗」，可用下方字重微调</span></span><button class="tswitch" type="button" role="switch" aria-label="粗体"></button>';
   const sw = row.querySelector('.tswitch');
-  const sync = () => { const on = S.draft.fontWeight >= 2; sw.classList.toggle('on', on); sw.setAttribute('aria-checked', String(on)); };
-  sw.addEventListener('click', () => { S.draft.fontWeight = S.draft.fontWeight >= 2 ? 0 : 3; syncRows(); onDraftChanged({}); });
+  const sync = () => { const on = S.draft.fontWeight >= 5; sw.classList.toggle('on', on); sw.setAttribute('aria-checked', String(on)); };
+  sw.addEventListener('click', () => { S.draft.fontWeight = S.draft.fontWeight >= 5 ? 0 : 5; syncRows(); onDraftChanged({}); });
   sync(); extras.push({ el: row, sync });
   return row;
-}
-function buildPreviewStateToggle(){
-  const wrap = document.createElement('div'); wrap.className = 'preview-state-row';
-  wrap.innerHTML = '<span class="ps-lab">预览</span><div class="seg" style="margin:0"><button type="button" data-state="first">章节首页</button><button type="button" data-state="other">其他页</button></div>';
-  const seg = wrap.querySelector('.seg');
-  seg.addEventListener('click', e => {
-    const b = e.target.closest('button[data-state]'); if (!b || S.previewState === b.dataset.state) return;
-    S.previewState = b.dataset.state;
-    syncRows();
-    updatePreviewCanvas();
-    applyPreviewTransform();
-  });
-  const sync = () => $$('button', seg).forEach(b => b.classList.toggle('on', b.dataset.state === S.previewState));
-  sync(); extras.push({ el: seg, sync });
-  return wrap;
 }
 
 /* ============ 页眉 / 页脚槽位：模块选择、同栏左右拖拽、跨页眉页脚菜单移动 ============ */
 let dragState = null;
+let dragCaretEl = null;
 function slotKeyOf(bar, side){ return bar + (side === 'leading' ? 'Leading' : 'Trailing'); }
+function ensureDragCaret(){
+  if (!dragCaretEl) { dragCaretEl = document.createElement('div'); dragCaretEl.className = 'drop-caret'; document.body.appendChild(dragCaretEl); }
+  return dragCaretEl;
+}
+function hideDragCaret(){ if (dragCaretEl) dragCaretEl.style.display = 'none'; }
+/// 在被拖入的槽位里按最近标签计算插入位置，并显示 iOS 风格插入指示条
+function placeDragCaret(slotEl, clientX, clientY){
+  const caret = ensureDragCaret();
+  const chips = $$('.slot-chip', slotEl).filter(c => !c.classList.contains('dragging'));
+  let insertIdx = chips.length, best = -1, bestD = Infinity;
+  for (let i = 0; i < chips.length; i++) {
+    const r = chips[i].getBoundingClientRect();
+    const dx = clientX - (r.left + r.width / 2), dy = clientY - (r.top + r.height / 2);
+    const d = dx * dx + dy * dy;
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  let x, y;
+  if (best >= 0) {
+    const r = chips[best].getBoundingClientRect();
+    if (clientX < r.left + r.width / 2) { insertIdx = best; x = r.left - 4; }
+    else { insertIdx = best + 1; x = r.right + 4; }
+    y = r.top + r.height / 2;
+  } else {
+    const sr = slotEl.getBoundingClientRect();
+    x = sr.left + 12; y = sr.top + sr.height / 2;
+  }
+  caret.style.display = 'block';
+  caret.style.left = x + 'px'; caret.style.top = (y - 12) + 'px'; caret.style.height = '24px';
+  return insertIdx;
+}
+/// 落位 / 回弹：浮起的标签从手指位置滑到目标位置并缩回原尺寸（iOS 拖放收尾手感）
+function settleGhost(ghost, targetEl, onDone){
+  if (!ghost || !targetEl || !targetEl.isConnected) { if (ghost && ghost.parentNode) ghost.remove(); if (onDone) onDone(); return; }
+  const r = targetEl.getBoundingClientRect();
+  const w = ghost.offsetWidth, h = ghost.offsetHeight;
+  const s = w > 0 ? r.width / w : 1;
+  const tx = r.left - (w - w * s) / 2;
+  const ty = r.top - (h - h * s) / 2;
+  ghost.style.willChange = 'transform';
+  ghost.style.transition = 'transform .24s cubic-bezier(.2,.8,.2,1), box-shadow .2s ease';
+  ghost.style.transform = 'translate3d(' + tx + 'px,' + ty + 'px,0) scale(' + s + ')';
+  ghost.style.boxShadow = '0 2px 8px rgba(0,0,0,.16), inset 0 0 0 1px rgba(219,89,60,.5)';
+  setTimeout(() => { if (ghost.parentNode) ghost.remove(); if (onDone) onDone(); }, 250);
+}
 function attachChipDrag(chipEl, slotKey, index){
   chipEl.addEventListener('pointerdown', e => {
     if (e.target.closest('.chip-x')) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    dragState = { chipEl, slotKey, index, startX: e.clientX, startY: e.clientY, active: false, ghost: null };
+    dragState = { chipEl, slotKey, index, startX: e.clientX, startY: e.clientY, active: false, ghost: null, hitSlot: null, hitIndex: 0 };
     try { chipEl.setPointerCapture(e.pointerId); } catch (err) {}
   });
   chipEl.addEventListener('pointermove', e => {
     if (!dragState || dragState.chipEl !== chipEl) return;
-    const dx = e.clientX - dragState.startX, dy = e.clientY - dragState.startY;
-    if (!dragState.active && Math.hypot(dx, dy) > 6) {
+    if (!dragState.active) {
+      if (Math.hypot(e.clientX - dragState.startX, e.clientY - dragState.startY) <= 6) return;
       dragState.active = true;
       const ghost = chipEl.cloneNode(true);
       ghost.classList.add('ghost'); ghost.classList.remove('dragging');
-      ghost.style.left = (e.clientX + 10) + 'px'; ghost.style.top = (e.clientY - 16) + 'px';
       ghost.style.width = chipEl.offsetWidth + 'px';
+      ghost.style.height = chipEl.offsetHeight + 'px';
+      ghost.style.transform = 'translate3d(' + (e.clientX + 10) + 'px,' + (e.clientY - 16) + 'px,0) scale(1.07)';
       document.body.appendChild(ghost);
       dragState.ghost = ghost;
       chipEl.classList.add('dragging');
+      document.body.classList.add('chip-dragging');
     }
-    if (!dragState.active) return;
     e.preventDefault();
-    dragState.ghost.style.left = (e.clientX + 10) + 'px';
-    dragState.ghost.style.top = (e.clientY - 16) + 'px';
+    dragState.ghost.style.transform = 'translate3d(' + (e.clientX + 10) + 'px,' + (e.clientY - 16) + 'px,0) scale(1.07)';
     const under = document.elementFromPoint(e.clientX, e.clientY);
     const slotEl = under && under.closest ? under.closest('.slot-chips') : null;
     const sameBar = slotEl && SLOT_META[slotEl.dataset.slot] && SLOT_META[slotEl.dataset.slot].bar === SLOT_META[slotKey].bar;
     $$('#edControls .slot-chips').forEach(s => s.classList.toggle('drop-ok', sameBar && s === slotEl));
+    if (sameBar) {
+      dragState.hitSlot = slotEl;
+      dragState.hitIndex = placeDragCaret(slotEl, e.clientX, e.clientY);
+    } else { dragState.hitSlot = null; hideDragCaret(); }
   });
-  const finish = e => {
+  const finish = () => {
     if (!dragState || dragState.chipEl !== chipEl) return;
     const st = dragState; dragState = null;
-    chipEl.classList.remove('dragging');
-    if (st.ghost) st.ghost.remove();
+    hideDragCaret();
     $$('#edControls .slot-chips').forEach(s => s.classList.remove('drop-ok'));
+    document.body.classList.remove('chip-dragging');
     if (!st.active) return;
-    S.suppressClickUntil = Date.now() + 260;
-    const under = document.elementFromPoint(e.clientX, e.clientY);
-    const slotEl = under && under.closest ? under.closest('.slot-chips') : null;
-    if (!slotEl || !SLOT_META[slotEl.dataset.slot]) return;
+    S.suppressClickUntil = Date.now() + 300;
+    const ghost = st.ghost;
+    const slotEl = st.hitSlot && st.hitSlot.isConnected ? st.hitSlot : null;
+    const revert = msg => {
+      if (msg) toast(msg);
+      chipEl.classList.remove('dragging');
+      settleGhost(ghost, chipEl);
+    };
+    if (!slotEl) { revert(); return; }
     const targetKey = slotEl.dataset.slot;
-    if (SLOT_META[targetKey].bar !== SLOT_META[st.slotKey].bar) { toast('页眉与页脚之间请用菜单移动'); return; }
-    const kind = S.draft[st.slotKey][st.index];
-    if (!kind) return;
+    const kind = (S.draft[st.slotKey] || [])[st.index];
+    if (!kind) { revert(); return; }
     const targetKinds = S.draft[targetKey];
-    if (targetKey !== st.slotKey && targetKinds.indexOf(kind) !== -1) { toast('该侧已有此模块'); return; }
-    const chips = $$('.slot-chip', slotEl).filter(c => !c.classList.contains('dragging'));
-    let insertIdx = chips.length;
-    for (let i = 0; i < chips.length; i++) {
-      const r = chips[i].getBoundingClientRect();
-      if (e.clientX < r.left + r.width / 2) { insertIdx = i; break; }
-    }
+    if (targetKey !== st.slotKey && targetKinds.indexOf(kind) !== -1) { revert('该侧已有此模块'); return; }
+    // hitIndex 基于“不含被拖标签”的列表，直接就是移除后的插入下标
+    const maxIdx = targetKinds.length - (targetKey === st.slotKey ? 1 : 0);
+    const insertIdx = clamp(st.hitIndex, 0, Math.max(0, maxIdx));
+    if (targetKey === st.slotKey && insertIdx === st.index) { revert(); return; }
     S.draft[st.slotKey].splice(st.index, 1);
-    if (targetKey === st.slotKey && insertIdx > st.index) insertIdx -= 1;
-    insertIdx = clamp(insertIdx, 0, targetKinds.length);
     targetKinds.splice(insertIdx, 0, kind);
+    chipEl.classList.remove('dragging');
     onDraftChanged({ rebuild: true });
+    const newChip = [...document.querySelectorAll('#edControls .slot-chips[data-slot="' + targetKey + '"] .slot-chip')].find(c => c.dataset.kind === kind);
+    if (newChip) {
+      newChip.classList.add('landed');
+      setTimeout(() => newChip.classList.remove('landed'), 260);
+    }
+    settleGhost(ghost, newChip);
   };
   chipEl.addEventListener('pointerup', finish);
   chipEl.addEventListener('pointercancel', finish);
@@ -1876,67 +1926,120 @@ function renderEditorControls(){
   rows.editor = []; extras = [];
   const s = S.draft;
   const add = n => host.appendChild(n);
-  const mk = (o) => add(wrapRow(makeStepperRow(Object.assign({
-    ctx: 'editor', get: () => S.draft,
-    onChange: (k, v, def) => onDraftChanged({ guide: def && def.guide ? def.guide : null })
-  }, o))));
+  const mkTray = (items) => {
+    const tray = document.createElement('div'); tray.className = 'ed-tray';
+    items.forEach(o => {
+      const cell = document.createElement('div'); cell.className = 'ed-cell';
+      const title = document.createElement('span'); title.className = 'ed-cell-title'; title.textContent = o.label;
+      const ctl = document.createElement('div'); ctl.className = 'ed-cell-ctl';
+      ctl.innerHTML = '<button class="ed-btn" type="button" data-d="-1" aria-label="减小">−</button><span class="ed-num"></span><button class="ed-btn" type="button" data-d="1" aria-label="增大">＋</button>';
+      cell.appendChild(title); cell.appendChild(ctl);
+      const minus = ctl.querySelector('[data-d="-1"]'), plus = ctl.querySelector('[data-d="1"]'), val = ctl.querySelector('.ed-num');
+      const sync = () => {
+        const s = S.draft, v = s[o.key];
+        const dis = o.disabled ? !!o.disabled(s) : false;
+        cell.classList.toggle('disabled', dis);
+        val.textContent = fmtVal(v, o.decimal);
+        minus.disabled = dis || v <= o.min + 1e-6;
+        plus.disabled = dis || v >= o.max + 1e-6;
+      };
+      const change = d => {
+        const s = S.draft, cur = s[o.key];
+        let next = cur + d * o.step;
+        next = o.decimal ? Math.round(next * 10) / 10 : Math.round(next);
+        next = clamp(next, o.min, o.max);
+        if (Math.abs(next - cur) < 1e-6) return;
+        s[o.key] = next;
+        onDraftChanged({ guide: o.guide || null });
+      };
+      minus.addEventListener('click', () => change(-1));
+      plus.addEventListener('click', () => change(1));
+      attachInlineEdit(val, {
+        get: () => S.draft[o.key],
+        set: v => { S.draft[o.key] = v; onDraftChanged({ guide: o.guide || null }); },
+        min: o.min, max: o.max, decimal: !!o.decimal,
+        disabled: () => (o.disabled ? !!o.disabled(S.draft) : false),
+        syncText: sync, label: o.label
+      });
+      rows.editor.push({ el: cell, sync }); sync();
+      tray.appendChild(cell);
+    });
+    add(tray);
+  };
 
   if (S.section === 'body') {
     add(secHeader('排版算法'));
     add(buildTypeset());
     add(secHeader('正文对齐'));
     add(buildSegment('alignment', [['左对齐', 0], ['居中', 1], ['右对齐', 2], ['两端对齐', 3]]));
-    add(el('<div style="height:8px"></div>'));
-    mk({ key:'fontSize', label:'字号', min:14, max:52, step:1 });
     add(wrapRow(buildBoldToggle()));
-    mk({ key:'fontWeight', label:'字重', min:-3, max:6, step:1, subtitle: x => wDesc(x.fontWeight) });
-    mk({ key:'lineSpacing', label:'行距', min:0, max:20, step:1 });
-    mk({ key:'paragraphSpacing', label:'段距', min:0, max:40, step:1 });
-    mk({ key:'wordSpacing', label:'字距', min:-2, max:6, step:0.5, decimal:true });
-    mk({ key:'headIndent', label:'首行缩进', min:0, max:4, step:1 });
-    mk({ key:'horizontalPadding', label:'左右边距', min:0, max:120, step:2, guide:'horizontal' });
-    mk({ key:'topMargin', label:'上边距', min:-60, max:80, step:1, guide:'top', resetValue:0 });
-    mk({ key:'bottomMargin', label:'下边距', min:-50, max:80, step:1, guide:'bottom', resetValue:0 });
+    mkTray([
+      { key:'fontSize', label:'字号', min:14, max:52, step:1 },
+      { key:'fontWeight', label:'字重', min:-3, max:6, step:1 },
+      { key:'lineSpacing', label:'行距', min:0, max:20, step:1 },
+      { key:'paragraphSpacing', label:'段距', min:0, max:40, step:1 },
+      { key:'wordSpacing', label:'字距', min:-2, max:6, step:0.5, decimal:true },
+      { key:'headIndent', label:'首行缩进', min:0, max:4, step:1 },
+      { key:'horizontalPadding', label:'左右边距', min:0, max:120, step:2, guide:'horizontal' },
+      { key:'topMargin', label:'上边距', min:-60, max:80, step:1, guide:'top' },
+      { key:'bottomMargin', label:'下边距', min:-50, max:80, step:1, guide:'bottom' }
+    ]);
   } else if (S.section === 'title') {
     add(secHeader('标题对齐'));
     add(buildSegment('titleAlignment', [['靠左', 0], ['居中', 1], ['靠右', 2]]));
-    add(el('<div style="height:8px"></div>'));
-    mk({ key:'titleSizeOffset', label:'相对正文字号', min:-2, max:8, step:1, subtitle: x => '当前实际 ' + titleSize(x) + ' pt' });
-    mk({ key:'titleWeight', label:'标题字重', min:0, max:6, step:1, subtitle: x => wDesc(x.titleWeight) });
-    mk({ key:'titleLineSpacing', label:'标题行距', min:0, max:24, step:1 });
-    mk({ key:'titleTop', label:'标题上间距', min:-40, max:80, step:1, guide:'titleTop' });
-    mk({ key:'titleBottom', label:'标题下间距', min:0, max:80, step:1, guide:'titleBottom' });
-    mk({ key:'titleWordSpacing', label:'标题字距', min:-2, max:6, step:0.5, decimal:true });
+    mkTray([
+      { key:'titleSizeOffset', label:'相对正文字号', min:-2, max:8, step:1 },
+      { key:'titleWeight', label:'标题字重', min:0, max:6, step:1 },
+      { key:'titleLineSpacing', label:'标题行距', min:0, max:24, step:1 },
+      { key:'titleTop', label:'标题上间距', min:-40, max:80, step:1, guide:'titleTop' },
+      { key:'titleBottom', label:'标题下间距', min:0, max:80, step:1, guide:'titleBottom' },
+      { key:'titleWordSpacing', label:'标题字距', min:-2, max:6, step:0.5, decimal:true }
+    ]);
   } else if (S.section === 'header') {
-    add(buildPreviewStateToggle());
     add(secHeader('页眉模块'));
     add(buildSlotEditor('header'));
-    add(el('<div class="slot-tip">在页眉左右两侧自由搭配模块。「书名」仅在每章首页显示，同栏有书名时首页不显示章节标题。同栏左右可拖拽排序或换侧，跨页眉/页脚请点模块选择。</div>'));
+    add(el('<div class="slot-tip">「书名」仅在每章首页显示，同栏有书名时首页不显示章节标题。同栏左右可拖拽排序或换侧，跨页眉/页脚请点模块选择。</div>'));
     if (s.headerLeading.length + s.headerTrailing.length > 0) {
       add(secHeader('页眉样式'));
-      mk({ key:'headerFontSize', label:'字号', min:10, max:24, step:1 });
-      mk({ key:'headerFontWeight', label:'字重', min:-3, max:5, step:1, subtitle: x => wDesc(x.headerFontWeight) });
-      mk({ key:'headerTop', label:'上边距', min:-30, max:60, step:1, guide:'header', resetValue:0, subtitle: () => '相对安全基准（0 为默认）' });
-      add(wrapRow(buildToggle('headerLeftFollows', '左边距跟随正文')));
-      mk({ key:'headerLeft', label:'左边距', min:0, max:120, step:1, guide:'header', disabled: x => x.headerLeftFollows, subtitle: x => x.headerLeftFollows ? '跟随正文左右边距' : '' });
+      mkTray([
+        { key:'headerFontSize', label:'字号', min:10, max:24, step:1 },
+        { key:'headerFontWeight', label:'字重', min:-3, max:5, step:1 }
+      ]);
+      add(wrapRow(buildToggle('headerVerticalFollows', '上下边距跟随正文')));
+      mkTray([
+        { key:'headerTop', label:'上边距', min:-120, max:120, step:1, guide:'header', disabled: x => x.headerVerticalFollows },
+        { key:'headerBottom', label:'下边距', min:-120, max:120, step:1, guide:'header', disabled: x => x.headerVerticalFollows }
+      ]);
+      add(wrapRow(buildToggle('headerLeftFollows', '左右边距跟随正文')));
+      mkTray([
+        { key:'headerLeft', label:'左边距', min:-120, max:120, step:1, guide:'header', disabled: x => x.headerLeftFollows },
+        { key:'headerRight', label:'右边距', min:-120, max:120, step:1, guide:'header', disabled: x => x.headerLeftFollows }
+      ]);
     } else {
       add(el('<div class="ed-note">未添加页眉模块，页眉区域已隐藏并释放正文上方留白</div>'));
     }
   } else {
-    add(buildPreviewStateToggle());
     add(secHeader('页脚模块'));
     add(buildSlotEditor('footer'));
-    add(el('<div class="slot-tip">在页脚左右两侧自由搭配模块。「书名」仅在每章首页显示。同栏左右可拖拽排序或换侧，跨页眉/页脚请点模块选择。</div>'));
+    add(el('<div class="slot-tip">「书名」仅在每章首页显示，同栏有书名时首页不显示章节标题。同栏左右可拖拽排序或换侧，跨页眉/页脚请点模块选择。</div>'));
     if (s.footerLeading.length + s.footerTrailing.length === 0) {
       add(el('<div class="ed-note">未添加页脚模块，页面底部留白已释放</div>'));
     } else {
       add(secHeader('页脚样式'));
-      mk({ key:'footerFontSize', label:'字号', min:10, max:24, step:1 });
-      mk({ key:'footerFontWeight', label:'字重', min:-3, max:5, step:1, subtitle: x => wDesc(x.footerFontWeight) });
-      mk({ key:'footerBottom', label:'下边距', min:-30, max:60, step:1, guide:'footer', resetValue:0, subtitle: () => '相对安全基准（0 为默认）' });
+      mkTray([
+        { key:'footerFontSize', label:'字号', min:10, max:24, step:1 },
+        { key:'footerFontWeight', label:'字重', min:-3, max:5, step:1 }
+      ]);
+      add(wrapRow(buildToggle('footerVerticalFollows', '上下边距跟随正文')));
+      mkTray([
+        { key:'footerTop', label:'上边距', min:-120, max:120, step:1, guide:'footer', disabled: x => x.footerVerticalFollows },
+        { key:'footerBottom', label:'下边距', min:-120, max:120, step:1, guide:'footer', disabled: x => x.footerVerticalFollows }
+      ]);
       add(wrapRow(buildToggle('footerFollows', '左右边距跟随正文')));
-      mk({ key:'footerLeft', label:'左边距', min:0, max:120, step:1, guide:'footer', disabled: x => x.footerFollows, subtitle: x => x.footerFollows ? '跟随正文左右边距' : '' });
-      mk({ key:'footerRight', label:'右边距', min:0, max:120, step:1, guide:'footer', disabled: x => x.footerFollows, subtitle: x => x.footerFollows ? '跟随正文左右边距' : '' });
+      mkTray([
+        { key:'footerLeft', label:'左边距', min:-120, max:120, step:1, guide:'footer', disabled: x => x.footerFollows },
+        { key:'footerRight', label:'右边距', min:-120, max:120, step:1, guide:'footer', disabled: x => x.footerFollows }
+      ]);
     }
   }
 }

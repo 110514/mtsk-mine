@@ -395,6 +395,14 @@ final class ThemeIndependenceTests: XCTestCase {
         XCTAssertNil(ConfigTransferCatalog.switchesByKey[ReaderCatalogDismissDirectionPreference.storageKey])
     }
 
+    func testBuiltinThemesShelfStaggeredAppearDefaults() {
+        // 纸墨、灯下、夜阑在书架首次出现时逐行浮入；经典保持直接显示。
+        XCTAssertFalse(AppTheme.classic.behavior.staggeredShelfAppear)
+        XCTAssertTrue(AppTheme.refined.behavior.staggeredShelfAppear)
+        XCTAssertTrue(AppTheme.dengxia.behavior.staggeredShelfAppear)
+        XCTAssertTrue(AppTheme.yelan.behavior.staggeredShelfAppear)
+    }
+
     func testCatalogDismissDirectionPerThemeIsolationSwitchPersistenceAndReset() throws {
         let suite = "ThemeCatalogDirectionIsolation.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

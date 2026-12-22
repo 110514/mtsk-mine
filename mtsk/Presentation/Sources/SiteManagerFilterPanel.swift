@@ -8,8 +8,10 @@ struct SiteManagerFilterPanel: View {
     let availableGroups: [String]
     /// 是否存在未分组书源；没有时「未分组」选项不列出。
     let hasUngroupedSources: Bool
-    /// 各格式的书源数；只有一种格式时不显示格式筛选。
+    /// 各格式的书源数（当前启用状态 / 搜索 / 分组范围）；用于分段文案与候选项。
     let formatCounts: [SourceFormat: Int]
+    /// 全库各格式的书源数：只有全库仅一种格式时才隐藏格式筛选，不随分组或搜索范围收缩而消失。
+    let libraryFormatCounts: [SourceFormat: Int]
     @Binding var searchText: String
     let isEditingList: Bool
     let selectedCount: Int
@@ -31,7 +33,7 @@ struct SiteManagerFilterPanel: View {
                 accessibilityIdentifier: "site.filter.state"
             )
 
-            if filterFormat != .all || formatCounts.filter({ $0.value > 0 }).count > 1 {
+            if filterFormat != .all || libraryFormatCounts.filter({ $0.value > 0 }).count > 1 {
                 formatPicker
             }
 

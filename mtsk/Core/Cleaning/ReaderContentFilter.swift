@@ -514,11 +514,9 @@ enum ReaderFilterRuleCodec {
 
         /// 一次多选多份替换规则文件时合并成一个预览：规则拼接，跳过计数求和。
         static func merged(_ previews: [ImportPreview]) -> ImportPreview {
-            ImportPreview(
-                rules: previews.flatMap(\.rules),
-                unsupportedScriptCount: previews.reduce(0) { $0 + $1.unsupportedScriptCount },
-                invalidCount: previews.reduce(0) { $0 + $1.invalidCount }
-            )
+            ImportPreview(rules: previews.flatMap(\.rules),
+                          unsupportedScriptCount: previews.reduce(0) { $0 + $1.unsupportedScriptCount },
+                          invalidCount: previews.reduce(0) { $0 + $1.invalidCount })
         }
     }
 

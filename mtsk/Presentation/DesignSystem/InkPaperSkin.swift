@@ -116,8 +116,6 @@ enum InkPaperRaw {
 /// UIKit 侧的同一套纸墨色（站点列表还是 UITableView，拿不到 SwiftUI 的 Color）。
 extension InkPaper {
     static var uiCanvas: UIColor { palette.ui(.inkCanvas) }
-    static var uiSurface: UIColor { palette.ui(.inkSurface) }
-    static var uiFill: UIColor { palette.ui(.inkFill) }
     static var uiInk: UIColor { palette.ui(.inkText) }
     static var uiInkSecondary: UIColor { palette.ui(.inkTextSecondary) }
     static var uiInkTertiary: UIColor { palette.ui(.inkTextTertiary) }
@@ -185,23 +183,31 @@ enum InkPaperAppearance {
         }
 
         if AppSkinBehavior.active.overridesSystemBars {
-            let navigation = UINavigationBarAppearance()
-            navigation.configureWithOpaqueBackground()
-            navigation.backgroundColor = InkPaper.uiCanvas
-            navigation.shadowColor = InkPaper.uiHairline
-            navigation.titleTextAttributes = [.foregroundColor: InkPaper.uiInk]
-            navigation.largeTitleTextAttributes = [.foregroundColor: InkPaper.uiInk]
-            navigationBar.standardAppearance = navigation
-            navigationBar.scrollEdgeAppearance = navigation
-            navigationBar.compactAppearance = navigation
-            navigationBar.tintColor = InkPaper.uiInk
+            if #available(iOS 26.0, *) {
+                // iOS 26 的返回转场会把正在滑出的页面按系统圆角裁切，导航栏背景由系统 Liquid Glass 绘制。
+                // 旧式整块不透明背景不参与这次裁切：侧滑返回时页面左下角是圆角，左上角却被不透明导航栏
+                // 盖成直角。按 TN3106 不再自定义导航栏背景，只保留墨色 tint，背景与标题交给系统。
+                // tab bar 同理交给系统，不自定义背景。
+                navigationBar.tintColor = InkPaper.uiInk
+            } else {
+                let navigation = UINavigationBarAppearance()
+                navigation.configureWithOpaqueBackground()
+                navigation.backgroundColor = InkPaper.uiCanvas
+                navigation.shadowColor = InkPaper.uiHairline
+                navigation.titleTextAttributes = [.foregroundColor: InkPaper.uiInk]
+                navigation.largeTitleTextAttributes = [.foregroundColor: InkPaper.uiInk]
+                navigationBar.standardAppearance = navigation
+                navigationBar.scrollEdgeAppearance = navigation
+                navigationBar.compactAppearance = navigation
+                navigationBar.tintColor = InkPaper.uiInk
 
-            let tab = UITabBarAppearance()
-            tab.configureWithOpaqueBackground()
-            tab.backgroundColor = InkPaper.uiCanvas
-            tab.shadowColor = .clear
-            tabBar.standardAppearance = tab
-            tabBar.scrollEdgeAppearance = tab
+                let tab = UITabBarAppearance()
+                tab.configureWithOpaqueBackground()
+                tab.backgroundColor = InkPaper.uiCanvas
+                tab.shadowColor = .clear
+                tabBar.standardAppearance = tab
+                tabBar.scrollEdgeAppearance = tab
+            }
         } else if let pristine {
             navigationBar.standardAppearance = pristine.navigationStandard
             navigationBar.scrollEdgeAppearance = pristine.navigationScrollEdge
@@ -228,15 +234,23 @@ enum InkPaperAppearance {
     private static func refresh(from controller: UIViewController) {
         if let navigation = controller as? UINavigationController {
             let proxy = UINavigationBar.appearance()
-            navigation.navigationBar.standardAppearance = proxy.standardAppearance
-            navigation.navigationBar.scrollEdgeAppearance = proxy.scrollEdgeAppearance
-            navigation.navigationBar.compactAppearance = proxy.compactAppearance
-            navigation.navigationBar.tintColor = proxy.tintColor
+            // iOS 26 起导航栏背景由系统 Liquid Glass 管理，只同步 tint，不覆盖 appearance 背景。
+            if #available(iOS 26.0, *) {
+                navigation.navigationBar.tintColor = proxy.tintColor
+            } else {
+                navigation.navigationBar.standardAppearance = proxy.standardAppearance
+                navigation.navigationBar.scrollEdgeAppearance = proxy.scrollEdgeAppearance
+                navigation.navigationBar.compactAppearance = proxy.compactAppearance
+                navigation.navigationBar.tintColor = proxy.tintColor
+            }
         }
         if let tabs = controller as? UITabBarController {
-            let proxy = UITabBar.appearance()
-            tabs.tabBar.standardAppearance = proxy.standardAppearance
-            tabs.tabBar.scrollEdgeAppearance = proxy.scrollEdgeAppearance
+            // iOS 26 起 tab bar 背景由系统 Liquid Glass 管理，只在低版本覆盖外观。
+            if #unavailable(iOS 26.0) {
+                let proxy = UITabBar.appearance()
+                tabs.tabBar.standardAppearance = proxy.standardAppearance
+                tabs.tabBar.scrollEdgeAppearance = proxy.scrollEdgeAppearance
+            }
         }
         for child in controller.children {
             refresh(from: child)
@@ -512,17 +526,23 @@ struct InkStaggeredAppear: ViewModifier {
     @State private var isShown = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var animates: Bool { isEnabled && !reduceMotion && index < 14 }
+
     func body(content: Content) -> some View {
-        let animates = isEnabled && !reduceMotion && index < 14
         content
             .opacity(animates && !isShown ? 0 : 1)
             .offset(y: animates && !isShown ? 14 : 0)
-            .onAppear {
-                guard animates, !isShown else { return }
-                withAnimation(InkPaper.staggerSpring.delay(Double(index) * InkPaper.staggerStep)) {
-                    isShown = true
-                }
-            }
+            .onAppear { revealIfNeeded() }
+            // iOS 15/16 切主题不重建书架视图：从关闭浮入的主题切到纸墨 / 灯下时补播一次，
+            // 否则已经显示过的行会停在尚未浮现的初始态。
+            .onChangeCompat(of: isEnabled) { _ in revealIfNeeded() }
+    }
+
+    private func revealIfNeeded() {
+        guard animates, !isShown else { return }
+        withAnimation(InkPaper.staggerSpring.delay(Double(index) * InkPaper.staggerStep)) {
+            isShown = true
+        }
     }
 }
 

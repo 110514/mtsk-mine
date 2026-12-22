@@ -376,6 +376,11 @@ enum ConfigTransferCatalog {
                                  guard case .string(let raw) = value else { return false }
                                  return BookshelfRowCustomizationStore.isValidImportRecord(raw)
                              }),
+        ConfigTransferSwitch(BookshelfRowCustomizationStore.coverStorageKey, .string, "书封自定义", .bookshelf,
+                             validator: { value in
+                                 guard case .string(let raw) = value else { return false }
+                                 return BookshelfRowCustomizationStore.isValidImportRecord(raw)
+                             }),
         ConfigTransferSwitch("bs_notifyOnUpdate", .bool, "新章节通知", .bookshelf),
         ConfigTransferSwitch("bs_showUpdateBadge", .bool, "显示更新标记", .bookshelf),
         ConfigTransferSwitch("bs_tapCoverOpensDetail", .bool, "点击封面进入详情", .bookshelf),

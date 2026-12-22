@@ -186,6 +186,12 @@ struct ReaderToolbarPanelHeader: View {
         .padding(.horizontal, AppSpacing.standard)
         .frame(height: 44)
         .background(ReaderSettingsStyle.panelBackground)
+        .overlay(alignment: .top) {
+            Capsule()
+                .fill(ReadingChromeStyle.onChrome(0.22))
+                .frame(width: 36, height: 4.5)
+                .padding(.top, 5)
+        }
         .overlay(alignment: .bottom) {
             Rectangle().fill(ReadingChromeStyle.hairline).frame(height: 1)
         }

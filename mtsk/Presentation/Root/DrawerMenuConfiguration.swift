@@ -1,15 +1,8 @@
 import Foundation
-
-// Side menu configuration for the bookshelf drawer.
-//
-// Shared rules live here: default groups/order/visibility, candidate items,
-// required items, cross-group moving, normalization and migration.
-// Theme drawers only render the resolved entries in their own visual style.
+import SwiftUI
 
 enum DrawerMenuSection: String, CaseIterable, Codable, Identifiable, Sendable {
-    case shelves
-    case tools
-    case more
+    case shelves, tools, more
 
     var id: String { rawValue }
 
@@ -38,60 +31,12 @@ enum DrawerMenuEntryID {
 
     static let customGroupPrefix = "customShelf."
 
-    static func customGroup(_ groupID: String) -> String {
-        customGroupPrefix + groupID
-    }
+    static func customGroup(_ groupID: String) -> String { customGroupPrefix + groupID }
 
     static func customGroupID(from entryID: String) -> String? {
         guard entryID.hasPrefix(customGroupPrefix) else { return nil }
         let groupID = String(entryID.dropFirst(customGroupPrefix.count))
         return groupID.isEmpty ? nil : groupID
-    }
-}
-
-/// Titles and SF Symbols used by the editor page. Drawer rows with counts keep
-/// their own existing formatting helpers in `DrawerSidebar`.
-enum DrawerMenuEntryMetadata {
-    static func title(for entryID: String, customGroups: [BookshelfCustomGroup]) -> String {
-        switch entryID {
-        case DrawerMenuEntryID.defaultShelf: return String(localized: "默认书架")
-        case DrawerMenuEntryID.manageGroups: return String(localized: "管理分组")
-        case DrawerMenuEntryID.shelfCustomization: return String(localized: "书架自定义")
-        case DrawerMenuEntryID.readingHistory: return String(localized: "阅读足迹")
-        case DrawerMenuEntryID.siteManager: return String(localized: "书源管理")
-        case DrawerMenuEntryID.rssSubscriptions: return String(localized: "RSS 订阅")
-        case DrawerMenuEntryID.cloudBackup: return String(localized: "云备份")
-        case DrawerMenuEntryID.readingStats: return String(localized: "阅读统计")
-        case DrawerMenuEntryID.cacheManagement: return String(localized: "存储与缓存管理")
-        case DrawerMenuEntryID.themeManager: return String(localized: "主题广场")
-        case DrawerMenuEntryID.settings: return String(localized: "设置")
-        case DrawerMenuEntryID.about: return String(localized: "关于我们")
-        default:
-            guard let groupID = DrawerMenuEntryID.customGroupID(from: entryID),
-                  let group = customGroups.first(where: { $0.id == groupID }) else {
-                return entryID
-            }
-            return group.name
-        }
-    }
-
-    static func symbolName(for entryID: String) -> String {
-        switch entryID {
-        case DrawerMenuEntryID.defaultShelf: return "books.vertical"
-        case DrawerMenuEntryID.manageGroups: return "folder.badge.plus"
-        case DrawerMenuEntryID.shelfCustomization: return "textformat.size"
-        case DrawerMenuEntryID.readingHistory: return "clock.arrow.circlepath"
-        case DrawerMenuEntryID.siteManager: return "globe"
-        case DrawerMenuEntryID.rssSubscriptions: return "dot.radiowaves.left.and.right"
-        case DrawerMenuEntryID.cloudBackup: return "icloud"
-        case DrawerMenuEntryID.readingStats: return "chart.bar"
-        case DrawerMenuEntryID.cacheManagement: return "externaldrive.badge.timemachine"
-        case DrawerMenuEntryID.themeManager: return "paintpalette"
-        case DrawerMenuEntryID.settings: return "slider.horizontal.3"
-        case DrawerMenuEntryID.about: return "info.circle"
-        default:
-            return DrawerMenuEntryID.customGroupID(from: entryID) != nil ? "folder" : "circle"
-        }
     }
 }
 
@@ -105,8 +50,7 @@ struct DrawerMenuEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
     }
 }
 
-/// Side menu preferences stored as JSON. Entries can live in any section;
-/// section headers stay in fixed order (藏书 / 工具 / 更多).
+/// 侧滑菜单偏好（JSON）：菜单项可位于任意分组，分组标题固定为 藏书 / 工具 / 更多。
 struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
     struct Section: Codable, Equatable, Identifiable, Sendable {
         let section: DrawerMenuSection
@@ -127,22 +71,40 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
 
     static let storageKey = "drawer.menu.configuration.v1"
 
-    static let fixedEntryIDs: [String] = [
-        DrawerMenuEntryID.defaultShelf,
-        DrawerMenuEntryID.manageGroups,
-        DrawerMenuEntryID.shelfCustomization,
+    private static let defaultOrder: [DrawerMenuSection: [String]] = [
+        .shelves: [
+            DrawerMenuEntryID.defaultShelf,
+            DrawerMenuEntryID.manageGroups,
+            DrawerMenuEntryID.shelfCustomization
+        ],
+        .tools: [
+            DrawerMenuEntryID.readingStats,
+            DrawerMenuEntryID.readingHistory,
+            DrawerMenuEntryID.siteManager,
+            DrawerMenuEntryID.themeManager,
+            DrawerMenuEntryID.rssSubscriptions,
+            DrawerMenuEntryID.cloudBackup,
+            DrawerMenuEntryID.cacheManagement
+        ],
+        .more: [DrawerMenuEntryID.settings, DrawerMenuEntryID.about]
+    ]
+
+    /// 旧版默认工具顺序；仅当工具分组仍是这套未调整过的顺序时迁移到新默认顺序。
+    private static let legacyToolOrder: [String] = [
         DrawerMenuEntryID.readingHistory,
         DrawerMenuEntryID.siteManager,
         DrawerMenuEntryID.rssSubscriptions,
         DrawerMenuEntryID.cloudBackup,
         DrawerMenuEntryID.readingStats,
         DrawerMenuEntryID.cacheManagement,
-        DrawerMenuEntryID.themeManager,
-        DrawerMenuEntryID.settings,
-        DrawerMenuEntryID.about
+        DrawerMenuEntryID.themeManager
     ]
 
-    /// Confirmed candidates are hidden by default and can be enabled in the editor.
+    static var fixedEntryIDs: [String] {
+        DrawerMenuSection.allCases.flatMap { defaultOrder[$0] ?? [] }
+    }
+
+    /// 候选菜单默认隐藏，在编辑页开启。
     static let candidateEntryIDs: Set<String> = [
         DrawerMenuEntryID.readingStats,
         DrawerMenuEntryID.cacheManagement,
@@ -155,75 +117,42 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
         self.sections = Self.normalized(sections)
     }
 
-    // MARK: Defaults
+    // MARK: - 默认值
 
-    static var standard: DrawerMenuConfiguration {
-        standard(customGroups: [])
-    }
+    static var standard: DrawerMenuConfiguration { standard(customGroups: []) }
 
     static func standard(customGroups: [BookshelfCustomGroup]) -> DrawerMenuConfiguration {
-        let shelfEntries = [DrawerMenuEntry(id: DrawerMenuEntryID.defaultShelf)]
-            + customGroups.map { DrawerMenuEntry(id: DrawerMenuEntryID.customGroup($0.id), isEnabled: true) }
-            + [
-                DrawerMenuEntry(id: DrawerMenuEntryID.manageGroups),
-                DrawerMenuEntry(id: DrawerMenuEntryID.shelfCustomization)
-            ]
-        let toolIDs = [
-            DrawerMenuEntryID.readingHistory,
-            DrawerMenuEntryID.siteManager,
-            DrawerMenuEntryID.rssSubscriptions,
-            DrawerMenuEntryID.cloudBackup,
-            DrawerMenuEntryID.readingStats,
-            DrawerMenuEntryID.cacheManagement,
-            DrawerMenuEntryID.themeManager
-        ]
-        let toolEntries = toolIDs.map {
-            DrawerMenuEntry(id: $0, isEnabled: defaultEnabled(for: $0))
-        }
-        let moreEntries = [
-            DrawerMenuEntry(id: DrawerMenuEntryID.settings, isEnabled: true),
-            DrawerMenuEntry(id: DrawerMenuEntryID.about, isEnabled: true)
-        ]
+        var shelves = (defaultOrder[.shelves] ?? []).map(makeDefaultEntry)
+        // 自定义分组保持原有顺序，紧跟在默认书架之后。
+        shelves.insert(
+            contentsOf: customGroups.map { DrawerMenuEntry(id: DrawerMenuEntryID.customGroup($0.id)) },
+            at: min(1, shelves.count)
+        )
         return DrawerMenuConfiguration(sections: [
-            Section(section: .shelves, entries: shelfEntries),
-            Section(section: .tools, entries: toolEntries),
-            Section(section: .more, entries: moreEntries)
+            Section(section: .shelves, entries: shelves),
+            Section(section: .tools, entries: (defaultOrder[.tools] ?? []).map(makeDefaultEntry)),
+            Section(section: .more, entries: (defaultOrder[.more] ?? []).map(makeDefaultEntry))
         ])
     }
 
+    private static func makeDefaultEntry(_ entryID: String) -> DrawerMenuEntry {
+        DrawerMenuEntry(id: entryID, isEnabled: defaultEnabled(for: entryID))
+    }
+
     static func defaultSection(for entryID: String) -> DrawerMenuSection {
-        switch entryID {
-        case DrawerMenuEntryID.defaultShelf,
-             DrawerMenuEntryID.manageGroups,
-             DrawerMenuEntryID.shelfCustomization:
-            return .shelves
-        case DrawerMenuEntryID.readingHistory,
-             DrawerMenuEntryID.siteManager,
-             DrawerMenuEntryID.rssSubscriptions,
-             DrawerMenuEntryID.cloudBackup,
-             DrawerMenuEntryID.readingStats,
-             DrawerMenuEntryID.cacheManagement,
-             DrawerMenuEntryID.themeManager:
-            return .tools
-        case DrawerMenuEntryID.settings,
-             DrawerMenuEntryID.about:
-            return .more
-        default:
-            if DrawerMenuEntryID.customGroupID(from: entryID) != nil { return .shelves }
-            return .more
-        }
+        if DrawerMenuEntryID.customGroupID(from: entryID) != nil { return .shelves }
+        return DrawerMenuSection.allCases.first { defaultOrder[$0]?.contains(entryID) == true } ?? .more
     }
 
     static func defaultEnabled(for entryID: String) -> Bool {
-        if entryID == DrawerMenuEntryID.settings { return true }
-        return !candidateEntryIDs.contains(entryID)
+        !candidateEntryIDs.contains(entryID)
     }
 
     static func isKnownEntryID(_ entryID: String) -> Bool {
         fixedEntryIDs.contains(entryID) || DrawerMenuEntryID.customGroupID(from: entryID) != nil
     }
 
-    // MARK: Persistence
+    // MARK: - 持久化
 
     static func current(
         customGroups: [BookshelfCustomGroup] = [],
@@ -232,22 +161,24 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
         decoded(from: defaults.string(forKey: storageKey), customGroups: customGroups)
     }
 
+    private static func decode(_ jsonString: String?) -> DrawerMenuConfiguration? {
+        guard let jsonString, let data = jsonString.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(DrawerMenuConfiguration.self, from: data)
+    }
+
     static func decoded(
         from jsonString: String?,
         customGroups: [BookshelfCustomGroup] = []
     ) -> DrawerMenuConfiguration {
-        guard let jsonString,
-              let data = jsonString.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(DrawerMenuConfiguration.self, from: data) else {
-            return standard(customGroups: customGroups)
-        }
-        return DrawerMenuConfiguration(sections: decoded.sections).resolved(customGroups: customGroups)
+        guard let decoded = decode(jsonString) else { return standard(customGroups: customGroups) }
+        return DrawerMenuConfiguration(sections: decoded.sections)
+            .migratingLegacyToolOrder()
+            .resolved(customGroups: customGroups)
     }
 
-    /// Used as a config-transfer validator so malformed JSON is rejected before writing defaults.
+    /// 配置迁移导入前校验，拒绝无法解码的 JSON。
     static func isValidEncodedJSON(_ jsonString: String) -> Bool {
-        guard let data = jsonString.data(using: .utf8) else { return false }
-        return (try? JSONDecoder().decode(DrawerMenuConfiguration.self, from: data)) != nil
+        decode(jsonString) != nil
     }
 
     func encodedJSONString() -> String? {
@@ -261,7 +192,17 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
         }
     }
 
-    // MARK: Normalization / custom groups
+    private func migratingLegacyToolOrder() -> DrawerMenuConfiguration {
+        guard let toolsIndex = sections.firstIndex(where: { $0.section == .tools }),
+              let toolsOrder = Self.defaultOrder[.tools],
+              sections[toolsIndex].entries.map(\.id) == Self.legacyToolOrder else { return self }
+        var migrated = self
+        let entriesByID = Dictionary(uniqueKeysWithValues: migrated.sections[toolsIndex].entries.map { ($0.id, $0) })
+        migrated.sections[toolsIndex].entries = toolsOrder.compactMap { entriesByID[$0] }
+        return migrated
+    }
+
+    // MARK: - 归一化 / 自定义分组
 
     private static func normalized(_ rawSections: [Section]) -> [Section] {
         var entriesBySection: [DrawerMenuSection: [DrawerMenuEntry]] = [:]
@@ -270,21 +211,14 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
         for section in rawSections {
             for var entry in section.entries {
                 guard isKnownEntryID(entry.id), !seen.contains(entry.id) else { continue }
-                if entry.id == DrawerMenuEntryID.settings {
-                    entry.isEnabled = true
-                }
+                if entry.id == DrawerMenuEntryID.settings { entry.isEnabled = true }
                 seen.insert(entry.id)
                 entriesBySection[section.section, default: []].append(entry)
             }
         }
 
         for entryID in fixedEntryIDs where !seen.contains(entryID) {
-            let entry = DrawerMenuEntry(
-                id: entryID,
-                isEnabled: entryID == DrawerMenuEntryID.settings ? true : defaultEnabled(for: entryID)
-            )
-            entriesBySection[defaultSection(for: entryID), default: []].append(entry)
-            seen.insert(entryID)
+            entriesBySection[defaultSection(for: entryID), default: []].append(makeDefaultEntry(entryID))
         }
 
         return DrawerMenuSection.allCases.map { section in
@@ -292,14 +226,13 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
         }
     }
 
-    /// Drops entries whose custom group no longer exists and appends newly created
-    /// groups after the existing custom groups in 藏书.
+    /// 移除已删除自定义分组的入口；新分组追加到藏书分组现有自定义分组之后。
     func resolved(customGroups: [BookshelfCustomGroup]) -> DrawerMenuConfiguration {
         var next = self
         let validGroupIDs = Set(customGroups.map(\.id))
 
-        for sectionIndex in next.sections.indices {
-            next.sections[sectionIndex].entries.removeAll { entry in
+        for index in next.sections.indices {
+            next.sections[index].entries.removeAll { entry in
                 guard let groupID = DrawerMenuEntryID.customGroupID(from: entry.id) else { return false }
                 return !validGroupIDs.contains(groupID)
             }
@@ -308,16 +241,14 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
         let existingIDs = Set(next.sections.flatMap { $0.entries.map(\.id) })
         let missingEntries = customGroups.compactMap { group -> DrawerMenuEntry? in
             let entryID = DrawerMenuEntryID.customGroup(group.id)
-            return existingIDs.contains(entryID) ? nil : DrawerMenuEntry(id: entryID, isEnabled: true)
+            return existingIDs.contains(entryID) ? nil : DrawerMenuEntry(id: entryID)
         }
-
         if !missingEntries.isEmpty,
            let shelvesIndex = next.sections.firstIndex(where: { $0.section == .shelves }) {
             var entries = next.sections[shelvesIndex].entries
-            var insertIndex = entries.firstIndex(where: { $0.id == DrawerMenuEntryID.defaultShelf }).map { $0 + 1 } ?? 0
-            for (index, entry) in entries.enumerated() where DrawerMenuEntryID.customGroupID(from: entry.id) != nil {
-                insertIndex = max(insertIndex, index + 1)
-            }
+            let customIndex = entries.lastIndex(where: { DrawerMenuEntryID.customGroupID(from: $0.id) != nil })
+            let defaultIndex = entries.firstIndex(where: { $0.id == DrawerMenuEntryID.defaultShelf })
+            let insertIndex = max(customIndex ?? -1, defaultIndex ?? -1) + 1
             entries.insert(contentsOf: missingEntries, at: min(insertIndex, entries.count))
             next.sections[shelvesIndex].entries = entries
         }
@@ -325,47 +256,36 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
         return DrawerMenuConfiguration(sections: next.sections)
     }
 
-    // MARK: Queries / mutations
+    // MARK: - 查询与修改
 
     var flatRows: [FlatRow] {
-        sections.flatMap { section -> [FlatRow] in
-            [.section(section.section)] + section.entries.map { .entry($0) }
-        }
+        sections.flatMap { [FlatRow.section($0.section)] + $0.entries.map(FlatRow.entry) }
     }
 
     func entry(for entryID: String) -> DrawerMenuEntry? {
-        for section in sections {
-            if let entry = section.entries.first(where: { $0.id == entryID }) {
-                return entry
-            }
-        }
-        return nil
+        sections.flatMap(\.entries).first { $0.id == entryID }
     }
 
     func isEnabled(_ entryID: String) -> Bool {
         entry(for: entryID)?.isEnabled ?? true
     }
 
-    /// Returns false for unknown entries and for attempts to disable the required 设置 entry.
+    /// 设置项始终开启；未知项返回 false。
     @discardableResult
     mutating func setEnabled(_ enabled: Bool, forEntryID entryID: String) -> Bool {
         for sectionIndex in sections.indices {
             guard let entryIndex = sections[sectionIndex].entries.firstIndex(where: { $0.id == entryID }) else {
                 continue
             }
-            if entryID == DrawerMenuEntryID.settings && !enabled {
-                return false
-            }
+            if entryID == DrawerMenuEntryID.settings && !enabled { return false }
             sections[sectionIndex].entries[entryIndex].isEnabled = enabled
             return true
         }
         return false
     }
 
-    /// Moves rows using the flattened editor list (section captions are fixed rows).
-    /// Section captions themselves cannot be moved; entries always stay under the
-    /// closest preceding caption, and entries moved above the first caption belong
-    /// to the first section.
+    /// 按打平后的编辑列表移动菜单项（分组标题行不可移动）。
+    /// 菜单项归属其上方最近的分组标题；标题顺序保持固定。
     @discardableResult
     mutating func applyFlattenedMove(fromOffsets source: IndexSet, toOffset destination: Int) -> Bool {
         let original = flatRows
@@ -375,7 +295,9 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
         })
         guard !source.isEmpty, source.allSatisfy({ !headerIndices.contains($0) }) else { return false }
 
-        let moved = Self.movingElements(original, fromOffsets: source, toOffset: destination)
+        var moved = original
+        moved.move(fromOffsets: source, toOffset: destination)
+
         let headerOrder = moved.compactMap { row -> DrawerMenuSection? in
             if case .section(let section) = row { return section }
             return nil
@@ -383,13 +305,11 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
         guard headerOrder == DrawerMenuSection.allCases else { return false }
 
         var grouped: [DrawerMenuSection: [DrawerMenuEntry]] = [:]
-        var currentSection = sections.first?.section ?? .shelves
+        var current = sections.first?.section ?? .shelves
         for row in moved {
             switch row {
-            case .section(let section):
-                currentSection = section
-            case .entry(let entry):
-                grouped[currentSection, default: []].append(entry)
+            case .section(let section): current = section
+            case .entry(let entry): grouped[current, default: []].append(entry)
             }
         }
 
@@ -397,24 +317,5 @@ struct DrawerMenuConfiguration: Codable, Equatable, Sendable {
             Section(section: section.section, entries: grouped[section.section] ?? [])
         })
         return true
-    }
-
-    /// Same result as SwiftUI's `Array.move(fromOffsets:toOffset:)`, kept in
-    /// Foundation so the model can be tested without importing SwiftUI.
-    private static func movingElements<T>(
-        _ array: [T],
-        fromOffsets source: IndexSet,
-        toOffset destination: Int
-    ) -> [T] {
-        let sorted = source.sorted()
-        let moving = sorted.map { array[$0] }
-        let removedBeforeDestination = sorted.filter { $0 < destination }.count
-        var remaining = array
-        for index in sorted.reversed() {
-            remaining.remove(at: index)
-        }
-        let insertionIndex = max(0, min(remaining.count, destination - removedBeforeDestination))
-        remaining.insert(contentsOf: moving, at: insertionIndex)
-        return remaining
     }
 }

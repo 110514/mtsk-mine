@@ -17,7 +17,6 @@ enum ShelfCustomizationTheme {
     static var canvas: Color { Color.skin(.groupedCanvas) }
     static var page: Color { Color.skin(.pageCanvas) }
     static var card: Color { Color.skin(.cardSurface) }
-    static var fieldFill: Color { Color.skin(.fieldFill) }
     static var controlFill: Color { Color.skin(.tertiaryFill) }
     static var text: Color { Color.skin(.primaryText) }
     static var secondaryText: Color { Color.skin(.secondaryText) }
