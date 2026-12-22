@@ -76,7 +76,8 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
     }
 
     func voices() async throws -> [TTSVoice] {
-        if let config = profile.voicePackConfig, config.supportsVoiceSelection {
+        if let config = profile.voicePackConfig {
+            guard config.supportsVoiceSelection else { return [] }
             return config.availableVoices.map {
                 TTSVoice(
                     id: $0.id,
