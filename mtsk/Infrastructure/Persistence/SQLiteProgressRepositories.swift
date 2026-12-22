@@ -254,6 +254,11 @@ actor SQLiteProgressRepository: ReadingHistoryRepositoryProtocol {
         await didSave?()
     }
 
+    func fetchAllBookIDs() async throws -> Set<String> {
+        let rows = try await database.query("SELECT id FROM reading_progress;")
+        return Set(rows.map { $0.string("id") })
+    }
+
     func remove(bookID: String) async throws {
         try await database.execute(
             "DELETE FROM reading_progress WHERE id = ?;",
