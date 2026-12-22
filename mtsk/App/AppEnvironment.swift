@@ -130,21 +130,21 @@ struct AppEnvironment: Sendable {
 }
 
 enum BookshelfSortMode: String, CaseIterable, Identifiable {
+    case mixed = "3"
     case readingTime = "0"
     case addedTime = "1"
     case updateTime = "2"
-    case mixed = "3"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .readingTime:
-            return String(localized: "按阅读时间排")
+            return String(localized: "按阅读时间")
         case .addedTime:
-            return String(localized: "按添加时间排")
+            return String(localized: "按添加时间")
         case .updateTime:
-            return String(localized: "按更新排")
+            return String(localized: "按更新时间")
         case .mixed:
             return String(localized: "综合排序")
         }
@@ -241,6 +241,16 @@ enum ReaderPopGestureMode: Int, CaseIterable, Identifiable {
     case disabled = 0
     case guarded = 1
     case always = 2
+
+    static let comicPopGestureKey = "cr_popGestureType"
+
+    /// 旧的侧滑偏好只迁移到漫画，小说动作完全由四向手势决定。
+    static func migrateComicPopGestureIfNeeded(defaults: UserDefaults = .standard) {
+        if defaults.object(forKey: comicPopGestureKey) == nil,
+           let legacy = defaults.object(forKey: "r_popGestureType") as? Int {
+            defaults.set(legacy, forKey: comicPopGestureKey)
+        }
+    }
 
     var id: Int { rawValue }
 

@@ -130,8 +130,10 @@ enum LocalComicPages {
 struct LocalComicReaderView: View {
     let book: LocalBook
     @ObservedObject var library: LocalBookLibrary
+    var initialChapter: Int? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.bookCloseAction) private var bookCloseAction
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var pages: [LocalComicPages.Page] = []
     @State private var isLoading = true
@@ -141,6 +143,9 @@ struct LocalComicReaderView: View {
     @State private var pendingRestorePage: Int?
     @State private var restoreAdjustment: CGFloat?
     @State private var readingPosition = LocalComicReadingPosition()
+    @State private var readingSessionHandle: ReadingSessionTracker.Handle?
+    @State private var readingSessionBookID: String?
+    @State private var isReaderVisible = false
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -190,9 +195,10 @@ struct LocalComicReaderView: View {
                         })
                         .task {
                             guard !restored else { return }
-                            let target = LocalComicPages.restoredPage(in: pages, chapter: book.chapterIndex, progression: book.progression)
+                            let target = LocalComicPages.restoredPage(in: pages, chapter: initialChapter ?? book.chapterIndex,
+                                                                      progression: initialChapter == nil ? book.progression : 0)
                             currentPage = target
-                            readingPosition.fraction = book.comicPageOffset ?? 0
+                            readingPosition.fraction = initialChapter == nil ? (book.comicPageOffset ?? 0) : 0
                             pendingRestorePage = target
                             guard !Task.isCancelled else { return }
                             if target > 0 { proxy.scrollTo(target, anchor: .top) }
@@ -211,18 +217,37 @@ struct LocalComicReaderView: View {
             }
         }
         .readerSystemStatusBar(menuVisible: chromeVisible, backgroundColor: .black)
+        .onAppear {
+            isReaderVisible = true
+            syncReadingSession()
+        }
+        .onChangeCompat(of: scenePhase) { newPhase in
+            syncReadingSession(phase: newPhase)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            pauseReadingSession()
+        }
+        .onChangeCompat(of: book.id) { _ in
+            endReadingSession()
+            syncReadingSession()
+        }
         .task {
             let book = self.book
             let loaded = await Task.detached(priority: .userInitiated) { LocalComicPages.pages(book) }.value
             guard !Task.isCancelled else { return }
             pages = loaded
             isLoading = false
+            syncReadingSession()
             // 首次打开先给 1.5 秒看清返回入口，再自动隐藏。
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard !Task.isCancelled else { return }
             withAnimation(.easeInOut(duration: 0.2)) { chromeVisible = false }
         }
-        .onDisappear(perform: save)
+        .onDisappear {
+            isReaderVisible = false
+            endReadingSession()
+            save()
+        }
     }
 
     private func updateVisiblePosition(_ frames: [Int: CGRect], viewportHeight: CGFloat) {
@@ -230,7 +255,7 @@ struct LocalComicReaderView: View {
         if let target = pendingRestorePage {
             guard let frame = frames[target], frame.maxY > 0,
                   frame.minY < viewportHeight else { return }
-            let fraction = book.comicPageOffset.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil } ?? 0
+            let fraction = readingPosition.fraction.isFinite ? min(max(readingPosition.fraction, 0), 1) : 0
             if fraction > 0 {
                 if restoreAdjustment == nil { restoreAdjustment = frame.minY + CGFloat(fraction) * frame.height }
                 return
@@ -251,7 +276,13 @@ struct LocalComicReaderView: View {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 17, weight: .semibold))
                     .frame(width: 40, height: 40)
-                    .appGlass(in: Circle(), fallback: Color.black.opacity(0.5), interactive: true)
+                    .appGlass(
+                        in: Circle(),
+                        fallback: Color.black.opacity(0.5),
+                        interactive: true,
+                        opaqueFallback: Color(white: 0.14)
+                    )
+                    .appExpandedHitArea(visibleSize: 40)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("返回书架")
@@ -273,10 +304,55 @@ struct LocalComicReaderView: View {
     }
 
     private func finish() {
+        isReaderVisible = false
+        endReadingSession()
         save()
         // 从书架翻书进来的先合上封面再收起。
         if bookCloseAction?() == true { return }
         dismiss()
+    }
+
+    private func syncReadingSession(phase: ScenePhase? = nil) {
+        let effectivePhase = phase ?? scenePhase
+        let statsBookID = LocalBookReadAloudSource.bookID(for: book)
+        if readingSessionHandle != nil, readingSessionBookID != statsBookID {
+            endReadingSession()
+        }
+        guard isReaderVisible, !isLoading, !pages.isEmpty else {
+            if pages.isEmpty && !isLoading {
+                endReadingSession()
+            } else {
+                pauseReadingSession()
+            }
+            return
+        }
+        if let handle = readingSessionHandle {
+            if effectivePhase == .active {
+                ReadingSessionTracker.shared.resume(handle)
+            } else {
+                ReadingSessionTracker.shared.pauseImmediately(handle)
+            }
+        } else {
+            readingSessionBookID = statsBookID
+            readingSessionHandle = ReadingSessionTracker.shared.begin(
+                bookID: statsBookID,
+                bookTitle: book.title,
+                mediaType: .comic,
+                initiallyActive: effectivePhase == .active
+            )
+        }
+    }
+
+    private func pauseReadingSession() {
+        guard let handle = readingSessionHandle else { return }
+        ReadingSessionTracker.shared.pauseImmediately(handle)
+    }
+
+    private func endReadingSession() {
+        readingSessionBookID = nil
+        guard let handle = readingSessionHandle else { return }
+        readingSessionHandle = nil
+        ReadingSessionTracker.shared.endImmediately(handle)
     }
 
     private func save() {

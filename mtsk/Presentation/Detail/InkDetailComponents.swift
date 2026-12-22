@@ -52,6 +52,7 @@ struct InkDetailCatalogCard: View {
     let progress: ReadingProgressEntry?
     let latestTitle: String?
     let conversionMode: Int
+    var showsPages = false
 
     var body: some View {
         let chapters = list.chapters
@@ -63,7 +64,7 @@ struct InkDetailCatalogCard: View {
                     .modifier(CatalogCardTitleFont())
                     .foregroundStyle(InkPaper.ink)
                 if !chapters.isEmpty {
-                    Text("共 \(chapters.count) 章")
+                    Text(showsPages ? "共 \(chapters.count) 页" : "共 \(chapters.count) 章")
                         .appFont(size: 14)
                         .foregroundStyle(InkPaper.inkTertiary)
                 }
@@ -112,7 +113,7 @@ struct InkDetailCatalogCard: View {
         ))
     }
 
-    /// 宋体平纸、卡片不铺底（灯下），取值见 CatalogAppearanceKind。
+    /// 系统字体平纸、卡片不铺底（灯下），取值见 CatalogAppearanceKind。
     private var flat: Bool { CatalogAppearanceKind.active.usesFlatPaper }
 
     /// 前 5 章；读到第 5 章以后时改为「前 2 章 · … · 上次读到附近 3 章」。-1 表示省略号。
@@ -176,7 +177,7 @@ struct InkDetailProgressPosition {
 
 private struct CatalogCardTitleFont: ViewModifier {
     func body(content: Content) -> some View {
-        if CatalogAppearanceKind.active.usesFlatPaper { content.dengxiaSerif(size: 17, bold: true) }
+        if CatalogAppearanceKind.active.usesFlatPaper { content.dengxiaTitle(size: 17, bold: true) }
         else { content.appFont(size: 24, weight: .bold) }
     }
 }
@@ -185,7 +186,7 @@ private struct CatalogCardRowFont: ViewModifier {
     let dengxia: Bool
     let isCurrent: Bool
     func body(content: Content) -> some View {
-        if dengxia { content.dengxiaSerif(size: 15.5, bold: isCurrent) }
+        if dengxia { content.dengxiaTitle(size: 15.5, bold: isCurrent) }
         else { content.appFont(size: 16, weight: isCurrent ? .semibold : .regular) }
     }
 }

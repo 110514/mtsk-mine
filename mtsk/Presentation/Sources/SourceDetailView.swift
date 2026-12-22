@@ -15,6 +15,7 @@ struct SourceDetailView: View {
     @State private var sharesScriptCache = false
     @State private var sharesReadingPreferences = false
     @State private var sharesCopyCache = false
+    @State private var selectedBook: SearchBookItem?
 
     private var discoverEntries: [DiscoverKeywordItem] {
         viewModel.activeEntries.map(DiscoverKeywordItem.init(entry:))
@@ -29,12 +30,7 @@ struct SourceDetailView: View {
             VStack(alignment: .leading, spacing: 14) {
                 sourceOverview
 
-                if viewModel.activeEntries.isEmpty && !viewModel.isLoading {
-                    DiscoverSourceNotice(
-                        text: viewModel.errorMessage ?? "当前书源没有可浏览分类。"
-                    )
-                    .padding(.horizontal, AppSpacing.standard)
-                } else {
+                if !viewModel.activeEntries.isEmpty {
                     DiscoverKeywordFlow(
                         entries: discoverEntries,
                         selectedEntryID: viewModel.selectedEntry?.id,
@@ -48,19 +44,15 @@ struct SourceDetailView: View {
                     .padding(.horizontal, AppSpacing.standard)
                 }
 
-                if let reportMessage = viewModel.latestReport?.message, !reportMessage.isEmpty {
-                    DiscoverSourceNotice(text: reportMessage)
-                        .padding(.horizontal, AppSpacing.standard)
-                }
-
                 DiscoverBookFeedSection(
                     items: viewModel.items,
                     isLoading: viewModel.isLoading,
                     errorMessage: viewModel.errorMessage,
-                    emptyMessage: "当前分类还没有可展示的书籍。",
+                    emptyMessage: viewModel.activeEntries.isEmpty
+                        ? "当前书源没有可浏览分类。"
+                        : "当前分类还没有可展示的书籍。",
                     isLoadingMore: viewModel.isLoadingMore,
                     canLoadMore: viewModel.canLoadMore,
-                    detailFactory: makeDetailView,
                     onLoadMore: {
                         await viewModel.loadMore()
                     },
@@ -68,20 +60,26 @@ struct SourceDetailView: View {
                         await viewModel.loadMoreIfNeeded(currentItem: item)
                     },
                     onRetry: {
-                        guard let entry = viewModel.selectedEntry else { return }
-                        Task { await viewModel.selectEntry(entry) }
+                        if let entry = viewModel.selectedEntry {
+                            Task { await viewModel.selectEntry(entry) }
+                        } else {
+                            Task { await viewModel.loadInitial() }
+                        }
                     },
                     secondaryActionTitle: nil,
-                    onSecondaryAction: nil
+                    onSecondaryAction: nil,
+                    onSelectBook: { selectedBook = $0 }
                 )
             }
             .padding(.top, AppSpacing.small)
             .padding(.bottom, AppSpacing.small)
         }
         .background(InkPaper.pageCanvas)
+        // 沉浸式：系统导航栏背景透明，上滑时内容透过栏显示、不再被一条不透明白 bar 截断。
+        // 返回按钮、标题布局保持系统行为，只去掉白底。
         .navigationTitle(viewModel.source.source.sourceName)
         .navigationBarTitleDisplayMode(.inline)
-        .hidesNavigationBarCompat(false)
+        .immersiveNavigationBarCompat()
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 NavigationLink {
@@ -105,6 +103,18 @@ struct SourceDetailView: View {
         .pageLifecycleLog("SourceDetailView") {
             "source=\(viewModel.source.alias) items=\(viewModel.items.count) loading=\(viewModel.isLoading)"
         }
+        .sheet(item: $selectedBook) { item in
+            bookDetailSheet(item)
+        }
+    }
+
+    /// 使用系统悬浮卡片从底部升起；目录留在卡片导航中，阅读器则以全屏模态展开。
+    private func bookDetailSheet(_ item: SearchBookItem) -> some View {
+        CompatibleNavigationRoot {
+            makeDetailView(item: item)
+        }
+        .environmentObject(container)
+        .environmentObject(authCoordinator)
     }
 
     private var sourceOverview: some View {
@@ -342,8 +352,49 @@ struct SourceDetailView: View {
                 sourceRepository: container.sourceRepository,
                 switchBookSourceUseCase: container.switchBookSourceUseCase,
                 commitPreparedSourceSwitchUseCase: container.commitPreparedSourceSwitchUseCase,
-                appLogger: container.logger
-            )
+                appLogger: container.logger,
+                comicProgressRepository: container.comicReadingProgressRepository
+            ),
+            authorSearchFactory: { author in
+                AnyView(makeAuthorSearchView(author: author))
+            },
+            // 书目或相关搜索都由本页在栈内推入；卡片详情打开阅读器时改用全屏呈现。
+            allowsRootFullScreenBack: true,
+            presentsReadersFullScreen: true
         )
+    }
+
+    private func makeAuthorSearchView(author: String) -> some View {
+        StableViewModelHost {
+            SearchViewModel(
+                searchBooksUseCase: container.searchBooksUseCase,
+                fetchSearchHistoryUseCase: container.fetchSearchHistoryUseCase,
+                saveSearchHistoryUseCase: container.saveSearchHistoryUseCase,
+                logger: container.logger,
+                sessionMode: .temporaryAuthor
+            )
+        } content: { vm in
+            SearchView(
+                viewModel: vm,
+                initialQuery: author,
+                detailFactory: { makeDetailView(item: $0) }
+            )
+            .task {
+                await refreshAuthorSearchBookshelfKeys(for: vm)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .bookshelfDidChange)) { _ in
+                Task { await refreshAuthorSearchBookshelfKeys(for: vm) }
+            }
+        }
+    }
+
+    private func refreshAuthorSearchBookshelfKeys(for vm: SearchViewModel) async {
+        do {
+            let books = try await container.fetchBookshelfUseCase.execute { provisional in
+                vm.updateBookshelfKeys(from: provisional)
+            }
+            guard !Task.isCancelled else { return }
+            vm.updateBookshelfKeys(from: books)
+        } catch {}
     }
 }

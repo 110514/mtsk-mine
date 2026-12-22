@@ -75,6 +75,7 @@ final class ReadAloudSessionStore: ObservableObject {
 
     /// 阅读统计 PR2：只在真的出声时计时，暂停/缓冲/结束都不算。
     private var statsSessionHandle: ReadingSessionTracker.Handle?
+    private var statsSessionBookID: String?
 
     // MARK: - Published State
 
@@ -131,6 +132,13 @@ final class ReadAloudSessionStore: ObservableObject {
 
     @Published private(set) var currentTime: TimeInterval = 0.0
     @Published private(set) var totalDuration: TimeInterval = 0.0
+
+    /// The visible cue samples the actual audio clock between published progress ticks.
+    var cueHighlightPlaybackTime: TimeInterval? {
+        guard totalDuration > 0, playbackController.hasSeekableAudio else { return nil }
+        if phase == .paused { return currentTime }
+        return phase == .playing ? playbackController.currentTime : nil
+    }
     @Published private(set) var errorMessage: String?
 
     // MARK: - Playback Phase Machine (PR-A)
@@ -398,6 +406,10 @@ final class ReadAloudSessionStore: ObservableObject {
     private let providerFactory: (TTSProviderProfile) -> any TTSProvider
     private let directorFeatureFlagProvider: @Sendable () -> SpeechDirectorFeatureFlag.Configuration
     private let roleStore: SpeechRoleStore
+    private let officialServiceConfiguredProvider: @Sendable () -> Bool
+    private let profilesProvider: @MainActor () -> [TTSProviderProfile]
+    private let secureStore: any SecureCredentialStoring
+    private let consentStore: CloudTTSConsentStore
     private var roleSubscription: AnyCancellable?
     private var roleAccessSubscription: AnyCancellable?
     private var customTTSAccessSubscription: AnyCancellable?
@@ -507,9 +519,36 @@ final class ReadAloudSessionStore: ObservableObject {
         return true
     }
 
+    private func resolvedRuntimeProfile(
+        _ profile: TTSProviderProfile,
+        availableProfiles: [TTSProviderProfile]? = nil
+    ) -> TTSProviderProfile {
+        guard profile.isOfficial, !officialServiceConfiguredProvider() else {
+            return profile
+        }
+        return TTSProfileStore.resolveRuntimeProfile(
+            profile,
+            in: availableProfiles ?? profilesProvider(),
+            officialServiceConfigured: false,
+            allowsCustomThirdParty: SpeechAccessPolicy.allowsCustomThirdPartyTTS(gate: premiumGateProvider()),
+            secureStore: secureStore,
+            isConsentGranted: { consentStore.isGranted(for: $0) }
+        )
+    }
+
     private func roleProfile(for segment: SpeechSegment, configuration: SpeechRoleConfiguration? = nil) -> TTSProviderProfile? {
         let config = configuration ?? roleConfiguration
-        return config.profile(for: segment.roleID, profiles: TTSProfileStore.shared.profiles, fallback: activeProfile)
+        let officialConfigured = officialServiceConfiguredProvider()
+        let fallback = resolvedRuntimeProfile(activeProfile)
+        guard let resolved = config.profile(
+            for: segment.roleID,
+            profiles: profilesProvider(),
+            fallback: fallback,
+            officialServiceConfigured: officialConfigured
+        ) else {
+            return nil
+        }
+        return resolvedRuntimeProfile(resolved)
     }
 
     var currentSpeechProfile: TTSProviderProfile {
@@ -884,13 +923,29 @@ final class ReadAloudSessionStore: ObservableObject {
         directorFeatureFlagProvider: @escaping @Sendable () -> SpeechDirectorFeatureFlag.Configuration = {
             SpeechDirectorFeatureFlag.current()
         },
-        providerFactory: @escaping (TTSProviderProfile) -> any TTSProvider = { TTSProviderFactory.makeProvider(for: $0) }
+        providerFactory: @escaping (TTSProviderProfile) -> any TTSProvider = { TTSProviderFactory.makeProvider(for: $0) },
+        officialServiceConfiguredProvider: (@Sendable () -> Bool)? = nil,
+        profilesProvider: @escaping @MainActor () -> [TTSProviderProfile] = { TTSProfileStore.shared.profiles },
+        secureStore: any SecureCredentialStoring = KeychainCredentialStore.shared,
+        consentStore: CloudTTSConsentStore = .shared
     ) {
+        let resolvedOfficialConfigured: @Sendable () -> Bool = officialServiceConfiguredProvider ?? {
+            (officialGateway !== OfficialReaderSpeechGateway.shared) || OfficialReaderSpeechWebsite.isConfigured()
+        }
         self.officialGateway = officialGateway
         self.quotaStore = quotaStore ?? .shared
         self.premiumGateProvider = premiumGateProvider
         self.uptimeProvider = uptimeProvider
-        self.coordinator = ReadAloudCoordinator(cache: audioCache, officialGateway: officialGateway, targetBufferDuration: 90)
+        self.officialServiceConfiguredProvider = resolvedOfficialConfigured
+        self.profilesProvider = profilesProvider
+        self.secureStore = secureStore
+        self.consentStore = consentStore
+        self.coordinator = ReadAloudCoordinator(
+            cache: audioCache,
+            officialGateway: officialGateway,
+            targetBufferDuration: 90,
+            officialServiceConfiguredProvider: resolvedOfficialConfigured
+        )
         self.providerFactory = providerFactory
         self.directorFeatureFlagProvider = directorFeatureFlagProvider
         self.roleStore = roleStore ?? .shared
@@ -1127,6 +1182,9 @@ final class ReadAloudSessionStore: ObservableObject {
 
     private func setPhase(_ newPhase: ReadAloudPhase) {
         let wasPlaying = (self.phase == .playing)
+        if wasPlaying, newPhase == .paused, playbackController.hasSeekableAudio {
+            currentTime = playbackController.currentTime
+        }
         if wasPlaying && newPhase != .playing {
             settleOfficialQuotaBilling(persistImmediately: true)
             lastOfficialBillingUptime = nil
@@ -1143,10 +1201,16 @@ final class ReadAloudSessionStore: ObservableObject {
             self.isPlaying = true
             self.errorMessage = nil
             playbackOwnership.claim(playbackClaim)
-            if statsSessionHandle == nil {
-                statsSessionHandle = ReadingSessionTracker.shared.begin(
-                    bookID: readAloudBookID ?? "", bookTitle: bookTitle, mediaType: .readAloud
-                )
+            if let statsBookID = resolvedStatsBookID {
+                if statsSessionHandle != nil && statsSessionBookID != statsBookID {
+                    endStatsSessionIfNeeded()
+                }
+                if statsSessionHandle == nil {
+                    statsSessionBookID = statsBookID
+                    statsSessionHandle = ReadingSessionTracker.shared.begin(
+                        bookID: statsBookID, bookTitle: bookTitle, mediaType: .readAloud
+                    )
+                }
             }
             if currentSpeechProfile.isOfficial && !SpeechAccessPolicy.hasUnlimitedOfficialListening(gate: premiumGateProvider()) {
                 if lastOfficialBillingUptime == nil {
@@ -1179,11 +1243,20 @@ final class ReadAloudSessionStore: ObservableObject {
         refreshBackgroundGapSustain()
     }
 
+    private var resolvedStatsBookID: String? {
+        if let bookID = readAloudBookID?.trimmingCharacters(in: .whitespacesAndNewlines), !bookID.isEmpty {
+            return bookID
+        }
+        let trimmedTitle = bookTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedTitle.isEmpty ? nil : "readaloud-title::\(trimmedTitle)"
+    }
+
     /// 阅读统计 PR2。
     private func endStatsSessionIfNeeded() {
+        statsSessionBookID = nil
         guard let handle = statsSessionHandle else { return }
         statsSessionHandle = nil
-        Task { await ReadingSessionTracker.shared.end(handle) }
+        ReadingSessionTracker.shared.endImmediately(handle)
     }
 
     // MARK: - Official Quota Billing
@@ -1268,7 +1341,7 @@ final class ReadAloudSessionStore: ObservableObject {
         let provider = activeProvider
         let config = roleConfiguration
         let officialCatalog = officialSpeechConfig
-        let availableProfiles = TTSProfileStore.shared.profiles
+        let availableProfiles = profilesProvider()
         let allowsMultiRole = allowsMultipleRoles
         let directorFlag = directorFeatureFlagProvider()
         let expectedProfileID = profile.id
@@ -1488,6 +1561,7 @@ final class ReadAloudSessionStore: ObservableObject {
         chapterTransitionTask?.cancel()
         chapterTransitionTask = nil
         isChapterTransitioning = false
+        endStatsSessionIfNeeded()
         playbackController.resetPlayback()
         stopProgressTicker()
         invalidateInFlightWork()
@@ -1501,8 +1575,13 @@ final class ReadAloudSessionStore: ObservableObject {
         artworkTask = nil
 
         if let profile = voiceProfile ?? (hasSessionVoiceOverride ? TTSProfileStore.shared.activeProfile : nil) {
-            activeProfile = profile
-            activeProvider = providerFactory(profile)
+            let effective = resolvedRuntimeProfile(profile)
+            activeProfile = effective
+            activeProvider = providerFactory(effective)
+        } else if activeProfile.isOfficial && !officialServiceConfiguredProvider() {
+            let effective = resolvedRuntimeProfile(activeProfile)
+            activeProfile = effective
+            activeProvider = providerFactory(effective)
         }
         hasSessionVoiceOverride = voiceProfile != nil
         self.singleVoiceOnly = singleVoiceOnly
@@ -1808,8 +1887,13 @@ final class ReadAloudSessionStore: ObservableObject {
 
     // MARK: - Profile Management
 
-    func switchProfile(_ profile: TTSProviderProfile, forceReconfigure: Bool = false) {
+    func switchProfile(
+        _ profile: TTSProviderProfile,
+        forceReconfigure: Bool = false,
+        availableProfiles: [TTSProviderProfile]? = nil
+    ) {
         hasSessionVoiceOverride = false
+        let profile = resolvedRuntimeProfile(profile, availableProfiles: availableProfiles)
         // 配置版本判定（审计 hardening-4）：id/voice 相同只代表“画像”相同，
         // endpoint/model/Key 等变化肉眼不可见——设置页保存一律 force，
         // 强制走完整切换（generation+1、清时长、保 Cue、重播）。
@@ -1848,7 +1932,7 @@ final class ReadAloudSessionStore: ObservableObject {
                 sourceID: currentChapterSourceID,
                 segmentChapterID: String(currentChapterIndex),
                 configuration: roleConfiguration,
-                profiles: TTSProfileStore.shared.profiles,
+                profiles: availableProfiles ?? profilesProvider(),
                 fallback: profile,
                 allowsMultipleRoles: allowsMultipleRoles,
                 directorFlag: directorFeatureFlagProvider(),
@@ -2057,7 +2141,7 @@ final class ReadAloudSessionStore: ObservableObject {
 
         currentChapterText = text
         if !reloadingRoles { currentChapterDigest = SpeechRoleConfiguration.chapterDigest(text) }
-        let availableProfiles = TTSProfileStore.shared.profiles
+        let availableProfiles = profilesProvider()
         if let bookID = readAloudBookID {
             let saved = roleStore.configuration(for: bookID)
             if !allowsMultipleRoles {
@@ -2405,6 +2489,11 @@ final class ReadAloudSessionStore: ObservableObject {
             if wasPlaying { enqueueReadingProgressSync(entry) }
         }
         haltPlayback()
+    }
+
+    /// 全量重置前直接丢弃当前会话，不排队保存或同步进度。
+    func discardForAppReset() {
+        haltPlayback(clearingContent: true)
     }
 
     /// 播放 halt：停播放器、取消异步工作、回到 idle。
@@ -2804,7 +2893,7 @@ final class ReadAloudSessionStore: ObservableObject {
                         quota: self.quotaStore
                     )
                 }
-                if self.activeProfile.isOfficial {
+                if self.activeProfile.isOfficial && self.officialServiceConfiguredProvider() {
                     if effectiveProfile?.isOfficial == true {
                         let catalog = try await self.officialGateway.configuration()
                         try Task.checkCancellation()
@@ -2818,7 +2907,7 @@ final class ReadAloudSessionStore: ObservableObject {
                         try? self.updateOfficialCasting(catalog)
                     }
                 }
-                if self.activeProfile.isOfficial, nextCue == nil {
+                if self.activeProfile.isOfficial && self.officialServiceConfiguredProvider(), nextCue == nil {
                     self.scheduleNextChapterPrefetchIfNeeded()
                     if self.officialSpeechConfig != nil {
                         self.schedulePrefetchForCurrentSegment(from: self.currentSegmentIndex)
@@ -2900,6 +2989,7 @@ final class ReadAloudSessionStore: ObservableObject {
                         self.currentTime = cue.startTime ?? 0
                         self.currentCue = cue
                     } else {
+                        self.currentTime = self.playbackController.currentTime
                         self.currentCue = self.segments[self.currentSegmentIndex].cues.first
                     }
                     if self.pauseAfterLoad {

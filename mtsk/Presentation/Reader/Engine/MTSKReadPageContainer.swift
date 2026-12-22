@@ -47,7 +47,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         }
     }
 
-    /// Controls tap and programmatic transitions. Swipes follow the system's Reduce Motion preference.
+    /// Controls tap and programmatic transitions. Swipes follow the unified reader motion policy.
     public var pageTurnAnimationEnabled: Bool = true {
         didSet {
             guard oldValue != pageTurnAnimationEnabled else { return }
@@ -55,13 +55,48 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         }
     }
 
+    /// Controls whether reader page-turn animations respect iOS Reduce Motion.
+    public var followsSystemReduceMotion: Bool = true {
+        didSet {
+            guard oldValue != followsSystemReduceMotion else { return }
+            updatePageTurnInteraction()
+        }
+    }
+
+    /// 测试注入用；正常运行时为 nil，统一由 `motionPolicy(systemReduceMotion:)` 读取系统减弱动态效果状态。
+    var systemReduceMotionOverride: Bool? {
+        didSet {
+            guard oldValue != systemReduceMotionOverride else { return }
+            updatePageTurnInteraction()
+        }
+    }
+
+    var motionPolicy: ReaderPageTurnPolicy.MotionPolicy {
+        motionPolicy(systemReduceMotion: nil)
+    }
+
+    func motionPolicy(systemReduceMotion: Bool? = nil) -> ReaderPageTurnPolicy.MotionPolicy {
+        ReaderPageTurnPolicy.MotionPolicy(
+            pageTurnAnimationEnabled: pageTurnAnimationEnabled,
+            followsSystemReduceMotion: followsSystemReduceMotion,
+            systemReduceMotionEnabled: systemReduceMotion ?? systemReduceMotionOverride ?? UIAccessibility.isReduceMotionEnabled
+        )
+    }
+
     public var themeBackgroundColor: UIColor = .systemBackground {
         didSet {
             guard oldValue != themeBackgroundColor else { return }
-            view.backgroundColor = themeBackgroundColor
-            currentVisiblePageVC?.themeBackgroundColor = themeBackgroundColor
-            viewControllers?.forEach { ($0 as? MTSKReadPageContainerBg)?.view.backgroundColor = themeBackgroundColor }
+            viewIfLoaded?.backgroundColor = themeBackgroundColor
+            forEachKnownPageVC { $0.themeBackgroundColor = themeBackgroundColor }
+            viewControllers?.forEach { ($0 as? MTSKReadPageContainerBg)?.applyBackTint(themeBackgroundColor) }
             refreshWipeBackgroundLuminance()
+        }
+    }
+
+    public var themeBackgroundImage: UIImage? {
+        didSet {
+            guard oldValue !== themeBackgroundImage else { return }
+            forEachKnownPageVC { $0.themeBackgroundImage = themeBackgroundImage }
         }
     }
 
@@ -84,6 +119,13 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         }
     }
 
+    public var supportedSelectionMenuItems: Set<ReaderSelectionMenuItem> = Set(ReaderSelectionMenuItem.allCases) {
+        didSet {
+            guard oldValue != supportedSelectionMenuItems else { return }
+            forEachKnownPageVC { $0.supportedSelectionMenuItems = supportedSelectionMenuItems }
+        }
+    }
+
     var viewportLayout: ReaderViewportLayout? {
         didSet {
             guard oldValue != viewportLayout else { return }
@@ -96,12 +138,15 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     public var leftMargin: CGFloat = 20
     public var rightMargin: CGFloat = 20
 
-    /// 页内信息可见性。变更时同步到容器已知的**所有**页，保证设置面板里
-    /// 拨动开关后当前页立即生效。
+    /// 页内信息可见性。变更时同步到容器已知的**所有**页（在屏与对象池），保证设置面板里
+    /// 拨动开关或修改页眉/页脚字号字重后当前页及复用页立即生效。
     public var pageInfoVisibility = ReaderPageInfoVisibility() {
         didSet {
             guard oldValue != pageInfoVisibility else { return }
-            forEachKnownPageVC { $0.pageInfoVisibility = pageInfoVisibility }
+            forEachKnownPageVC { vc in
+                vc.pageInfoVisibility = pageInfoVisibility
+                vc.viewIfLoaded?.setNeedsLayout()
+            }
         }
     }
 
@@ -109,7 +154,10 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     public var widgetInsets = ReaderPageWidgetInsets() {
         didSet {
             guard oldValue != widgetInsets else { return }
-            forEachKnownPageVC { $0.widgetInsets = widgetInsets }
+            forEachKnownPageVC { vc in
+                vc.widgetInsets = widgetInsets
+                vc.viewIfLoaded?.setNeedsLayout()
+            }
         }
     }
 
@@ -164,6 +212,20 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         return viewControllers?.compactMap { $0 as? MTSKReadPageViewController }.first
     }
 
+    #if DEBUG
+    // 只在独立的 UI 测试进程中覆盖翻页策略，不更改设备的辅助功能设置。
+    private static let pageTurnTestMotion: Bool? = {
+        let process = ProcessInfo.processInfo
+        guard process.arguments.contains("-ui-testing"),
+              process.arguments.contains("-ui-test-reading-fixture") else { return nil }
+        switch process.environment["MTSK_UI_PAGE_TURN_REDUCE_MOTION"] {
+        case "1": return true
+        case "0": return false
+        default: return nil
+        }
+    }()
+    #endif
+
     // MARK: - 工厂方法
 
     public static func create(turnPageType: Int) -> MTSKReadPageContainer {
@@ -193,6 +255,9 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
             options: options
         )
         container.turnPageType = turnPageType
+        #if DEBUG
+        container.systemReduceMotionOverride = pageTurnTestMotion
+        #endif
 
         if turnPageType == 1 {
             container.isDoubleSided = true // 仿真翻页必须开启双面渲染
@@ -205,11 +270,16 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
     private var boundaryPanGesture: UIPanGestureRecognizer?
     private var zoneTapGesture: UITapGestureRecognizer?
-    private var pageTurnPanGesture: UIPanGestureRecognizer?
+    private(set) var pageTurnPanGesture: UIPanGestureRecognizer?
+    private var reducedMotionSwipeTracker = ReaderPageTurnPolicy.ReducedMotionSwipe.Tracker()
+    private var lastAnimatesSwipes: Bool?
+    private var isReducedMotionSwipeActive = false
+    private var isBoundaryPanActive = false
     private var lastBoundaryRequestTime: Date = .distantPast
 
     public override func viewDidLoad() {
         super.viewDidLoad()
+        if turnPageType == 0 || turnPageType == 2 { view.clipsToBounds = true }
         view.backgroundColor = themeBackgroundColor
         refreshWipeBackgroundLuminance()
         setupBoundaryPanGesture()
@@ -241,7 +311,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     public static let waterRippleTurnPageType = 6
 
     private var scrollOffsetObservation: NSKeyValueObservation?
-    private lazy var lightWipeCoordinator = MTSKLightWipeLayerCoordinator()
+    lazy var lightWipeCoordinator = MTSKLightWipeLayerCoordinator()
     private var waterRipple: MTSKWaterRippleLayer?
     private var waterRippleUpdateScheduled = false
     private var cachedWipeBackgroundLuminance: CGFloat = 0.85
@@ -274,7 +344,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
                 in: scrollView,
                 backgroundLuminance: cachedWipeBackgroundLuminance,
                 currentVisibleVCView: currentVisiblePageVC?.view,
-                reduceMotion: UIAccessibility.isReduceMotionEnabled
+                reduceMotion: motionPolicy.effectiveReduceMotion
             )
         } else if turnPageType == Self.waterRippleTurnPageType {
             scheduleWaterRippleUpdate(in: scrollView)
@@ -296,7 +366,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
     private func updateWaterRipple(in scrollView: UIScrollView) {
         let width = scrollView.bounds.width
-        guard !UIAccessibility.isReduceMotionEnabled,
+        guard motionPolicy.animatesSwipes,
               currentVisiblePageVC?.viewIfLoaded?.superview != nil, width > 1 else {
             waterRipple?.reset()
             return
@@ -316,7 +386,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     private func applyPaperEffect(in scrollView: UIScrollView) {
         let width = scrollView.bounds.width
         guard width > 1 else { return }
-        let stacks = !UIAccessibility.isReduceMotionEnabled
+        let stacks = motionPolicy.animatesSwipes
         let originX = scrollView.contentOffset.x
         for page in scrollView.subviews where abs(page.bounds.width - width) < 1 {
             // 用 center 而不是 frame：frame 会把我们自己加的 transform 算进去。
@@ -351,6 +421,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        if let slide, slide.strip.bounds.size != view.bounds.size { cancelSlide() }
         updatePageTurnInteraction()
         if turnPageType == Self.lightWipeTurnPageType, let scrollView = horizontalScrollView {
             applyScrollEffect(in: scrollView)
@@ -359,7 +430,35 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
     public override func didMove(toParent parent: UIViewController?) {
         super.didMove(toParent: parent)
+        if parent == nil {
+            disarmTransitionWatchdog()
+            if slide != nil || slideTarget.distance != 0 { cancelSlide() }
+            clearActiveTransitionVisualEffects(in: horizontalScrollView)
+            return
+        }
         updatePageTurnInteraction()
+    }
+
+    private func resetPaperEffect(in scrollView: UIScrollView?) {
+        guard let scrollView else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for page in scrollView.subviews {
+            page.transform = .identity
+            page.layer.zPosition = 0
+            page.layer.shadowOpacity = 0
+            page.layer.shadowPath = nil
+        }
+        CATransaction.commit()
+    }
+
+    private func clearActiveTransitionVisualEffects(in scrollView: UIScrollView?) {
+        waterRipple?.reset()
+        if turnPageType == Self.lightWipeTurnPageType {
+            lightWipeCoordinator.resetAll(in: scrollView)
+        } else if turnPageType == Self.paperTurnPageType {
+            resetPaperEffect(in: scrollView)
+        }
     }
 
     @objc private func reduceMotionDidChange(_ notification: Notification) {
@@ -368,14 +467,26 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
     func updatePageTurnInteraction(reduceMotion: Bool? = nil) {
         guard isViewLoaded else { return }
-        let animatesSwipes = !(reduceMotion ?? UIAccessibility.isReduceMotionEnabled)
-        if !animatesSwipes { waterRipple?.reset() }
+        let policy = motionPolicy(systemReduceMotion: reduceMotion)
+        let animatesSwipes = policy.animatesSwipes
+        let swipePolicyChanged = (lastAnimatesSwipes != nil && lastAnimatesSwipes != animatesSwipes)
+        lastAnimatesSwipes = animatesSwipes
+        if slide != nil && !policy.animatesTapAndProgrammatic { cancelSlide() }
 
-        let pageScrollView = view.subviews.compactMap { $0 as? UIScrollView }.first
+        let pageScrollView = horizontalScrollView
+        if !animatesSwipes {
+            clearActiveTransitionVisualEffects(in: pageScrollView)
+        } else if swipePolicyChanged, turnPageType == Self.lightWipeTurnPageType {
+            lightWipeCoordinator.clearProgrammaticState()
+        }
+
         pageScrollView?.isScrollEnabled = animatesSwipes
         boundaryPanGesture?.isEnabled = animatesSwipes
+        if !animatesSwipes { isBoundaryPanActive = false }
         if transitionStyle == .pageCurl {
-            for gesture in gestureRecognizers where gesture is UIPanGestureRecognizer && gesture.isEnabled != animatesSwipes {
+            for gesture in gestureRecognizers
+                where gesture is UIPanGestureRecognizer && gesture !== pageTurnPanGesture && gesture !== boundaryPanGesture
+                    && gesture.isEnabled != animatesSwipes {
                 gesture.isEnabled = animatesSwipes
             }
         }
@@ -388,21 +499,29 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         if let popGesture = navigationController?.interactivePopGestureRecognizer {
             boundaryPanGesture?.require(toFail: popGesture)
             // PageCurl uses its own recognizers rather than the scroll view.
-            for gesture in gestureRecognizers where gesture is UIPanGestureRecognizer {
+            for gesture in gestureRecognizers
+                where gesture is UIPanGestureRecognizer && gesture !== pageTurnPanGesture && gesture !== boundaryPanGesture {
                 gesture.require(toFail: popGesture)
             }
         }
 
         if animatesSwipes {
+            let hadFallbackPan = pageTurnPanGesture != nil || isReducedMotionSwipeActive
+            reducedMotionSwipeTracker.reset()
+            isReducedMotionSwipeActive = false
             if let pageTurnPanGesture {
                 view.removeGestureRecognizer(pageTurnPanGesture)
             }
             pageTurnPanGesture = nil
+            if hadFallbackPan {
+                DispatchQueue.main.async { [weak self] in self?.refreshAdjacentBoundaryIfPossible() }
+            }
             return
         }
 
         if pageTurnPanGesture == nil {
             let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePageTurnPan(_:)))
+            pan.maximumNumberOfTouches = 1
             pan.delegate = self
             pan.cancelsTouchesInView = true
             view.addGestureRecognizer(pan)
@@ -449,7 +568,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         }
 
         // 轻点已有划线正文时激活该条划线，弹出改色/记笔记/删除栏。
-        if let visibleVC = currentVisiblePageVC,
+        if slide == nil, let visibleVC = currentVisiblePageVC,
            visibleVC.handleTapOnExistingAnnotation(at: gesture.location(in: visibleVC.view)) {
             return
         }
@@ -466,18 +585,24 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         case 1:
             pageDelegate?.pageContainerDidTapCenter(self)
         case 2:
-            pageDelegate?.pageContainerDidBeginUserNavigation(self)
-            gotoPreviousPage()
+            turnByTap(-1)
         case 3:
-            pageDelegate?.pageContainerDidBeginUserNavigation(self)
-            gotoNextPage()
+            turnByTap(1)
         default:
             break
         }
     }
 
     public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        !ReaderInlineMedia.isControlTouch(touch) && !(currentVisiblePageVC?.isMenuTouch(touch) ?? false)
+        if ReaderInlineMedia.isControlTouch(touch) || (currentVisiblePageVC?.isMenuTouch(touch) ?? false) {
+            return false
+        }
+        if gestureRecognizer === pageTurnPanGesture || gestureRecognizer === boundaryPanGesture,
+           let visibleVC = currentVisiblePageVC,
+           visibleVC.isSelectionGestureActive || visibleVC.isTouchingSelectionCursor(touch) {
+            return false
+        }
+        return true
     }
 
     public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -486,23 +611,26 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
             return false
         }
         if gestureRecognizer == boundaryPanGesture {
-            guard !currentChapterPageModels.isEmpty else { return false }
-            // 若存在相邻章节的预排版缓存，由 UIPageViewController 原生手势处理，边界手势不应拦截
-            if currentPageIndex <= 0 && adjacentChapterPageModels[currentChapterIndex - 1] == nil {
-                return true
-            }
-            if currentPageIndex >= currentChapterPageModels.count - 1 && adjacentChapterPageModels[currentChapterIndex + 1] == nil {
-                return true
-            }
-            return false
+            guard !isChromeVisible,
+                  !(currentVisiblePageVC?.isSelectionGestureActive ?? false) else { return false }
+            // 若存在相邻章节的预排版缓存条目（nil vs 非 nil），由 UIPageViewController 原生手势处理，边界手势不应拦截
+            return ReaderPageTurnPolicy.shouldBeginBoundaryPan(
+                currentPage: currentPageIndex,
+                pageCount: currentChapterPageModels.count,
+                hasPreviousAdjacentEntry: adjacentChapterPageModels[currentChapterIndex - 1] != nil,
+                hasNextAdjacentEntry: adjacentChapterPageModels[currentChapterIndex + 1] != nil
+            )
         }
         if gestureRecognizer == pageTurnPanGesture {
-            guard !isChromeVisible else { return false }
-            let velocity = (gestureRecognizer as? UIPanGestureRecognizer)?.velocity(in: view) ?? .zero
-            if turnPageType == 2 {
-                return abs(velocity.y) >= abs(velocity.x)
-            }
-            return abs(velocity.x) >= abs(velocity.y)
+            guard !motionPolicy.animatesSwipes,
+                  !isChromeVisible,
+                  !(currentVisiblePageVC?.isSelectionGestureActive ?? false),
+                  let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+            return ReaderPageTurnPolicy.ReducedMotionSwipe.shouldBegin(
+                translation: pan.translation(in: view),
+                velocity: pan.velocity(in: view),
+                isVerticalPaging: turnPageType == 2
+            )
         }
         return true
     }
@@ -519,7 +647,15 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     }
 
     @objc func handleBoundaryPan(_ gesture: UIPanGestureRecognizer) {
-        guard gesture.state == .ended || gesture.state == .cancelled else { return }
+        switch gesture.state {
+        case .began, .changed:
+            isBoundaryPanActive = true
+            return
+        case .ended, .cancelled, .failed:
+            isBoundaryPanActive = false
+        default:
+            return
+        }
         // A missing neighbor may arrive during a boundary drag, without a
         // UIPageViewController transition (and thus without a finish callback).
         DispatchQueue.main.async { [weak self] in self?.refreshAdjacentBoundaryIfPossible() }
@@ -527,50 +663,75 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         guard !currentChapterPageModels.isEmpty else { return }
 
         let now = Date()
-        guard now.timeIntervalSince(lastBoundaryRequestTime) > 0.8 else { return }
+        guard now.timeIntervalSince(lastBoundaryRequestTime) > ReaderPageTurnPolicy.boundaryRequestCooldown else { return }
 
-        let translation = gesture.translation(in: view)
-
-        let axis = turnPageType == 2 ? translation.y : translation.x
-        let crossAxis = turnPageType == 2 ? translation.x : translation.y
-        guard abs(axis) > abs(crossAxis), abs(axis) >= 32 else { return }
-        if axis < 0, currentPageIndex >= currentChapterPageModels.count - 1,
-           adjacentChapterPageModels[currentChapterIndex + 1]?.isEmpty != false {
+        let request = ReaderPageTurnPolicy.boundaryChapterRequest(
+            translation: gesture.translation(in: view),
+            isVerticalPaging: turnPageType == 2,
+            currentPage: currentPageIndex,
+            pageCount: currentChapterPageModels.count,
+            hasPreviousChapterPages: adjacentChapterPageModels[currentChapterIndex - 1]?.isEmpty == false,
+            hasNextChapterPages: adjacentChapterPageModels[currentChapterIndex + 1]?.isEmpty == false
+        )
+        switch request {
+        case .nextChapter:
             lastBoundaryRequestTime = now
             pageDelegate?.pageContainerDidBeginUserNavigation(self)
             pageDelegate?.pageContainerDidRequestNextChapter(self)
-        } else if axis > 0, currentPageIndex <= 0,
-                  adjacentChapterPageModels[currentChapterIndex - 1]?.isEmpty != false {
+        case .previousChapter:
             lastBoundaryRequestTime = now
             pageDelegate?.pageContainerDidBeginUserNavigation(self)
             pageDelegate?.pageContainerDidRequestPreviousChapter(self)
+        case .none:
+            break
         }
     }
 
-    @objc private func handlePageTurnPan(_ gesture: UIPanGestureRecognizer) {
-        guard UIAccessibility.isReduceMotionEnabled, gesture.state == .ended else { return }
-
-        let translation = gesture.translation(in: view)
-        let axisTranslation: CGFloat
-        let axisLength: CGFloat
-        if turnPageType == 2 {
-            axisTranslation = translation.y
-            axisLength = view.bounds.height
-        } else {
-            axisTranslation = translation.x
-            axisLength = view.bounds.width
+    @objc func handlePageTurnPan(_ gesture: UIPanGestureRecognizer) {
+        let endsGesture = gesture.state == .ended || gesture.state == .cancelled || gesture.state == .failed
+        if endsGesture {
+            isReducedMotionSwipeActive = false
+            DispatchQueue.main.async { [weak self] in self?.refreshAdjacentBoundaryIfPossible() }
+        }
+        guard !motionPolicy.animatesSwipes else {
+            reducedMotionSwipeTracker.reset()
+            isReducedMotionSwipeActive = false
+            return
         }
 
-        let threshold = max(32, axisLength * 0.5)
-        let goesForward = axisTranslation <= -threshold
-        let goesBackward = axisTranslation >= threshold
-        guard goesForward || goesBackward else { return }
+        let isVerticalPaging = (turnPageType == 2)
+        let translation = gesture.translation(in: view)
 
-        pageDelegate?.pageContainerDidBeginUserNavigation(self)
-        if goesForward {
-            gotoNextPage(animated: false)
-        } else {
-            gotoPreviousPage(animated: false)
+        switch gesture.state {
+        case .began:
+            isReducedMotionSwipeActive = true
+            reducedMotionSwipeTracker.begin(translation: translation, isVerticalPaging: isVerticalPaging)
+        case .changed:
+            isReducedMotionSwipeActive = true
+            reducedMotionSwipeTracker.update(translation: translation, isVerticalPaging: isVerticalPaging)
+        case .ended:
+            let decision = reducedMotionSwipeTracker.finish(
+                translation: translation,
+                velocity: gesture.velocity(in: view),
+                axisLength: isVerticalPaging ? view.bounds.height : view.bounds.width,
+                isVerticalPaging: isVerticalPaging
+            )
+            guard !isChromeVisible,
+                  !(currentVisiblePageVC?.isSelectionGestureActive ?? false) else { return }
+            switch decision {
+            case .none:
+                break
+            case .next:
+                pageDelegate?.pageContainerDidBeginUserNavigation(self)
+                gotoNextPage(animated: false)
+            case .previous:
+                pageDelegate?.pageContainerDidBeginUserNavigation(self)
+                gotoPreviousPage(animated: false)
+            }
+        case .cancelled, .failed:
+            reducedMotionSwipeTracker.reset()
+        default:
+            break
         }
     }
 
@@ -604,8 +765,11 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
               !currentChapterPageModels.isEmpty, let visible = currentVisiblePageVC,
               let model = visible.pageModel, model.chapterIndex == currentChapterIndex,
               model.pageIndex == currentPageIndex else { return }
-        let pans = gestureRecognizers + view.subviews.compactMap { $0 as? UIScrollView }.map(\.panGestureRecognizer)
-        guard !pans.contains(where: { $0.state == .began || $0.state == .changed }) else { return }
+        let pans = gestureRecognizers
+            + [pageTurnPanGesture, boundaryPanGesture].compactMap { $0 }
+            + view.subviews.compactMap { $0 as? UIScrollView }.map(\.panGestureRecognizer)
+        guard !isReducedMotionSwipeActive, !isBoundaryPanActive,
+              !pans.contains(where: { $0.state == .began || $0.state == .changed }) else { return }
         needsAdjacentBoundaryRefresh = false
         // UIKit can remember a nil neighbor queried before prefetch finished.
         // Rebind the visible page without changing its model or reporting a turn.
@@ -622,13 +786,17 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         animated: Bool = false,
         reason: ReaderPositionChangeReason = .chapterChange
     ) {
+        if slide != nil || slideTarget.distance != 0 { cancelSlide() }
         if isTransitionBusy {
             pendingChapter = ChapterPresentation(models: models, chapterIndex: chapterIndex,
                                                  pageIndex: initialPageIndex, animated: animated, reason: reason)
             pendingNavigation = nil
+            clearPendingRelativeDelta()
             pendingHighlight = nil
             return
         }
+        // 非忙时落版不改 pendingRelativeDelta：它可能是跨章连翻的剩余步数，
+        // 要在新章落定后由 schedulePendingPresentation 继续兑现。
         pendingSpeakingPageIndex = nil
         pendingSpeakingLeftRange = nil
         pendingSpeakingRightRange = nil
@@ -640,10 +808,10 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
         // 适时回收未挂载的过量缓存实例，保持内存轻量
         if idlePageVCPool.count > 6 {
-            idlePageVCPool.removeAll(where: { $0.parent == nil && $0.viewIfLoaded?.superview == nil })
+            idlePageVCPool.removeAll(where: Self.isDetachedIdleController)
         }
         if idleBgVCPool.count > 4 {
-            idleBgVCPool.removeAll(where: { $0.parent == nil && $0.viewIfLoaded?.superview == nil })
+            idleBgVCPool.removeAll(where: Self.isDetachedIdleController)
         }
 
         guard !models.isEmpty, targetIndex < models.count else { return }
@@ -654,6 +822,157 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
         programmaticTransition = true
         show(pageVC: pageVC, direction: .forward, animated: animated, reason: reason)
+    }
+
+    // MARK: - 可中断的平移点按
+
+    /// UIKit 保留已落定页及原生拖动手势。临时图层只承载当前页快照和真实邻页，
+    /// 到达整页时再无动画交给 UIPageViewController，避免同时发起两次系统转场。
+    @MainActor private final class Slide {
+        let strip: UIView
+        let incoming: MTSKReadPageViewController
+        let step: Int
+        let offset: CGPoint
+        var animator: UIViewPropertyAnimator?
+        var start: CGFloat = 0
+
+        init(strip: UIView, incoming: MTSKReadPageViewController, step: Int, offset: CGPoint) {
+            self.strip = strip
+            self.incoming = incoming
+            self.step = step
+            self.offset = offset
+        }
+
+        func remove() {
+            animator?.stopAnimation(true)
+            animator = nil
+            incoming.view.removeFromSuperview()
+            strip.removeFromSuperview()
+        }
+    }
+
+    private var slide: Slide?
+    var slideLoad = ReaderPageTurnPolicy.SlideChapterLoad()
+    private var slideTarget = ReaderPageTurnPolicy.SlideTarget()
+
+    func turnByTap(_ step: Int) {
+        pageDelegate?.pageContainerDidBeginUserNavigation(self)
+        if let request = slideLoad.pending {
+            if step == request.step {
+                request.turns.tap(step, at: CACurrentMediaTime())
+                return
+            }
+            slideLoad.pending = nil
+        }
+        guard (turnPageType == 0 || turnPageType == 2), motionPolicy.animatesTapAndProgrammatic,
+              UIApplication.shared.applicationState == .active,
+              view.window != nil, pendingChapter == nil, pendingNavigation == nil else {
+            if step > 0 { gotoNextPage() } else { gotoPreviousPage() }
+            return
+        }
+        pendingHighlight = nil
+        pendingSpeakingPageIndex = nil
+        pendingSpeakingLeftRange = nil
+        pendingSpeakingRightRange = nil
+        slideTarget.tap(step, at: CACurrentMediaTime())
+        if let slide {
+            animateSlide(slide)
+        } else if !isTransitionBusy {
+            startSlide()
+        }
+    }
+
+    private func startSlide() {
+        guard slideTarget.distance != 0 else { return }
+        let step = slideTarget.distance.signum()
+        var chapter = currentChapterIndex
+        var index = currentPageIndex + step
+        if index < 0 || index >= currentChapterPageModels.count {
+            chapter += step
+            index = step > 0 ? 0 : pageCount(inChapter: chapter) - 1
+            if model(at: index, inChapter: chapter) == nil {
+                // 跨章本身占一步。等该请求加载成功且边界页确实落定再扣除。
+                slideLoad.pending = .init(source: currentChapterIndex, turns: slideTarget)
+                slideTarget = .init()
+                if step > 0 { pageDelegate?.pageContainerDidRequestNextChapter(self) }
+                else { pageDelegate?.pageContainerDidRequestPreviousChapter(self) }
+                return
+            }
+        }
+        let bounds = view.bounds
+        guard let target = model(at: index, inChapter: chapter),
+              bounds.width > 1, bounds.height > 1, view.window != nil,
+              motionPolicy.animatesTapAndProgrammatic,
+              UIApplication.shared.applicationState == .active,
+              let snapshot = currentVisiblePageVC?.view.snapshotView(afterScreenUpdates: true) else {
+            slideTarget = .init()
+            if step > 0 { gotoNextPage(animated: false) } else { gotoPreviousPage(animated: false) }
+            return
+        }
+        let offset = turnPageType == 2 ? CGPoint(x: 0, y: CGFloat(step) * bounds.height)
+                                       : CGPoint(x: CGFloat(step) * bounds.width, y: 0)
+        let strip = UIView(frame: bounds)
+        strip.isUserInteractionEnabled = false
+        strip.accessibilityElementsHidden = true
+        snapshot.frame = strip.bounds
+        strip.addSubview(snapshot)
+        let incoming = dequeueIdlePageVC()
+        configurePageVC(incoming, with: target)
+        incoming.view.frame = strip.bounds.offsetBy(dx: offset.x, dy: offset.y)
+        strip.addSubview(incoming.view)
+        let motion = Slide(strip: strip, incoming: incoming, step: step, offset: offset)
+        slide = motion
+        view.addSubview(strip)
+        incoming.view.layoutIfNeeded()
+        animateSlide(motion)
+    }
+
+    private func animateSlide(_ motion: Slide) {
+        let strip = motion.strip
+        let offset = motion.offset
+        // 读取屏幕已经显示的位移。模型层在动画开始时就已写入终点。
+        if let animator = motion.animator {
+            if let transform = strip.layer.presentation()?.affineTransform() {
+                let position = offset.x == 0 ? -transform.ty / offset.y : -transform.tx / offset.x
+                motion.start = min(1, max(0, position))
+            }
+            animator.stopAnimation(true)
+            UIView.performWithoutAnimation {
+                strip.transform = CGAffineTransform(translationX: -offset.x * motion.start, y: -offset.y * motion.start)
+            }
+        }
+        let forward = slideTarget.distance.signum() == motion.step
+        let remaining = forward ? 1 - motion.start : motion.start
+        let end = forward ? CGAffineTransform(translationX: -offset.x, y: -offset.y) : .identity
+        let continuous = forward && abs(slideTarget.distance) > 1
+        let animator = UIViewPropertyAnimator(duration: slideTarget.duration(fractionRemaining: remaining),
+                                              curve: continuous ? .linear : .easeOut) {
+            strip.transform = end
+        }
+        motion.animator = animator
+        animator.addCompletion { [weak self, weak motion, weak animator] position in
+            guard let self, let motion, self.slide === motion, motion.animator === animator else { return }
+            motion.animator = nil
+            self.slide = nil
+            motion.remove()
+            guard position == .end else { self.cancelSlide(); return }
+            if forward {
+                self.slideTarget.landed(motion.step)
+                self.show(pageVC: motion.incoming, direction: motion.step > 0 ? .forward : .reverse,
+                          animated: false, reason: .userNavigation)
+            } else {
+                self.schedulePendingPresentation()
+            }
+        }
+        animator.startAnimation()
+    }
+
+    private func cancelSlide() {
+        slideTarget = .init()
+        let motion = slide
+        slide = nil
+        motion?.remove()
+        schedulePendingPresentation()
     }
 
     private var isAnimatingTransition: Bool = false
@@ -676,18 +995,79 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     }
     private enum NavigationRequest {
         case page(Int, Bool)
-        case previous(Bool)
-        case next(Bool)
         case speech(SpeechPresentation)
     }
     private var pendingChapter: ChapterPresentation?
     private var pendingAdjacentPages: [Int: [MTSKPageViewModel]]?
     private var pendingNavigation: NavigationRequest?
+    /// 动画未完成时点按翻页的计数队列。原单槽 pendingNavigation 会让一次
+    /// 动画内的多次点按互相覆盖（快速连点被吞、进度不动）；相对翻页改为
+    /// 按净步数累计，落地时一次合并跳多页，反向点按自动抵消。绝对跳页
+    /// （.page）与听书跟随（.speech）仍是单槽并优先于累计步数。
+    private var pendingRelativeDelta: Int = 0
+    private var pendingRelativeAnimated: Bool = true
     private var pendingHighlight: SpeechPresentation?
+
+    private func queueRelativeDelta(_ step: Int, animated: Bool) {
+        if pendingRelativeDelta == 0 {
+            pendingRelativeAnimated = animated
+        } else {
+            // 任一步以无动画入队（如关动画设置），合并跳转也不动画化，保证跟手。
+            pendingRelativeAnimated = pendingRelativeAnimated && animated
+        }
+        pendingRelativeDelta = ReaderPageTurnPolicy.accumulatedDelta(current: pendingRelativeDelta, step: step)
+        schedulePendingPresentation()
+    }
+
+    private func clearPendingRelativeDelta() {
+        pendingRelativeDelta = 0
+        pendingRelativeAnimated = true
+    }
+
+    /// 把累计的相对翻页步数合并为一次跳转：章内整段跳完；到章界时先落到
+    /// 章界页或直接跨章，剩余步数存回队列，下一轮落地后继续。
+    private func applyPendingRelativeDelta() {
+        let delta = pendingRelativeDelta
+        guard delta != 0, !currentChapterPageModels.isEmpty else {
+            clearPendingRelativeDelta()
+            return
+        }
+        let animated = pendingRelativeAnimated
+        clearPendingRelativeDelta()
+        switch ReaderPageTurnPolicy.relativeDeltaLeg(
+            delta: delta, currentPage: currentPageIndex, pageCount: currentChapterPageModels.count
+        ) {
+        case .none:
+            break
+        case let .goToPage(page):
+            gotoPageInternal(at: page, animated: animated, reason: .userNavigation)
+        case let .goToPageKeepingRemainder(page, remainder):
+            pendingRelativeDelta = remainder
+            pendingRelativeAnimated = animated
+            gotoPageInternal(at: page, animated: animated, reason: .userNavigation)
+        case let .crossChapter(remainder):
+            // 相邻章已排版时跨章落地会触发下一轮 drain 兑现剩余步数；未排版
+            // 时只发起跨章请求（章节加载落地与否容器不可知），不留剩余步数，
+            // 避免最后一章停留板上时队列永远悬挂。
+            if delta > 0 {
+                if adjacentChapterPageModels[currentChapterIndex + 1]?.isEmpty == false {
+                    pendingRelativeDelta = remainder
+                    pendingRelativeAnimated = animated
+                }
+                gotoNextPage(animated: animated)
+            } else {
+                if adjacentChapterPageModels[currentChapterIndex - 1]?.isEmpty == false {
+                    pendingRelativeDelta = remainder
+                    pendingRelativeAnimated = animated
+                }
+                gotoPreviousPage(animated: animated)
+            }
+        }
+    }
     private var needsPositionReport = false
     private var pendingPositionReportReason: ReaderPositionChangeReason = .userNavigation
     private var activeTransitionReason: ReaderPositionChangeReason = .userNavigation
-    private var isTransitionBusy: Bool { isAnimatingTransition || programmaticTransition || drainScheduled }
+    private var isTransitionBusy: Bool { slide != nil || isAnimatingTransition || programmaticTransition || drainScheduled }
 
     /// 过渡的兜底期限。UIPageViewController 偶尔只回调 willTransitionTo、不回调 didFinish
     /// （或丢掉 setViewControllers 的完成回调），过渡标记就永远不落，之后的翻页、换章、听书跟随
@@ -718,10 +1098,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         transitionID &+= 1
         isAnimatingTransition = false
         programmaticTransition = false
-        waterRipple?.reset()
-        if turnPageType == Self.lightWipeTurnPageType {
-            lightWipeCoordinator.resetAll(in: horizontalScrollView)
-        }
+        clearActiveTransitionVisualEffects(in: horizontalScrollView)
         // UIKit 可能已经换上了新页、只是没回调：以屏幕上实际那一页为准。
         if let model = currentVisiblePageVC?.pageModel,
            model.chapterIndex != currentChapterIndex || model.pageIndex != currentPageIndex {
@@ -735,7 +1112,10 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     private var isPageTurnTouchActive: Bool {
         let scrollViews = view.subviews.compactMap { $0 as? UIScrollView }
         if scrollViews.contains(where: { $0.isTracking || $0.isDragging || $0.isDecelerating }) { return true }
-        let pans = gestureRecognizers + scrollViews.map(\.panGestureRecognizer)
+        if isReducedMotionSwipeActive || isBoundaryPanActive { return true }
+        let pans = gestureRecognizers
+            + [pageTurnPanGesture, boundaryPanGesture].compactMap { $0 }
+            + scrollViews.map(\.panGestureRecognizer)
         return pans.contains { $0.state == .began || $0.state == .changed }
     }
 
@@ -757,6 +1137,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     private func schedulePendingPresentation() {
         guard !isTransitionBusy else { return }
         guard pendingChapter != nil || pendingAdjacentPages != nil || pendingNavigation != nil ||
+                pendingRelativeDelta != 0 || slideTarget.distance != 0 ||
                 pendingHighlight != nil || needsAdjacentBoundaryRefresh else { return }
         drainScheduled = true
         // UIKit must finish unwinding its delegate/completion before another bind.
@@ -779,10 +1160,16 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
                 self.pendingNavigation = nil
                 switch navigation {
                 case let .page(index, animated): self.gotoPage(at: index, animated: animated)
-                case let .previous(animated): self.gotoPreviousPage(animated: animated)
-                case let .next(animated): self.gotoNextPage(animated: animated)
                 case let .speech(value): self.applySpeechPresentation(value)
                 }
+                if self.isTransitionBusy { return }
+            }
+            if self.pendingRelativeDelta != 0 {
+                self.applyPendingRelativeDelta()
+                if self.isTransitionBusy { return }
+            }
+            if self.slideTarget.distance != 0 {
+                self.startSlide()
                 if self.isTransitionBusy { return }
             }
             if let highlight = self.pendingHighlight {
@@ -804,7 +1191,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     }
 
     private func reportPositionUnlessSuperseded(reason: ReaderPositionChangeReason) {
-        if pendingChapter != nil || pendingNavigation != nil {
+        if pendingChapter != nil || pendingNavigation != nil || pendingRelativeDelta != 0 {
             needsPositionReport = true
             pendingPositionReportReason = reason
             return
@@ -817,6 +1204,8 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     private var pendingSpeakingRightRange: NSRange?
 
     public func gotoPage(at index: Int, animated: Bool) {
+        slideLoad.pending = nil
+        if slide != nil || slideTarget.distance != 0 { cancelSlide() }
         if isTransitionBusy { pendingHighlight = nil }
         pendingSpeakingPageIndex = nil
         pendingSpeakingLeftRange = nil
@@ -827,6 +1216,9 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     private func gotoPageInternal(at index: Int, animated: Bool, reason: ReaderPositionChangeReason = .programmaticSeek) {
         if isTransitionBusy {
             pendingNavigation = .page(index, animated)
+            // 绝对跳页（进度条/听书）优先于此前累计的点按步数；其后新点按
+            // 重新累计，待本次跳转落地后继续兑现。
+            clearPendingRelativeDelta()
             return
         }
         guard index >= 0, index < currentChapterPageModels.count else { return }
@@ -848,12 +1240,15 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         autoFollow: Bool,
         animated: Bool
     ) {
+        if autoFollow { slideLoad.pending = nil }
+        if autoFollow && (slide != nil || slideTarget.distance != 0) { cancelSlide() }
         if isTransitionBusy {
             let value = SpeechPresentation(pageIndex: pageIndex, left: left, right: right,
                                            autoFollow: autoFollow, animated: animated)
             if autoFollow {
                 pendingNavigation = .speech(value)
                 pendingHighlight = nil
+                clearPendingRelativeDelta()
             } else {
                 pendingHighlight = value
             }
@@ -885,9 +1280,9 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
     public func gotoPreviousPage(animated: Bool? = nil) {
         if isTransitionBusy { pendingHighlight = nil }
-        let resolvedAnimation = animated ?? pageTurnAnimationEnabled
+        let resolvedAnimation = animated ?? motionPolicy.animatesTapAndProgrammatic
         if isTransitionBusy {
-            pendingNavigation = .previous(resolvedAnimation)
+            queueRelativeDelta(-1, animated: resolvedAnimation)
             return
         }
         if currentPageIndex > 0 {
@@ -913,9 +1308,9 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
 
     public func gotoNextPage(animated: Bool? = nil) {
         if isTransitionBusy { pendingHighlight = nil }
-        let resolvedAnimation = animated ?? pageTurnAnimationEnabled
+        let resolvedAnimation = animated ?? motionPolicy.animatesTapAndProgrammatic
         if isTransitionBusy {
-            pendingNavigation = .next(resolvedAnimation)
+            queueRelativeDelta(1, animated: resolvedAnimation)
             return
         }
         if currentPageIndex < currentChapterPageModels.count - 1 {
@@ -942,7 +1337,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         var viewControllersToShow: [UIViewController] = [pageVC]
 
         let isAppActive = UIApplication.shared.applicationState == .active
-        let safeAnimated = animated && isAppActive && !UIAccessibility.isReduceMotionEnabled
+        let safeAnimated = motionPolicy.resolvesAnimated(animated, isAppActive: isAppActive)
         if !safeAnimated || pageVC.view.superview == nil {
             // Reused pages must use the current viewport before presentation.
             pageVC.view.frame = view.bounds
@@ -976,20 +1371,35 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
             }
         }
 
+        let load = slideLoad.pending
         setViewControllers(viewControllersToShow, direction: direction, animated: safeAnimated) { [weak self] completed in
-            guard let self, self.programmaticTransition, self.transitionID == id else { return }
+            guard let self, self.programmaticTransition, self.transitionID == id else {
+                if let load { self?.slideLoad.finish(load, success: false) }
+                return
+            }
             defer {
-                self.waterRipple?.reset()
-                if self.turnPageType == Self.lightWipeTurnPageType {
-                    self.lightWipeCoordinator.resetAll(in: self.horizontalScrollView)
-                    if let scrollView = self.horizontalScrollView {
-                        self.applyScrollEffect(in: scrollView)
-                    }
+                self.clearActiveTransitionVisualEffects(in: self.horizontalScrollView)
+                if self.turnPageType == Self.lightWipeTurnPageType,
+                   let scrollView = self.horizontalScrollView {
+                    self.applyScrollEffect(in: scrollView)
                 }
                 self.finishProgrammaticTransition(id)
             }
-            guard completed, let model = presentedModel else { return }
+            guard completed, let model = presentedModel else {
+                if let load { self.slideLoad.finish(load, success: false) }
+                return
+            }
             self.promoteChapterIfNeeded(to: model.chapterIndex, pageIndex: model.pageIndex)
+            if let load {
+                self.slideLoad.landed(load, chapter: model.chapterIndex, page: model.pageIndex,
+                                      count: self.currentChapterPageModels.count) { [weak self] turns in
+                    guard let self, self.currentChapterIndex == model.chapterIndex,
+                          self.currentPageIndex == model.pageIndex, self.pendingNavigation == nil,
+                          self.pendingChapter == nil else { return }
+                    self.slideTarget = turns
+                    self.schedulePendingPresentation()
+                }
+            }
             self.reportPositionUnlessSuperseded(reason: reason)
         }
     }
@@ -998,33 +1408,36 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     // 核心安全原则：仅当 vc.parent == nil 且 vc.viewIfLoaded?.superview == nil 时，
     // 且非当前参与查询/展示的控制器时，才允许取出复用。严禁复用正在参与转场或当前页面！
 
-    private func dequeueIdlePageVC(excluding: UIViewController? = nil) -> MTSKReadPageViewController {
+    private static func isDetachedIdleController(_ controller: UIViewController) -> Bool {
+        controller.parent == nil && controller.viewIfLoaded?.superview == nil
+    }
+
+    private func firstIdleController<T: UIViewController>(
+        in pool: [T],
+        excluding: UIViewController?
+    ) -> T? {
         let activeVCs: Set<UIViewController> = {
             var set = Set(viewControllers ?? [])
             if let excluding { set.insert(excluding) }
             return set
         }()
-        if let idle = idlePageVCPool.first(where: {
-            !activeVCs.contains($0) && $0.parent == nil && $0.viewIfLoaded?.superview == nil
-        }) {
+        return pool.first { !activeVCs.contains($0) && Self.isDetachedIdleController($0) }
+    }
+
+    private func dequeueIdlePageVC(excluding: UIViewController? = nil) -> MTSKReadPageViewController {
+        if let idle = firstIdleController(in: idlePageVCPool, excluding: excluding) {
             return idle
         }
 
         let newVC = MTSKReadPageViewController()
         newVC.delegate = self
+        newVC.supportedSelectionMenuItems = supportedSelectionMenuItems
         idlePageVCPool.append(newVC)
         return newVC
     }
 
     private func dequeueIdleBgVC(excluding: UIViewController? = nil) -> MTSKReadPageContainerBg {
-        let activeVCs: Set<UIViewController> = {
-            var set = Set(viewControllers ?? [])
-            if let excluding { set.insert(excluding) }
-            return set
-        }()
-        if let idle = idleBgVCPool.first(where: {
-            !activeVCs.contains($0) && $0.parent == nil && $0.viewIfLoaded?.superview == nil
-        }) {
+        if let idle = firstIdleController(in: idleBgVCPool, excluding: excluding) {
             return idle
         }
 
@@ -1052,6 +1465,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     private func configurePageVC(_ vc: MTSKReadPageViewController, with model: MTSKPageViewModel) {
         vc.onInlineAction = { [weak self] action, sourceID, chapterURL, chapterTitle in self?.onInlineAction?(action, sourceID, chapterURL, chapterTitle) }
         vc.themeBackgroundColor = themeBackgroundColor
+        vc.themeBackgroundImage = themeBackgroundImage
         vc.themeTextColor = themeTextColor
         vc.themeSubTextColor = themeSubTextColor
         vc.speakingColor = speakingColor
@@ -1066,6 +1480,15 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         vc.totalChapterCount = totalChapterCount
         vc.isDoubleColumn = model.isDoubleColumnSpread
         vc.pageModel = model
+        #if DEBUG
+        if Self.pageTurnTestMotion != nil {
+            // 将测试坐标绑定在实际正文视图上，翻页复用时随该页模型更新。保留原文标签。
+            let policy = motionPolicy
+            let swipe = policy.animatesSwipes ? "native" : "reduced"
+            let tap = policy.animatesTapAndProgrammatic ? "animated" : "instant"
+            vc.textViewL.accessibilityValue = "page|\(turnPageType)|\(swipe)|\(tap)|\(model.chapterIndex)|\(model.pageIndex)|\(model.totalPages)|\(model.sourceUTF16Range.location)"
+        }
+        #endif
         applyAnnotations(to: vc)
         if pendingSpeakingPageIndex == model.pageIndex {
             vc.updateSpeakingRanges(left: pendingSpeakingLeftRange, right: pendingSpeakingRightRange)
@@ -1249,6 +1672,8 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         currentVisiblePageVC?.clearSelection()
         guard !programmaticTransition else { return }
         isAnimatingTransition = true
+        slideLoad.pending = nil
+        if slide != nil { cancelSlide() }
         armTransitionWatchdog()
         pageDelegate?.pageContainerDidBeginUserNavigation(self)
     }
@@ -1261,12 +1686,10 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     ) {
         guard !programmaticTransition else { return }
         defer {
-            waterRipple?.reset()
-            if turnPageType == Self.lightWipeTurnPageType {
-                lightWipeCoordinator.resetAll(in: horizontalScrollView)
-                if let scrollView = horizontalScrollView {
-                    applyScrollEffect(in: scrollView)
-                }
+            clearActiveTransitionVisualEffects(in: horizontalScrollView)
+            if turnPageType == Self.lightWipeTurnPageType,
+               let scrollView = horizontalScrollView {
+                applyScrollEffect(in: scrollView)
             }
             isAnimatingTransition = false
             disarmTransitionWatchdog()
@@ -1290,13 +1713,11 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
     }
 
     public func pageViewControllerDidTapPrevious(_ controller: MTSKReadPageViewController) {
-        pageDelegate?.pageContainerDidBeginUserNavigation(self)
-        gotoPreviousPage(animated: pageTurnAnimationEnabled)
+        turnByTap(-1)
     }
 
     public func pageViewControllerDidTapNext(_ controller: MTSKReadPageViewController) {
-        pageDelegate?.pageContainerDidBeginUserNavigation(self)
-        gotoNextPage(animated: pageTurnAnimationEnabled)
+        turnByTap(1)
     }
 
     public func pageViewController(_ controller: MTSKReadPageViewController, configureRole selection: ReaderRoleSelection) {

@@ -178,7 +178,12 @@ final class BookshelfViewModel: ObservableObject {
         catalogHydrationTask?.cancel()
         let targets = books.enumerated()
             .filter { index, item in
-                index < Self.hydratedCatalogCount || ReaderDestinationKind(sourceType: item.sourceType) == .comic
+                let resolvedType = BookRuntimeKindStore.shared.sourceType(
+                    sourceID: item.sourceID,
+                    bookID: item.bookID,
+                    urls: [item.detailURL]
+                ) ?? item.sourceType
+                return index < Self.hydratedCatalogCount || ReaderDestinationKind(sourceType: resolvedType) == .comic
                     || item.comicChapterFinished != nil
             }
             .map(\.element)
@@ -329,6 +334,7 @@ final class BookshelfViewModel: ObservableObject {
             bookTitle: item.originalTitle ?? item.title,
             bookAuthor: item.author,
             bookCoverURL: item.coverURL,
+            bookCoverLocalPath: item.localCoverPath,
             bookDetailURL: item.detailURL,
             chapterListURL: chapterListURL,
             chapter: chapter,
@@ -536,13 +542,6 @@ final class BookshelfViewModel: ObservableObject {
     private static func trimmedNonEmptyString(_ value: String?) -> String? {
         let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
-    }
-
-    func edit(bookID: String, title: String, coverData: Data?, removeCustomCover: Bool) async throws {
-        guard let bookExtraRepository else { throw LocalBookImportError.invalid(String(localized: "书籍资料存储不可用。")) }
-        try await EditBookshelfBookUseCase(repository: bookExtraRepository)
-            .execute(bookID: bookID, title: title, coverData: coverData, removeCustomCover: removeCustomCover)
-        await load()
     }
 
     /// 仅更新自定义封面，不改动原有或用户自定义书名。

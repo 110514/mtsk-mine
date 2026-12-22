@@ -13,8 +13,8 @@ public final class MTSKReadScrollCell: UITableViewCell {
 
     var bodyLeft: CGFloat = 20
     var bodyRight: CGFloat = 20
-    var headerTopSpacing: CGFloat = 48
-    var headerBottomSpacing: CGFloat = 16
+    var headerTopSpacing: CGFloat = 0
+    var headerBottomSpacing: CGFloat = 14
     var headerFont: UIFont = .systemFont(ofSize: 24, weight: .bold)
     var headerTextHeight: CGFloat = 30
     var headerTextColor: UIColor = .label
@@ -61,7 +61,9 @@ public final class MTSKReadScrollCell: UITableViewCell {
         super.layoutSubviews()
         let width = max(0, contentView.bounds.width - bodyLeft - bodyRight)
         if !chapterHeaderLabel.isHidden {
-            chapterHeaderLabel.font = headerFont
+            if chapterHeaderLabel.attributedText == nil {
+                chapterHeaderLabel.font = headerFont
+            }
             chapterHeaderLabel.textColor = headerTextColor
             chapterHeaderLabel.numberOfLines = 0
             chapterHeaderLabel.frame = CGRect(x: bodyLeft, y: headerTopSpacing, width: width, height: headerTextHeight)
@@ -136,10 +138,28 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
     }
 
     private var selectionOverlay: ReaderSelectionOverlayController?
+    public var supportedSelectionMenuItems: Set<ReaderSelectionMenuItem> = Set(ReaderSelectionMenuItem.allCases) {
+        didSet {
+            selectionOverlay?.supportedItems = supportedSelectionMenuItems
+        }
+    }
     private var activeSelection: ScrollSelectionState?
+    private var longPressGesture: UILongPressGestureRecognizer?
     private var cursorPanGesture: UIPanGestureRecognizer?
     private var isDraggingCursor = false
     private var draggingLeftCursor = false
+
+    /// 长按进入「拖动按词」状态后的锚点：按下时的文本视图、文本、起点，以及拖动状态机。
+    /// 为空表示还停在「静止长按选整段」阶段。
+    private struct LongPressWordDrag {
+        let textView: MTSKTextReadTV
+        let text: NSString
+        let startPoint: CGPoint
+        let paragraphRange: NSRange
+        var dragState: ReaderSelectionDragState
+    }
+
+    private var longPressWordDrag: LongPressWordDrag?
 
     var hasTextSelection: Bool {
         activeSelection != nil
@@ -162,6 +182,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
     public func clearSelection() {
         activeSelection = nil
         isDraggingCursor = false
+        longPressWordDrag = nil
         tableView.isScrollEnabled = true
         selectionOverlay?.clearAll()
         for cell in tableView.visibleCells {
@@ -173,6 +194,9 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
     var viewportLayout: ReaderViewportLayout? {
         didSet {
             guard oldValue != viewportLayout else { return }
+            if oldValue?.body.size != viewportLayout?.body.size {
+                headerMetricsCache.removeAll()
+            }
             viewIfLoaded?.setNeedsLayout()
             // Apply the viewport before restoring the new chapter's text offset.
             if isViewLoaded { view.layoutIfNeeded() }
@@ -220,12 +244,14 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
     private struct HeaderMetricsCacheKey: Hashable {
         let title: String
         let width: CGFloat
+        let availableHeight: CGFloat?
         let fontSize: CGFloat
         let fontName: String
         let fontWeight: Double
+        let titleStyle: MTSKChapterTitleStyle
     }
 
-    private var headerMetricsCache: [HeaderMetricsCacheKey: (font: UIFont, topSpacing: CGFloat, textHeight: CGFloat, bottomSpacing: CGFloat, totalHeight: CGFloat)] = [:]
+    private var headerMetricsCache: [HeaderMetricsCacheKey: (block: MTSKChapterTitleBlock?, font: UIFont, topSpacing: CGFloat, textHeight: CGFloat, bottomSpacing: CGFloat, totalHeight: CGFloat)] = [:]
 
     public var fontSize: CGFloat = 20 {
         didSet {
@@ -260,33 +286,40 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
     }
 
     func chapterHeaderMetrics(for chapterTitle: String, width: CGFloat) -> (font: UIFont, topSpacing: CGFloat, textHeight: CGFloat, bottomSpacing: CGFloat, totalHeight: CGFloat) {
+        let metrics = resolvedChapterHeaderMetrics(for: chapterTitle, width: width)
+        return (metrics.font, metrics.topSpacing, metrics.textHeight, metrics.bottomSpacing, metrics.totalHeight)
+    }
+
+    private func resolvedChapterHeaderMetrics(for chapterTitle: String, width: CGFloat) -> (block: MTSKChapterTitleBlock?, font: UIFont, topSpacing: CGFloat, textHeight: CGFloat, bottomSpacing: CGFloat, totalHeight: CGFloat) {
         let trimmed = chapterTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, width > 1, fontSize > 0 else {
-            return (.systemFont(ofSize: 20, weight: .bold), 0, 0, 0, 0)
+            return (nil, .systemFont(ofSize: 20, weight: .bold), 0, 0, 0, 0)
         }
+        let availableHeight = viewportLayout?.columnSize.height
         let cacheKey = HeaderMetricsCacheKey(
             title: trimmed,
             width: width,
+            availableHeight: availableHeight,
             fontSize: fontSize,
             fontName: fontName,
-            fontWeight: fontWeight
+            fontWeight: fontWeight,
+            titleStyle: titleStyle
         )
         if let cached = headerMetricsCache[cacheKey] {
             return cached
         }
-        guard let block = MTSKChapterTitleBlock.make(title: trimmed, bodyFontSize: fontSize,
-                fontName: fontName, fontWeight: fontWeight, style: titleStyle, width: width) else {
-            return (.systemFont(ofSize: 20, weight: .bold), 0, 0, 0, 0)
+        guard let block = MTSKChapterTitleBlock.make(
+            title: trimmed,
+            bodyFontSize: fontSize,
+            fontName: fontName,
+            fontWeight: fontWeight,
+            style: titleStyle,
+            width: width,
+            availableHeight: availableHeight
+        ) else {
+            return (nil, .systemFont(ofSize: 20, weight: .bold), 0, 0, 0, 0)
         }
-        let font = block.font
-        let bounds = block.attributedText.boundingRect(
-            with: CGSize(width: width, height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil
-        )
-        let textHeight = ceil(bounds.height)
-        let topSpacing: CGFloat = 48
-        let bottomSpacing: CGFloat = max(0, max(16, (fontSize * 0.8).rounded()) + CGFloat(titleStyle.paragraphSpacing - 14))
-        let metrics = (font, topSpacing, textHeight, bottomSpacing, topSpacing + textHeight + bottomSpacing)
+        let metrics = (block as MTSKChapterTitleBlock?, block.font, block.topSpacing, block.textHeight, block.bottomSpacing, block.height)
         if headerMetricsCache.count > 100 {
             headerMetricsCache.removeAll()
         }
@@ -294,15 +327,10 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         return metrics
     }
 
-    /// 页内信息可见性。连续滚动模式没有页脚挂件，这里只用到 `showChapterTitle`
-    /// ——章节标题是滚动视图里唯一的内建页内信息（每章首行的那行标题）。
-    /// 关闭后标题不再渲染，也不再占用行高。
-    public var pageInfoVisibility = ReaderPageInfoVisibility() {
-        didSet {
-            guard oldValue.showChapterTitle != pageInfoVisibility.showChapterTitle else { return }
-            tableView.reloadData()
-        }
-    }
+    /// 页内信息可见性。连续滚动模式的顶部页眉和底部页脚由 SwiftUI 覆盖层负责，
+    /// 章首大标题（每章首行）归属「标题」设置，与「页眉 → 显示章节标题」独立解耦，
+    /// 因此关闭页眉不会隐藏滚动模式中的章首大标题。
+    public var pageInfoVisibility = ReaderPageInfoVisibility()
 
     // 章节数据列表：每一个元素为一个章节的所有分页切片
     public struct ChapterSlice: Equatable {
@@ -380,6 +408,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
 
     private func setupSelectionOverlay() {
         let overlay = ReaderSelectionOverlayController(hostView: view)
+        overlay.supportedItems = supportedSelectionMenuItems
         overlay.onAction = { [weak self] action in
             self?.handleMenuAction(action)
         }
@@ -411,6 +440,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         longPress.minimumPressDuration = 0.4
         longPress.delegate = self
         tableView.addGestureRecognizer(longPress)
+        longPressGesture = longPress
         tap.require(toFail: longPress)
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handleCursorPan(_:)))
@@ -424,10 +454,16 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         if gestureRecognizer === cursorPanGesture {
             return selectionOverlay?.isShowingCursors ?? false
         }
+        if gestureRecognizer === longPressGesture, !MTSKReadPageViewController.isLongPressTextSelectionEnabled {
+            return false
+        }
         return !ReaderInlineMedia.isControlTouch(touch) && !(selectionOverlay?.isMenuTouch(touch) ?? false)
     }
 
     public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === longPressGesture {
+            return MTSKReadPageViewController.isLongPressTextSelectionEnabled
+        }
         if gestureRecognizer === cursorPanGesture {
             guard let overlay = selectionOverlay, overlay.isShowingCursors else { return false }
             let point = gestureRecognizer.location(in: view)
@@ -468,9 +504,14 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
     }
 
     @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard MTSKReadPageViewController.isLongPressTextSelectionEnabled else {
+            selectionOverlay?.hideMagnifier()
+            return
+        }
         let pointInView = gesture.location(in: view)
         switch gesture.state {
         case .began:
+            longPressWordDrag = nil
             let tablePoint = gesture.location(in: tableView)
             guard let path = tableView.indexPathForRow(at: tablePoint),
                   let cell = tableView.cellForRow(at: path) as? MTSKReadScrollCell,
@@ -503,16 +544,58 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
                 localRange: trimmed,
                 editingAnnotation: nil, localAnchor: hit.anchor
             )
+            // 静止长按仍选整段；手指越过阈值后才换成「从按下的词开始按词吸附」。
+            longPressWordDrag = LongPressWordDrag(
+                textView: cell.textView,
+                text: text as NSString,
+                startPoint: pointInView,
+                paragraphRange: trimmed,
+                dragState: ReaderSelectionDragState(
+                    anchorWord: ReaderSelectionGrab.wordRange(at: hit.anchor, in: text as NSString)
+                )
+            )
             cell.textView.selectedRange = trimmed
             updateSelectionCursors(for: cell.textView, range: trimmed)
             selectionOverlay?.showMagnifier(at: pointInView, backgroundColor: selectionMagnifierBackgroundColor)
 
         case .changed:
+            if let drag = longPressWordDrag,
+               var state = activeSelection,
+               let cell = activeScrollCell(for: state),
+               let frame = cell.textView.frameRef {
+                let hitIndex = MTSKCoreTextUtil.shared.nearestCharacterIndex(
+                    at: gesture.location(in: cell.textView),
+                    in: frame,
+                    viewHeight: cell.textView.bounds.height,
+                    layout: cell.textView.laidOutLines
+                )
+                let translation = CGSize(
+                    width: pointInView.x - drag.startPoint.x,
+                    height: pointInView.y - drag.startPoint.y
+                )
+                guard let newRange = longPressWordDrag?.dragState.update(
+                    hitIndex: hitIndex,
+                    translation: translation,
+                    text: drag.text
+                ) else {
+                    // 仍在防抖窗口内：选区维持长按时的整段。
+                    selectionOverlay?.showMagnifier(at: pointInView, backgroundColor: selectionMagnifierBackgroundColor)
+                    return
+                }
+                if state.localRange != newRange {
+                    state.localRange = newRange
+                    state.localAnchor = nil
+                    activeSelection = state
+                    cell.textView.selectedRange = newRange
+                    updateSelectionCursors(for: cell.textView, range: newRange)
+                }
+            }
             if activeSelection != nil {
                 selectionOverlay?.showMagnifier(at: pointInView, backgroundColor: selectionMagnifierBackgroundColor)
             }
 
         case .ended, .cancelled:
+            longPressWordDrag = nil
             selectionOverlay?.hideMagnifier()
             if activeSelection != nil {
                 presentSelectionMenu()
@@ -656,7 +739,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
             }
             scrollDelegate?.scrollContainer(self, didPerformAction: context)
 
-        case .readFromHere, .share, .writeNote, .deleteAnnotation:
+        case .readFromHere, .share, .writeNote, .deleteAnnotation, .filterContent, .searchInBook:
             clearSelection()
             scrollDelegate?.scrollContainer(self, didPerformAction: context)
         }
@@ -752,13 +835,13 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
     /// Preserve the title region separately: every point above the first body
     /// line otherwise maps to the same source character offset of zero.
     var visibleChapterHeaderOffset: CGFloat? {
-        guard pageInfoVisibility.showChapterTitle,
-              let section = chapters.firstIndex(where: { $0.chapterIndex == currentChapterIndex }),
+        guard let section = chapters.firstIndex(where: { $0.chapterIndex == currentChapterIndex }),
               !chapters[section].slices.isEmpty else { return nil }
-        let rect = tableView.rectForRow(at: IndexPath(row: 0, section: section))
-        let offset = tableView.contentOffset.y - rect.minY
         let width = max(0, viewportLayout?.body.width ?? (view.bounds.width - 40))
         let height = chapterHeaderMetrics(for: chapters[section].chapterTitle, width: width).totalHeight
+        guard height > 0 else { return nil }
+        let rect = tableView.rectForRow(at: IndexPath(row: 0, section: section))
+        let offset = tableView.contentOffset.y - rect.minY
         return offset >= 0 && offset < height ? offset : nil
     }
 
@@ -789,11 +872,13 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
             let rect = tableView.rectForRow(at: path)
             let minY = -tableView.adjustedContentInset.top
             let maxY = max(minY, tableView.contentSize.height - tableView.bounds.height + tableView.adjustedContentInset.bottom)
-            if let headerOffset = initialHeaderOffset, row == 0, pageInfoVisibility.showChapterTitle {
+            if let headerOffset = initialHeaderOffset, row == 0 {
                 let width = max(0, viewportLayout?.body.width ?? (view.bounds.width - 40))
                 let height = chapterHeaderMetrics(for: chapters[section].chapterTitle, width: width).totalHeight
-                let offset = min(max(headerOffset, 0), max(height - 1, 0))
-                tableView.contentOffset.y = min(max(rect.minY + offset, minY), maxY)
+                if height > 0 {
+                    let offset = min(max(headerOffset, 0), max(height - 1, 0))
+                    tableView.contentOffset.y = min(max(rect.minY + offset, minY), maxY)
+                }
             } else if let offset = initialTextOffset {
                 let range = chapters[section].slices[row].sourceUTF16Range
                 let fraction = min(max(CGFloat(offset - range.location) / CGFloat(max(range.length, 1)), 0), 1)
@@ -802,7 +887,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
                 cell?.layoutIfNeeded()
                 cell?.textView.layoutIfNeeded()
                 let width = max(0, (viewportLayout?.body.width ?? (view.bounds.width - 40)))
-                let defaultHeader: CGFloat = (row == 0 && pageInfoVisibility.showChapterTitle)
+                let defaultHeader: CGFloat = row == 0
                     ? chapterHeaderMetrics(for: chapters[section].chapterTitle, width: width).totalHeight
                     : 0
                 let header = cell?.textView.frame.minY ?? defaultHeader
@@ -900,7 +985,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         let width = max(0, (viewportLayout?.body.width ?? (view.bounds.width - 40)))
         let metrics = chapterHeaderMetrics(for: chapter.chapterTitle, width: width)
         for (row, baseHeight) in chapter.heights.enumerated() {
-            if row == 0, pageInfoVisibility.showChapterTitle {
+            if row == 0, metrics.totalHeight > 0 {
                 total += baseHeight + metrics.totalHeight
             } else {
                 total += baseHeight
@@ -1035,8 +1120,8 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         let chapter = chapters[indexPath.section]
         guard indexPath.row < chapter.heights.count else { return 44 }
         let baseHeight = chapter.heights[indexPath.row]
-        // 章节标题只在每章首行出现；关闭后首行与普通行同高。
-        guard indexPath.row == 0, pageInfoVisibility.showChapterTitle else { return baseHeight }
+        // 章首大标题只在每章首行出现，与「页眉」开关解耦。
+        guard indexPath.row == 0 else { return baseHeight }
         let width = max(0, (viewportLayout?.body.width ?? (view.bounds.width - 40)))
         let metrics = chapterHeaderMetrics(for: chapter.chapterTitle, width: width)
         return baseHeight + metrics.totalHeight
@@ -1053,7 +1138,7 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         guard indexPath.row < chapter.slices.count else { return cell }
 
         let width = max(0, (viewportLayout?.body.width ?? (view.bounds.width - cell.bodyLeft - cell.bodyRight)))
-        let metrics = chapterHeaderMetrics(for: chapter.chapterTitle, width: width)
+        let metrics = resolvedChapterHeaderMetrics(for: chapter.chapterTitle, width: width)
         cell.headerTopSpacing = metrics.topSpacing
         cell.headerBottomSpacing = metrics.bottomSpacing
         cell.headerFont = metrics.font
@@ -1065,16 +1150,13 @@ public final class MTSKReadScrollContainer: UIViewController, UITableViewDataSou
         cell.titleMediaButton.commentColor = commentColor
         cell.textView.inlineMediaColor = commentColor
 
-        if indexPath.row == 0, pageInfoVisibility.showChapterTitle {
-            cell.chapterHeaderLabel.attributedText = MTSKChapterTitleBlock.make(
-                title: chapter.chapterTitle, bodyFontSize: fontSize, fontName: fontName,
-                fontWeight: fontWeight, style: titleStyle, width: width
-            )?.attributedText
-            cell.chapterHeaderLabel.font = metrics.font
+        if indexPath.row == 0, metrics.textHeight > 0, let block = metrics.block {
+            cell.chapterHeaderLabel.attributedText = block.attributedText
             cell.chapterHeaderLabel.textColor = themeTextColor
             cell.chapterHeaderLabel.numberOfLines = 0
             cell.chapterHeaderLabel.isHidden = false
         } else {
+            cell.chapterHeaderLabel.attributedText = nil
             cell.chapterHeaderLabel.text = nil
             cell.chapterHeaderLabel.isHidden = true
         }

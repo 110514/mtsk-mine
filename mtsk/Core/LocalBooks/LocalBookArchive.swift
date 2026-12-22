@@ -50,7 +50,7 @@ enum LocalBookArchive {
     /// 在 `directory` 里写出 `mtsk-localbooks-<时间>.zip`，返回其地址。
     static func export(books: [LocalBook], root: URL = LocalBookFiles.root, to directory: URL) throws -> URL {
         let formatter = DateFormatter()
-        formatter.dateFormat = BackupConstants.dateFormat
+        formatter.dateFormat = BackupSettingFormatLimits.dateFormat
         formatter.locale = Locale(identifier: "en_US_POSIX")
         let destination = directory.appendingPathComponent("mtsk-localbooks-\(formatter.string(from: Date())).zip")
 
@@ -91,6 +91,29 @@ enum LocalBookArchive {
             throw error
         }
         return destination
+    }
+
+    /// 轻量读取 ZIP 内的 `manifest.json`（用于识别与预览旧版 `LocalBookArchive`），不解包整书。
+    static func readManifestData(from archive: URL) throws -> Data? {
+        let staging = FileManager.default.temporaryDirectory
+            .appendingPathComponent("localbooks-manifest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        try extractForSelectiveRestore(from: archive, to: staging)
+        let manifestURL = staging.appendingPathComponent(manifestName)
+        guard FileManager.default.fileExists(atPath: manifestURL.path) else { return nil }
+        return try ICloudBackupPackage.readBounded(manifestURL, maximumBytes: maximumManifestBytes)
+    }
+
+    /// 供应用层选择性恢复旧版 `LocalBookArchive` ZIP 使用，避免上层直接依赖 `LibArchiveKit`。
+    static func extractForSelectiveRestore(from archive: URL, to staging: URL) throws {
+        try LibArchiveReader.shared.extractPublication(
+            archivePath: archive.path,
+            to: staging,
+            maximumBytes: maximumArchiveBytes,
+            maximumEntryBytes: Int64(LocalBook.maximumImportBytes),
+            maximumEntries: maximumBooks * 3 + 1
+        )
     }
 
     // MARK: 恢复
@@ -165,6 +188,18 @@ enum LocalBookArchive {
         if saved.title != imported.title || coverData != nil {
             try await library.edit(id: imported.id, title: saved.title, coverData: coverData, removeCustomCover: false)
         }
+        let current = library.books.first(where: { $0.id == imported.id }) ?? imported
+        // 旧备份没有作者/标签/简介字段：缺失时保留导入后已有的值，避免恢复备份把后来匹配的信息清空。
+        let restoredAuthor = saved.author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? current.author : saved.author
+        let restoredTags = saved.tags ?? current.tags
+        let restoredIntroduction = saved.introduction ?? current.introduction
+        if restoredAuthor != current.author
+            || restoredTags != current.tags
+            || restoredIntroduction != current.introduction {
+            try await library.updateInfo(id: imported.id, author: restoredAuthor, tags: restoredTags,
+                                         introduction: restoredIntroduction)
+        }
         if imported.format == .txt, let pattern = saved.txtChapterPattern,
            pattern != imported.txtChapterPattern || saved.txtChapterTitleReplacement != imported.txtChapterTitleReplacement {
             try await library.rebuildTXTChapters(id: imported.id, pattern: pattern,
@@ -209,6 +244,7 @@ struct StoredZipWriter {
         var crc = StreamingCRC32()
         var size: Int64 = 0
         while true {
+            try Task.checkCancellation()
             let count: Int = try autoreleasepool {
                 guard let chunk = try reader.read(upToCount: 1 << 20), !chunk.isEmpty else { return 0 }
                 crc.update(chunk)
@@ -221,6 +257,7 @@ struct StoredZipWriter {
         let handle = self.handle
         try addEntry(name: name, crc: crc.value, size: size) {
             while true {
+                try Task.checkCancellation()
                 let wrote: Bool = try autoreleasepool {
                     guard let chunk = try reader.read(upToCount: 1 << 20), !chunk.isEmpty else { return false }
                     try handle.write(contentsOf: chunk)

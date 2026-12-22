@@ -1,4 +1,50 @@
+import Combine
 import SwiftUI
+
+/// 全屏右滑返回的共享状态：手势进行中屏蔽页面点击，结束后自动恢复。
+///
+/// 页面持有它，并做两件事即可启用「全屏右滑返回 + 防误触」：
+/// ```swift
+/// @StateObject private var swipeBackGuard = SwipeBackGuard()
+/// ...
+/// content
+///     .disableMisTouchDuringSwipeBack(swipeBackGuard)
+///     .hidesNavigationBarCompat(fullScreenBack: FullScreenBackAction(
+///         guardState: swipeBackGuard, fallback: { dismiss() }
+///     ))
+/// ```
+final class SwipeBackGuard: ObservableObject {
+    /// 是否正处于返回手势中。为 true 时页面应停止响应点击。
+    @Published private(set) var isActive = false
+
+    private var sequence = 0
+    private var activeSequence: Int?
+
+    /// 手势开始，返回本次滑动的令牌。
+    @discardableResult
+    func begin() -> Int {
+        sequence += 1
+        activeSequence = sequence
+        isActive = true
+        return sequence
+    }
+
+    /// 手势结束。只有令牌仍对应当前滑动才恢复，避免旧回调清掉新滑动的保护。
+    func finish(_ token: Int) {
+        guard activeSequence == token else { return }
+        activeSequence = nil
+        isActive = false
+    }
+}
+
+/// 全屏右滑返回配置：手势结束后调用 `fallback`，滑动期间由 `guardState` 屏蔽误触。
+struct FullScreenBackAction {
+    let guardState: SwipeBackGuard
+    let fallback: () -> Void
+    /// 详情由独立全屏容器呈现时导航栈只有一个页面，手势改为直接关闭该呈现。
+    var allowsRootPage = false
+}
+
 #if canImport(UIKit)
 import UIKit
 
@@ -13,7 +59,7 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
     /// 页面要「隐藏」导航栏、但栏和返回键实际保留着（全透明）：iOS 26 起栏一隐藏（或没有返回键），
     /// 系统返回手势就收不到触摸。这里把栏占的安全区退回给页面，并让触摸穿过栏落到页面自己的顶栏上。
     var keepsInvisibleBar = false
-    var onBodySwipeBack: (() -> Void)? = nil
+    var fullScreenBack: FullScreenBackAction? = nil
 
     func makeUIViewController(context: Context) -> Controller {
         let controller = Controller()
@@ -21,7 +67,7 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
         controller.onInterceptedBack = onInterceptedBack
         controller.interactiveClose = interactiveClose
         controller.keepsInvisibleBar = keepsInvisibleBar
-        controller.onBodySwipeBack = onBodySwipeBack
+        controller.fullScreenBack = fullScreenBack
         return controller
     }
 
@@ -30,7 +76,7 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
         controller.onInterceptedBack = onInterceptedBack
         controller.interactiveClose = interactiveClose
         controller.keepsInvisibleBar = keepsInvisibleBar
-        controller.onBodySwipeBack = onBodySwipeBack
+        controller.fullScreenBack = fullScreenBack
         controller.applyInvisibleBar()
         controller.installIfVisible()
     }
@@ -51,7 +97,9 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
         private var hasAppeared = false
         private var isInAppearanceCycle = false
         var keepsInvisibleBar = false
-        var onBodySwipeBack: (() -> Void)?
+        var fullScreenBack: FullScreenBackAction?
+        private weak var activeBackPan: UIPanGestureRecognizer?
+        private var releaseBackSwipe: (() -> Void)?
         private var bodyBackPan: UIPanGestureRecognizer?
         /// 退回安全区的是本页在导航栈里的那一层控制器（不是 SwiftUI 插进来的中间层）。
         private weak var insetHost: UIViewController?
@@ -143,6 +191,8 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
+            // 取消交互返回后，页面重新出现时兜底清理被中断的手势。
+            if activeBackPan?.state != .began && activeBackPan?.state != .changed { endBackSwipe() }
             hasAppeared = true
             applyInvisibleBar()
             installIfVisible()
@@ -382,14 +432,22 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
             }
             // Keep UIKit's transition targets and arbitration. No private KVC or
             // orphan pan recognizer is needed for a wider start region on iOS 26.
-            if #available(iOS 26.0, *), let content = navigation.interactiveContentPopGestureRecognizer {
+            // compiler(>=6.2)：旧版 Xcode 没有这个 API，应急出包时走 body back pan。
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *), let content = navigation.interactiveContentPopGestureRecognizer,
+               !dismissesRootPage(in: navigation) {
+                removeBodyBackPan()
                 install(on: content, isContentGesture: true)
+            } else {
+                installBodyBackPan(in: navigation)
             }
+            #else
             installBodyBackPan(in: navigation)
+            #endif
         }
 
         private func install(on gesture: UIGestureRecognizer, isContentGesture: Bool) {
-            let enabled = allowsBack && (!isContentGesture || onBodySwipeBack == nil)
+            let enabled = allowsBack
             if let installed = gesture.delegate as? GestureDelegate, installed.owner === self {
                 if gesture.isEnabled != enabled { gesture.isEnabled = enabled }
                 return
@@ -409,32 +467,52 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
         }
 
         private func installBodyBackPan(in navigation: UINavigationController) {
-            guard allowsBack, onBodySwipeBack != nil else {
+            guard allowsBack, fullScreenBack != nil else {
                 removeBodyBackPan()
                 return
             }
             guard bodyBackPan == nil, let body = navigation.topViewController?.viewIfLoaded else { return }
             let pan = UIPanGestureRecognizer(target: self, action: #selector(finishBodyBack(_:)))
+            pan.cancelsTouchesInView = true
             pan.maximumNumberOfTouches = 1
             pan.delegate = self
             if let edge = navigation.interactivePopGestureRecognizer {
                 pan.require(toFail: edge)
+            }
+            if #available(iOS 26.0, *), let content = navigation.interactiveContentPopGestureRecognizer,
+               dismissesRootPage(in: navigation) {
+                pan.require(toFail: content)
             }
             body.addGestureRecognizer(pan)
             bodyBackPan = pan
         }
 
         private func removeBodyBackPan() {
-            if let pan = bodyBackPan { pan.view?.removeGestureRecognizer(pan) }
+            guard let pan = bodyBackPan else { return }
+            if activeBackPan === pan { endBackSwipe() }
+            pan.view?.removeGestureRecognizer(pan)
             bodyBackPan = nil
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan = bodyBackPan, gestureRecognizer === pan, let body = pan.view,
-                  let navigation = visibleNavigationController, canUseBackGesture(in: navigation) else { return false }
+                  let navigation = visibleNavigationController, allowsBack,
+                  canPerformFullScreenBack(in: navigation) else { return false }
             let initialX = pan.location(in: body).x - pan.translation(in: body).x
             let velocity = pan.velocity(in: body)
             return initialX >= 32 && velocity.x > abs(velocity.y) * 1.5
+        }
+
+        private func dismissesRootPage(in navigation: UINavigationController) -> Bool {
+            fullScreenBack?.allowsRootPage == true && navigation.viewControllers.count == 1
+        }
+
+        private func canPerformFullScreenBack(in navigation: UINavigationController) -> Bool {
+            canUseBackGesture(in: navigation) || (
+                dismissesRootPage(in: navigation) && navigation.transitionCoordinator == nil
+                    && navigation.presentedViewController == nil
+                    && navigation.topViewController?.presentedViewController == nil
+            )
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -442,15 +520,51 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
             otherGestureRecognizer.view is UIScrollView
         }
 
+        // 只在确认为返回手势后拦截点击，普通点按、长按和纵向滚动不经过这里。
+        private func trackBackSwipe(_ pan: UIPanGestureRecognizer) {
+            switch pan.state {
+            case .began:
+                guard let action = fullScreenBack, activeBackPan == nil,
+                      isTrackedBackGesture(pan) else { return }
+                let token = action.guardState.begin()
+                activeBackPan = pan
+                releaseBackSwipe = { action.guardState.finish(token) }
+            case .ended, .cancelled, .failed:
+                guard activeBackPan === pan else { return }
+                endBackSwipe()
+            default: break
+            }
+        }
+
+        /// 本页接管的返回手势：旧系统的自建 pan，或系统的内容/边缘返回手势。
+        private func isTrackedBackGesture(_ gesture: UIGestureRecognizer) -> Bool {
+            if gesture === bodyBackPan { return true }
+            return installations.contains { $0.gesture === gesture }
+        }
+
+        private func endBackSwipe() {
+            guard let release = releaseBackSwipe else { return }
+            activeBackPan = nil
+            releaseBackSwipe = nil
+            // 等松手事件分发完毕。系统返回被取消时，也要等页面回弹结束。
+            DispatchQueue.main.async { [weak self] in
+                if let coordinator = self?.navigationController?.transitionCoordinator,
+                   coordinator.animate(alongsideTransition: nil, completion: { _ in release() }) { return }
+                release()
+            }
+        }
+
         @objc private func finishBodyBack(_ pan: UIPanGestureRecognizer) {
+            trackBackSwipe(pan)
             guard pan.state == .ended, let body = pan.view, let navigation = visibleNavigationController,
-                  canUseBackGesture(in: navigation) else { return }
+                  allowsBack, canPerformFullScreenBack(in: navigation) else { return }
             let translation = pan.translation(in: body)
             guard translation.x >= 64, translation.x > abs(translation.y) * 1.5 else { return }
-            onBodySwipeBack?()
+            fullScreenBack?.fallback()
         }
 
         func restoreDelegate() {
+            endBackSwipe()
             removeBodyBackPan()
             for installation in installations {
                 guard let gesture = installation.gesture else { continue }
@@ -463,6 +577,7 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
         }
 
         @objc private func observeInteractivePop(_ gesture: UIPanGestureRecognizer) {
+            trackBackSwipe(gesture)
             switch gesture.state {
             case .began:
                 // UIKit may update topViewController before delivering .began;
@@ -557,7 +672,7 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
                 guard let owner, owner.allowsBack,
                       let navigation = owner.visibleNavigationController,
                       navigation.viewControllers.count > 1 else { return false }
-                if isContentGesture {
+                if isContentGesture, owner.fullScreenBack == nil {
                     guard let container = gestureRecognizer.view ?? navigation.viewIfLoaded else { return false }
                     let location = touch.location(in: container)
                     let leadingWidth = min(180, max(140, container.bounds.width * 0.38))
@@ -579,15 +694,11 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
 }
 #endif
 
-/// The reader's toolbar-open body surface. A drag may begin anywhere in the
-/// left portion of the body; this is deliberately wider than an edge gesture.
-struct ReaderChromeInteractionSurface: View {
+/// 漫画工具栏展开时允许从正文左侧右滑返回。
+struct ComicChromeInteractionSurface: View {
     let allowsReturn: Bool
     let onHideChrome: () -> Void
     let onReturn: () -> Void
-    var onReturnProgress: ((CGFloat) -> Bool)? = nil
-    var onReturnEnd: ((Bool) -> Void)? = nil
-    @State private var isInteractiveReturn = false
 
     var body: some View {
         GeometryReader { geometry in
@@ -595,43 +706,27 @@ struct ReaderChromeInteractionSurface: View {
                 .contentShape(Rectangle())
                 .onTapGesture(perform: onHideChrome)
                 .gesture(
-                    DragGesture(minimumDistance: 18)
-                        .onChanged { value in
-                            guard allowsReturn, value.startLocation.x >= 0,
-                                  value.startLocation.x <= geometry.size.width * 0.37,
-                                  value.translation.width > 0,
-                                  value.translation.width > abs(value.translation.height) * 1.5,
-                                  geometry.size.width > 0 else { return }
-                            if onReturnProgress?(min(1, value.translation.width / geometry.size.width)) == true {
-                                isInteractiveReturn = true
-                            }
-                        }
-                        .onEnded { value in
-                            let shouldReturn = allowsReturn && value.startLocation.x >= 0
-                                && value.startLocation.x <= geometry.size.width * 0.37
-                                && value.translation.width >= 56
-                                && value.translation.width > abs(value.translation.height) * 1.5
-                            if isInteractiveReturn {
-                                isInteractiveReturn = false
-                                onReturnEnd?(shouldReturn)
-                            } else if shouldReturn {
-                                onReturn()
-                            }
-                        }
+                    DragGesture(minimumDistance: 18).onEnded { value in
+                        guard allowsReturn, value.startLocation.x >= 0,
+                              value.startLocation.x <= geometry.size.width * 0.37,
+                              value.translation.width >= 56,
+                              value.translation.width > abs(value.translation.height) * 1.5 else { return }
+                        onReturn()
+                    }
                 )
         }
         .ignoresSafeArea()
         .accessibilityHidden(true)
-        .onDisappear {
-            if isInteractiveReturn {
-                isInteractiveReturn = false
-                onReturnEnd?(false)
-            }
-        }
     }
 }
 
 extension View {
+    /// 全屏右滑返回的防误触：手势进行中屏蔽本页点击，结束后自动恢复。
+    /// 与 `hidesNavigationBarCompat(fullScreenBack:)` 搭配使用。
+    func disableMisTouchDuringSwipeBack(_ guardState: SwipeBackGuard) -> some View {
+        allowsHitTesting(!guardState.isActive)
+    }
+
     /// Attach only to a visible reader header, so vertical reading remains scrollable.
     func readerHeaderPullDown(isEnabled: Bool, onExit: @escaping () -> Void) -> some View {
         simultaneousGesture(

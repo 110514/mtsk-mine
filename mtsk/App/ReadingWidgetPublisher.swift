@@ -111,11 +111,12 @@ final class ReadingWidgetPublisher {
             else if local.chapters.indices.contains(local.chapterIndex) { chapter = local.chapters[local.chapterIndex].title }
             else { chapter = String(localized: "正文") }
             return ReadingWidgetCandidate(book: .init(library: .local, bookID: local.id), title: local.title,
-                chapter: chapter, fraction: local.format == .pdf ? nil : local.progression, sourceID: "", coverURL: nil, localPath: path)
+                chapter: chapter, fraction: local.format == .pdf ? nil : local.storedWholeBookProgress,
+                sourceID: "", coverURL: nil, localPath: path)
         }
         guard let online else { return nil }
         let extra = try await container.bookExtraRepository.fetch(bookID: online.bookID)
-        let custom = extra?.customCover.flatMap(BookCustomCoverFiles.url(for:))?.path
+        let custom = extra?.customCover.flatMap { BookCustomCoverFiles.url(for: $0) }?.path
         let title = extra?.customTitle.flatMap { $0.isEmpty ? nil : $0 } ?? online.bookTitle
         return ReadingWidgetCandidate(book: .init(library: .online, bookID: online.bookID), title: title,
             chapter: online.chapterTitle.isEmpty ? String(localized: "正文") : online.chapterTitle,

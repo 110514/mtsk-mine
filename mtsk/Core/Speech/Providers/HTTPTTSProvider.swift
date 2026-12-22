@@ -17,7 +17,7 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
     var capabilities: TTSProviderCapabilities {
         TTSProviderCapabilities(
             supportsStreaming: false,
-            supportsVoiceList: !(profile.voicePackConfig?.availableVoices.isEmpty ?? true),
+            supportsVoiceList: profile.voicePackConfig?.supportsVoiceSelection ?? false,
             supportsVoiceClone: false,
             supportsSSML: false,
             supportsEmotion: false,
@@ -76,9 +76,8 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
     }
 
     func voices() async throws -> [TTSVoice] {
-        let available = profile.voicePackConfig?.availableVoices ?? []
-        if !available.isEmpty {
-            return available.map {
+        if let config = profile.voicePackConfig, config.supportsVoiceSelection {
+            return config.availableVoices.map {
                 TTSVoice(
                     id: $0.id,
                     name: $0.name,
@@ -234,6 +233,20 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
             let analyzer = makeAnalyzer()
             try analyzer.evaluateSourceLogin(from: params)
             syncCookieManagerCredentialsBackToProfileStore(sourceKey: source.bookSourceUrl)
+        }
+    }
+
+    func performFormAction(_ row: LegadoLoginUIRow, values: [String: String],
+                           using service: LegadoAccessActionService) async throws -> URL? {
+        guard let rule = profile.voicePackConfig?.httpRule else {
+            throw TTSServiceError.unconfigured("缺少语音包规则")
+        }
+        return try await runOffCooperativePool {
+            let source = self.makeLegadoSource(from: rule)
+            self.seedCookieManagerCredentialsIfNeeded(sourceKey: source.bookSourceUrl)
+            let url = try service.performLoginButtonAction(source: source, row: row, values: values)
+            self.syncCookieManagerCredentialsBackToProfileStore(sourceKey: source.bookSourceUrl)
+            return url
         }
     }
 
@@ -748,12 +761,27 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
             semaphore.signal()
         }
         task.resume()
-        semaphore.wait()
+        // 性能审查 A1：semaphore.wait() 原先无超时。若 URLSession 完成回调因异常情况
+        // 缺失（系统栈异常、代理挂起等），调用线程会被永久阻塞，听书卡死在当前段落。
+        // 正常路径下 URLSession 自身的 timeoutIntervalForRequest(30s)/ForResource(60s)
+        // 会先触发错误回调，所以这里的显式超时只是兜底：取请求自身 timeoutInterval
+        // （下限 5s，上限 120s），超时后主动取消任务并回收结果。
+        let waitTimeout = min(max(request.timeoutInterval, 5), 120)
+        let waitResult = semaphore.wait(timeout: .now() + waitTimeout)
+        if waitResult == .timedOut {
+            task.cancel()
+            // 取消会触发 dataTask 完成回调（携带 error），再收一个短暂窗口，
+            // 保证 session 状态清理的时序正确。
+            _ = semaphore.wait(timeout: .now() + 2)
+        }
         if !followRedirects {
             effectiveSession.finishTasksAndInvalidate()
         }
         _ = delegateRetainer
 
+        if waitResult == .timedOut, box.error == nil, box.response == nil {
+            throw TTSServiceError.networkFailure("TTS 请求超时（\(Int(waitTimeout))s 无响应，已取消）")
+        }
         if let error = box.error {
             throw TTSServiceError.networkFailure(error.localizedDescription)
         }

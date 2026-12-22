@@ -20,6 +20,7 @@ struct SourceAuthenticationHost: View {
     var loginRejections: SourceLoginRejectionStore? = nil
     var sourceRepository: SQLiteSourceRepository? = nil
     var onInvalidateSourceCache: (([StoredSource]) -> Void)? = nil
+    var onFailedLoginFormWrite: ((SourceFailedLoginFormTransition) -> Void)? = nil
 
     var body: some View {
         Color.clear
@@ -35,6 +36,7 @@ struct SourceAuthenticationHost: View {
                     loginRejections: loginRejections,
                     sourceRepository: sourceRepository,
                     onInvalidateSourceCache: onInvalidateSourceCache,
+                    onFailedLoginFormWrite: onFailedLoginFormWrite,
                     onAuthenticated: {
                         // 同步消费先于 dismiss：dismiss 随时关闭页面，
                         // 但 work 已经拿到，不受影响。
@@ -66,8 +68,18 @@ struct SourceAuthenticationHost: View {
     @MainActor
     private func runResume(_ resumed: (token: SourceAuthResumeToken, action: AuthResumeAction)) async {
         guard coordinator.notifyResuming(token: resumed.token) else { return }
-        let outcome = await XBSRequestCacheContext.$bypassRead.withValue(true) {
+        // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission.withPermit 注释）。
+        // 老系统跳过 bypassRead 标记：登录恢复走默认缓存策略，功能降级不崩。
+        let runResumeAction: () async -> AuthResumeOutcome = {
             await resumed.action.run(resumed.token)
+        }
+        let outcome: AuthResumeOutcome
+        if #available(iOS 17.0, *) {
+            outcome = await XBSRequestCacheContext.$bypassRead.withValue(true) {
+                await runResumeAction()
+            }
+        } else {
+            outcome = await runResumeAction()
         }
         coordinator.notifyResumeCompleted(
             token: resumed.token,

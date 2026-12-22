@@ -39,6 +39,7 @@ struct ReaderRendererHost: View {
     var typesetStyle: ReaderTypesetStyle = .classic
     var dialogueHighlight = ReaderDialogueHighlightSettings()
     let pageTurnAnimationEnabled: Bool
+    var followsSystemReduceMotion: Bool = true
     /// 页内信息可见性（章节标题 / 章节页进度 / 全书百分比 / 时间 / 电池 / 电量）。
     /// 由 SwiftUI 表层一路传进 UIKit 阅读内核，避免内核自己另画一套。
     let pageInfoVisibility: ReaderPageInfoVisibility
@@ -61,11 +62,13 @@ struct ReaderRendererHost: View {
     @Binding var totalPages: Int
     let onConsumeJumpToLast: () -> Void
     let onPageSelectionChange: (ReaderVisiblePageSelection) -> Void
+    var onPageRangesChange: (String, [ReaderPageRange]) -> Void = { _, _ in }
     let onPaginationComplete: (Int) -> Void
     var isChromeVisible: Bool = false
     let onCenterTap: () -> Void
     let onReachLeadingEdge: () -> Void
     let onReachTrailingEdge: () -> Void
+    let slideLoad: ReaderPageTurnPolicy.SlideChapterLoad
     var speechPosition: ReadAloudSpeechPosition? = nil
     var speechFollowMode: ReaderSpeechFollowMode = .following
     var onUserPageNavigation: () -> Void = {}
@@ -80,6 +83,11 @@ struct ReaderRendererHost: View {
     var defersAdjacentPagination = false
     var allowsSwipeUpExit = false
     var onSwipeUpExit: () -> Void = {}
+    var allowsCustomSwipeGestures = false
+    var supportedCustomSwipeActions: Set<ReaderSwipeGestureAction> = Set(ReaderSwipeGestureAction.allCases)
+    var supportedSelectionMenuItems: Set<ReaderSelectionMenuItem> = Set(ReaderSelectionMenuItem.allCases)
+    var onCustomSwipeGesture: (ReaderSwipeDirection, ReaderSwipeGestureAction) -> Void = { _, _ in }
+    var onSwipeHintChange: (ReaderSwipeGestureHintState?) -> Void = { _ in }
     var onReadFromSelection: ((ReaderRoleSelection, String) -> Void)? = nil
     var annotations: [BookAnnotationEntry] = []
     var onSelectionAction: ((ReaderSelectionActionContext, String) -> Void)? = nil
@@ -116,7 +124,8 @@ struct ReaderRendererHost: View {
                 weight: typography.titleFontWeight,
                 wordSpacing: typography.titleWordSpacing,
                 lineSpacing: typography.titleLineSpacing,
-                paragraphSpacing: typography.titleParagraphSpacing,
+                topSpacing: typography.titleTopSpacing,
+                bottomSpacing: typography.titleBottomSpacing,
                 alignment: typography.titleAlignmentRaw == 1 ? .center : (typography.titleAlignmentRaw == 2 ? .right : .left)
             ),
             alignment: alignment,
@@ -124,6 +133,7 @@ struct ReaderRendererHost: View {
             typesetStyle: typesetStyle,
             dialogueHighlight: dialogueHighlight,
             pageTurnAnimationEnabled: pageTurnAnimationEnabled,
+            followsSystemReduceMotion: followsSystemReduceMotion,
             isDoubleColumnOnPad: useDoubleColumnOnPad,
             horizontalPadding: horizontalPadding,
             verticalPadding: verticalPadding,
@@ -139,10 +149,12 @@ struct ReaderRendererHost: View {
             speechPosition: speechPosition,
             speechFollowMode: speechFollowMode,
             onPageSelectionChange: onPageSelectionChange,
+            onPageRangesChange: onPageRangesChange,
             onPaginationComplete: onPaginationComplete,
             onCenterTap: onCenterTap,
             onReachLeadingEdge: onReachLeadingEdge,
             onReachTrailingEdge: onReachTrailingEdge,
+            slideLoad: slideLoad,
             onUserPageNavigation: onUserPageNavigation,
             mediaHTML: mediaHTML,
             contentTitle: contentTitle,
@@ -153,6 +165,11 @@ struct ReaderRendererHost: View {
             defersAdjacentPagination: defersAdjacentPagination,
             allowsSwipeUpExit: allowsSwipeUpExit,
             onSwipeUpExit: onSwipeUpExit,
+            allowsCustomSwipeGestures: allowsCustomSwipeGestures,
+            supportedCustomSwipeActions: supportedCustomSwipeActions,
+            supportedSelectionMenuItems: supportedSelectionMenuItems,
+            onCustomSwipeGesture: onCustomSwipeGesture,
+            onSwipeHintChange: onSwipeHintChange,
             onReadFromSelection: onReadFromSelection,
             annotations: annotations,
             onSelectionAction: onSelectionAction,

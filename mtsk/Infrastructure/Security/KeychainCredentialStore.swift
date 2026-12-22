@@ -152,6 +152,28 @@ final class KeychainCredentialStore: SecureCredentialStoring, @unchecked Sendabl
         return status == errSecSuccess || status == errSecItemNotFound
     }
 
+    /// 全量重置删除该服务下的用户凭据；购买权益使用独立服务，试听额度可单独保留。
+    @discardableResult
+    func removeAll(except preservedAccounts: Set<String> = []) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return true }
+        guard status == errSecSuccess, let items = result as? [[String: Any]] else { return false }
+        var succeeded = true
+        for item in items {
+            guard let account = item[kSecAttrAccount as String] as? String,
+                  !preservedAccounts.contains(account) else { continue }
+            succeeded = remove(account: account) && succeeded
+        }
+        return succeeded
+    }
+
     private func baseQuery(account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,

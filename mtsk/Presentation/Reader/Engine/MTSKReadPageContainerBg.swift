@@ -22,6 +22,7 @@ public final class MTSKReadPageContainerBg: UIViewController {
     private func setupUI() {
         view.backgroundColor = .systemBackground
         bgImageView.contentMode = .scaleToFill
+        bgImageView.isOpaque = true
         bgImageView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(bgImageView)
 
@@ -54,8 +55,14 @@ public final class MTSKReadPageContainerBg: UIViewController {
     /// 核心算法：截取正向页面的位图并执行水平镜像反转，呈现纸质书背面翻卷效果
     public func mirrored(by view: UIView) {
         guard view.bounds.width > 1, view.bounds.height > 1 else { return }
+        loadViewIfNeeded()
 
-        let renderer = UIGraphicsImageRenderer(bounds: view.bounds)
+        let format = UIGraphicsImageRendererFormat.default()
+        if let scale = view.window?.screen.scale, scale > 0 {
+            format.scale = scale
+        }
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(bounds: view.bounds, format: format)
         let snapshot = renderer.image { ctx in
             view.layer.render(in: ctx.cgContext)
         }

@@ -6,8 +6,6 @@
 	<string>$(MTSK_BUILD_CHANNEL)</string>
 	<key>MTSKTestFlightPro</key>
 	<string>$(MTSK_TESTFLIGHT_PRO)</string>
-	<key>MTSKOfficialSpeechConfigurationURL</key>
-	<string>$(MTSK_OFFICIAL_SPEECH_CONFIG_URL)</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
@@ -46,6 +44,8 @@
 				<string>mtsk</string>
 				<string>legado</string>
 				<string>yuedu</string>
+				<string>xiangse</string>
+				<string>xsreader</string>
 			</array>
 		</dict>
 	</array>
@@ -186,6 +186,42 @@
 				<string>com.mantou.mtsk.voicepack</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>红笺墨语备份</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.mantou.mtsk.backup</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>红笺墨语组合备份</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.mantou.mtsk.backup-archive</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>红笺墨语配置文件</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.mtsk.config-transfer</string>
+			</array>
+		</dict>
 	</array>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
@@ -198,6 +234,8 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于在同一 Wi-Fi 下接收你上传的书籍和字体，以及访问你配置的局域网书源与 WebDAV 服务。</string>
+	<key>NSCameraUsageDescription</key>
+	<string>用于扫描书源二维码以快速导入书源。</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>com.mtsk.webdav.backup.refresh</string>
@@ -290,6 +328,74 @@
 				<key>public.filename-extension</key>
 				<array>
 					<string>mtskvoice</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.json</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>红笺墨语备份</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.mantou.mtsk.backup</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>mtskbackup</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/json</string>
+					<string>application/octet-stream</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.zip-archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>红笺墨语组合备份</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.mantou.mtsk.backup-archive</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>mtskarchive</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/zip</string>
+					<string>application/octet-stream</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.json</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>红笺墨语配置文件</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.mtsk.config-transfer</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>mtskconfig</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/json</string>
 				</array>
 			</dict>
 		</dict>

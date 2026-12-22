@@ -106,7 +106,7 @@ enum PremiumFeature: String, CaseIterable, Sendable, Hashable {
     }
 
     static func marketedFeatures(for entitlement: PremiumEntitlement) -> [PremiumFeature] {
-        [.multiRoleListening, .customThirdPartyTTS, .officialUnlimitedListening,
+        [.multiRoleListening, .customThirdPartyTTS,
          .premiumThemes, .themeImport, .customFonts, .readerWallpaper, .readerBookAppearance, .alternateAppIcons,
          .dialogueHighlight, .backupExport, .iCloudBackup]
             .filter { $0.requiredEntitlement == entitlement }

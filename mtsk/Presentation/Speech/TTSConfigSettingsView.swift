@@ -15,7 +15,6 @@ struct TTSConfigSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var store = TTSProfileStore.shared
     @ObservedObject private var session = ReadAloudSessionStore.shared
-    @ObservedObject private var officialQuota = OfficialListeningQuotaStore.shared
     @AppStorage(ReadAloudPositionPreference.defaultsKey) private var positionPreference = ReadAloudPositionPreference.ask
     @AppStorage(SpeechListeningQuickStart.defaultsKey) private var defaultsForNewBooks: Data?
 
@@ -46,6 +45,21 @@ struct TTSConfigSettingsView: View {
     @State private var draftEnableContinuousSynthesis: Bool = true
     @State private var draftEnableAdaptiveDirector: Bool = false
 
+    /// Identity of the draft configuration a fetched model list belongs to.
+    /// A response is only applied while the draft still matches this source,
+    /// so switching endpoint/provider/credential mid-flight cannot leak the
+    /// previous configuration's models into the current draft.
+    private struct RemoteModelsSource: Equatable {
+        var kind: TTSProviderKind
+        var endpoint: String
+        var apiKey: String
+    }
+
+    @State private var remoteModels: [String] = []
+    @State private var remoteModelsSource: RemoteModelsSource?
+    @State private var modelFetchGeneration = 0
+    @State private var isFetchingModels = false
+    @State private var modelFetchMessage: String?
     @State private var isTestingConnection = false
     @State private var testResultMessage: String = ""
     @State private var showTestResult = false
@@ -109,6 +123,11 @@ struct TTSConfigSettingsView: View {
             } else if draftKind == .httpTTS || draftKind == .localModel {
                 draftKind = store.activeProfile.kind
             }
+        }
+        .onChangeCompat(of: draftKind) { _ in invalidateRemoteModels() }
+        .onChangeCompat(of: draft.endpoint) { _ in invalidateRemoteModels() }
+        .onChangeCompat(of: providerDrafts[.openAICompatible]?.credentials["apiKey"] ?? "") { _ in
+            invalidateRemoteModels()
         }
         .navigationTitle("听书设置")
         .navigationBarTitleDisplayMode(.inline)
@@ -225,13 +244,7 @@ struct TTSConfigSettingsView: View {
 
     @ViewBuilder
     private var modelSelectionSection: some View {
-        let officialSubtitle = SpeechAccessPolicy.hasUnlimitedOfficialListening()
-            ? String(localized: "角色识别与语音合成")
-            : String(localized: "每日试听 30 分钟 · \(officialQuota.remainingSummaryText())")
         Section(header: Text("语音模型"), footer: Text("修改语音模型和播放设置后，点右上角「保存」生效。")) {
-            modelRow(title: "官方模型", subtitle: officialSubtitle, icon: "waveform",
-                     isSelected: draftOfficial, locked: false) { draftOfficial = true }
-                .accessibilityIdentifier("tts.official.select")
             modelRow(
                 title: "自定义小米 MiMo",
                 subtitle: "拟真 AI 语音 · 支持官方音色 (BYOK)",
@@ -478,6 +491,38 @@ struct TTSConfigSettingsView: View {
                         .multilineTextAlignment(.trailing)
                 }
 
+                if draftKind == .openAICompatible {
+                    if !remoteModels.isEmpty, remoteModelsSource == currentRemoteModelsSource {
+                        Picker("服务端模型", selection: draftFieldBinding(\.model)) {
+                            if !draft.model.isEmpty, !remoteModels.contains(draft.model) {
+                                Text(draft.model).tag(draft.model)
+                            }
+                            ForEach(remoteModels, id: \.self) { model in
+                                Text(model).tag(model)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                    }
+                    Button {
+                        fetchRemoteModels()
+                    } label: {
+                        if isFetchingModels {
+                            HStack {
+                                ProgressView()
+                                Text("正在获取模型列表…")
+                            }
+                        } else {
+                            Text(remoteModels.isEmpty ? "获取模型列表" : "重新获取模型列表")
+                        }
+                    }
+                    .disabled(isFetchingModels)
+                    if let modelFetchMessage {
+                        Text(modelFetchMessage)
+                            .appChromeFont(size: 11)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 HStack {
                     Text("音色标识")
                         .frame(width: 80, alignment: .leading)
@@ -611,6 +656,55 @@ struct TTSConfigSettingsView: View {
 
     private func draftVoiceBinding() -> Binding<String> {
         draftFieldBinding(\.voice)
+    }
+
+    /// Source identity for the model list of the current draft.
+    private var currentRemoteModelsSource: RemoteModelsSource {
+        let endpoint = draft.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        return RemoteModelsSource(
+            kind: draftKind,
+            endpoint: endpoint.isEmpty ? "https://api.openai.com/v1" : endpoint,
+            apiKey: currentDraftCredential("apiKey", kind: .openAICompatible)
+        )
+    }
+
+    /// Drop any fetched/in-flight model list: it belongs to a previous
+    /// draft configuration and must not be shown or selected for this one.
+    private func invalidateRemoteModels() {
+        modelFetchGeneration += 1
+        remoteModels = []
+        remoteModelsSource = nil
+        isFetchingModels = false
+        modelFetchMessage = nil
+    }
+
+    /// BYOK: pull `GET /v1/models` from the draft endpoint so the model
+    /// can be picked instead of typed; failure keeps the text field.
+    /// The result is bound to the source configuration captured at fetch
+    /// time; if the draft changed meanwhile, the response is discarded.
+    private func fetchRemoteModels() {
+        let source = currentRemoteModelsSource
+        modelFetchGeneration += 1
+        let generation = modelFetchGeneration
+        isFetchingModels = true
+        modelFetchMessage = nil
+        Task {
+            let provider = OpenAICompatibleTTSProvider(
+                baseURL: source.endpoint,
+                apiKeyProvider: { source.apiKey }
+            )
+            let models = (try? await provider.models()) ?? []
+            await MainActor.run {
+                guard generation == modelFetchGeneration,
+                      source == currentRemoteModelsSource else { return }
+                isFetchingModels = false
+                remoteModels = models
+                remoteModelsSource = models.isEmpty ? nil : source
+                modelFetchMessage = models.isEmpty
+                    ? String(localized: "未获取到模型列表，可继续手动填写模型名称。")
+                    : String(localized: "已获取 \(models.count) 个模型，可在上方选择。")
+            }
+        }
     }
 
     private func draftCredentialBinding(kind: TTSProviderKind, id: String) -> Binding<String> {

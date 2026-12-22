@@ -72,7 +72,7 @@ final class WebDAVBackgroundSyncScheduler {
         let defaults = UserDefaults.standard
         let endpoint = defaults.string(forKey: "webdav.endpoint") ?? ""
         let username = defaults.string(forKey: "webdav.username") ?? ""
-        let password = WebDAVCredentialStore.password(for: endpoint)
+        let password = WebDAVCredentialStore.password(for: endpoint, username: username)
         let enabled = defaults.bool(forKey: "webdav.autoSync")
         let intervalHours = max(defaults.integer(forKey: "webdav.autoSyncIntervalHours"), 1)
         let configuration = WebDAVBackupConfiguration(
@@ -81,6 +81,23 @@ final class WebDAVBackgroundSyncScheduler {
             password: password
         )
 
+        final class CompletionGuard: @unchecked Sendable {
+            private let lock = NSLock()
+            private var completed = false
+
+            func finish(_ task: BGAppRefreshTask, success: Bool) {
+                lock.lock()
+                guard !completed else {
+                    lock.unlock()
+                    return
+                }
+                completed = true
+                lock.unlock()
+                task.setTaskCompleted(success: success)
+            }
+        }
+
+        let completionGuard = CompletionGuard()
         let syncTask = Task { @MainActor in
             let viewModel = MeViewModel(
                 sourceRepository: container.sourceRepository,
@@ -96,16 +113,17 @@ final class WebDAVBackgroundSyncScheduler {
                 bookDataStore: container.backupBookDataStore,
                 premiumGate: container.premiumGate
             )
-            await viewModel.performWebDAVAutoSyncIfNeeded(
+            let outcome = await viewModel.performWebDAVAutoSyncIfNeeded(
                 configuration: configuration,
                 enabled: enabled,
                 intervalHours: intervalHours
             )
-            refreshTask.setTaskCompleted(success: true)
+            completionGuard.finish(refreshTask, success: !Task.isCancelled && outcome.backgroundTaskSucceeded)
         }
 
         refreshTask.expirationHandler = {
             syncTask.cancel()
+            completionGuard.finish(refreshTask, success: false)
         }
     }
     #endif

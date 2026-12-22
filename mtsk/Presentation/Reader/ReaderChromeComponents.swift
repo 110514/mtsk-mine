@@ -260,6 +260,42 @@ struct ReaderAssetButtonStyle: ButtonStyle {
     }
 }
 
+/// 在线阅读器与本地阅读器共用的顶栏书签按钮。
+/// 纸墨皮肤使用 SF Symbol，经典皮肤使用位图资源，尺寸、配色与按压反馈都保持一致。
+struct ReaderTopBarBookmarkButton: View {
+    let isBookmarked: Bool
+    let accessibilityLabel: String
+    let action: () -> Void
+
+    var body: some View {
+        if AppSkinLayout.active.readerBars.isInk {
+            Button {
+                AppHaptics.light()
+                action()
+            } label: {
+                Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                    .appChromeFont(size: 17, weight: .medium)
+                    .foregroundStyle(isBookmarked ? InkReader.accent : InkReader.text.opacity(0.88))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(InkReaderPressStyle())
+            .accessibilityLabel(accessibilityLabel)
+        } else {
+            Button(action: action) {
+                Image(isBookmarked ? "target_shoucang_hl" : "target_shoucang")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 34, height: 34)
+                    .frame(width: 44, height: ReadingChromeStyle.topBarHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(ReaderAssetButtonStyle(highlightedAssetName: "target_shoucang_hl", imageSize: 34))
+            .accessibilityLabel(accessibilityLabel)
+        }
+    }
+}
+
 struct ReaderToolbarProgressSlider: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -498,25 +534,20 @@ struct ReaderFloatingActionColumn: View {
     }
 }
 
-/// 纸墨：深灰实心圆、白字；灯下：一枚纸色圆片、墨色字、发丝描边，和正文同一张纸。
+/// 正文右侧悬浮圆钮：统一走 appGlass。灯下保留纸面（不透明纸色圆片），其余主题是原生玻璃。
 private struct FloatingCircleFace: ViewModifier {
     let paper: Bool
     func body(content: Content) -> some View {
-        if paper {
-            content
-                .foregroundStyle(InkReader.text)
-                .frame(width: 48, height: 48)
-                .background(Circle().fill(InkReader.glassTint))
-                .overlay(Circle().strokeBorder(InkChrome.rim, lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.08), radius: 8, x: 0, y: 3)
-        } else {
-            content
-                .foregroundStyle(InkReader.text)
-                .frame(width: 52, height: 52)
-                .background(Circle().fill(InkReader.glassTint))
-                .overlay(Circle().strokeBorder(InkChrome.rim, lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.14), radius: 8, x: 0, y: 3)
-        }
+        content
+            .foregroundStyle(InkReader.text)
+            .frame(width: paper ? 48 : 52, height: paper ? 48 : 52)
+            .appGlass(
+                in: Circle(),
+                fallback: InkReader.glassTint,
+                interactive: true,
+                opaqueFallback: InkReader.glassTint,
+                forceOpaque: paper
+            )
     }
 }
 
@@ -569,25 +600,31 @@ struct ReaderFloatingCircleButton: View {
 struct WKJBatteryView: View {
     let level: Double
     let tintColor: Color
+    var scale: CGFloat = 1.0
 
     var body: some View {
-        HStack(spacing: 1.2) {
+        let s = scale.isFinite ? max(0.5, scale) : 1.0
+        let clamped = max(0, min(1, level))
+        let bodyWidth = 19 * s
+        let bodyHeight = 9 * s
+        let fillMaxWidth = 16 * s
+        let fillHeight = 6.2 * s
+        HStack(spacing: 1.2 * s) {
             ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 1.8, style: .continuous)
-                    .stroke(tintColor, lineWidth: 0.9)
-                    .frame(width: 19, height: 9)
-                RoundedRectangle(cornerRadius: 0.9, style: .continuous)
+                RoundedRectangle(cornerRadius: 1.8 * s, style: .continuous)
+                    .stroke(tintColor, lineWidth: max(0.8, 0.9 * s))
+                    .frame(width: bodyWidth, height: bodyHeight)
+                RoundedRectangle(cornerRadius: 0.9 * s, style: .continuous)
                     .fill(tintColor)
-                    .frame(width: max(1.5, 16 * CGFloat(max(0, min(1, level)))), height: 6.2)
-                    .padding(.leading, 1.4)
+                    .frame(width: max(1.5 * s, fillMaxWidth * CGFloat(clamped)), height: fillHeight)
+                    .padding(.leading, 1.4 * s)
             }
-            RoundedRectangle(cornerRadius: 0.6, style: .continuous)
+            RoundedRectangle(cornerRadius: 0.6 * s, style: .continuous)
                 .fill(tintColor)
-                .frame(width: 1.6, height: 4.2)
+                .frame(width: 1.6 * s, height: 4.2 * s)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("电池电量")
-        .accessibilityValue("\(Int((max(0, min(1, level)) * 100).rounded()))%")
+        .accessibilityValue("\(Int((clamped * 100).rounded()))%")
     }
 }
-

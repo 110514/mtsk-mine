@@ -4,8 +4,8 @@
 //
 //  内购权益的唯一来源。
 //
-//  - 购买权益来自 StoreKit 已验证交易。终身版可从本机缓存延续，订阅以当前 StoreKit 为准。
-//  - 匹配的退款交易撤销终身版，订阅到期后失效。TestFlight 的测试授权单独计算。
+//  - 购买权益来自 StoreKit 当前的已验证交易。本机记录仅用于阻止已撤销的交易恢复权益。
+//  - 匹配的退款交易撤销终身版，订阅到期后失效。TestFlight 同样要求已验证的内购。
 //  - 挂锁只锁动作，不删用户数据（见计划文档）。
 //  - 启动时 `start()` 开始监听 `Transaction.updates`，兑换码、别的设备购买、退款都会自动刷新。
 //  - 订阅到期不一定有交易事件（例如离线时）：按最近的到期时间定时重算，回到前台也重算一次。
@@ -28,8 +28,11 @@ final class EntitlementStore: ObservableObject {
 
     @Published private(set) var entitlements: Set<PremiumEntitlement> = []
     @Published private(set) var purchasedEntitlements: Set<PremiumEntitlement> = []
-    /// 首次 StoreKit 查询和本机终身记录均已读取，门禁可以执行降级。
+    /// 首次 StoreKit 查询和本机撤销记录已读取，门禁可以给出本次启动的结论。
     @Published private(set) var hasResolvedEntitlements = false
+    /// 这次进程里真正拿到了 StoreKit 的当前交易结果。降级（回退 Pro 主题 / 字体）只认它，
+    /// 免得续订用户因旧快照的到期时间在冷启动时被误降级。
+    @Published private(set) var hasResolvedStoreKit = false
     @Published private(set) var products: [PremiumProductInfo] = []
     @Published private(set) var productsState: ProductsState = .idle
     /// 正在购买的产品 ID；同一时间只允许一笔。
@@ -44,9 +47,8 @@ final class EntitlementStore: ObservableObject {
     private let now: () -> Date
     private let buildPolicy: PremiumBuildPolicy
     private let lifetimeCache: LifetimeEntitlementCache?
+    private let snapshotCache: EntitlementSnapshotCache?
     private var currentSnapshots: [PremiumTransactionSnapshot] = []
-    private var currentStoreKitEntitlements: Set<PremiumEntitlement> = []
-    private var hasResolvedStoreKit = false
     private var updatesTask: Task<Void, Never>?
     private var expirationTask: Task<Void, Never>?
     private var foregroundObserver: NSObjectProtocol?
@@ -55,14 +57,26 @@ final class EntitlementStore: ObservableObject {
     init(client: PremiumStoreClient, logger: AppLogger? = nil, now: @escaping () -> Date = Date.init,
          offeredProducts: [PremiumProduct] = PremiumProduct.offered,
          buildPolicy: PremiumBuildPolicy = .current,
-         lifetimeCache: LifetimeEntitlementCache? = nil) {
+         lifetimeCache: LifetimeEntitlementCache? = nil,
+         snapshotCache: EntitlementSnapshotCache? = nil) {
         self.client = client
         self.offeredProducts = offeredProducts
         self.logger = logger
         self.now = now
         self.buildPolicy = buildPolicy
         self.lifetimeCache = buildPolicy == .storeKit ? lifetimeCache : nil
-        self.entitlements = buildPolicy.previewEntitlements
+        self.snapshotCache = buildPolicy == .storeKit ? snapshotCache : nil
+        if buildPolicy == .selfSigned {
+            self.entitlements = Set(PremiumEntitlement.allCases)
+        } else {
+            lifetimeCache?.loadIfNeeded()
+            if lifetimeCache?.hasInstallationPurchase == true {
+                entitlements = [.pro]
+            }
+            if snapshotCache?.load() != nil {
+                log("loaded previous StoreKit summary, awaiting current transactions")
+            }
+        }
     }
 
     /// 停止监听（测试用；App 内这个 store 与进程同寿）。
@@ -89,22 +103,25 @@ final class EntitlementStore: ObservableObject {
 
     var proAccessSource: ProAccessSource {
         if isSelfSignedBuild { return .selfSigned }
-        if purchasedEntitlements.contains(.pro) { return .purchase }
-        return buildPolicy == .testFlight ? .testFlight : .none
+        if entitlements.contains(.pro) { return .purchase }
+        return .none
     }
 
     var proStatusText: String {
         switch proAccessSource {
         case .none: return ""
         case .purchase: return PremiumEntitlement.pro.title
-        case .testFlight: return "测试版 Pro 已开放"
         case .selfSigned: return "全功能已开放"
         }
     }
 
     var isSelfSignedBuild: Bool { buildPolicy == .selfSigned }
 
-    /// Preview Pro is known at startup; other entitlements still wait for StoreKit.
+    /// 权威结论已就绪：StoreKit 本次已返回，且本机撤销记录已读（或无需读取）。
+    var hasAuthoritativeEntitlements: Bool {
+        hasResolvedStoreKit && lifetimeCache?.hasLoaded != false
+    }
+
     func hasResolvedAccess(to feature: PremiumFeature) -> Bool {
         isUnlocked(feature) ||
             (feature.requiredEntitlement == .pro ? hasResolvedEntitlements : hasResolvedStoreKit)
@@ -145,8 +162,6 @@ final class EntitlementStore: ObservableObject {
     func refreshEntitlements() async {
         if isSelfSignedBuild { hasResolvedEntitlements = true; return }
         lifetimeCache?.loadIfNeeded()
-        // Publish an already verified local grant while StoreKit is querying.
-        publishEntitlements()
         refreshGeneration += 1
         let generation = refreshGeneration
         async let revocations = lifetimeCache == nil ? [] : client.lifetimeRevocations()
@@ -161,26 +176,41 @@ final class EntitlementStore: ObservableObject {
         currentSnapshots = snapshots
         hasResolvedStoreKit = true
         publishEntitlements()
+        // 只回写来自 StoreKit 的最终结果；写入失败只影响下次冷启动速度。
+        if lifetimeCache?.hasLoaded != false {
+            snapshotCache?.save(grants: Self.grants(from: permittedSnapshots), resolvedAt: now())
+        }
         let current = now()
         scheduleExpirationCheck(at: Self.nextExpiration(from: snapshots, now: current), now: current)
     }
 
-    private func publishEntitlements() {
-        let permittedSnapshots = currentSnapshots.filter { snapshot in
+    /// 当前交易里没有被本机撤销记录否决的部分。
+    private var permittedSnapshots: [PremiumTransactionSnapshot] {
+        currentSnapshots.filter { snapshot in
             guard let record = snapshot.lifetimeRecord else { return true }
             return lifetimeCache?.permits(record) ?? true
         }
-        currentStoreKitEntitlements = Self.resolveEntitlements(from: permittedSnapshots, now: now())
-        var purchased = currentStoreKitEntitlements
-        if lifetimeCache?.hasAccess == true { purchased.insert(.pro) }
+    }
+
+    private func publishEntitlements() {
+        let purchased = Self.resolveEntitlements(from: permittedSnapshots, now: now())
         if purchased != purchasedEntitlements { purchasedEntitlements = purchased }
-        let resolved = purchased.union(buildPolicy.previewEntitlements)
-        if resolved != entitlements {
-            log("entitlements changed \(Self.describe(entitlements)) -> \(Self.describe(resolved))")
-            entitlements = resolved
+        var effective = purchased
+        if lifetimeCache?.hasInstallationPurchase == true { effective.insert(.pro) }
+        if effective != entitlements {
+            log("entitlements changed \(Self.describe(entitlements)) -> \(Self.describe(effective))")
+            entitlements = effective
         }
         if hasResolvedStoreKit, lifetimeCache?.hasLoaded != false, !hasResolvedEntitlements {
             hasResolvedEntitlements = true
+        }
+    }
+
+    /// 把已验证、未撤销的交易转成可缓存的最小凭据。
+    private static func grants(from snapshots: [PremiumTransactionSnapshot]) -> [EntitlementGrant] {
+        snapshots.compactMap { snapshot in
+            guard snapshot.revocationDate == nil, PremiumProduct(rawValue: snapshot.productID) != nil else { return nil }
+            return EntitlementGrant(productID: snapshot.productID, expirationDate: snapshot.accessExpirationDate)
         }
     }
 
@@ -286,19 +316,14 @@ final class EntitlementStore: ObservableObject {
         do {
             try await client.sync()
             await refreshEntitlements()
-            if purchasedEntitlements.contains(.pro), !currentStoreKitEntitlements.contains(.pro) {
-                let retained = "当前 Apple ID 未找到 Pro 购买记录，本机已保留此前验证的 Pro。"
-                message = currentStoreKitEntitlements.isEmpty
-                    ? retained
-                    : "已恢复：\(Self.describeForUser(currentStoreKitEntitlements))。\(retained)"
-            } else if currentStoreKitEntitlements.isEmpty, !hasResolvedEntitlements {
+            if purchasedEntitlements.isEmpty, !hasResolvedEntitlements {
                 message = "暂时无法确认购买权益，请稍后重试。"
-            } else if currentStoreKitEntitlements.isEmpty {
-                message = proAccessSource == .testFlight
-                    ? "没有找到购买记录；测试版 Pro 已自动开放。"
-                    : String(localized: "没有找到这个 Apple ID 下的购买记录。如果之前是用其他 Apple ID 购买的，请先在 App Store 切回原购买账号打开或恢复一次，之后再切回当前账号即可继续使用。")
+            } else if !purchasedEntitlements.contains(.pro), has(.pro) {
+                message = "当前 Apple 账号未找到 Pro 购买记录，本次安装已保留此前验证的 Pro。"
+            } else if purchasedEntitlements.isEmpty {
+                message = String(localized: "没有找到这个 Apple ID 下的购买记录。请使用购买时的 Apple ID 登录 App Store，再点「恢复购买」。")
             } else {
-                message = "已恢复：\(Self.describeForUser(currentStoreKitEntitlements))。"
+                message = "已恢复：\(Self.describeForUser(purchasedEntitlements))。"
             }
             log("restore finished \(Self.describe(purchasedEntitlements))")
         } catch {

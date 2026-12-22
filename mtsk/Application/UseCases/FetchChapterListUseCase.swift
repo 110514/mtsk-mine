@@ -166,15 +166,33 @@ struct FetchChapterListUseCase {
             listRule: listRule,
             reverseToc: LegadoSourceActionRunner.isReverseToc(context)
         ) else { return [] }
-        let (chapters, _) = try await LegadoSourceActionRunner.$catalogHeadLimit.withValue(max(1, limit)) {
-            try await self.runner.runChapterList(
+        // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission.withPermit 注释）。
+        // 老系统跳过 headLimit 标记：目录按完整列表解析，懒加载前缀优化降级不崩。
+        let (chapters, _) = try await loadChapterListWithHeadLimit(context: context, source: source, chapterListURL: chapterListURL, limit: limit)
+        return filterPlausibleChapterList(ReaderCatalogOrder.normalize(chapters), chapterListURL: chapterListURL)
+    }
+
+    /// 目录加载的 TaskLocal 兼容封装：iOS 16.4+ 传 headLimit，老系统直接执行。
+    private func loadChapterListWithHeadLimit(
+        context: [String: String], source: StoredSource, chapterListURL: String, limit: Int
+    ) async throws -> ([ChapterItem], SourceRunReport) {
+        if #available(iOS 17.0, *) {
+            return try await LegadoSourceActionRunner.$catalogHeadLimit.withValue(max(1, limit)) {
+                try await self.runner.runChapterList(
+                    source: source.normalized,
+                    inputURL: chapterListURL,
+                    book: context,
+                    runPreUpdateJs: true
+                )
+            }
+        } else {
+            return try await runner.runChapterList(
                 source: source.normalized,
                 inputURL: chapterListURL,
                 book: context,
                 runPreUpdateJs: true
             )
         }
-        return filterPlausibleChapterList(ReaderCatalogOrder.normalize(chapters), chapterListURL: chapterListURL)
     }
 
     /// Returns a stable prefix as soon as the requested chapter and its next
@@ -214,9 +232,18 @@ struct FetchChapterListUseCase {
         openingTarget: ReaderCatalogSessionStore.Target? = nil
     ) async throws -> ([ChapterItem], SourceRunReport) {
         if forceRefresh {
-            return try await LegadoSourceActionRunner.$catalogProgress.withValue(nil) {
-                try await executeUnshared(sourceID: sourceID, chapterListURL: chapterListURL,
-                    forceRefresh: true, refreshContext: refreshContext, bookContext: bookContext)
+            // catalogProgress 为 @Sendable async 闭包类型，先单独对齐 Swift 6 的 @backDeployed(before: iOS 18.0) 边界；
+            // iOS 18 以下跳过 TaskLocal 绑定直接执行，待真机验证后再决定是否扩大范围或改用具名包装类型。
+            let run = { try await self.executeUnshared(sourceID: sourceID, chapterListURL: chapterListURL,
+                forceRefresh: true, refreshContext: refreshContext, bookContext: bookContext) }
+            if #available(iOS 18.0, *) {
+                logger?.logRuntime("[detail.stage] stage=catalogSessionEnter sourceID=\(sourceID) forceRefresh=true usesCatalogProgress=true", category: "diagnostic", level: .info)
+                return try await LegadoSourceActionRunner.$catalogProgress.withValue(nil) {
+                    try await run()
+                }
+            } else {
+                logger?.logRuntime("[detail.stage] stage=catalogSessionEnter sourceID=\(sourceID) forceRefresh=true usesCatalogProgress=false", category: "diagnostic", level: .info)
+                return try await run()
             }
         }
         guard let source = try await sourceRepository.resolveBookSource(alias: sourceID) else {
@@ -228,8 +255,17 @@ struct FetchChapterListUseCase {
         let targetScope = target.map { "\($0.url)::\($0.title)" } ?? ""
         let key = "\(sourceID)::\(normalizedChapterURLMatchText(chapterListURL))::rules=\(Self.ruleFingerprint(source))::ctx=\(scope)::target=\(targetScope)"
         let result = try await ChapterListInFlightStore.shared.value(for: key, target: openingTarget) { publish in
-            try await LegadoSourceActionRunner.$catalogProgress.withValue(publish) {
-                try await executeUnshared(sourceID: sourceID, chapterListURL: chapterListURL,
+            // catalogProgress 为 @Sendable async 闭包类型，先单独对齐 Swift 6 的 @backDeployed(before: iOS 18.0) 边界；
+            // iOS 18 以下直接执行而不传递进度发布器：目录照常加载，仅失去流式前缀共享。
+            if #available(iOS 18.0, *) {
+                logger?.logRuntime("[detail.stage] stage=catalogSessionEnter sourceID=\(sourceID) forceRefresh=false openingTarget=\(openingTarget != nil) usesCatalogProgress=true", category: "diagnostic", level: .info)
+                return try await LegadoSourceActionRunner.$catalogProgress.withValue(publish) {
+                    try await executeUnshared(sourceID: sourceID, chapterListURL: chapterListURL,
+                        refreshContext: refreshContext, bookContext: bookContext)
+                }
+            } else {
+                logger?.logRuntime("[detail.stage] stage=catalogSessionEnter sourceID=\(sourceID) forceRefresh=false openingTarget=\(openingTarget != nil) usesCatalogProgress=false", category: "diagnostic", level: .info)
+                return try await executeUnshared(sourceID: sourceID, chapterListURL: chapterListURL,
                     refreshContext: refreshContext, bookContext: bookContext)
             }
         }
@@ -252,6 +288,7 @@ struct FetchChapterListUseCase {
         refreshContext: ChapterListRefreshContext? = nil,
         bookContext: [String: String] = [:]
     ) async throws -> ([ChapterItem], SourceRunReport) {
+        logger?.logRuntime("[detail.stage] stage=catalogParseEnter sourceID=\(sourceID) forceRefresh=\(forceRefresh) hasURL=\(!chapterListURL.isEmpty)", category: "diagnostic", level: .info)
         let trace = logger.map { ReaderOpeningTrace(logger: $0) }
         trace?.mark("catalogCacheLookup")
         defer { trace?.mark("catalogUseCaseFinished") }

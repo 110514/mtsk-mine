@@ -39,36 +39,74 @@ enum ReaderStatusBarVisibility: Int, CaseIterable, Identifiable {
 }
 
 struct ReaderStatusBarSettings: View {
+    var segmentedStyle: AppSegmentedStyle = .surface
     @AppStorage("r_statusBarStatus") private var storedMode = 0
     @AppStorage(ReaderStatusBarVisibility.defaultsKey) private var storedVisibility = -1
 
     var body: some View {
-        Picker("状态栏显示", selection: Binding(
-            get: { ReaderStatusBarVisibility.stored(storedVisibility, legacyMode: .stored(storedMode)) },
-            set: { storedVisibility = $0.rawValue }
-        )) {
-            ForEach(ReaderStatusBarVisibility.allCases) { visibility in
-                Text(visibility.title).tag(visibility)
-            }
-        }
-        .pickerStyle(.segmented)
-        .accessibilityIdentifier("reader.systemStatusBar.visibility")
-        Picker("状态栏颜色", selection: Binding(
-            get: { storedMode == 1 || storedMode == 3 ? storedMode : ReaderStatusBarMode.automatic.rawValue },
-            set: { value in
-                // Materialize legacy visibility before changing the old color/visibility value.
-                if ReaderStatusBarVisibility(rawValue: storedVisibility) == nil {
-                    storedVisibility = ReaderStatusBarVisibility.stored(storedVisibility, legacyMode: .stored(storedMode)).rawValue
+        AppSegmentedControl(
+            options: ReaderStatusBarVisibility.allCases.map { ($0, $0.title) },
+            selection: Binding(
+                get: { ReaderStatusBarVisibility.stored(storedVisibility, legacyMode: .stored(storedMode)) },
+                set: { storedVisibility = $0.rawValue }
+            ),
+            style: segmentedStyle,
+            height: 32,
+            accessibilityIdentifier: "reader.systemStatusBar.visibility"
+        )
+        AppSegmentedControl(
+            options: [
+                (ReaderStatusBarMode.automatic.rawValue, String(localized: "随背景")),
+                (ReaderStatusBarMode.light.rawValue, String(localized: "白色")),
+                (ReaderStatusBarMode.dark.rawValue, String(localized: "黑色"))
+            ],
+            selection: Binding(
+                get: { storedMode == 1 || storedMode == 3 ? storedMode : ReaderStatusBarMode.automatic.rawValue },
+                set: { value in
+                    // Materialize legacy visibility before changing the old color/visibility value.
+                    if ReaderStatusBarVisibility(rawValue: storedVisibility) == nil {
+                        storedVisibility = ReaderStatusBarVisibility.stored(storedVisibility, legacyMode: .stored(storedMode)).rawValue
+                    }
+                    storedMode = value
                 }
-                storedMode = value
-            }
-        )) {
-            Text("随背景").tag(ReaderStatusBarMode.automatic.rawValue)
-            Text("白色").tag(ReaderStatusBarMode.light.rawValue)
-            Text("黑色").tag(ReaderStatusBarMode.dark.rawValue)
+            ),
+            style: segmentedStyle,
+            height: 32,
+            accessibilityIdentifier: "reader.systemStatusBar.mode"
+        )
+    }
+}
+
+enum ReaderSystemStatusBarPolicy {
+    static func resolved(
+        storedMode: Int,
+        storedVisibility: Int,
+        menuVisible: Bool,
+        backgroundColor: Color?,
+        inheritedScheme: ColorScheme
+    ) -> (hidden: Bool, colorScheme: ColorScheme?) {
+        let mode = ReaderStatusBarMode.stored(storedMode)
+        let visibility = ReaderStatusBarVisibility.stored(storedVisibility, legacyMode: mode)
+        let hidden = visibility.isHidden(menuVisible: menuVisible)
+        let colorScheme: ColorScheme?
+        if hidden {
+            colorScheme = nil
+        } else {
+            colorScheme = mode.colorScheme ?? automaticColorScheme(
+                backgroundColor: backgroundColor,
+                inheritedScheme: inheritedScheme
+            )
         }
-        .pickerStyle(.segmented)
-        .accessibilityIdentifier("reader.systemStatusBar.mode")
+        return (hidden: hidden, colorScheme: colorScheme)
+    }
+
+    static func automaticColorScheme(backgroundColor: Color?, inheritedScheme: ColorScheme) -> ColorScheme {
+        guard let backgroundColor else { return inheritedScheme }
+        let traits = UITraitCollection(userInterfaceStyle: inheritedScheme == .dark ? .dark : .light)
+        guard let luminance = MTSKLightWipeTransitionSpec.relativeLuminance(
+            of: UIColor(backgroundColor), traitCollection: traits
+        ) else { return inheritedScheme }
+        return luminance < 0.5 ? .dark : .light
     }
 }
 
@@ -84,22 +122,17 @@ private struct ReaderSystemStatusBarModifier: ViewModifier {
     @AppStorage(ReaderStatusBarVisibility.defaultsKey) private var storedVisibility = -1
 
     func body(content: Content) -> some View {
-        let mode = ReaderStatusBarMode.stored(storedMode)
-        let visibility = ReaderStatusBarVisibility.stored(storedVisibility, legacyMode: mode)
-        let hidden = visibility.isHidden(menuVisible: menuVisible)
+        let resolved = ReaderSystemStatusBarPolicy.resolved(
+            storedMode: storedMode,
+            storedVisibility: storedVisibility,
+            menuVisible: menuVisible,
+            backgroundColor: backgroundColor,
+            inheritedScheme: inheritedScheme
+        )
         content.preference(key: ReaderSystemStatusBarPreference.self, value: isExiting ? nil : .init(
-            hidden: hidden, colorScheme: hidden ? nil : mode.colorScheme ?? automaticColorScheme,
+            hidden: resolved.hidden, colorScheme: resolved.colorScheme,
             followsSystemAppearance: followsSystemAppearance, isFullPlayerPresented: isFullPlayerPresented
         ))
-    }
-
-    private var automaticColorScheme: ColorScheme {
-        guard let backgroundColor else { return inheritedScheme }
-        let traits = UITraitCollection(userInterfaceStyle: inheritedScheme == .dark ? .dark : .light)
-        guard let luminance = MTSKLightWipeTransitionSpec.relativeLuminance(
-            of: UIColor(backgroundColor), traitCollection: traits
-        ) else { return inheritedScheme }
-        return luminance < 0.5 ? .dark : .light
     }
 }
 

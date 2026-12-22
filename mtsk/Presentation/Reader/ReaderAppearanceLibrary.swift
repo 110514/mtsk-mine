@@ -1,4 +1,5 @@
 import CoreText
+import CryptoKit
 import ImageIO
 import SwiftUI
 import UIKit
@@ -59,6 +60,67 @@ enum ReaderAppearanceError: LocalizedError {
     case invalid(String)
     var errorDescription: String? {
         switch self { case .invalid(let message): return message }
+    }
+}
+
+struct ReaderThemeReferenceReport: Equatable, Sendable {
+    let storageIndex: Int
+    let usesDefaultTheme: Bool
+    let usesGlobalDay: Bool
+    let usesGlobalNight: Bool
+    let bookDayIDs: [String]
+    let bookNightIDs: [String]
+
+    var isReferenced: Bool {
+        usesDefaultTheme || usesGlobalDay || usesGlobalNight || !bookDayIDs.isEmpty || !bookNightIDs.isEmpty
+    }
+
+    var affectedBookIDs: [String] {
+        Array(Set(bookDayIDs).union(bookNightIDs)).sorted()
+    }
+
+    func referenceDescriptions(bookTitleResolver: ((String) -> String?)? = nil) -> [String] {
+        var items: [String] = []
+        if usesDefaultTheme {
+            items.append(String(localized: "默认背景"))
+        }
+        if usesGlobalDay {
+            items.append(String(localized: "全局白天方案"))
+        }
+        if usesGlobalNight {
+            items.append(String(localized: "全局夜间方案"))
+        }
+        let books = affectedBookIDs
+        if !books.isEmpty {
+            let resolvedNames: [String] = books.compactMap { bookID in
+                guard let title = bookTitleResolver?(bookID)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !title.isEmpty else { return nil }
+                return "《\(title)》"
+            }
+            let variantNote: String
+            if !bookDayIDs.isEmpty && !bookNightIDs.isEmpty {
+                variantNote = "白天/夜间"
+            } else if !bookDayIDs.isEmpty {
+                variantNote = "白天"
+            } else {
+                variantNote = "夜间"
+            }
+            if !resolvedNames.isEmpty {
+                let preview = resolvedNames.prefix(3).joined(separator: "、")
+                let needsCountSuffix = resolvedNames.count > 3 || resolvedNames.count < books.count
+                let suffix = needsCountSuffix ? "等 \(books.count) 本书" : ""
+                items.append("单书\(variantNote)方案（\(preview)\(suffix)）")
+            } else {
+                items.append("单书\(variantNote)方案（共 \(books.count) 本书）")
+            }
+        }
+        return items
+    }
+
+    func confirmationMessage(themeTitle: String, bookTitleResolver: ((String) -> String?)? = nil) -> String {
+        let items = referenceDescriptions(bookTitleResolver: bookTitleResolver)
+        let list = items.map { "• \($0)" }.joined(separator: "\n")
+        return "「\(themeTitle)」正被以下阅读设置引用：\n\(list)\n\n删除后将恢复为默认背景，是否继续删除？"
     }
 }
 
@@ -216,6 +278,17 @@ final class ReaderAppearanceLibrary: ObservableObject {
         themes.first(where: { $0.storageIndex == index })?.option ?? .option(forStorageIndex: index)
     }
 
+    func customThemeID(for index: Int) -> String? {
+        guard index < 0 else { return nil }
+        return themes.first(where: { $0.storageIndex == index })?.id.uuidString
+    }
+
+    func importedTheme(matchingCustomThemeID rawID: String) -> ReaderImportedTheme? {
+        let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return nil }
+        return themes.first(where: { $0.id.uuidString.lowercased() == normalized })
+    }
+
     private var wallpaperGate: PremiumGate? { premiumGateOverride ?? PremiumGate.current }
 
     func requireWallpaperAccess() async throws {
@@ -242,8 +315,23 @@ final class ReaderAppearanceLibrary: ObservableObject {
         return option.storageIndex == index && option.isDark && canRestoreTheme(option) ? option : nil
     }
 
-    func readingTheme(for preferences: ReaderPreferencesStore, systemScheme: ColorScheme?,
-                      appTheme: AppTheme = .current) -> ReaderThemeOption {
+    /// PDF 图片版面不跟随系统；手动切换、单书方案及恢复权限共用同一条路径。
+    func toggleNight(for preferences: ReaderPreferencesStore, current: ReaderThemeOption,
+                     followsSystem: Bool) {
+        if followsSystem, preferences.toggleSessionAppearanceIfFollowingSystem(isDark: current.isDark) { return }
+        if preferences.toggleBookAppearance() { return }
+        if current.isDark { preferences.preferredNightThemeIndex = current.storageIndex }
+        guard theme(for: preferences.themeIndex).isDark == current.isDark else { return }
+        if current.isDark {
+            let previous = theme(for: preferences.previousThemeIndex)
+            preferences.themeIndex = !previous.isDark && canRestoreTheme(previous) ? previous.storageIndex : 12
+        } else {
+            preferences.previousThemeIndex = preferences.themeIndex
+            preferences.themeIndex = preferredNightPaper(for: preferences)?.storageIndex ?? 11
+        }
+    }
+
+    func readingTheme(for preferences: ReaderPreferencesStore, systemScheme: ColorScheme?) -> ReaderThemeOption {
         if let isDark = preferences.bookAppearanceIsDark {
             return bookAppearanceTheme(for: preferences.themeIndex, isDark: isDark)
         }
@@ -255,23 +343,14 @@ final class ReaderAppearanceLibrary: ObservableObject {
         guard let dark = targetDark else { return selected }
         guard selected.isDark != dark else { return selected }
 
-        let usesYelanPaper = appTheme.id == AppTheme.yelanID && selected.isYelanPaper
-        if dark, let night = preferredNightPaper(for: preferences),
-           !usesYelanPaper || night.isYelanPaper { return night }
+        if dark, let night = preferredNightPaper(for: preferences) { return night }
         let previous = theme(for: preferences.previousThemeIndex)
-        if previous.isDark == dark, canRestoreTheme(previous),
-           !usesYelanPaper || previous.isYelanPaper { return previous }
-        if appTheme.id == AppTheme.blackHoleID {
-            return .option(forStorageIndex: dark ? ReaderThemeOption.blackHoleNightIndex : ReaderThemeOption.blackHoleDayIndex)
-        }
-        let chrome = ReaderChromeAppearanceKind(appTheme.layout.readerChrome)
-        let id = dark ? chrome.defaultNightThemeID : chrome.defaultDayThemeID
-        let fallback = ReaderThemeOption.presets.first { $0.id == id } ?? selected
-        return canDisplayTheme(fallback) ? fallback : .option(forStorageIndex: dark ? 11 : 12)
+        if previous.isDark == dark, canRestoreTheme(previous) { return previous }
+        return .option(forStorageIndex: dark ? 11 : 12)
     }
 
     private func canDisplayTheme(_ option: ReaderThemeOption) -> Bool {
-        guard option.isYelanPaper, let gate = wallpaperGate,
+        guard option.requiresProWallpaper, let gate = wallpaperGate,
               gate.entitlements.hasResolvedAccess(to: .readerWallpaper) else { return true }
         return gate.allows(.readerWallpaper)
     }
@@ -306,6 +385,95 @@ final class ReaderAppearanceLibrary: ObservableObject {
         return try? resourceURL(font.fileName)
     }
 
+    /// 返回已导入字体的本地文件 URL 与实际磁盘字节数；文件缺失返回 `nil`。
+    func importedFontFileInfo(_ font: ReaderImportedFont) -> (url: URL, bytes: Int64)? {
+        guard let url = try? resourceURL(font.fileName),
+              let values = try? FileManager.default.attributesOfItem(atPath: url.path),
+              values[.type] as? FileAttributeType == .typeRegular,
+              let size = (values[.size] as? NSNumber)?.int64Value,
+              size > 0 else {
+            return nil
+        }
+        return (url, size)
+    }
+
+    enum BackupFontRestoreOutcome: Equatable, Sendable {
+        case imported(ReaderImportedFont)
+        case reusedExisting(ReaderImportedFont)
+        case conflictPreservedLocal(postScriptName: String, title: String)
+    }
+
+    /// 备份恢复专用字体导入：
+    /// - 沿用 `customFonts` 权益校验；
+    /// - 绝不修改当前 `tr_fontName`；
+    /// - 同 PostScript 名且文件 SHA-256 相同 → 复用本机；
+    /// - 同 PostScript 名但文件 SHA-256 不同 → 保留本机并返回冲突提示，绝不静默替换。
+    func importFontForBackup(
+        from url: URL,
+        expectedPostScriptName: String? = nil,
+        expectedSHA256: String? = nil
+    ) async throws -> BackupFontRestoreOutcome {
+        try await (premiumGateOverride ?? PremiumGate.current)?.requireResolved(.customFonts)
+        let incomingHash: String
+        if let expectedSHA256, !expectedSHA256.isEmpty {
+            incomingHash = expectedSHA256.lowercased()
+        } else {
+            incomingHash = try await Task.detached(priority: .userInitiated) {
+                try Self.sha256Hex(of: url)
+            }.value
+        }
+
+        let targetName = expectedPostScriptName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let targetName, !targetName.isEmpty,
+           let existing = fonts.first(where: { $0.postScriptName == targetName }) {
+            if let existingInfo = importedFontFileInfo(existing),
+               let existingHash = try? await Task.detached(priority: .userInitiated, operation: {
+                   try Self.sha256Hex(of: existingInfo.url)
+               }).value,
+               existingHash == incomingHash {
+                return .reusedExisting(existing)
+            }
+            return .conflictPreservedLocal(postScriptName: targetName, title: existing.title)
+        }
+
+        let storageDirectory = self.directory
+        let staged = try await Task.detached(priority: .userInitiated) {
+            try Self.stageAndInspectFontFile(at: url, in: storageDirectory)
+        }.value
+
+        let candidateNames = Set(staged.metadata.candidates.map(\.postScriptName))
+        if let existing = fonts.first(where: { candidateNames.contains($0.postScriptName) }) {
+            try? FileManager.default.removeItem(at: staged.stagedURL)
+            if let existingInfo = importedFontFileInfo(existing),
+               let existingHash = try? await Task.detached(priority: .userInitiated, operation: {
+                   try Self.sha256Hex(of: existingInfo.url)
+               }).value,
+               existingHash == incomingHash {
+                return .reusedExisting(existing)
+            }
+            return .conflictPreservedLocal(postScriptName: existing.postScriptName, title: existing.title)
+        }
+
+        try? FileManager.default.removeItem(at: staged.stagedURL)
+        let imported = try await importFont(url, reusingExisting: false)
+        return .imported(imported)
+    }
+
+    nonisolated private static func sha256Hex(of url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            try Task.checkCancellation()
+            let chunk: Data? = try autoreleasepool {
+                try handle.read(upToCount: 256 * 1024)
+            }
+            guard let chunk, !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     private func resourceURL(_ name: String) throws -> URL {
         guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\") else {
             throw ReaderAppearanceError.invalid("资源文件名无效。")
@@ -326,54 +494,161 @@ final class ReaderAppearanceLibrary: ObservableObject {
     /// 支持高达 300MB 的字体文件导入。
     nonisolated static let maximumFontFileSize = 300 * 1024 * 1024
 
-    private struct PreparedFontMetadata: Sendable {
-        let ext: String
+    struct PreparedFontCandidate: Sendable, Equatable {
         let postScriptName: String
         let title: String
     }
 
-    nonisolated private static func inspectFontFile(at url: URL) throws -> PreparedFontMetadata {
+    struct PreparedFontMetadata: Sendable, Equatable {
+        let ext: String
+        let candidates: [PreparedFontCandidate]
+    }
+
+    private struct StagedFontImport: Sendable {
+        let stagedURL: URL
+        let metadata: PreparedFontMetadata
+    }
+
+    /// 在单次安全作用域与文件协调（支持 iCloud Drive / 第三方网盘 FileProvider）内完成校验与复制，
+    /// 再对落入沙箱内的文件做元数据解析，避免二次授权失效及外部沙箱拦截。
+    nonisolated private static func stageAndInspectFontFile(at url: URL, in directory: URL) throws -> StagedFontImport {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
-        let sizeValues = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-        guard sizeValues.isRegularFile == true,
-              let count = sizeValues.fileSize,
-              count > 0,
-              count <= maximumFontFileSize else {
-            throw ReaderAppearanceError.invalid("请选择有效文件，文件大小不能超过 \(maximumFontFileSize / 1024 / 1024) MB。")
+        var coordinationError: NSError?
+        var copyResult: Result<(stagedURL: URL, ext: String), Error>?
+
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinatedURL in
+            copyResult = Result {
+                let sizeValues = try coordinatedURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+                guard sizeValues.isRegularFile == true,
+                      let count = sizeValues.fileSize,
+                      count > 0,
+                      count <= maximumFontFileSize else {
+                    throw ReaderAppearanceError.invalid("请选择有效文件，文件大小不能超过 \(maximumFontFileSize / 1024 / 1024) MB。")
+                }
+
+                // 仅读取前 512 字节校验魔数与扩展名，杜绝 100MB+ 大字体全量读入内存
+                let headerData: Data
+                do {
+                    let handle = try FileHandle(forReadingFrom: coordinatedURL)
+                    headerData = (try handle.read(upToCount: 512)) ?? Data()
+                    try? handle.close()
+                } catch {
+                    throw ReaderAppearanceError.invalid("读取字体文件失败：\(error.localizedDescription)")
+                }
+
+                guard let ext = fontExtension(pathExtension: coordinatedURL.pathExtension, data: headerData)
+                    ?? fontExtension(pathExtension: url.pathExtension, data: headerData) else {
+                    throw ReaderAppearanceError.invalid("请选择 TTF、OTF 或 TTC 字体。")
+                }
+
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let stagedURL = directory.appendingPathComponent(".importing-\(UUID().uuidString).\(ext)")
+                if FileManager.default.fileExists(atPath: stagedURL.path) {
+                    try FileManager.default.removeItem(at: stagedURL)
+                }
+                // 利用 APFS copy-on-write 零堆内存拷贝到沙箱目录
+                try FileManager.default.copyItem(at: coordinatedURL, to: stagedURL)
+                return (stagedURL, ext)
+            }
         }
 
-        // 仅读取前 512 字节校验魔数与扩展名，杜绝 100MB+ 大字体全量读入内存
-        let headerData: Data
+        if let coordinationError {
+            throw ReaderAppearanceError.invalid("读取字体文件失败：\(coordinationError.localizedDescription)")
+        }
+        guard let copyResult else {
+            throw ReaderAppearanceError.invalid("读取字体文件失败。")
+        }
+
+        let (stagedURL, ext) = try copyResult.get()
         do {
-            let handle = try FileHandle(forReadingFrom: url)
-            headerData = (try handle.read(upToCount: 512)) ?? Data()
-            try? handle.close()
+            let fallbackTitle = url.deletingPathExtension().lastPathComponent
+            let metadata = try inspectFontMetadata(at: stagedURL, ext: ext, fallbackTitle: fallbackTitle)
+            return StagedFontImport(stagedURL: stagedURL, metadata: metadata)
         } catch {
-            throw ReaderAppearanceError.invalid("读取字体文件失败：\(error.localizedDescription)")
+            try? FileManager.default.removeItem(at: stagedURL)
+            throw error
+        }
+    }
+
+    /// 使用 CoreText 字体描述符解析字体元数据，完整支持 TTF、OTF 以及 TTC 字体合集。
+    nonisolated static func inspectFontMetadata(
+        at url: URL,
+        ext: String,
+        fallbackTitle: String = ""
+    ) throws -> PreparedFontMetadata {
+        let cleanFallback = fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultTitle = cleanFallback.isEmpty ? url.deletingPathExtension().lastPathComponent : cleanFallback
+
+        var scoredCandidates: [(priority: (Int, Double, Int), candidate: PreparedFontCandidate)] = []
+        var seenNames: Set<String> = []
+
+        if let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor] {
+            for (index, descriptor) in descriptors.enumerated() {
+                guard let rawName = CTFontDescriptorCopyAttribute(descriptor, kCTFontNameAttribute) as? String else {
+                    continue
+                }
+                let postScriptName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !postScriptName.isEmpty, seenNames.insert(postScriptName).inserted else { continue }
+
+                let displayName = (CTFontDescriptorCopyAttribute(descriptor, kCTFontDisplayNameAttribute) as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let familyName = (CTFontDescriptorCopyAttribute(descriptor, kCTFontFamilyNameAttribute) as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedTitle: String
+                if let displayName, !displayName.isEmpty {
+                    resolvedTitle = displayName
+                } else if let familyName, !familyName.isEmpty {
+                    resolvedTitle = familyName
+                } else {
+                    resolvedTitle = defaultTitle
+                }
+
+                let traits = CTFontDescriptorCopyAttribute(descriptor, kCTFontTraitsAttribute) as? [String: Any]
+                let symbolicRaw = (traits?[kCTFontSymbolicTrait as String] as? NSNumber)?.uint32Value ?? 0
+                let symbolic = CTFontSymbolicTraits(rawValue: symbolicRaw)
+                let stylePenalty = (symbolic.contains(.traitBold) ? 2 : 0) + (symbolic.contains(.traitItalic) ? 1 : 0)
+                let weightDistance = abs((traits?[kCTFontWeightTrait as String] as? NSNumber)?.doubleValue ?? 0)
+
+                scoredCandidates.append((
+                    priority: (stylePenalty, weightDistance, index),
+                    candidate: PreparedFontCandidate(postScriptName: postScriptName, title: resolvedTitle)
+                ))
+            }
         }
 
-        guard let ext = fontExtension(pathExtension: url.pathExtension, data: headerData) else {
-            throw ReaderAppearanceError.invalid("请选择 TTF、OTF 或 TTC 字体。")
+        var candidates = scoredCandidates
+            .sorted { lhs, rhs in
+                if lhs.priority.0 != rhs.priority.0 { return lhs.priority.0 < rhs.priority.0 }
+                if lhs.priority.1 != rhs.priority.1 { return lhs.priority.1 < rhs.priority.1 }
+                return lhs.priority.2 < rhs.priority.2
+            }
+            .map(\.candidate)
+
+        // 兜底：若 CoreText 未返回描述符，尝试通过 CGDataProvider(url:) 内存映射解析单字体
+        if candidates.isEmpty,
+           let provider = CGDataProvider(url: url as CFURL),
+           let font = CGFont(provider),
+           let rawPostScriptName = font.postScriptName as String? {
+            let postScriptName = rawPostScriptName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !postScriptName.isEmpty {
+                let resolvedTitle: String
+                if let fullName = font.fullName as String?, !fullName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    resolvedTitle = fullName.trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    resolvedTitle = defaultTitle
+                }
+                candidates = [PreparedFontCandidate(postScriptName: postScriptName, title: resolvedTitle)]
+            }
         }
 
-        // 使用 CGDataProvider(url:) 实现系统级内存映射（mmap），不将整份 100M+ 字体加载到堆内存
-        guard let provider = CGDataProvider(url: url as CFURL),
-              let font = CGFont(provider),
-              let rawPostScriptName = font.postScriptName else {
+        guard !candidates.isEmpty else {
             throw ReaderAppearanceError.invalid("字体文件损坏或不受支持。")
         }
 
-        let postScriptName = rawPostScriptName as String
-        let resolvedTitle: String
-        if let fullName = font.fullName as String?, !fullName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            resolvedTitle = fullName.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else {
-            resolvedTitle = url.deletingPathExtension().lastPathComponent
-        }
-
-        return PreparedFontMetadata(ext: ext, postScriptName: postScriptName, title: resolvedTitle)
+        return PreparedFontMetadata(ext: ext, candidates: candidates)
     }
 
     nonisolated static func readFile(_ url: URL, maximum: Int = 32 * 1024 * 1024) throws -> Data {
@@ -390,7 +665,7 @@ final class ReaderAppearanceLibrary: ObservableObject {
 
     private func registerFont(at url: URL, expectedName: String) throws {
         _ = try Self.registerFontFile(at: url)
-        guard UIFont(name: expectedName, size: 20) != nil || CTFontCreateWithName(expectedName as CFString, 20, nil) != nil else {
+        guard UIFont(name: expectedName, size: 20) != nil else {
             throw ReaderAppearanceError.invalid("字体注册失败，请选择有效的 TTF、OTF 或 TTC 字体。")
         }
     }
@@ -408,46 +683,69 @@ final class ReaderAppearanceLibrary: ObservableObject {
     @discardableResult
     func importFont(_ url: URL, reusingExisting: Bool = false) async throws -> ReaderImportedFont {
         try await PremiumGate.current?.requireResolved(.customFonts)
-        let metadata = try await Task.detached {
-            try Self.inspectFontFile(at: url)
+        let storageDirectory = self.directory
+        let staged = try await Task.detached(priority: .userInitiated) {
+            try Self.stageAndInspectFontFile(at: url, in: storageDirectory)
         }.value
+
+        var shouldCleanupStaged = true
+        defer {
+            if shouldCleanupStaged {
+                try? FileManager.default.removeItem(at: staged.stagedURL)
+            }
+        }
+
         try Task.checkCancellation()
         try PremiumGate.current?.require(.customFonts)
-        let name = metadata.postScriptName
-        if let existing = fonts.first(where: { $0.postScriptName == name }) {
+
+        let candidateNames = Set(staged.metadata.candidates.map(\.postScriptName))
+        if let existing = fonts.first(where: { candidateNames.contains($0.postScriptName) }) {
             guard reusingExisting else { throw ReaderAppearanceError.invalid("这个字体已经导入。") }
             return existing
         }
-        guard importingFontNames.insert(name).inserted else {
+
+        let lockKey = staged.metadata.candidates[0].postScriptName
+        guard importingFontNames.insert(lockKey).inserted else {
             throw ReaderAppearanceError.invalid("正在导入这个字体，请稍候。")
         }
-        defer { importingFontNames.remove(name) }
+        defer { importingFontNames.remove(lockKey) }
+
         let id = UUID()
-        let fileName = "\(id.uuidString).\(metadata.ext)"
+        let fileName = "\(id.uuidString).\(staged.metadata.ext)"
         let target = try resourceURL(fileName)
-        // 复制与注册大字体在后台线程执行：利用 APFS copy-on-write 瞬间完成，内存占用近乎为零
-        let didRegister = try await Task.detached {
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        let stagedURL = staged.stagedURL
+        shouldCleanupStaged = false
+
+        let didRegister = try await Task.detached(priority: .userInitiated) {
             do {
                 if FileManager.default.fileExists(atPath: target.path) {
                     try FileManager.default.removeItem(at: target)
                 }
-                try FileManager.default.copyItem(at: url, to: target)
+                try FileManager.default.moveItem(at: stagedURL, to: target)
                 return try Self.registerFontFile(at: target)
             } catch {
+                try? FileManager.default.removeItem(at: stagedURL)
                 try? FileManager.default.removeItem(at: target)
                 throw error
             }
         }.value
+
         do {
             try Task.checkCancellation()
             try PremiumGate.current?.require(.customFonts)
-            guard UIFont(name: name, size: 20) != nil else {
+            guard let resolved = staged.metadata.candidates.first(where: { UIFont(name: $0.postScriptName, size: 20) != nil }) else {
                 throw ReaderAppearanceError.invalid("字体注册失败，请选择有效的 TTF、OTF 或 TTC 字体。")
             }
-            let result = ReaderImportedFont(id: id, title: metadata.title,
-                                            fileName: fileName, postScriptName: name)
+            if let existing = fonts.first(where: { $0.postScriptName == resolved.postScriptName }) {
+                await Task.detached {
+                    if didRegister { CTFontManagerUnregisterFontsForURL(target as CFURL, .process, nil) }
+                    try? FileManager.default.removeItem(at: target)
+                }.value
+                guard reusingExisting else { throw ReaderAppearanceError.invalid("这个字体已经导入。") }
+                return existing
+            }
+            let result = ReaderImportedFont(id: id, title: resolved.title,
+                                            fileName: fileName, postScriptName: resolved.postScriptName)
             try save(fonts: fonts + [result], themes: themes, nextIndex: nextThemeIndex)
             return result
         } catch {
@@ -531,13 +829,147 @@ final class ReaderAppearanceLibrary: ObservableObject {
         return theme
     }
 
-    func deleteTheme(_ theme: ReaderImportedTheme, selectedIndex: Int) throws {
-        guard theme.storageIndex != selectedIndex, defaults.integer(forKey: "reader.theme.index") != theme.storageIndex else {
-            throw ReaderAppearanceError.invalid("不能删除正在使用的主题，请先切换主题。")
+    static let defaultDayFallbackThemeIndex = 12
+    static let defaultNightFallbackThemeIndex = 11
+
+    func themeReferences(for theme: ReaderImportedTheme, selectedIndex: Int? = nil) -> ReaderThemeReferenceReport {
+        let target = theme.storageIndex
+        let storedDefaultIndex = defaults.object(forKey: ReaderPreferencesStore.themeIndexStorageKey) as? Int
+        let usesStoredDefault = storedDefaultIndex == target
+
+        var usesGlobalDay = false
+        var usesGlobalNight = false
+        if let global = ReaderPreferencesStore.decodeAppearanceProfile(
+            defaults: defaults,
+            key: ReaderPreferencesStore.globalAppearanceStorageKey
+        ) {
+            usesGlobalDay = global.day.themeIndex == target
+            usesGlobalNight = global.night.themeIndex == target
         }
+
+        let prefix = ReaderPreferencesStore.bookAppearanceStoragePrefix
+        var bookDayIDs: [String] = []
+        var bookNightIDs: [String] = []
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
+            guard let profile = ReaderPreferencesStore.decodeAppearanceProfile(defaults: defaults, key: key) else {
+                continue
+            }
+            let bookID = String(key.dropFirst(prefix.count))
+            if profile.day.themeIndex == target {
+                bookDayIDs.append(bookID)
+            }
+            if profile.night.themeIndex == target {
+                bookNightIDs.append(bookID)
+            }
+        }
+        bookDayIDs.sort()
+        bookNightIDs.sort()
+
+        let hasPersistedReference = usesStoredDefault || usesGlobalDay || usesGlobalNight
+            || !bookDayIDs.isEmpty || !bookNightIDs.isEmpty
+        let usesDefaultTheme = usesStoredDefault || (!hasPersistedReference && selectedIndex == target)
+
+        return ReaderThemeReferenceReport(
+            storageIndex: target,
+            usesDefaultTheme: usesDefaultTheme,
+            usesGlobalDay: usesGlobalDay,
+            usesGlobalNight: usesGlobalNight,
+            bookDayIDs: bookDayIDs,
+            bookNightIDs: bookNightIDs
+        )
+    }
+
+    func deleteTheme(_ theme: ReaderImportedTheme, selectedIndex: Int) throws {
+        let report = themeReferences(for: theme, selectedIndex: selectedIndex)
+        guard !report.isReferenced else {
+            throw ReaderAppearanceError.invalid("该自定义背景正被阅读方案或默认背景使用，请确认清理引用后再删除。")
+        }
+        try removeThemeFromManifestAndDisk(theme)
+    }
+
+    @discardableResult
+    func deleteThemeClearingReferences(_ theme: ReaderImportedTheme) throws -> ReaderThemeReferenceReport {
+        guard loadError == nil else { throw ReaderAppearanceError.invalid(loadError!) }
+        let report = themeReferences(for: theme)
+        let target = theme.storageIndex
+        let defaultFallback = theme.option.isDark
+            ? Self.defaultNightFallbackThemeIndex
+            : Self.defaultDayFallbackThemeIndex
+
+        if (defaults.object(forKey: ReaderPreferencesStore.themeIndexStorageKey) as? Int) == target {
+            defaults.set(defaultFallback, forKey: ReaderPreferencesStore.themeIndexStorageKey)
+        }
+        if (defaults.object(forKey: ReaderPreferencesStore.previousThemeIndexStorageKey) as? Int) == target {
+            defaults.removeObject(forKey: ReaderPreferencesStore.previousThemeIndexStorageKey)
+        }
+        if (defaults.object(forKey: ReaderPreferencesStore.preferredNightThemeStorageKey) as? Int) == target {
+            defaults.removeObject(forKey: ReaderPreferencesStore.preferredNightThemeStorageKey)
+        }
+
+        if var global = ReaderPreferencesStore.decodeAppearanceProfile(
+            defaults: defaults,
+            key: ReaderPreferencesStore.globalAppearanceStorageKey
+        ) {
+            var changed = false
+            if global.day.themeIndex == target {
+                global.day.themeIndex = Self.defaultDayFallbackThemeIndex
+                global.day.customThemeID = nil
+                changed = true
+            }
+            if global.night.themeIndex == target {
+                global.night.themeIndex = Self.defaultNightFallbackThemeIndex
+                global.night.customThemeID = nil
+                changed = true
+            }
+            if changed {
+                let data = try JSONEncoder().encode(global)
+                guard let json = String(data: data, encoding: .utf8) else {
+                    throw ReaderAppearanceError.invalid("无法更新全局阅读方案。")
+                }
+                defaults.set(json, forKey: ReaderPreferencesStore.globalAppearanceStorageKey)
+                ReaderPreferencesStore.notifyGlobalAppearanceUpdated(global, in: defaults)
+            }
+        }
+
+        let prefix = ReaderPreferencesStore.bookAppearanceStoragePrefix
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
+            guard var profile = ReaderPreferencesStore.decodeAppearanceProfile(defaults: defaults, key: key) else {
+                continue
+            }
+            var changed = false
+            if profile.day.themeIndex == target {
+                profile.day.themeIndex = Self.defaultDayFallbackThemeIndex
+                profile.day.customThemeID = nil
+                changed = true
+            }
+            if profile.night.themeIndex == target {
+                profile.night.themeIndex = Self.defaultNightFallbackThemeIndex
+                profile.night.customThemeID = nil
+                changed = true
+            }
+            if changed {
+                let data = try JSONEncoder().encode(profile)
+                defaults.set(data, forKey: key)
+                let bookID = String(key.dropFirst(prefix.count))
+                ReaderPreferencesStore.notifyBookAppearanceUpdated(profile, bookID: bookID, in: defaults)
+            }
+        }
+
+        ReaderPreferencesStore.notifyThemeRemoved(
+            removedIndex: target,
+            fallbackIndex: defaultFallback,
+            in: defaults
+        )
+
+        try removeThemeFromManifestAndDisk(theme)
+        return report
+    }
+
+    private func removeThemeFromManifestAndDisk(_ theme: ReaderImportedTheme) throws {
         try save(fonts: fonts, themes: themes.filter { $0.id != theme.id }, nextIndex: nextThemeIndex)
         if let fileName = theme.imageFileName {
             imageCache.removeObject(forKey: fileName as NSString)
+            dimmedImageCache.removeAllObjects()
             let url = try resourceURL(fileName)
             if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
         }
@@ -672,5 +1104,40 @@ final class ReaderAppearanceLibrary: ObservableObject {
             dict["imgData"] = try Data(contentsOf: resourceURL(fileName))
         } else { dict["img"] = theme.bundledImageName ?? "" }
         return try PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0)
+    }
+}
+
+extension ReaderAppearanceLibrary {
+    /// 以实色打底并按原图点尺寸平铺生成不透明位图（供阅读器宿主与开书过渡共享）。
+    static func makeTiledBackgroundImage(
+        tile image: UIImage,
+        size: CGSize,
+        scale: CGFloat,
+        baseColor: UIColor
+    ) -> UIImage? {
+        guard size.width > 0, size.height > 0,
+              image.size.width > 0, image.size.height > 0,
+              size.width.isFinite, size.height.isFinite,
+              image.size.width.isFinite, image.size.height.isFinite else {
+            return nil
+        }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = (scale.isFinite && scale > 0) ? scale : 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: size, format: format).image { context in
+            baseColor.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            let tileW = image.size.width
+            let tileH = image.size.height
+            var y: CGFloat = 0
+            while y < size.height {
+                var x: CGFloat = 0
+                while x < size.width {
+                    image.draw(at: CGPoint(x: x, y: y))
+                    x += tileW
+                }
+                y += tileH
+            }
+        }
     }
 }

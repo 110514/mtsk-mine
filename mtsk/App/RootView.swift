@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import Foundation
 import UniformTypeIdentifiers
 import CoreSpotlight
 #if canImport(UIKit)
@@ -32,7 +33,10 @@ struct CompatibleNavigationRoot<Sidebar: View, Content: View>: View {
     }
 
     var body: some View {
-        if #available(iOS 16.0, *) {
+        // iOS 16 的 NavigationStack 存在 AttributeGraph 无限布局循环（navigationDestination
+        // 挂在已 push 的子视图上、以及 .searchable+.toolbar 组合），iOS 17 已修复。
+        // iOS 16 回退到久经验证的 NavigationView，iOS 17+ 继续用 NavigationStack。
+        if #available(iOS 17.0, *) {
             if prefersSplitNavigation {
                 NavigationSplitView {
                     sidebar
@@ -65,6 +69,43 @@ extension CompatibleNavigationRoot where Sidebar == EmptyView {
     }
 }
 
+/// RootView 专用的栈根容器：与 `CompatibleNavigationRoot` 相同的降级结构，但
+/// iOS 16.0–16.3 把根栈绑定到 `RootNavigationCoordinator.path`（path 驱动），
+/// 目的地用值注册（见 `rootRouteDestination`）。
+/// 背景：16.0–16.3 的 `navigationDestination(isPresented:)` 在主题重建视图 /
+/// 嵌套 / 栈 stale 场景下会"绑定置位不 push"（表现为点搜索、设置没反应，大退
+/// App 才能进）；path 驱动 + 值注册在该区间实测可靠（详情页 legacy 通路同源）。
+/// 16.4+ 与旧上游行为保持完全一致（isPresented 包装、无 path 绑定）。
+struct PathBoundNavigationRoot<Content: View>: View {
+    @Binding var path: [AppRoute]
+    private let content: () -> Content
+
+    init(
+        path: Binding<[AppRoute]>,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        _path = path
+        self.content = content
+    }
+
+    var body: some View {
+        if #available(iOS 16.4, *) {
+            NavigationStack {
+                content()
+            }
+        } else if #available(iOS 16.0, *) {
+            NavigationStack(path: $path) {
+                content()
+            }
+        } else {
+            NavigationView {
+                content()
+            }
+            .navigationViewStyle(StackNavigationViewStyle())
+        }
+    }
+}
+
 private enum QuickGroupMoveTarget: Equatable, Identifiable {
     case online(String)
     case local(String)
@@ -77,9 +118,10 @@ private enum QuickGroupMoveTarget: Equatable, Identifiable {
     }
 }
 
-private enum HomeMode: String, CaseIterable, Identifiable {
+enum HomeMode: String, CaseIterable, Identifiable {
     case bookshelf = "书架"
     case discover = "发现"
+    case stats = "统计"
 
     var id: String { rawValue }
 
@@ -88,6 +130,15 @@ private enum HomeMode: String, CaseIterable, Identifiable {
         // Own keys: the header switch is narrow, so English uses a shorter word than the shelf title.
         case .bookshelf: String(localized: "home.mode.bookshelf", defaultValue: "书架")
         case .discover: String(localized: "home.mode.discover", defaultValue: "发现")
+        case .stats: String(localized: "home.mode.stats", defaultValue: "统计")
+        }
+    }
+
+    var accessibilityKey: String {
+        switch self {
+        case .bookshelf: return "bookshelf"
+        case .discover: return "discover"
+        case .stats: return "stats"
         }
     }
 }
@@ -108,8 +159,6 @@ private struct RootHomeHeaderMetrics {
     var textButtonSpacing: CGFloat { isCompactPhone ? 8 : 14 }
     var folderIconSize: CGFloat { isCompactPhone ? 21 : 22 }
     var actionIconSize: CGFloat { isCompactPhone ? 20 : 21 }
-    var backIconSize: CGFloat { isCompactPhone ? 19 : 20 }
-    var textButtonSize: CGFloat { isCompactPhone ? 16 : 17 }
     var discoverTitleSize: CGFloat { isCompactPhone ? 17 : 18 }
     /// 香色首页导航栏：UIKit 标准 44pt，图标贴边 8pt（加 44pt 点击区后视觉边距约 16pt）。
     var bookshelfHorizontalPadding: CGFloat { 8 }
@@ -122,20 +171,29 @@ private struct RootHomeHeaderMetrics {
     var discoverBottomPadding: CGFloat { 0 }
     var discoverMinHeight: CGFloat { AppControlMetrics.homeBarHeight }
 
-    var modePickerWidth: CGFloat {
+    func modePickerWidth(count: Int) -> CGFloat {
         let reservedSideWidth = touchTarget * 2 + iconSpacing
         let available = normalizedWidth - bookshelfHorizontalPadding * 2 - reservedSideWidth * 2 - 4
-        return min(Self.modePickerPreferredWidth, max(104, available))
+        let preferred = count > 2 ? Self.threeItemModePickerPreferredWidth : Self.twoItemModePickerPreferredWidth
+        return min(preferred, max(104, available))
     }
 
-    /// 120pt fits the two-character Chinese titles; longer localized titles may take
-    /// whatever room the header has left (clamped by `available` above).
-    private static let modePickerPreferredWidth: CGFloat = {
+    /// 120pt fits two two-character Chinese titles; three items use tighter horizontal padding
+    /// so `书架 | 发现 | 统计` fits comfortably between the leading/trailing buttons.
+    private static let twoItemModePickerPreferredWidth: CGFloat = {
+        let font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        let widest = [HomeMode.bookshelf, .discover]
+            .map { ceil(($0.title as NSString).size(withAttributes: [.font: font]).width) }
+            .max() ?? 0
+        return max(120, (widest + 24) * 2)
+    }()
+
+    private static let threeItemModePickerPreferredWidth: CGFloat = {
         let font = UIFont.systemFont(ofSize: 15, weight: .semibold)
         let widest = HomeMode.allCases
             .map { ceil(($0.title as NSString).size(withAttributes: [.font: font]).width) }
             .max() ?? 0
-        return max(120, (widest + 24) * 2)
+        return max(168, (widest + 20) * 3)
     }()
 
     var discoverTitleMaxWidth: CGFloat {
@@ -161,6 +219,23 @@ private struct HistoryLocalReaderPresentation: Identifiable {
     var id: String { book.id }
 }
 
+private struct PendingExternalBackup: Identifiable {
+    let prepared: PreparedLocalBackupRestore
+    var id: UUID { prepared.id }
+}
+
+private struct PendingExternalLayoutPreset: Identifiable {
+    let id = UUID()
+    let transferFile: ReaderLayoutPresetTransferFile
+}
+
+private struct PendingExternalLayoutTrial: Identifiable {
+    let id = UUID()
+    let preset: ReaderCustomLayoutPreset
+    let preferences: ReaderPreferencesStore
+    let previewContext: ReaderLivePreviewContext
+}
+
 struct RootView: View {
     let container: DependencyContainer
     @ObservedObject private var skinStore: AppSkinStore
@@ -168,6 +243,7 @@ struct RootView: View {
 
     @StateObject private var bookshelfViewModel: BookshelfViewModel
     @StateObject private var discoverViewModel: DiscoverViewModel
+    @StateObject private var readingStatsViewModel: ReadingStatsViewModel
     @StateObject private var sourceLibraryViewModel: SourceLibraryViewModel
     @StateObject private var searchViewModelHolder: RootSearchViewModelHolder
 
@@ -176,9 +252,65 @@ struct RootView: View {
     }
 
     @State private var homeMode: HomeMode = .bookshelf
-    @Namespace private var dengxiaModeNamespace
+    @AppStorage(ReadingStatsHomePreference.key) private var showHomeReadingStats = ReadingStatsHomePreference.defaultValue
+
+    /// 悬浮导航栏（沉浸顶栏 + 底部悬浮导航栏）开关。
+    @AppStorage(HomeDockSettings.modeKey) private var homeDockModeRaw = HomeDockSettings.defaultMode.rawValue
+    /// 悬浮导航栏停靠位置（居左 / 居中 / 居右）。
+    @AppStorage(HomeDockLayout.positionKey) private var dockPositionRaw = HomeDockPosition.center.rawValue
+    /// 滚动时是否自动收缩（设置里可关）。
+    @AppStorage(HomeDockLayout.autoShrinkKey) private var dockAutoShrink = true
+    /// 悬浮导航栏是否收起成加号胶囊：由三个主页面的滚动方向驱动（上滑收起、下滑展开）。
+    @State private var dockShrunk = false
+    private var homeDockEnabled: Bool {
+        HomeDockSettings.isEnabled(mode: HomeDockSettings.mode(fromRaw: homeDockModeRaw))
+    }
+
+    private var dockPosition: HomeDockPosition {
+        HomeDockPosition(rawValue: dockPositionRaw) ?? .center
+    }
+
+    /// 悬浮导航栏容器内的水平对齐。
+    private var dockStackAlignment: HorizontalAlignment {
+        switch dockPosition {
+        case .left: return .leading
+        case .center: return .center
+        case .right: return .trailing
+        }
+    }
+
+    /// 悬浮导航栏在整屏里的停靠对齐。
+    private var dockFrameAlignment: Alignment {
+        switch dockPosition {
+        case .left: return .bottomLeading
+        case .center: return .bottom
+        case .right: return .bottomTrailing
+        }
+    }
+
+    /// 三个主页面滚动方向变化：上滑（内容往下看）悬浮导航栏收起成当前页图标，下滑（往回看）展开。
+    private func handleDockScroll(_ scrollingDown: Bool) {
+        guard dockAutoShrink else { return }
+        guard homeDockEnabled, !isBookshelfEditing, drawerOffset < 0.5 else { return }
+        guard dockShrunk != scrollingDown else { return }
+        withAnimation(AppMotion.navigation(reduceMotion: reduceMotion)) {
+            dockShrunk = scrollingDown
+        }
+    }
+
+    /// 只在悬浮导航栏开启时才把滚动方向回调传给子页面，旧界面不挂任何额外监听。
+    private var dockScrollCallback: ((Bool) -> Void)? {
+        guard homeDockEnabled else { return nil }
+        return { scrollingDown in handleDockScroll(scrollingDown) }
+    }
+
+    private var visibleHomeModes: [HomeMode] {
+        showHomeReadingStats ? [.bookshelf, .discover, .stats] : [.bookshelf, .discover]
+    }
     /// 书架删除先确认：移出会连带删掉阅读进度、书签和自定义封面，没有撤销。
     @State private var pendingBookshelfDeletion: BookshelfItemViewData?
+    /// 发现页各入口共用的详情面板；支持右滑和下拉收起，关闭后回到发现页当前浏览位置。
+    @State private var discoverDetailBook: SearchBookItem?
     /// 过滤规则被自动停用的提示。多半发生在阅读页里：主页那条 toast 在导航栈内容里，
     /// 会被推入的阅读页盖住，所以单独挂在导航栈外层。
     @State private var filterRuleToast: String?
@@ -195,21 +327,34 @@ struct RootView: View {
     @State private var historyLocalOpeningBookID: String?
     @State private var historyTrialReaderItem: ReadingHistoryItem?
     @State private var historyDetailItem: ReadingHistoryItem?
+    @Namespace private var historyDetailZoomNamespace
+    @State private var pendingExternalBackup: PendingExternalBackup?
+    @State private var externalBackupReportAlert: LocalBackupRestoreReport?
+    @State private var pendingExternalLayoutPreset: PendingExternalLayoutPreset?
+    @State private var queuedExternalLayoutTrial: ReaderCustomLayoutPreset?
+    @State private var pendingExternalLayoutTrial: PendingExternalLayoutTrial?
+    @State private var historyStatsPresentationID: UUID?
     @State private var historyRefreshRevision = 0
     @StateObject private var appState = RootAppStateController()
     @ObservedObject private var checkJobs: SourceCheckCoordinator
     @ObservedObject private var readAloudSession: ReadAloudSessionStore = .shared
     @ObservedObject private var audioBookSession: AudioBookSessionStore = .shared
+    @ObservedObject private var localReaderPresentation: LocalReaderPresentationState = .shared
     @ObservedObject private var miniPillDismissal: ListeningMiniPillDismissal = .shared
     @ObservedObject private var voicePackCoordinator: VoicePackImportCoordinator = .shared
     @State private var sourcePickerSearchText = ""
     @State private var pendingDiscoverSourceAlias: String?
+    @State private var sourcePickerSettingsAlias: String?
     /// 切换书源页最近一次关闭的时刻（`ProcessInfo.systemUptime`），给 DiscoverBackGuard 用。
     @State private var sourcePickerClosedAt: TimeInterval?
     @State private var isBookshelfEditing = false
     @State private var quickGroupMoveTarget: QuickGroupMoveTarget?
     @State private var didBootstrap = false
     @State private var didCompleteBootstrap = false
+    /// UI 测试启动参数驱动的 deeplink 只处理一次（替代测试里不可编译的 Process/simctl）。
+    @State private var didHandleBootDeeplink = false
+    @State private var didAttemptAutoResumeOnLaunch = false
+    @State private var autoResumeLaunchTask: Task<Void, Never>?
     @State private var pendingSpotlightIdentifier: String?
     @State private var pendingWidgetLink: ReadingWidgetLink?
     @State private var widgetOpeningTask: Task<Void, Never>?
@@ -217,8 +362,11 @@ struct RootView: View {
     @StateObject private var localBookLibrary: LocalBookLibrary
     @State private var showsDocumentImport = false
     @State private var showsWiFiTransfer = false
+    @State private var showsQRSourceScanner = false
     @State private var externalSourceFiles: [(url: URL, didAccess: Bool)] = []
     @State private var externalSourceImportTask: Task<Void, Never>?
+    /// 从「文件」App 打开 `.mtskconfig` 时，用它拉起配置管理页并预载文件。
+    @State private var pendingConfigurationImport: PendingConfigurationImport?
     @SceneStorage("root.navigation.path.snapshot") private var rootNavigationPathSnapshot = ""
     private let isUITesting: Bool = {
         #if DEBUG
@@ -272,7 +420,6 @@ struct RootView: View {
         #endif
     }()
     @AppStorage("bookshelf.display.mode") private var bookshelfDisplayModeRaw = BookshelfDisplayMode.list.rawValue
-    @AppStorage(BlackHoleAppearance.defaultsKey) private var blackHoleAppearanceRaw = BlackHoleAppearance.system.rawValue
     @AppStorage(YelanAppearance.defaultsKey) private var yelanAppearanceRaw = YelanAppearance.system.rawValue
     /// 书架顶部“快速检测中 N/M”进度条。默认隐藏，设置里可以打开；隐藏时只在检测完成后提示一下。
     @AppStorage("sourceCheck.showBanner") private var showSourceCheckBanner = false
@@ -293,6 +440,9 @@ struct RootView: View {
                 appLogger: container.logger,
                 onInvalidateResponseCache: { container.invalidateXBSResponseCache(for: [$0]) }
             )
+        )
+        _readingStatsViewModel = StateObject(
+            wrappedValue: ReadingStatsViewModel(repository: container.readingStatsRepository)
         )
         _sourceLibraryViewModel = StateObject(
             wrappedValue: SourceLibraryViewModel(
@@ -393,7 +543,7 @@ struct RootView: View {
         ZStack(alignment: .topLeading) {
             // iPad 与 iPhone 共用香色外壳（头部 + 抽屉）：系统分栏侧栏在 iOS 26 竖屏会浮在
             // 内容和阅读器之上，功能又和抽屉重复。
-            CompatibleNavigationRoot {
+            PathBoundNavigationRoot(path: $navigationCoordinator.path) {
             GeometryReader { geo in
                 // 参考截图实测：抽屉占 338/428（约 79%），右侧露出约 90pt 书架。
                 let visibleRightStrip: CGFloat = 90
@@ -402,7 +552,8 @@ struct RootView: View {
 
                 ZStack(alignment: .leading) {
                     if AppSkinLayout.active.rootDrawer.isInk {
-                        // 新版：纸色打底；抽屉拉出时书架页后退，露出的地方随进度渐变成抽屉的墨色。
+                        // 新版：纸色打底（灯下为山水底）。抽屉本身是液态玻璃，背后保持浅色纸面，
+                        // 不再随抽屉进度压成墨色（否则玻璃采样到深色底，整块抽屉发黑）。
                         ZStack {
                             if HomeHeaderAppearanceKind.active.usesPaperBackdrop {
                                 // 灯下：山水底铺满整屏（含状态栏和底部指示条），书架和发现页本身透明。
@@ -410,10 +561,6 @@ struct RootView: View {
                             } else {
                                 InkPaper.canvas
                             }
-                            LinearGradient(colors: [InkPaper.drawerTop, InkPaper.drawerBottom],
-                                           startPoint: .top, endPoint: .bottom)
-                                .opacity(homeMode == .bookshelf && menuWidth > 0
-                                    ? min(max(drawerOffset / menuWidth, 0), 1) : 0)
                         }
                         .ignoresSafeArea()
                     } else {
@@ -430,16 +577,19 @@ struct RootView: View {
                         sourceRepository: container.sourceRepository,
                         onInvalidateSourceCache: { sources in
                             container.invalidateXBSResponseCache(for: sources)
+                            discoverViewModel.markAuthStateChanged(for: sources)
+                        },
+                        onFailedLoginFormWrite: { transition in
+                            discoverViewModel.recordFailedLoginFormTransition(transition)
                         }
                     )
 
                     homeRootPage(screenSize: geo.size, menuWidth: menuWidth,
                                  bottomSafeAreaInset: geo.safeAreaInsets.bottom)
-                        .animation(!HomeHeaderAppearanceKind.active.animatesModeSwitch ? nil
-                                   : AppMotion.navigation(reduceMotion: reduceMotion), value: homeMode)
+                        .animation(AppMotion.navigation(reduceMotion: reduceMotion), value: homeMode)
                         .overlay(alignment: .leading) {
-                            if homeMode == .discover,
-                               !discoverViewModel.isSourceSheetPresented,
+                            if (homeMode == .discover || homeMode == .stats),
+                               !(homeMode == .discover && discoverViewModel.isSourceSheetPresented),
                                !container.sourceAuthCoordinator.isPrompting {
                                 Color.clear
                                     .frame(width: 24)
@@ -496,7 +646,7 @@ struct RootView: View {
                     appState.showToast(summary)
                 }
             }
-            .compatibleNavigationDestination(item: $navigationCoordinator.route) { route in
+            .rootRouteDestination(route: $navigationCoordinator.route) { route in
                 switch route {
                 case .siteManager:
                     SiteManagerReplicaView(viewModel: sourceLibraryViewModel)
@@ -505,11 +655,20 @@ struct RootView: View {
                     SourceDetailLoader(alias: alias, library: sourceLibraryViewModel)
                         .environmentObject(container)
                 case .meSettings(let initialDestination):
-                    MeTabView(
-                        viewModel: makeMeViewModel(),
-                        initialDestination: initialDestination,
-                        localLibrary: localBookLibrary
-                    )
+                    if initialDestination == .shelfCustomization {
+                        BookshelfCustomizationView()
+                            .hidesNavigationBarCompat(false)
+                    } else if initialDestination == .rssSubscriptions {
+                        RSSSubscriptionsPage(container: container)
+                            .navigationBarTitleDisplayMode(.inline)
+                            .immersiveNavigationBarCompat()
+                    } else {
+                        MeTabView(
+                            viewModel: makeMeViewModel(),
+                            initialDestination: initialDestination,
+                            localLibrary: localBookLibrary
+                        )
+                    }
                 case .readingHistory:
                     makeReadingHistoryView()
                 case .cloudBackup:
@@ -533,13 +692,7 @@ struct RootView: View {
                         }
                     )
                 case .search(let query, let scopeID):
-                    SearchView(
-                        viewModel: searchViewModel,
-                        currentSourceID: scopeID ?? discoverViewModel.currentSearchSourceID,
-                        initialQuery: query,
-                        initialScope: scopeID.map { .single(sourceID: $0, sourceName: sourceDisplayName(for: $0)) },
-                        detailFactory: { makeBookDetailView($0) }
-                    )
+                    searchRouteView(query: query, scopeID: scopeID)
                 case .discoverSourcePicker:
                     sourcePickerPage
                 case .bookDetail(let sourceID, let detailURL, let bookID):
@@ -562,15 +715,8 @@ struct RootView: View {
             audioBookSequence: audioBookSession.miniPillActivationSequence
         )
         if activeMiniPill == .readAloud {
-            GeometryReader { pillGeo in
-                ReadAloudMiniPillBar(
-                    sessionStore: readAloudSession,
-                    containerSize: pillGeo.size,
-                    safeAreaInsets: pillGeo.safeAreaInsets
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .transition(.scale(scale: 0.85).combined(with: .opacity))
-                .zIndex(9999)
+            ReadAloudMiniPillBar(sessionStore: readAloudSession) {
+                readAloudSession.isFullPlayerPresented = true
             }
         } else if activeMiniPill == .audioBook, let activeAudioVM = audioBookSession.activeViewModel {
             GeometryReader { pillGeo in
@@ -587,19 +733,15 @@ struct RootView: View {
         }
         // 关闭悬浮胶囊后的撤销条（听书 L3）：几秒内可撤销，过时才真正停止听书。
         if let pending = miniPillDismissal.pending {
-            GeometryReader { undoGeo in
-                ListeningMiniPillUndoBar(pending: pending) {
-                    withAnimation(AppMotion.standard) { miniPillDismissal.undo() }
-                }
-                .padding(.horizontal, AppSpacing.extraLarge)
-                .padding(.bottom, max(16, undoGeo.safeAreaInsets.bottom + 12))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            }
-            .transition(.move(edge: .bottom).combined(with: .opacity))
-            .zIndex(9999)
+            ListeningMiniPillUndoOverlay(pending: pending)
         }
     }
-    .id(skinStore.renderIdentity)
+    // iOS 16 卡死修复：主题切换原本靠 .id(renderIdentity) 把整棵内容树销毁重建，
+    // 在 16.0–16.3 会与纸墨背景的 GeometryReader 形成 AttributeGraph 布局依赖环，
+    // 主线程被占满后被 watchdog 在后台杀掉。SwiftUI 视图靠 .environment(\.appSkin) 与
+    // AppSkin*.active 自动刷新；UIKit 桥接视图（站点管理表格）改由 .appSkinDidChange 通知局部刷新。
+    // iOS 17+ 机制正常，保留原样。
+    .modifier(ThemeRenderIdentity(skinStore: skinStore))
     // 主题导入确认页（设置里「导入主题…」和外部打开共用）。挂在 .id 外面：装好切主题时内容树重建，确认页不受影响。
     .sheet(item: $skinStore.pendingImport, onDismiss: skinStore.importPresentationDidDismiss) { request in
         ThemeImportPreviewView(store: skinStore, request: request)
@@ -610,6 +752,8 @@ struct RootView: View {
     )) { pending in
         VoicePackImportPreviewSheet(coordinator: voicePackCoordinator, pending: pending)
     }
+    .background(externalBackupConfirmationHook)
+    .background(externalLayoutPresetHooks)
     .premiumPaywallSheet(feature: Binding(
         get: { voicePackCoordinator.isPresentedInManager ? nil : voicePackCoordinator.paywallFeature },
         set: { voicePackCoordinator.paywallFeature = $0 }
@@ -638,12 +782,29 @@ struct RootView: View {
                 }
             }, onCancel: { showsDocumentImport = false })
     }
+    .sheet(isPresented: $showsQRSourceScanner) {
+        SourceQRCodeScannerSheet { scannedText in
+            navigationCoordinator.resetPath()
+            navigationCoordinator.present(.siteManager)
+            Task { @MainActor in
+                appState.showToast(String(localized: "正在解析二维码书源…"))
+                guard let parsed = await sourceLibraryViewModel.importFromScannedText(scannedText) else { return }
+                if parsed {
+                    sourceLibraryViewModel.isExternalImportPreviewPending = true
+                } else {
+                    appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "二维码书源解析失败"))
+                }
+            }
+        }
+    }
     .sheet(isPresented: $showsWiFiTransfer) {
         LocalWiFiTransferSheet(
             initialTab: .book,
             localLibrary: localBookLibrary
         )
     }
+    // 底部 Dock 的「+」已改用原生 Menu（在 HomeDockView 内锚定按钮弹出），
+    // 不再用居中的 confirmationDialog。
     .alert("本地书籍", isPresented: Binding(get: { localBookLibrary.errorMessage != nil }, set: { if !$0 { localBookLibrary.errorMessage = nil } })) {
         Button("确定", role: .cancel) { localBookLibrary.errorMessage = nil }
     } message: { Text(localBookLibrary.errorMessage ?? "") }
@@ -662,11 +823,20 @@ struct RootView: View {
     .fullScreenCover(item: $historyLocalReader, onDismiss: { historyRefreshRevision += 1 }) { presentation in
         localReader(for: presentation)
     }
-    .fullScreenCover(isPresented: $readAloudSession.isFullPlayerPresented) {
+    .sheet(item: $discoverDetailBook) { item in
+        CompatibleNavigationRoot {
+            makeBookDetailView(item, allowsRootFullScreenBack: true, presentsReadersFullScreen: true)
+        }
+        .environmentObject(container)
+        .environmentObject(container.sourceAuthCoordinator)
+    }
+    // 本地阅读器以全屏模态覆盖根视图时，播放页由本地阅读器自己按会话状态呈现；
+    // 这里在本地阅读器打开期间让出 cover，避免两个 fullScreenCover 冲突（深链/实时活动“回到播放页”）。
+    .fullScreenCover(isPresented: readAloudFullPlayerBinding) {
         AudioBookPlayerModalView(sessionStore: readAloudSession)
             .environmentObject(container)
     }
-    .fullScreenCover(isPresented: $audioBookSession.isFullPlayerPresented) {
+    .fullScreenCover(isPresented: audioBookFullPlayerBinding) {
         if let activeAudioVM = audioBookSession.activeViewModel {
             CompatibleNavigationRoot {
                 AudioBookPlayerView(viewModel: activeAudioVM)
@@ -763,6 +933,11 @@ struct RootView: View {
                 closeDrawer(animated: false)
             }
         }
+        .onChangeCompat(of: showHomeReadingStats) { enabled in
+            if !enabled, homeMode == .stats {
+                homeMode = .bookshelf
+            }
+        }
         // 对标安卓：书架数据变化时同步更新搜索页的 bookshelf 匹配集合
         .onChangeCompat(of: bookshelfViewModel.books.count) { _ in
             searchViewModel.updateBookshelfKeys(from: bookshelfViewModel.books)
@@ -780,10 +955,25 @@ struct RootView: View {
             pendingDiscoverSourceAlias = discoverViewModel.selectedSource?.alias
             navigationCoordinator.present(.discoverSourcePicker)
         }
-        .onChangeCompat(of: navigationCoordinator.route) { _ in
+        .onChangeCompat(of: navigationCoordinator.route) { route in
             rootNavigationPathSnapshot = navigationCoordinator.encodedPathSnapshot()
+            if route != .discoverSourcePicker {
+                sourcePickerSettingsAlias = nil
+            }
+            if route != .readingHistory {
+                historyStatsPresentationID = nil
+            }
         }
         .onOpenURL { url in
+            handleOpenURL(url)
+        }
+        // UI 测试启动参数：测试目标用 iOS Simulator SDK 编译，不能调 Process/simctl，
+        // 改由这里读取环境变量把 URL scheme 喂给同一套 handleOpenURL 逻辑。
+        .task(id: didCompleteBootstrap) {
+            guard isUITesting, didCompleteBootstrap, !didHandleBootDeeplink else { return }
+            guard let raw = ProcessInfo.processInfo.environment["MTSK_UI_TEST_BOOT_DEEPLINK"],
+                  let url = URL(string: raw) else { return }
+            didHandleBootDeeplink = true
             handleOpenURL(url)
         }
         .onContinueUserActivity(CSSearchableItemActionType) { activity in
@@ -803,6 +993,20 @@ struct RootView: View {
             )
         }
         .onAppear { PerfTrace.markOnce("coldStart.rootAppear") }
+        .sheet(item: $pendingConfigurationImport, onDismiss: processExternalSourceFilesIfNeeded) { pending in
+            NavigationView {
+                ConfigTransferView(
+                    initialFileURL: pending.url,
+                    onResetAllData: { try await AppDataReset.perform(using: container) }
+                )
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(String(localized: "关闭")) { pendingConfigurationImport = nil }
+                        }
+                    }
+            }
+            .navigationViewStyle(.stack)
+        }
         .onReceive(NotificationCenter.default.publisher(for: ReaderContentFilterStore.didAutoDisableRulesNotification)) { note in
             guard let names = note.userInfo?["names"] as? [String], !names.isEmpty else { return }
             let message = ReaderContentFilterStore.autoDisabledMessage(names: names)
@@ -872,8 +1076,7 @@ struct RootView: View {
         .tint(skinStore.theme.palette.optional(.appTint))
         .readerSystemStatusBarHost(
             defaultColorScheme: {
-                switch skinStore.theme.id {
-                case AppTheme.blackHoleID: return BlackHoleAppearance.stored(blackHoleAppearanceRaw).colorScheme
+                switch skinStore.theme.presetID {
                 case AppTheme.yelanID: return YelanAppearance.stored(yelanAppearanceRaw).colorScheme
                 default: return nil
                 }
@@ -901,13 +1104,18 @@ struct RootView: View {
 
     private func homeRootPage(screenSize: CGSize, menuWidth: CGFloat, bottomSafeAreaInset: CGFloat) -> some View {
         let counts = shelfCounts
-        return ZStack(alignment: .leading) {
+        // 新界面 Dock 常驻，给三个子页面多留底部空间，避免最后一行被胶囊盖住。
+        let dockInset: CGFloat = (homeDockEnabled && !isBookshelfEditing) ? 84 : 0
+        // 沉浸式（新界面）：三个主页面内容顶到屏幕最上沿，标题栏随内容滚动——
+        // 不再有固定占位/固定标题遮挡内容，滚下去标题自然滚走，回到顶部再出现（参考的沉浸式）。
+        let immersiveHeader = homeDockEnabled && !isBookshelfEditing
+        let pageTopInset: CGFloat = immersiveHeader ? currentKeyWindowSafeAreaInsets.top : 0
+        let scrollHeader: AnyView? = immersiveHeader ? AnyView(dockHeaderContent(menuWidth: menuWidth)) : nil
+        let pageHeight = screenSize.height + bottomSafeAreaInset
+        return ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
-                homeHeader(menuWidth: menuWidth, screenWidth: screenSize.width)
-                if HomeHeaderAppearanceKind.active.showsHeaderDivider {
-                    Divider()
-                        .overlay(Color(.separator))
-                        .inkHairlineIfRefined()
+                if !immersiveHeader {
+                    homeHeader(menuWidth: menuWidth, screenWidth: screenSize.width)
                 }
 
                 ZStack {
@@ -915,7 +1123,8 @@ struct RootView: View {
                         viewModel: bookshelfViewModel,
                         localLibrary: localBookLibrary,
                         viewportWidth: screenSize.width,
-                        bottomSafeAreaInset: bottomSafeAreaInset,
+                        bottomSafeAreaInset: bottomSafeAreaInset + dockInset,
+                        topContentInset: pageTopInset,
                         displayMode: bookshelfDisplayMode,
                         selectedShelf: selectedShelf,
                         customGroups: customGroups,
@@ -931,7 +1140,7 @@ struct RootView: View {
                         onToggleDisplayMode: {
                             bookshelfDisplayModeRaw = (bookshelfDisplayMode == .cover ? BookshelfDisplayMode.list : .cover).rawValue
                         },
-                        onImport: { showsDocumentImport = true },
+                        importActions: homeImportActions,
                         onCreateGroupAndMoveOnline: { bookID in
                             quickGroupMoveTarget = .online(bookID)
                         },
@@ -953,7 +1162,9 @@ struct RootView: View {
                         },
                         onDelete: { item in
                             pendingBookshelfDeletion = item
-                        }
+                        },
+                        onDockScrollDirection: dockScrollCallback,
+                        scrollHeader: scrollHeader
                     )
                     .alert(
                         "从书架删除《\(pendingBookshelfDeletion?.title ?? "")》？",
@@ -972,31 +1183,75 @@ struct RootView: View {
                         Text("阅读进度、书签、自定义封面与简介会一起删除，且无法恢复。")
                     }
                     .opacity(homeMode == .bookshelf ? 1 : 0)
-                    .environment(\.blackHoleAnimationEnabled,
-                                 homeMode == .bookshelf && drawerOffset < 0.5 && navigationCoordinator.path.isEmpty
-                                 && !showsDocumentImport && !showsWiFiTransfer && pendingBookshelfDeletion == nil && quickGroupMoveTarget == nil
-                                 && !readAloudSession.isFullPlayerPresented && !audioBookSession.isFullPlayerPresented)
                     .accessibilityHidden(homeMode != .bookshelf)
                     .allowsHitTesting(homeMode == .bookshelf && drawerOffset < 0.5 && !isDrawerHorizontalDrag)
 
                     if homeMode == .discover {
                         DiscoverView(
                             viewModel: discoverViewModel,
-                            bottomSafeAreaInset: bottomSafeAreaInset,
+                            bottomSafeAreaInset: bottomSafeAreaInset + dockInset,
+                            topContentInset: pageTopInset,
                             onManageSources: { navigationCoordinator.present(.siteManager) },
                             onOpenSourceSettings: { navigationCoordinator.present(.sourceDetail(alias: $0)) },
                             onSearch: { query, sourceID in presentSearch(query: query, sourceID: sourceID) },
-                            detailFactory: { makeBookDetailView($0) }
+                            onSelectBook: { discoverDetailBook = $0 },
+                            onDockScrollDirection: dockScrollCallback,
+                            scrollHeader: scrollHeader
+                        )
+                    }
+
+                    if homeMode == .stats {
+                        ReadingStatsPage(
+                            viewModel: readingStatsViewModel,
+                            embedsInHome: true,
+                            bottomSafeAreaInset: bottomSafeAreaInset + dockInset,
+                            topContentInset: pageTopInset,
+                            onDockScrollDirection: dockScrollCallback,
+                            scrollHeader: scrollHeader
                         )
                     }
                 }
             }
-            .frame(width: screenSize.width, height: screenSize.height)
+            .frame(width: screenSize.width, height: pageHeight)
             .background(HomeHeaderAppearanceKind.active.hasTransparentPageBackground ? Color.clear : InkPaper.pageCanvas)
             .modifier(InkDrawerPushEffect(
                 progress: homeMode == .bookshelf && menuWidth > 0 ? min(max(drawerOffset / menuWidth, 0), 1) : 0
             ))
             .offset(x: homeMode == .bookshelf ? drawerOffset : 0)
+
+            // 全新书架界面：底部 Dock 固定在屏幕底部，不跟随抽屉内容位移。
+            // 抽屉展开、多选编辑态下隐藏，避免与原生选择工具栏重叠。
+            if homeDockEnabled, !isBookshelfEditing, drawerOffset < 0.5 {
+                // 停靠位置跟随设置（居左 / 居中 / 居右）；收缩态缩成加号胶囊时同样按该位置停靠。
+                VStack(alignment: dockStackAlignment) {
+                    Spacer(minLength: 0)
+                    HomeDockView(
+                        mode: $homeMode,
+                        showsStats: showHomeReadingStats,
+                        onSearch: { presentSearch() },
+                        importActions: homeImportActions,
+                        shrunk: $dockShrunk,
+                        availableWidth: screenSize.width - 32
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, bottomSafeAreaInset + 6)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    // 不在这里加 accessibilityIdentifier：外层标识会覆盖 HomeDockView 自己的
+                    // "home.dock"，UI 冒烟测试就再也找不到 Dock 容器。
+                    .onChangeCompat(of: homeMode) { _ in
+                        if dockShrunk { dockShrunk = false }
+                    }
+                    .onChangeCompat(of: dockAutoShrink) { enabled in
+                        // 关掉「滚动时自动收缩」时，若当前正缩着，立刻展开。
+                        if !enabled, dockShrunk { dockShrunk = false }
+                    }
+                    .onChangeCompat(of: homeDockEnabled) { enabled in
+                        if !enabled, dockShrunk { dockShrunk = false }
+                    }
+                }
+                .frame(width: screenSize.width, height: pageHeight, alignment: dockFrameAlignment)
+                .animation(AppMotion.navigation(reduceMotion: reduceMotion), value: isBookshelfEditing)
+            }
 
             if drawerOffset > 0.5, homeMode == .bookshelf {
                 // 参考截图里露出的书架是原色（#FAFAFA），香色抽屉不压暗，只拦截点击用来收起（对标 CWMaskView）。
@@ -1021,14 +1276,15 @@ struct RootView: View {
                 revealProgress: menuWidth > 0 ? min(max(drawerOffset / menuWidth, 0), 1) : 1,
                 onTapItem: handleDrawerItem
             )
-            .frame(width: menuWidth, height: screenSize.height)
+            .frame(width: menuWidth, height: pageHeight)
             .offset(x: drawerOffset - menuWidth)
             .accessibilityHidden(homeMode != .bookshelf || drawerOffset < 0.5)
             .allowsHitTesting(homeMode == .bookshelf || drawerOffset > 0)
         }
-        .frame(width: screenSize.width, height: screenSize.height, alignment: .leading)
+        .frame(width: screenSize.width, height: pageHeight, alignment: .topLeading)
         .contentShape(Rectangle())
         .modifier(drawerGesture(menuWidth: menuWidth))
+        .ignoresSafeArea(.container, edges: .bottom)
         .onAppear {
             syncDrawerState(menuWidth: menuWidth)
         }
@@ -1054,39 +1310,107 @@ struct RootView: View {
         }
     }
 
+    /// 新界面顶栏内容（大标题 + 菜单/搜索按钮），不含背景。
+    /// 直接放在三个主页面的滚动内容最上方，随内容一起滚走（参考的悬浮沉浸式），不压内容。
+    @ViewBuilder
+    private func dockHeaderContent(menuWidth: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            switch homeMode {
+            case .bookshelf:
+                HomeDockHeader(title: String(localized: "书架")) {
+                    toggleDrawer(menuWidth: menuWidth)
+                }
+            case .discover:
+                HomeDockHeader(
+                    title: String(localized: "发现"),
+                    subtitle: nil,
+                    actionIcon: "magnifyingglass",
+                    actionLabel: String(localized: "搜索"),
+                    actionIdentifier: "home.dock.header.search"
+                ) {
+                    presentSearch()
+                }
+                discoverHeaderControls
+            case .stats:
+                HomeDockHeader(
+                    title: String(localized: "home.mode.stats", defaultValue: "统计"),
+                    subtitle: nil,
+                    actionIcon: nil
+                ) {}
+            }
+        }
+        .padding(.bottom, 6)
+        .frame(maxWidth: .infinity, alignment: .top)
+    }
+
+    /// 新界面发现页的第二行控件：更换书源胶囊 + 登录按钮。
+    /// 和标题一样放在滚动内容顶部随内容滚走，保持沉浸式、不叠固定浮层压住书封。
+    @ViewBuilder
+    private var discoverHeaderControls: some View {
+        HStack(spacing: 8) {
+            Button {
+                discoverViewModel.isSourceSheetPresented = true
+            } label: {
+                HStack(spacing: 6) {
+                    Text(discoverSourceName.replacingOccurrences(of: "🦁", with: ""))
+                        .modifier(InkDiscoverTitleFont())
+                        .foregroundStyle(InkPaper.ink)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 40)
+                .modifier(DiscoverHeaderCapsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel("当前书源\(discoverSourceName)，切换书源")
+            .accessibilityIdentifier(discoverSourceIdentifier)
+
+            Spacer(minLength: 0)
+
+            DiscoverSourceLoginButton(
+                source: discoverViewModel.selectedSource,
+                container: container,
+                viewModel: discoverViewModel,
+                authCoordinator: container.sourceAuthCoordinator
+            ) { source in
+                HStack(spacing: 5) {
+                    Image(systemName: "person.crop.circle")
+                        .font(.system(size: 15, weight: .semibold))
+                    SourceLoginStatusLabel(source: source, compact: true)
+                        .appFont(size: 15, weight: .semibold)
+                }
+                .foregroundStyle(InkPaper.ink)
+                .padding(.horizontal, 14)
+                .frame(height: 40)
+                .modifier(DiscoverHeaderCapsule())
+                .contentShape(Capsule())
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 10)
+    }
+
     @ViewBuilder
     private func homeHeader(menuWidth: CGFloat, screenWidth: CGFloat) -> some View {
         let metrics = RootHomeHeaderMetrics(screenWidth: screenWidth)
 
-        if HomeHeaderAppearanceKind.active.headerStyle == .blackHole {
-            blackHoleHomeHeader(metrics: metrics, menuWidth: menuWidth)
+        if homeMode == .discover {
+            discoverHomeHeader(metrics: metrics)
         } else if HomeHeaderAppearanceKind.active.headerStyle == .dengxia {
             dengxiaHomeHeader(metrics: metrics, menuWidth: menuWidth)
-        } else if homeMode == .discover {
-            discoverHomeHeader(metrics: metrics)
         } else {
             ZStack {
-                if HomeHeaderAppearanceKind.active.usesInkControls {
-                    InkSegmentedControl(
-                        options: HomeMode.allCases.map { (value: $0, title: $0.title) },
-                        selection: $homeMode,
-                        accessibilityIdentifier: "home.mode.picker",
-                        providesSelectionFeedback: false
-                    )
-                    .frame(width: metrics.modePickerWidth)
-                } else {
-                    Picker("", selection: $homeMode) {
-                        ForEach(HomeMode.allCases) { mode in
-                            Text(mode.title)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.82)
-                                .tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: metrics.modePickerWidth)
-                    .accessibilityIdentifier("home.mode.picker")
-                }
+                AppSegmentedControl(
+                    options: visibleHomeModes.map { (value: $0, title: $0.title) },
+                    selection: $homeMode,
+                    style: .surface,
+                    height: 34,
+                    accessibilityIdentifier: "home.mode.picker",
+                    providesSelectionFeedback: false
+                )
+                .frame(width: metrics.modePickerWidth(count: visibleHomeModes.count))
 
                 HStack(spacing: metrics.iconSpacing) {
                     homeHeaderLeading(metrics: metrics, menuWidth: menuWidth)
@@ -1101,6 +1425,56 @@ struct RootView: View {
         }
     }
 
+    private func dengxiaHomeHeader(metrics: RootHomeHeaderMetrics, menuWidth: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            Button {
+                if homeMode != .bookshelf {
+                    homeMode = .bookshelf
+                    Task { @MainActor in
+                        await Task.yield()
+                        toggleDrawer(menuWidth: menuWidth)
+                    }
+                } else {
+                    toggleDrawer(menuWidth: menuWidth)
+                }
+            } label: {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 19, weight: .regular))
+                    .foregroundStyle(InkPaper.ink)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel("打开菜单")
+            .accessibilityIdentifier("root.drawer.button")
+            Spacer(minLength: 8)
+            AppSegmentedControl(
+                options: visibleHomeModes.map { (value: $0, title: $0.title) },
+                selection: $homeMode,
+                style: .surface,
+                height: 34,
+                accessibilityIdentifier: "home.mode.picker",
+                segmentAccessibilityIdentifier: { "home.mode.\($0.accessibilityKey)" },
+                providesSelectionFeedback: false
+            )
+            .frame(width: metrics.modePickerWidth(count: visibleHomeModes.count))
+            Spacer(minLength: 8)
+            Button { presentSearch() } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 18, weight: .regular))
+                    .foregroundStyle(InkPaper.ink)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel("搜索")
+            .accessibilityIdentifier("root.search.button")
+        }
+        .frame(minHeight: 50)
+        .padding(.horizontal, 10)
+        .padding(.top, 2)
+    }
+
     @ViewBuilder
     private func discoverHomeHeader(metrics: RootHomeHeaderMetrics) -> some View {
         if HomeHeaderAppearanceKind.active.usesInkControls {
@@ -1108,50 +1482,6 @@ struct RootView: View {
         } else {
             classicDiscoverHeader(metrics: metrics)
         }
-    }
-
-    private func blackHoleHomeHeader(metrics: RootHomeHeaderMetrics, menuWidth: CGFloat) -> some View {
-        let onShelf = homeMode == .bookshelf
-        return HStack(spacing: 6) {
-            Button {
-                if onShelf { toggleDrawer(menuWidth: menuWidth) }
-                else if !isDiscoverBackGuarded(trigger: "button") { homeMode = .bookshelf }
-            } label: {
-                Image(systemName: onShelf ? "line.3.horizontal" : "chevron.left")
-                    .font(.system(size: onShelf ? 18 : 16, weight: .regular))
-                    .foregroundStyle(InkPaper.ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(onShelf ? String(localized: "打开菜单") : String(localized: "返回书架"))
-            .accessibilityIdentifier(onShelf ? "root.drawer.button" : "home.mode.bookshelf")
-            Text(homeMode.title)
-                .dengxiaSerif(size: onShelf ? 29 : 23, bold: true)
-                .foregroundStyle(InkPaper.ink)
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
-            if onShelf {
-                Button { homeMode = .discover } label: {
-                    Text(HomeMode.discover.title)
-                        .appFont(size: 14, weight: .medium)
-                        .foregroundStyle(InkPaper.inkSecondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("home.mode.discover")
-            }
-            homeHeaderTrailing(metrics: metrics, tint: InkPaper.ink)
-        }
-        .padding(.leading, 12)
-        .padding(.trailing, 15)
-        .padding(.vertical, 4)
-        .background(InkPaper.canvas)
     }
 
     /// 新版发现页顶栏：圆形返回、居中书源名胶囊（点开切换书源）、右侧圆形搜索与登录。
@@ -1166,9 +1496,6 @@ struct RootView: View {
                         .foregroundStyle(InkPaper.ink)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(InkPaper.inkSecondary)
                 }
                 .padding(.horizontal, 14)
                 .frame(height: 36)
@@ -1214,81 +1541,6 @@ struct RootView: View {
     /// 纸墨的顶栏按钮底；灯下不铺底，只留图标和字。
     private static var inkHeaderFill: Color {
         HomeHeaderAppearanceKind.active.headerButtonFill
-    }
-
-    /// 灯下顶栏：左菜单、中间「书架 / 发现」胶囊、右搜索；书架和发现两页共用，铺在山水底上。
-    private func dengxiaHomeHeader(metrics: RootHomeHeaderMetrics, menuWidth: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            Button {
-                if homeMode != .bookshelf {
-                    homeMode = .bookshelf
-                    Task { @MainActor in
-                        await Task.yield()
-                        toggleDrawer(menuWidth: menuWidth)
-                    }
-                } else {
-                    toggleDrawer(menuWidth: menuWidth)
-                }
-            } label: {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 19, weight: .regular))
-                    .foregroundStyle(InkPaper.ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityLabel("打开菜单")
-            .accessibilityIdentifier("root.drawer.button")
-            Spacer(minLength: 8)
-            dengxiaModeSwitch
-            Spacer(minLength: 8)
-            Button { presentSearch() } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 18, weight: .regular))
-                    .foregroundStyle(InkPaper.ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityLabel("搜索")
-            .accessibilityIdentifier("root.search.button")
-        }
-        .frame(minHeight: 50)
-        .padding(.horizontal, 10)
-        .padding(.top, 2)
-    }
-
-    /// 「书架 / 发现」胶囊：选中项白底轻投影。
-    private var dengxiaModeSwitch: some View {
-        HStack(spacing: 0) {
-            ForEach(HomeMode.allCases) { mode in
-                let selected = homeMode == mode
-                Button {
-                    withAnimation(AppSkinTokens.active.standard.animation) { homeMode = mode }
-                } label: {
-                    Text(mode.title)
-                        .appFont(size: 15, weight: selected ? .medium : .regular)
-                        .foregroundStyle(selected ? InkPaper.ink : InkPaper.inkSecondary)
-                        .padding(.horizontal, 20)
-                        .frame(height: 34)
-                        .background {
-                            if selected {
-                                Capsule().fill(InkPaper.surface)
-                                    .shadow(color: .black.opacity(0.10), radius: 1.5, x: 0, y: 1)
-                                    .matchedGeometryEffect(id: "dengxia.mode", in: dengxiaModeNamespace)
-                            }
-                        }
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("home.mode.\(mode == .bookshelf ? "bookshelf" : "discover")")
-            }
-        }
-        .padding(3)
-        .background(Capsule().fill(InkPaper.surface.opacity(0.6)))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("home.mode.picker")
     }
 
     private func inkHeaderCircle(_ systemImage: String, label: String, identifier: String,
@@ -1394,6 +1646,15 @@ struct RootView: View {
         }
     }
 
+    private var homeImportActions: HomeImportActions {
+        HomeImportActions(
+            onScanSource: { showsQRSourceScanner = true },
+            onImportDocument: { showsDocumentImport = true },
+            onWiFiTransfer: { showsWiFiTransfer = true },
+            onManageSources: { navigationCoordinator.present(.siteManager) }
+        )
+    }
+
     @ViewBuilder
     private func homeHeaderTrailing(metrics: RootHomeHeaderMetrics, tint: Color = AppPalette.navigationTint) -> some View {
         AppTopBarIconButton(
@@ -1408,9 +1669,7 @@ struct RootView: View {
 
         if homeMode == .bookshelf {
             Menu {
-                Button { showsDocumentImport = true } label: { Label("导入书籍或书源", systemImage: "square.and.arrow.down") }
-                Button { showsWiFiTransfer = true } label: { Label("WiFi 传书与字体", systemImage: "wifi") }
-                Button { navigationCoordinator.present(.siteManager) } label: { Label("管理书源", systemImage: "globe") }
+                HomeImportMenuItems(actions: homeImportActions)
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: metrics.actionIconSize + 1, weight: .regular))
@@ -1430,15 +1689,26 @@ struct RootView: View {
             },
             current: sourcePickerSearchText.isEmpty ? discoverViewModel.selectedSource.map(SourceSummary.init) : nil,
             selectedAlias: pendingDiscoverSourceAlias,
-            isSearching: !sourcePickerSearchText.isEmpty
+            isSearching: !sourcePickerSearchText.isEmpty,
+            onOpenSourceSettings: { alias in
+                if let selected = discoverViewModel.selectedSource, selected.alias == alias {
+                    discoverViewModel.beginSettingsRoundTrip(for: selected)
+                }
+                sourcePickerSettingsAlias = alias
+            }
         ) { source in
             pendingDiscoverSourceAlias = source.alias
+            sourcePickerSettingsAlias = nil
             // 选中就关页，不等新书源加载完：书源慢时选择页停着不动，用户会去点左上角「<」，
             // 选择页自己关掉的瞬间这一下就落到发现页同一位置的「< 返回」上，直接回了书架。
             sourcePickerClosedAt = ProcessInfo.processInfo.systemUptime
             discoverViewModel.isSourceSheetPresented = false
             navigationCoordinator.dismissPresentedRoute()
             discoverViewModel.startSourceSwitch(source)
+        }
+        .compatibleNavigationDestination(item: $sourcePickerSettingsAlias) { alias in
+            SourceDetailLoader(alias: alias, library: sourceLibraryViewModel)
+                .environmentObject(container)
         }
         .searchable(text: $sourcePickerSearchText, prompt: String(localized: "搜索名称与 host"))
         .navigationTitle("切换书源")
@@ -1447,6 +1717,7 @@ struct RootView: View {
             pendingDiscoverSourceAlias = discoverViewModel.selectedSource?.alias
         }
         .onDisappear {
+            guard sourcePickerSettingsAlias == nil else { return }
             discoverViewModel.isSourceSheetPresented = false
             // 点「<」或左滑关掉也一样记下：保护期从选择页真正离开屏幕时算起。
             sourcePickerClosedAt = ProcessInfo.processInfo.systemUptime
@@ -1475,6 +1746,8 @@ struct RootView: View {
             navigationCoordinator.present(.cloudBackup)
         case .siteManager:
             navigationCoordinator.present(.siteManager)
+        case .rssSubscriptions:
+            navigationCoordinator.present(.meSettings(initialDestination: .rssSubscriptions))
         case .coverMode:
             isBookshelfEditing = false
             let nextMode: BookshelfDisplayMode = (bookshelfDisplayMode == .cover ? .list : .cover)
@@ -1491,6 +1764,8 @@ struct RootView: View {
             isBookshelfEditing = true
         case .manageGroups:
             navigationCoordinator.present(.shelfGroups)
+        case .shelfCustomization:
+            navigationCoordinator.present(.meSettings(initialDestination: .shelfCustomization))
         case .announcement:
             navigationCoordinator.present(.announcement)
         case .about:
@@ -1533,6 +1808,9 @@ struct RootView: View {
     }
 
     private func handleOpenURL(_ url: URL) {
+        autoResumeLaunchTask?.cancel()
+        autoResumeLaunchTask = nil
+        didAttemptAutoResumeOnLaunch = true
         if let link = ReadingWidgetLink(url: url) {
             widgetOpeningTask?.cancel()
             pendingWidgetLink = link
@@ -1546,8 +1824,8 @@ struct RootView: View {
             return
         }
         if url.isFileURL {
-            guard ExternalFileImportKind(fileURL: url) != nil else {
-                appState.showToast(String(localized: "支持 PDF、EPUB、TXT 书籍、JSON/JS/XBS 书源、TTF/OTF/TTC 字体、XMS 阅读主题、MTSKTHEME 界面主题及语音包。"))
+            guard ExternalFileImportKind.canAcceptFileURL(url) else {
+                appState.showToast(Self.unsupportedExternalFileMessage)
                 return
             }
             guard !externalSourceFiles.contains(where: { $0.url == url }) else { return }
@@ -1558,6 +1836,23 @@ struct RootView: View {
         if VoicePackImportParser.isSupportedVoicePackDeepLink(url) {
             Task { @MainActor in
                 await voicePackCoordinator.importFromDeepLink(url)
+            }
+            return
+        }
+        // 统一支持 yuedu://booksource/importonline?src=...、legado://import/bookSource?src=...、
+        // xiangse://...、xsreader://...、mtsk://import?src=... 及直接书源文件链接。
+        if let remoteSourceURL = SourceImportLinkParser.extractRemoteURL(fromDeepLink: url)
+            ?? (SourceImportLinkParser.isDirectSourceFileURL(url) ? url.absoluteString : nil) {
+            navigationCoordinator.resetPath()
+            navigationCoordinator.present(.siteManager)
+            Task { @MainActor in
+                appState.showToast(String(localized: "正在下载书源…"))
+                guard let parsed = await sourceLibraryViewModel.importFromURL(remoteSourceURL) else { return }
+                if parsed {
+                    sourceLibraryViewModel.isExternalImportPreviewPending = true
+                } else {
+                    appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "书源下载失败"))
+                }
             }
             return
         }
@@ -1612,8 +1907,8 @@ struct RootView: View {
             navigationCoordinator.present(.siteManager)
             Task { @MainActor in
                 appState.showToast(String(localized: "正在下载书源…"))
-                await sourceLibraryViewModel.importFromURL(src)
-                if sourceLibraryViewModel.importPreview != nil {
+                guard let parsed = await sourceLibraryViewModel.importFromURL(src) else { return }
+                if parsed {
                     sourceLibraryViewModel.isExternalImportPreviewPending = true
                 } else {
                     appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "书源下载失败"))
@@ -1625,6 +1920,8 @@ struct RootView: View {
             navigationCoordinator.present(.meSettings(initialDestination: nil))
         case "reading-history", "reading_history", "history", "footprint":
             navigationCoordinator.present(.readingHistory)
+        case "rss", "rss-subscriptions", "rss_subscriptions":
+            navigationCoordinator.present(.meSettings(initialDestination: .rssSubscriptions))
         case "cloudbackup", "cloud-backup", "cloud_backup":
             navigationCoordinator.present(.cloudBackup)
         case "about":
@@ -1683,18 +1980,134 @@ struct RootView: View {
 
     private func openPendingSpotlightItem() {
         openPendingWidgetItem()
-        guard didCompleteBootstrap, localBookLibrary.hasLoadedOnce, let identifier = pendingSpotlightIdentifier else { return }
-        pendingSpotlightIdentifier = nil
-        if let bookID = SpotlightBookIdentifier.onlineBookID(from: identifier) {
-            guard let item = bookshelfViewModel.books.first(where: { $0.bookID == bookID }) else {
-                appState.showToast(String(localized: "这本书可能已被移出书架"))
+        if didCompleteBootstrap, localBookLibrary.hasLoadedOnce, let identifier = pendingSpotlightIdentifier {
+            pendingSpotlightIdentifier = nil
+            autoResumeLaunchTask?.cancel()
+            autoResumeLaunchTask = nil
+            didAttemptAutoResumeOnLaunch = true
+            if let bookID = SpotlightBookIdentifier.onlineBookID(from: identifier) {
+                guard let item = bookshelfViewModel.books.first(where: { $0.bookID == bookID }) else {
+                    appState.showToast(String(localized: "这本书可能已被移出书架"))
+                    return
+                }
+                presentReaderRoute(bookID: item.bookID, sourceID: item.sourceID)
                 return
             }
-            presentReaderRoute(bookID: item.bookID, sourceID: item.sourceID)
+            if let bookID = SpotlightBookIdentifier.localBookID(from: identifier) {
+                openLocalBook(bookID: bookID)
+                return
+            }
+        }
+        resumeLastReadingOnLaunchIfNeeded()
+    }
+
+    private func resumeLastReadingOnLaunchIfNeeded() {
+        guard didCompleteBootstrap, localBookLibrary.hasLoadedOnce, !didAttemptAutoResumeOnLaunch else { return }
+        didAttemptAutoResumeOnLaunch = true
+
+        let hasPendingExternalNavigation = pendingWidgetLink != nil
+            || widgetOpeningTask != nil
+            || pendingSpotlightIdentifier != nil
+            || !externalSourceFiles.isEmpty
+            || externalSourceImportTask != nil
+            || pendingExternalBackup != nil
+            || pendingExternalLayoutPreset != nil
+            || queuedExternalLayoutTrial != nil
+            || pendingExternalLayoutTrial != nil
+            || sourceLibraryViewModel.isExternalImportPreviewPending
+        let hasActiveRoute = homeMode != .bookshelf || drawerOffset >= 0.5
+            || !navigationCoordinator.path.isEmpty
+            || navigationCoordinator.route != nil
+            || historyLocalReader != nil
+            || historyLocalOpeningBookID != nil
+            || readAloudSession.isFullPlayerPresented
+            || audioBookSession.isFullPlayerPresented
+
+        guard AutoResumeLastReadingPolicy.shouldResume(
+            isEnabled: UserDefaults.standard.bool(forKey: AutoResumeLastReadingPolicy.userDefaultsKey),
+            isUITesting: isUITesting,
+            hasPendingExternalNavigation: hasPendingExternalNavigation,
+            hasActiveRoute: hasActiveRoute
+        ) else {
             return
         }
-        if let bookID = SpotlightBookIdentifier.localBookID(from: identifier) {
-            openLocalBook(bookID: bookID)
+
+        // 仅依据用户真正进入阅读的记录续读；从未实际阅读过（仅加书架/装示例书/恢复备份）则静默留在书架。
+        guard let lastActualReading = LastActualReadingStore.shared.latest else {
+            return
+        }
+
+        autoResumeLaunchTask = Task { @MainActor in
+            defer { autoResumeLaunchTask = nil }
+            let online: ReadingProgressEntry?
+            if lastActualReading.isLocal {
+                online = nil
+            } else {
+                do {
+                    online = try await container.progressRepository.fetch(bookID: lastActualReading.bookID)
+                } catch {
+                    container.logger.log("auto resume online lookup failed: \(error.localizedDescription)", category: "bookshelf")
+                    online = nil
+                }
+            }
+            guard !Task.isCancelled else { return }
+            let availableLocalBookIDs = Set(localBookLibrary.books.map(\.id))
+            guard let target = AutoResumeLastReadingPolicy.selectTarget(
+                lastActualReading: lastActualReading,
+                onlineEntry: online,
+                availableLocalBookIDs: availableLocalBookIDs
+            ) else {
+                // 记录对应的书已被移除或不再可用：静默留在书架，不误打开其他未读过的书。
+                return
+            }
+
+            let stillIdle = homeMode == .bookshelf && drawerOffset < 0.5
+                && navigationCoordinator.path.isEmpty
+                && navigationCoordinator.route == nil
+                && historyLocalReader == nil
+                && historyLocalOpeningBookID == nil
+                && pendingWidgetLink == nil
+                && widgetOpeningTask == nil
+                && pendingSpotlightIdentifier == nil
+                && externalSourceFiles.isEmpty
+                && externalSourceImportTask == nil
+                && pendingExternalBackup == nil
+                && pendingExternalLayoutPreset == nil
+                && queuedExternalLayoutTrial == nil
+                && pendingExternalLayoutTrial == nil
+                && !sourceLibraryViewModel.isExternalImportPreviewPending
+                && !readAloudSession.isFullPlayerPresented
+                && !audioBookSession.isFullPlayerPresented
+            guard stillIdle else { return }
+
+            switch target {
+            case .local(let bookID):
+                guard localBookLibrary.books.contains(where: { $0.id == bookID }) else { return }
+                openLocalBook(bookID: bookID, replacingCurrent: false)
+            case .online(let entry):
+                let item = await container.fetchBookshelfUseCase.itemForResuming(entry)
+                guard !Task.isCancelled,
+                      homeMode == .bookshelf, drawerOffset < 0.5,
+                      navigationCoordinator.path.isEmpty,
+                      navigationCoordinator.route == nil,
+                      historyLocalReader == nil,
+                      historyLocalOpeningBookID == nil else {
+                    return
+                }
+                if readerDestinationKind(for: item) == .audio {
+                    audioBookSession.presentFullPlayer(
+                        with: bookshelfViewModel.makeAudioPlayerViewModel(
+                            for: item,
+                            isInBookshelf: entry.isInBookshelf
+                        )
+                    )
+                } else {
+                    widgetTrialItem = entry.isInBookshelf ? nil : item
+                    navigationCoordinator.present(
+                        .reader(bookID: entry.bookID, sourceID: item.sourceID, locator: entry.locator)
+                    )
+                }
+            }
         }
     }
 
@@ -1710,25 +2123,233 @@ struct RootView: View {
         )
     }
 
+    private static var unsupportedExternalFileMessage: String {
+        String(localized: "支持 PDF、EPUB、TXT 书籍、JSON/JS/XBS 书源、MTSKARCHIVE/MTSKBACKUP 备份、MTSKCONFIG 配置文件、排版方案、TTF/OTF/TTC 字体、XMS 阅读主题、MTSKTHEME 界面主题及语音包。")
+    }
+
+    private func makeLocalBackupCoordinator() -> LocalBackupCoordinator {
+        container.makeLocalBackupCoordinator(localLibrary: localBookLibrary)
+    }
+
+    private var externalBackupConfirmationHook: some View {
+        Color.clear
+            .sheet(
+                item: Binding(
+                    get: { pendingExternalBackup },
+                    set: { newValue in
+                        if newValue == nil, let previous = pendingExternalBackup {
+                            previous.prepared.cleanup()
+                        }
+                        pendingExternalBackup = newValue
+                    }
+                ),
+                onDismiss: {
+                    processExternalSourceFilesIfNeeded()
+                }
+            ) { pending in
+                LocalBackupRestoreSheet(
+                    coordinator: makeLocalBackupCoordinator(),
+                    prepared: pending.prepared,
+                    onRestoreCompleted: { report in
+                        pending.prepared.cleanup()
+                        pendingExternalBackup = nil
+                        if report.failedItems.isEmpty && report.warnings.isEmpty {
+                            appState.showToast(report.headline)
+                        } else {
+                            externalBackupReportAlert = report
+                        }
+                    },
+                    onCancel: {
+                        pending.prepared.cleanup()
+                        pendingExternalBackup = nil
+                    }
+                )
+            }
+            .alert(
+                externalBackupReportAlert?.headline ?? "",
+                isPresented: Binding(
+                    get: { externalBackupReportAlert != nil },
+                    set: { if !$0 { externalBackupReportAlert = nil } }
+                ),
+                presenting: externalBackupReportAlert
+            ) { _ in
+                Button("知道了", role: .cancel) { externalBackupReportAlert = nil }
+            } message: { report in
+                Text(report.formattedMessage)
+            }
+    }
+
+    private var externalLayoutPresetHooks: some View {
+        ZStack {
+            Color.clear
+                .sheet(
+                    item: $pendingExternalLayoutPreset,
+                    onDismiss: handleExternalLayoutPresetSheetDismissed
+                ) { pending in
+                    ReaderLayoutPresetImportSheet(
+                        presetStore: ReaderLayoutPresetStore.shared,
+                        appearanceLibrary: ReaderAppearanceLibrary.shared,
+                        transferFile: pending.transferFile,
+                        onImported: { preset, applyNow in
+                            handleExternalLayoutPresetImported(preset, applyNow: applyNow)
+                        }
+                    )
+                }
+
+            Color.clear
+                .fullScreenCover(
+                    item: $pendingExternalLayoutTrial,
+                    onDismiss: {
+                        processExternalSourceFilesIfNeeded()
+                    }
+                ) { trial in
+                    ReaderUnifiedTypographyEditorView(
+                        preferences: trial.preferences,
+                        presetStore: ReaderLayoutPresetStore.shared,
+                        appearance: ReaderAppearanceLibrary.shared,
+                        previewContext: trial.previewContext,
+                        forceStandardScope: true,
+                        bookID: nil,
+                        allowsDialogueHighlight: false,
+                        showDialogueHighlight: false,
+                        initialTrialPreset: trial.preset,
+                        onDidCommit: { _ in
+                            ReaderPreferencesStore.notifyStandardLayoutReloaded(in: .standard)
+                            appState.showToast(String(localized: "已保存默认排版设置。"))
+                        },
+                        onDidCancel: {
+                            appState.showToast(String(localized: "已取消试用，方案「\(trial.preset.name)」已保留在方案库。"))
+                        }
+                    )
+                }
+        }
+    }
+
+    private var currentKeyWindowSafeAreaInsets: UIEdgeInsets {
+        #if canImport(UIKit)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        if let window = scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first {
+            return window.safeAreaInsets
+        }
+        #endif
+        return .zero
+    }
+
+    private func handleExternalLayoutPresetImported(
+        _ preset: ReaderCustomLayoutPreset,
+        applyNow: Bool
+    ) {
+        guard applyNow else {
+            appState.showToast(String(localized: "已导入排版方案「\(preset.name)」到方案库。"))
+            return
+        }
+        if pendingExternalLayoutPreset != nil {
+            queuedExternalLayoutTrial = preset
+        } else {
+            presentExternalLayoutTrial(preset)
+        }
+    }
+
+    private func handleExternalLayoutPresetSheetDismissed() {
+        if let preset = queuedExternalLayoutTrial {
+            queuedExternalLayoutTrial = nil
+            presentExternalLayoutTrial(preset)
+            return
+        }
+        processExternalSourceFilesIfNeeded()
+    }
+
+    private func presentExternalLayoutTrial(_ preset: ReaderCustomLayoutPreset) {
+        let preferences = ReaderPreferencesStore()
+        preferences.syncStandardPreferencesFromDefaults()
+        let theme = ReaderAppearanceLibrary.shared.theme(for: preferences.themeIndex)
+        let previewContext = ReaderLivePreviewContext.sample(
+            referenceViewportSize: WindowMetrics.current.size,
+            referenceSafeAreaInsets: currentKeyWindowSafeAreaInsets,
+            theme: theme,
+            allowsDoubleColumn: preferences.iPadDoubleCol,
+            turnPageType: preferences.turnPageType
+        )
+        pendingExternalLayoutTrial = PendingExternalLayoutTrial(
+            preset: preset,
+            preferences: preferences,
+            previewContext: previewContext
+        )
+    }
+
     private func processExternalSourceFilesIfNeeded() {
-        guard didCompleteBootstrap, externalSourceImportTask == nil, !externalSourceFiles.isEmpty else { return }
+        guard didCompleteBootstrap,
+              externalSourceImportTask == nil,
+              pendingExternalBackup == nil,
+              pendingConfigurationImport == nil,
+              pendingExternalLayoutPreset == nil,
+              queuedExternalLayoutTrial == nil,
+              pendingExternalLayoutTrial == nil,
+              !externalSourceFiles.isEmpty else { return }
         externalSourceImportTask = Task { @MainActor in
             defer { externalSourceImportTask = nil }
             while let file = externalSourceFiles.first {
                 closeDrawer(animated: false)
-                // 只判断一次：.json 要读内容区分主题和书源。
-                let kind = ExternalFileImportKind(fileURL: file.url)
-                if kind == .appTheme {
+                // 在后台单次读取顶层结构完成分流，避免主线程重复读取大文件。
+                let fileURL = file.url
+                let kind = await Task.detached(priority: .userInitiated) {
+                    ExternalFileImportKind(fileURL: fileURL)
+                }.value
+                guard let kind else {
+                    appState.showToast(Self.unsupportedExternalFileMessage)
+                    if file.didAccess { file.url.stopAccessingSecurityScopedResource() }
+                    externalSourceFiles.removeFirst()
+                    continue
+                }
+                switch kind {
+                case .backup:
+                    appState.showToast(String(localized: "正在校验备份文件…"))
+                    do {
+                        let prepared = try await makeLocalBackupCoordinator().inspectRestoreSource(at: fileURL)
+                        pendingExternalBackup = PendingExternalBackup(prepared: prepared)
+                    } catch LocalBackupArchiveError.configurationFileDetected {
+                        do {
+                            let staged = try await Task.detached(priority: .userInitiated) {
+                                try Self.stageConfigurationFileForImport(fileURL)
+                            }.value
+                            pendingConfigurationImport = PendingConfigurationImport(url: staged)
+                        } catch {
+                            appState.showToast(String(localized: "读取配置文件失败：\(error.localizedDescription)"))
+                        }
+                    } catch {
+                        appState.showToast(String(localized: "读取备份失败：\(error.localizedDescription)"))
+                    }
+                case .layoutPreset:
+                    appState.showToast(String(localized: "正在解析排版方案…"))
+                    do {
+                        let transferFile = try await Task.detached(priority: .userInitiated) {
+                            try ReaderLayoutPresetTransferFile.readTransferFile(from: fileURL)
+                        }.value
+                        pendingExternalLayoutPreset = PendingExternalLayoutPreset(transferFile: transferFile)
+                    } catch {
+                        appState.showToast(String(localized: "读取排版方案失败：\(error.localizedDescription)"))
+                    }
+                case .appTheme:
                     // 先确认再安装：确认页会列出主题信息，或把校验问题列出来供复制给 AI。
                     // 读取在后台进行；外部文件的安全访问在本循环末尾才结束，读完前一直有效。
-                    await skinStore.readImport(from: file.url)
-                } else if kind == .voicePack {
+                    await skinStore.readImport(from: fileURL)
+                case .voicePack:
                     appState.showToast("正在解析语音包…")
-                    await voicePackCoordinator.importFromFileURL(file.url)
-                } else if kind == .appearance {
+                    await voicePackCoordinator.importFromFileURL(fileURL)
+                case .configuration:
                     do {
-                        let isTheme = file.url.pathExtension.lowercased() == "xms"
-                        let result = try await ReaderAppearanceLibrary.shared.importAndSelectSharedFile(file.url)
+                        let staged = try await Task.detached(priority: .userInitiated) {
+                            try Self.stageConfigurationFileForImport(fileURL)
+                        }.value
+                        pendingConfigurationImport = PendingConfigurationImport(url: staged)
+                    } catch {
+                        appState.showToast(String(localized: "读取配置文件失败：\(error.localizedDescription)"))
+                    }
+                case .appearance:
+                    do {
+                        let isTheme = fileURL.pathExtension.lowercased() == "xms"
+                        let result = try await ReaderAppearanceLibrary.shared.importAndSelectSharedFile(fileURL)
                         if isTheme {
                             appState.showToast(String(localized: "主题已导入并设为当前阅读主题。"))
                         } else if let font = result.font {
@@ -1737,37 +2358,55 @@ struct RootView: View {
                             appState.showToast(String(localized: "字体已导入并设为正文字体。"))
                         }
                     } catch { appState.showToast(error.localizedDescription) }
-                } else if kind == .source {
+                case .source:
                     // 先预览再导入：分享来的书源包常有几百上千个，与站点管理里的「导入」一致，由用户确认。
                     navigationCoordinator.resetPath()
                     navigationCoordinator.present(.siteManager)
                     appState.showToast(String(localized: "正在解析共享的书源文件…"))
-                    await sourceLibraryViewModel.previewFileImport(at: file.url)
-                    if sourceLibraryViewModel.importPreview != nil {
+                    let parsed = await sourceLibraryViewModel.previewFileImport(at: fileURL)
+                    if parsed == true {
                         sourceLibraryViewModel.isExternalImportPreviewPending = true
-                    } else {
+                    } else if parsed == false {
                         appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "书源文件解析失败"))
                     }
-                } else {
-                    appState.showToast(String(localized: "正在导入 \(file.url.lastPathComponent)…"))
+                case .publication:
+                    appState.showToast(String(localized: "正在导入 \(fileURL.lastPathComponent)…"))
                     do {
                         let count = localBookLibrary.books.count
-                        try await localBookLibrary.importFile(file.url)
-                        container.logger.log("local publication import completed format=\(file.url.pathExtension.lowercased()) duplicate=\(localBookLibrary.books.count == count)", category: "storage")
+                        try await localBookLibrary.importFile(fileURL)
+                        container.logger.log("local publication import completed format=\(fileURL.pathExtension.lowercased()) duplicate=\(localBookLibrary.books.count == count)", category: "storage")
                         homeMode = .bookshelf
                         selectedShelfRaw = BookshelfShelfSelection.primary.rawValue
                         navigationCoordinator.resetPath()
                         appState.showToast(localBookLibrary.books.count == count ? String(localized: "本地书架已存在这本书。") : String(localized: "已导入本地书架，可离线阅读。"))
                     } catch {
                         container.logger.log("local publication import failed: \(error.localizedDescription)", category: "storage", level: .error)
-                        let message = "\(file.url.lastPathComponent)：\(error.localizedDescription)"
+                        let message = "\(fileURL.lastPathComponent)：\(error.localizedDescription)"
                         localBookLibrary.errorMessage = [localBookLibrary.errorMessage, message].compactMap { $0 }.joined(separator: "\n")
                     }
                 }
                 if file.didAccess { file.url.stopAccessingSecurityScopedResource() }
                 externalSourceFiles.removeFirst()
+                if pendingExternalBackup != nil || pendingConfigurationImport != nil
+                    || pendingExternalLayoutPreset != nil {
+                    break
+                }
             }
         }
+    }
+
+    /// 把外部打开的配置文件复制到临时目录再交给导入页。
+    ///
+    /// 「文件」App 传进来的安全作用域 URL 在外部文件处理循环结束后就会失效，
+    /// 而导入预览是稍后异步进行的，先复制一份最稳。
+    nonisolated private static func stageConfigurationFileForImport(_ url: URL) throws -> URL {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let destination = directory.appendingPathComponent(
+            "mtsk-config-import-\(UUID().uuidString).\(ConfigTransferPackage.fileExtension)"
+        )
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.copyItem(at: url, to: destination)
+        return destination
     }
 
     private func syncDrawerState(menuWidth: CGFloat) {
@@ -1866,20 +2505,16 @@ struct RootView: View {
     private var discoverBackGesture: some Gesture {
         DragGesture(minimumDistance: 20)
             .onEnded { value in
-                guard homeMode == .discover,
+                guard homeMode == .discover || homeMode == .stats,
                       value.translation.width >= 72,
                       value.translation.width > abs(value.translation.height) * 1.5,
-                      !discoverViewModel.isSourceSheetPresented,
+                      !(homeMode == .discover && discoverViewModel.isSourceSheetPresented),
                       !container.sourceAuthCoordinator.isPrompting,
-                      !isDiscoverBackGuarded(trigger: "edgeSwipe") else { return }
+                      !(homeMode == .discover && isDiscoverBackGuarded(trigger: "edgeSwipe")) else { return }
                 withAnimation(AppMotion.navigation(reduceMotion: reduceMotion)) {
                     homeMode = .bookshelf
                 }
             }
-    }
-
-    private func showRootToast(_ message: String) {
-        appState.showToast(message)
     }
 
     private func loadDiscoverUITestFixture() async {
@@ -2147,11 +2782,35 @@ struct RootView: View {
         }
     }
 
+    /// iOS 16.0–16.x 搜索页开详情：搜索页内嵌套 destination 不可用（16.0-16.3 不 push、
+    /// NavigationLink(isActive:) 在 NavigationStack 内闪退），走栈根路由——与书架/发现页
+    /// 开书同一通路，NavigationStack(path:) 数组驱动在 iOS 16 上可靠。
+    private func pushSearchDetailLegacy(_ item: SearchBookItem) {
+        navigationCoordinator.push(
+            .bookDetail(sourceID: item.sourceID, detailURL: item.detailUrl, bookID: nil)
+        )
+    }
+
+    /// 搜索页路由视图。SearchView 是泛型构造且带闭包参数，直接写在巨型 body 里会让
+    /// 类型推断超时（"unable to type-check in reasonable time"），必须隔离成独立方法。
+    private func searchRouteView(query: String?, scopeID: String?) -> some View {
+        SearchView(
+            viewModel: searchViewModel,
+            currentSourceID: scopeID ?? discoverViewModel.currentSearchSourceID,
+            initialQuery: query,
+            initialScope: scopeID.map { .single(sourceID: $0, sourceName: sourceDisplayName(for: $0)) },
+            detailFactory: { makeBookDetailView($0) },
+            pushDetailLegacy: { pushSearchDetailLegacy($0) }
+        )
+    }
+
     private func makeBookDetailView(
         _ item: SearchBookItem,
         preferredBookID: String? = nil,
         autoPresentSourceSwitch: Bool = false,
-        onSourceSwitchCompleted: ((PreparedSourceSwitch) -> Void)? = nil
+        onSourceSwitchCompleted: ((PreparedSourceSwitch) -> Void)? = nil,
+        allowsRootFullScreenBack: Bool = false,
+        presentsReadersFullScreen: Bool = false
     ) -> BookDetailView {
         BookDetailView(
             viewModel: BookDetailViewModel(
@@ -2172,8 +2831,36 @@ struct RootView: View {
                 comicProgressRepository: container.comicReadingProgressRepository
             ),
             autoPresentSourceSwitch: autoPresentSourceSwitch,
-            onSourceSwitchCompleted: onSourceSwitchCompleted
+            onSourceSwitchCompleted: onSourceSwitchCompleted,
+            authorSearchFactory: { author in
+                AnyView(makeAuthorSearchView(author: author))
+            },
+            allowsRootFullScreenBack: allowsRootFullScreenBack,
+            presentsReadersFullScreen: presentsReadersFullScreen
         )
+    }
+
+    private func makeAuthorSearchView(author: String) -> some View {
+        StableViewModelHost {
+            let vm = SearchViewModel(
+                searchBooksUseCase: container.searchBooksUseCase,
+                fetchSearchHistoryUseCase: container.fetchSearchHistoryUseCase,
+                saveSearchHistoryUseCase: container.saveSearchHistoryUseCase,
+                logger: container.logger,
+                sessionMode: .temporaryAuthor
+            )
+            vm.updateBookshelfKeys(from: bookshelfViewModel.books)
+            return vm
+        } content: { vm in
+            SearchView(
+                viewModel: vm,
+                initialQuery: author,
+                detailFactory: { makeBookDetailView($0) }
+            )
+            .onReceive(bookshelfViewModel.$books) { books in
+                vm.updateBookshelfKeys(from: books)
+            }
+        }
     }
 
     private func makeBookDetailView(
@@ -2181,6 +2868,13 @@ struct RootView: View {
         detailURL: String,
         bookID: String? = nil
     ) -> BookDetailView {
+        // 书架里已有这本书时，用已有标题/作者/封面先渲染，避免详情页在网络返回前显示占位标题。
+        if let bookID,
+           let shelfItem = bookshelfViewModel.books.first(where: { $0.bookID == bookID }),
+           shelfItem.sourceID == sourceID,
+           let item = shelfItem.asSearchBookItem(sourceName: sourceDisplayName(for: sourceID)) {
+            return makeBookDetailView(item, preferredBookID: bookID)
+        }
         let name = sourceDisplayName(for: sourceID)
         let placeholderItem = SearchBookItem(
             sourceID: sourceID,
@@ -2267,10 +2961,13 @@ struct RootView: View {
                 index: chapterIndex
             )
             let detailURL = ReadingDataHealth.detailURL(from: bookID)
-            let isBookshelf = bookshelfViewModel.books.contains(where: { $0.bookID == bookID })
+            let shelfItem = bookshelfViewModel.books.first(where: { $0.bookID == bookID })
+            let isBookshelf = shelfItem != nil
             let vm = ReaderViewModel(
                 bookID: bookID,
                 bookTitle: chapterTitle,
+                bookCoverURL: shelfItem?.coverURL,
+                bookCoverLocalPath: shelfItem?.localCoverPath,
                 bookDetailURL: detailURL,
                 chapter: chapter,
                 chapterListLoader: { forceRefresh, refreshContext in
@@ -2309,7 +3006,6 @@ struct RootView: View {
             viewModel: ReadingHistoryViewModel(
                 progressRepository: container.progressRepository,
                 sourceRepository: container.sourceRepository,
-                bookExtraRepository: container.bookExtraRepository,
                 localBookLibrary: localBookLibrary
             ),
             onOpenBook: { item in
@@ -2318,14 +3014,47 @@ struct RootView: View {
             onOpenDetail: { item in
                 openReadingHistoryDetail(item)
             },
-            refreshRevision: historyRefreshRevision
+            onOpenStats: {
+                historyStatsPresentationID = UUID()
+            },
+            refreshRevision: historyRefreshRevision,
+            detailZoomNamespace: historyDetailZoomNamespace
         )
         .compatibleNavigationDestination(item: $historyTrialReaderItem) { item in
             makeHistoryTrialReaderView(for: item)
         }
         .compatibleNavigationDestination(item: $historyDetailItem) { item in
             makeHistoryDetailView(for: item)
+                .appZoomDestination(id: item.id, in: historyDetailZoomNamespace)
         }
+        .compatibleNavigationDestination(item: $historyStatsPresentationID) { _ in
+            ReadingStatsPage(
+                viewModel: ReadingStatsViewModel(repository: container.readingStatsRepository)
+            )
+            .immersiveNavigationBarCompat()
+        }
+    }
+
+    /// 根视图层面的听书 / 有声书全屏播放页绑定：本地阅读器覆盖期间让出 cover，
+    /// 让覆盖在最上层的本地阅读器自己按全局会话状态呈现（避免两个 fullScreenCover 冲突）。
+    private var readAloudFullPlayerBinding: Binding<Bool> {
+        Binding(
+            get: { readAloudSession.isFullPlayerPresented && !localReaderPresentation.isActive
+                && historyLocalReader == nil && historyLocalOpeningBookID == nil },
+            set: { presented in
+                if !presented { readAloudSession.isFullPlayerPresented = false }
+            }
+        )
+    }
+
+    private var audioBookFullPlayerBinding: Binding<Bool> {
+        Binding(
+            get: { audioBookSession.isFullPlayerPresented && !localReaderPresentation.isActive
+                && historyLocalReader == nil && historyLocalOpeningBookID == nil },
+            set: { presented in
+                if !presented { audioBookSession.isFullPlayerPresented = false }
+            }
+        )
     }
 
     private func localReader(for presentation: HistoryLocalReaderPresentation) -> some View {
@@ -2383,6 +3112,12 @@ struct RootView: View {
         if replacingCurrent { historyLocalOpeningBookID = nil }
         else if historyLocalOpeningBookID != nil || historyLocalReader != nil { return }
         guard book.format == .epub else {
+            LastActualReadingStore.shared.record(
+                bookID: book.id,
+                sourceID: "",
+                mediaKind: "text",
+                isLocal: true
+            )
             historyLocalReader = HistoryLocalReaderPresentation(
                 book: book,
                 epubSpineLayout: .unknown,
@@ -2401,6 +3136,12 @@ struct RootView: View {
             }.value
             guard historyLocalOpeningBookID == bookID else { return }
             historyLocalOpeningBookID = nil
+            LastActualReadingStore.shared.record(
+                bookID: book.id,
+                sourceID: "",
+                mediaKind: isComic ? "comic" : "text",
+                isLocal: true
+            )
             historyLocalReader = HistoryLocalReaderPresentation(
                 book: book,
                 epubSpineLayout: layout,
@@ -2446,6 +3187,7 @@ struct RootView: View {
                 bookTitle: item.title,
                 bookAuthor: item.author == String(localized: "未知作者") ? nil : item.author,
                 bookCoverURL: item.coverURL,
+                bookCoverLocalPath: item.localCoverPath,
                 bookDetailURL: resolvedDetailURL,
                 sourceType: item.sourceType ?? "text",
                 chapter: chapter,
@@ -2602,7 +3344,7 @@ struct RootView: View {
 /// 目的地的 view model 只在首次出现时创建一次。父视图每次刷新都会重新求值导航目的地，
 /// 直接在闭包里 make 会反复构造：文字阅读每次都要按缓存目录重新定位章节；
 /// 有声书页面用 @ObservedObject 持有，会被换成一个没在播放的新播放器。
-private struct StableViewModelHost<Model: ObservableObject, Content: View>: View {
+struct StableViewModelHost<Model: ObservableObject, Content: View>: View {
     @StateObject private var model: Model
     private let content: (Model) -> Content
 
@@ -2654,12 +3396,51 @@ private struct BookshelfVideoReaderView: View {
 // MARK: - View Extensions
 
 extension View {
+    /// 根栈路由目的地注册：iOS 16.0–16.3 用值注册（`navigationDestination(for:)`，
+    /// 与 `PathBoundNavigationRoot` 的 path 驱动配对）；16.4+ / iOS 15 维持
+    /// `compatibleNavigationDestination(item:)` 的既有机制不变。
+    /// 16.0–16.3 的 isPresented 包装在主题重建 / 栈 stale 时会"置位不 push"
+    /// （点搜索、设置没反应，大退 App 才能进），值注册由栈统一按 path 内容
+    /// 重新解析，重建后自动恢复。
+    @ViewBuilder
+    func rootRouteDestination(
+        route: Binding<AppRoute?>,
+        @ViewBuilder destination: @escaping (AppRoute) -> some View
+    ) -> some View {
+        if #available(iOS 16.4, *) {
+            self.compatibleNavigationDestination(item: route, destination: destination)
+        } else if #available(iOS 16.0, *) {
+            self.navigationDestination(for: AppRoute.self, destination: destination)
+        } else {
+            self.compatibleNavigationDestination(item: route, destination: destination)
+        }
+    }
+
+    /// 卡片式详情里的阅读器改用全屏模态，其余页面仍按导航栈推入。
+    @ViewBuilder
+    func compatibleReaderDestination<Item: Identifiable, Destination: View>(
+        item: Binding<Item?>,
+        usesFullScreenCover: Bool,
+        @ViewBuilder destination: @escaping (Item) -> Destination
+    ) -> some View {
+        if usesFullScreenCover {
+            self.fullScreenCover(item: item) { value in
+                destination(value)
+                    .readerSystemStatusBarHost(defaultColorScheme: nil)
+            }
+        } else {
+            self.compatibleNavigationDestination(item: item) { value in
+                destination(value)
+            }
+        }
+    }
+
     @ViewBuilder
     func compatibleNavigationDestination<Item, Destination: View>(
         item: Binding<Item?>,
         @ViewBuilder destination: @escaping (Item) -> Destination
     ) -> some View {
-        if #available(iOS 16.0, *) {
+        if #available(iOS 17.0, *) {
             self.navigationDestination(
                 isPresented: Binding(
                     get: { item.wrappedValue != nil },
@@ -2721,6 +3502,8 @@ extension View {
         }
     }
 
+    /// - Parameter fullScreenBack: 传入后启用全屏右滑返回；配合
+    ///   `disableMisTouchDuringSwipeBack(_:)` 可在滑动期间屏蔽页面点击。
     @ViewBuilder
     func hidesNavigationBarCompat(
         _ hidden: Bool = true,
@@ -2728,9 +3511,11 @@ extension View {
         onInterceptedBack: (() -> Void)? = nil,
         interactiveClose: BookInteractiveCloseAction? = nil,
         isNavigationRoot: Bool = false,
-        onBodySwipeBack: (() -> Void)? = nil
+        fullScreenBack: FullScreenBackAction? = nil
     ) -> some View {
         // 栈底页没有可返回的地方，照旧真隐藏：它的安全区会随首页内容自己变，透明栏的高度校正跟不住。
+        // compiler(>=6.2)：scrollEdgeEffectHidden 是 iOS 26 新 API，旧版 Xcode 应急出包时走下面的分支。
+        #if compiler(>=6.2)
         if #available(iOS 26.0, *), hidden, !isNavigationRoot {
             // iOS 26 起栏一隐藏（或藏掉返回键），系统返回手势（边缘与正文左侧）就收不到触摸，左滑返回整页失效。
             // 栏和返回键都留着但看不见：NavigationBackGesture 把栏调成全透明、不接触摸，并把栏占的高度退回给页面。
@@ -2740,31 +3525,46 @@ extension View {
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
                                           interactiveClose: interactiveClose, keepsInvisibleBar: true,
-                                          onBodySwipeBack: onBodySwipeBack)
+                                          fullScreenBack: fullScreenBack)
                 }
-        } else if #available(iOS 16.0, *) {
+        } else if #available(iOS 17.0, *) {
             toolbar(hidden ? .hidden : .visible, for: .navigationBar)
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
-                                          interactiveClose: interactiveClose, onBodySwipeBack: onBodySwipeBack)
+                                          interactiveClose: interactiveClose, fullScreenBack: fullScreenBack)
                 }
         } else {
             navigationBarHidden(hidden)
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
-                                          interactiveClose: interactiveClose, onBodySwipeBack: onBodySwipeBack)
+                                          interactiveClose: interactiveClose, fullScreenBack: fullScreenBack)
                 }
         }
+        #else
+        if #available(iOS 17.0, *) {
+            toolbar(hidden ? .hidden : .visible, for: .navigationBar)
+                .background {
+                    navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
+                                          interactiveClose: interactiveClose, fullScreenBack: fullScreenBack)
+                }
+        } else {
+            navigationBarHidden(hidden)
+                .background {
+                    navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
+                                          interactiveClose: interactiveClose, fullScreenBack: fullScreenBack)
+                }
+        }
+        #endif
     }
 
     @ViewBuilder
     private func navigationBackGesture(isEnabled: Bool, onInterceptedBack: (() -> Void)?,
                                        interactiveClose: BookInteractiveCloseAction?, keepsInvisibleBar: Bool = false,
-                                       onBodySwipeBack: (() -> Void)? = nil) -> some View {
+                                       fullScreenBack: FullScreenBackAction? = nil) -> some View {
         #if canImport(UIKit)
         NavigationBackGesture(isEnabled: isEnabled, onInterceptedBack: onInterceptedBack,
                               interactiveClose: interactiveClose, keepsInvisibleBar: keepsInvisibleBar,
-                              onBodySwipeBack: onBodySwipeBack)
+                              fullScreenBack: fullScreenBack)
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -2879,13 +3679,24 @@ private extension UIView {
 }
 #endif
 
-/// 发现页顶栏书源名：纸墨圆体粗字，灯下宋体。
+/// 发现页顶栏书源名：纸墨圆体粗字，灯下系统字体。
 private struct InkDiscoverTitleFont: ViewModifier {
     func body(content: Content) -> some View {
-        if HomeHeaderAppearanceKind.active.usesSerifDiscoverTitle {
-            content.dengxiaSerif(size: 17, bold: true)
+        if HomeHeaderAppearanceKind.active.usesDengxiaDiscoverTitleStyle {
+            content.dengxiaTitle(size: 17, bold: true)
         } else {
             content.appFont(size: 15.5, weight: .semibold)
+        }
+    }
+}
+
+/// 新界面发现页控件的底：灯下顶栏按钮不铺玻璃，用浅色纸面胶囊；其余主题用原生玻璃。
+private struct DiscoverHeaderCapsule: ViewModifier {
+    func body(content: Content) -> some View {
+        if HomeHeaderAppearanceKind.active == .dengxia {
+            content.background(Capsule(style: .continuous).fill(InkPaper.surface.opacity(0.75)))
+        } else {
+            content.appGlass(in: Capsule(style: .continuous))
         }
     }
 }
@@ -2897,6 +3708,22 @@ private final class RootSearchViewModelHolder: ObservableObject {
 
     init(_ searchViewModel: SearchViewModel) {
         self.searchViewModel = searchViewModel
+    }
+}
+
+/// 主题切换时的内容树重建策略。
+/// iOS 17+：沿用 `.id(renderIdentity)` 整树重建（机制正常，UIKit 视图借此重取色）。
+/// iOS 16.0–16.3：不重建整树，避免纸墨背景 + GeometryReader 触发 AttributeGraph 布局循环卡死；
+/// SwiftUI 视图靠 `\.appSkin` 环境与 `AppSkin*.active` 刷新，UIKit 表格靠 `.appSkinDidChange` 通知刷新。
+private struct ThemeRenderIdentity: ViewModifier {
+    @ObservedObject var skinStore: AppSkinStore
+
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content.id(skinStore.renderIdentity)
+        } else {
+            content
+        }
     }
 }
 
@@ -2923,3 +3750,9 @@ private struct RootSkinStateDiagnosticProbe: View {
     }
 }
 #endif
+
+/// 待导入的配置文件（用 UUID 作为 Identifiable，便于同一个文件重复打开时重新弹窗）。
+struct PendingConfigurationImport: Identifiable {
+    let id = UUID()
+    let url: URL
+}

@@ -14,11 +14,11 @@ struct ReaderContentFilterView: View {
     private enum RulePurpose: CaseIterable {
         case all, cleaning, replacement
 
-        var title: LocalizedStringKey {
+        var title: String {
             switch self {
-            case .all: "全部"
-            case .cleaning: "净化"
-            case .replacement: "文字替换"
+            case .all: String(localized: "全部")
+            case .cleaning: String(localized: "净化")
+            case .replacement: String(localized: "文字替换")
             }
         }
     }
@@ -221,13 +221,13 @@ struct ReaderContentFilterView: View {
             }
         }
         return Section {
-            Picker("规则用途", selection: $rulePurpose) {
-                ForEach(RulePurpose.allCases, id: \.self) { purpose in
-                    Text(purpose.title).tag(purpose)
-                }
-            }
-            .pickerStyle(.segmented)
-            .accessibilityIdentifier("reader.filter.purpose")
+            AppSegmentedControl(
+                options: RulePurpose.allCases.map { ($0, $0.title) },
+                selection: $rulePurpose,
+                style: .surface,
+                height: 34,
+                accessibilityIdentifier: "reader.filter.purpose"
+            )
 
             if rules.isEmpty {
                 Text("没有符合当前用途的规则。")
@@ -546,7 +546,7 @@ private struct ReaderFilterURLImportView: View {
     }
 }
 
-private struct ReaderFilterRuleEditorSheet: View {
+struct ReaderFilterRuleEditorSheet: View {
     let initialRule: ReaderFilterRule?
     let currentBook: ReaderFilterBookScope?
     let onSave: (ReaderFilterRule) -> Void
@@ -562,19 +562,29 @@ private struct ReaderFilterRuleEditorSheet: View {
     @State private var scopeContent: Bool
     @State private var errorMessage: String?
 
-    init(initialRule: ReaderFilterRule?, currentBook: ReaderFilterBookScope?, onSave: @escaping (ReaderFilterRule) -> Void) {
+    init(
+        initialRule: ReaderFilterRule?,
+        currentBook: ReaderFilterBookScope?,
+        prefilledPattern: String? = nil,
+        defaultToCurrentBook: Bool = false,
+        onSave: @escaping (ReaderFilterRule) -> Void
+    ) {
         self.initialRule = initialRule
         self.currentBook = currentBook
         self.onSave = onSave
         _name = State(initialValue: initialRule?.name ?? "")
-        _pattern = State(initialValue: initialRule?.pattern ?? "")
+        _pattern = State(initialValue: initialRule?.pattern ?? prefilledPattern ?? "")
         _replacement = State(initialValue: initialRule?.replacement ?? "")
         _isRegex = State(initialValue: initialRule?.isRegex ?? false)
         _isEnabled = State(initialValue: initialRule?.isEnabled ?? true)
         _scopeTitle = State(initialValue: initialRule?.scopeTitle ?? false)
         _scopeContent = State(initialValue: initialRule?.scopeContent ?? true)
         let savedScope = initialRule?.bookScope
-        _bookScope = State(initialValue: savedScope?.key == currentBook?.key ? currentBook : savedScope)
+        if let savedScope {
+            _bookScope = State(initialValue: savedScope.key == currentBook?.key ? currentBook : savedScope)
+        } else {
+            _bookScope = State(initialValue: defaultToCurrentBook ? currentBook : nil)
+        }
     }
 
     private var canSave: Bool {

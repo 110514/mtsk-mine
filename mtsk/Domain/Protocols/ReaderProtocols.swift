@@ -29,11 +29,15 @@ protocol SourceRepositoryProtocol: Sendable {
     /// 禁用书源（对标 Android menu_disable_source）
     /// 将 enable 设为 0，下次 fetchEnabled 不会返回该书源
     func disableSource(_ alias: String) async throws
+    /// 仅按主键 id 精确禁用单个书源，避免同 URL 多别名书源被连带修改。
+    func disableSourceByID(_ id: String) async throws
     /// Explicit state change; production repositories must update their authoritative flag.
     func setSourceEnabled(_ alias: String, enabled: Bool) async throws
     /// 删除书源（对标 Android menu_delete_source）
     /// 从 sources 表中完全移除该记录
     func deleteSource(_ alias: String) async throws
+    /// 仅按主键 id 精确删除单个书源，避免同 URL 多别名书源被连带删除。
+    func deleteSourceByID(_ id: String) async throws
     /// 批量删除：生产实现在一个事务里完成，避免逐条提交（每条一次落盘 + 一次全表扫描）。
     func deleteSources(_ aliases: [String]) async throws
 }
@@ -71,6 +75,14 @@ extension SourceRepositoryProtocol {
 
     func deleteSources(_ aliases: [String]) async throws {
         for alias in aliases { try await deleteSource(alias) }
+    }
+
+    func disableSourceByID(_ id: String) async throws {
+        try await disableSource(id)
+    }
+
+    func deleteSourceByID(_ id: String) async throws {
+        try await deleteSource(id)
     }
 
     func setSourceEnabled(_ alias: String, enabled: Bool) async throws {
@@ -166,11 +178,19 @@ struct BookshelfProgressSnapshot: Sendable {
     let entry: ReadingProgressEntry
     let comic: ComicPosition?
     let groupID: String?
+    let customTitle: String?
+    let customCover: String?
+    let stopUpdate: Bool
+    let totalChapterNum: Int
 
-    init(entry: ReadingProgressEntry, comic: ComicPosition?, groupID: String? = nil) {
+    init(entry: ReadingProgressEntry, comic: ComicPosition?, extra: BookExtraEntry? = nil) {
         self.entry = entry
         self.comic = comic
-        self.groupID = groupID
+        groupID = extra?.groupID
+        customTitle = extra?.customTitle
+        customCover = extra?.customCover
+        stopUpdate = extra?.stopUpdate ?? false
+        totalChapterNum = extra?.totalChapterNum ?? 0
     }
 }
 
@@ -186,6 +206,15 @@ protocol ProgressRepositoryProtocol: Sendable {
     func remove(bookID: String) async throws
     func count() async throws -> Int
     func countBookshelf() async throws -> Int
+    /// 仅返回所有已存在记录的 `bookID` 集合（供选择性恢复关联校验，避免解码整表定位字段）。
+    func fetchAllBookIDs() async throws -> Set<String>
+}
+
+extension ProgressRepositoryProtocol {
+    func fetchAllBookIDs() async throws -> Set<String> {
+        let limit = max(50_000, try await count())
+        return Set(try await fetchAll(limit: limit).map(\.bookID))
+    }
 }
 
 protocol ReadingHistoryRepositoryProtocol: ProgressRepositoryProtocol {
@@ -282,6 +311,7 @@ protocol ComicManifestRepositoryProtocol: Sendable {
 /// 漫画阅读位置仓储（manga PR-5）：页序号独立存放，不复用文字 locator 列。
 protocol ComicReadingProgressRepositoryProtocol: Sendable {
     func fetch(bookID: String) async throws -> ComicReaderLocator?
+    func fetchAll() async throws -> [ComicReaderLocator]
     /// 原子双写漫画位置与公共书架进度。
     ///
     /// 协议只暴露原子写入：两份进度分属两张表，任何「先写一张、再写另一张」的实现
@@ -294,8 +324,6 @@ protocol ComicReadingProgressRepositoryProtocol: Sendable {
     func remove(bookID: String) async throws
 }
 
-
-
 /// Removes every record whose lifecycle is owned by a bookshelf entry.
 /// Chapter caches are intentionally excluded because their schema is keyed by
 /// source/chapter URL and the same cached response may be shared by another entry.
@@ -305,13 +333,25 @@ protocol BookshelfRemovalRepositoryProtocol: Sendable {
 
 protocol BookmarkRepositoryProtocol: Sendable {
     func fetch(bookID: String) async throws -> [BookmarkEntry]
+    func fetchAll() async throws -> [BookmarkEntry]
+    /// 删除一本书的全部书签；删除本地书时与笔记、听书进度一起清理。
+    func removeBook(bookID: String) async throws
+    /// 本章任意位置是否有书签（章节级判断，不区分页码）。
     func exists(bookID: String, chapterURL: String) async throws -> Bool
     func save(_ entry: BookmarkEntry) async throws
+    /// 删除本章任意位置的书签。
     func remove(bookID: String, chapterURL: String) async throws
+    /// 只针对「具体第几页」的判断：书签是按页存的，同一章翻到别的页不该显示已收藏。
+    func exists(bookID: String, chapterURL: String, pageIndex: Int) async throws -> Bool
+    /// 只删除落在这一页、且锚点就是该偏移的那条书签。
+    func remove(bookID: String, chapterURL: String, pageIndex: Int, utf16Offset: Int) async throws
+    /// 按内容坐标删除：同章的其它书签不受影响。
+    func remove(bookID: String, chapterURL: String, utf16Offset: Int) async throws
 }
 
 protocol BookAnnotationRepositoryProtocol: Sendable {
     func fetch(bookID: String) async throws -> [BookAnnotationEntry]
+    func fetchAll() async throws -> [BookAnnotationEntry]
     func fetch(bookID: String, chapterURL: String, chapterID: String) async throws -> [BookAnnotationEntry]
     func save(_ entry: BookAnnotationEntry) async throws
     func remove(id: String) async throws
@@ -370,6 +410,17 @@ protocol SourceActionRunning {
     ) async throws -> ([LegadoChapterReviewItem], SourceRunReport)
 }
 
+/// Optional capability for runners that accept an explicit XBS keyword prefilter toggle
+/// via normal parameters (needed on iOS 16 where TaskLocal.withValue is avoided).
+protocol SearchKeywordPrefilterConfigurable {
+    func runSearch(
+        source: NormalizedBookSource,
+        keyword: String,
+        page: Int,
+        usesXBSKeywordPrefilter: Bool
+    ) async throws -> ([SearchBookItem], SourceRunReport)
+}
+
 /// Optional capability for runners that carry Android BookChapter variables
 /// from TOC parsing into the subsequent Content evaluation. Keeping this as a
 /// secondary protocol preserves existing test doubles and legacy runners.
@@ -424,6 +475,23 @@ extension SourceActionRunning {
             chapterTitle: chapterTitle,
             book: book
         )
+    }
+
+    func runSearch(
+        source: NormalizedBookSource,
+        keyword: String,
+        page: Int,
+        usesXBSKeywordPrefilter: Bool
+    ) async throws -> ([SearchBookItem], SourceRunReport) {
+        if let configurable = self as? SearchKeywordPrefilterConfigurable {
+            return try await configurable.runSearch(
+                source: source,
+                keyword: keyword,
+                page: page,
+                usesXBSKeywordPrefilter: usesXBSKeywordPrefilter
+            )
+        }
+        return try await runSearch(source: source, keyword: keyword, page: page)
     }
 
     func runSearch(source: NormalizedBookSource, keyword: String) async throws -> ([SearchBookItem], SourceRunReport) {

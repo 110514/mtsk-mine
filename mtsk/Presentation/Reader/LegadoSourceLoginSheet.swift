@@ -5,6 +5,7 @@
 //  Created by Codex on 2026/5/8.
 //
 
+import CryptoKit
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -38,6 +39,21 @@ enum LegadoLoginSubmissionOutcome: Equatable {
     }
 }
 
+/// 失败登录仅由表单存档引起的 loginInfo 摘要跃迁（不含任何账号、密码或表单原文）。
+struct SourceFailedLoginFormTransition: Equatable, Sendable {
+    let sourceAlias: String
+    let requestID: UUID
+    let beforeLoginInfoDigest: Data
+    let afterLoginInfoDigest: Data
+
+    static func loginInfoDigest(sourceKey: String, map: [String: String]) -> Data {
+        let pairs = map.sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: "\u{1f}")
+        return Data(SHA256.hash(data: Data("\(sourceKey)=\(pairs)".utf8)))
+    }
+}
+
 struct LegadoSourceLoginSheet: View {
     private enum LoginMode: String {
         case form
@@ -68,6 +84,8 @@ struct LegadoSourceLoginSheet: View {
     var sourceRepository: SQLiteSourceRepository? = nil
     /// 登录成功、同站同步或退出登录时作废对应书源的响应缓存。
     var onInvalidateSourceCache: (([StoredSource]) -> Void)? = nil
+    /// 登录失败但表单存档发生了变化时，向调用方上报仅含摘要的跃迁记录。
+    var onFailedLoginFormWrite: ((SourceFailedLoginFormTransition) -> Void)? = nil
     let onAuthenticated: () -> Void
 
     @State private var rows: [LegadoLoginUIRow] = []
@@ -132,11 +150,15 @@ struct LegadoSourceLoginSheet: View {
                     emptyState
                 } else {
                     if rows.isEmpty == false && webRequest != nil {
-                        Picker("登录方式", selection: $mode) {
-                            Text("表单").tag(LoginMode.form)
-                            Text("网页").tag(LoginMode.web)
-                        }
-                        .pickerStyle(.segmented)
+                        AppSegmentedControl(
+                            options: [
+                                (LoginMode.form, String(localized: "表单")),
+                                (LoginMode.web, String(localized: "网页"))
+                            ],
+                            selection: $mode,
+                            style: .surface,
+                            height: 34
+                        )
                         .padding([.horizontal, .top], AppSpacing.standard)
                     }
 
@@ -496,10 +518,21 @@ struct LegadoSourceLoginSheet: View {
         let currentSource = source
         let currentValues = values
         let currentService = service
+        let payloadAlias = payload.source.alias
         Task.detached(priority: .userInitiated) {
+            let storedBefore = currentService.storedLoginValues(for: currentSource)
+            let beforeDigest = SourceFailedLoginFormTransition.loginInfoDigest(
+                sourceKey: currentSource.bookSourceUrl,
+                map: storedBefore
+            )
             let outcome = LegadoLoginSubmissionOutcome(Result {
                 try currentService.performLogin(source: currentSource, values: currentValues)
             })
+            let storedAfter = currentService.storedLoginValues(for: currentSource)
+            let afterDigest = SourceFailedLoginFormTransition.loginInfoDigest(
+                sourceKey: currentSource.bookSourceUrl,
+                map: storedAfter
+            )
             // 脚本的 java.toast 先经 DispatchQueue.main 投递，这里也排在主线程上，
             // 所以关闭前提示已被接收；弹窗关闭后由根视图继续显示完。
             await MainActor.run {
@@ -509,6 +542,16 @@ struct LegadoSourceLoginSheet: View {
                 case .authenticated:
                     self.finishLogin()
                 case .failed(let reason):
+                    if beforeDigest != afterDigest {
+                        self.onFailedLoginFormWrite?(
+                            SourceFailedLoginFormTransition(
+                                sourceAlias: payloadAlias,
+                                requestID: capturedID,
+                                beforeLoginInfoDigest: beforeDigest,
+                                afterLoginInfoDigest: afterDigest
+                            )
+                        )
+                    }
                     self.message = "登录失败：\(reason)"
                     self.coordinator?.notifyVerificationFailed(requestID: capturedID, reason: reason)
                 }

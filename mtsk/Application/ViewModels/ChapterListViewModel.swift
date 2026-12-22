@@ -20,7 +20,10 @@ final class ChapterListViewModel: ObservableObject {
     @Published private(set) var isLoadingSources = false
     @Published private(set) var sourceSearchProgress: CandidateSearchProgress?
     @Published private(set) var sourceSearchErrorMessage: String?
+    @Published private(set) var retryingSourceID: String?
     private let candidateSearchRunner = AlternativeSourceSearchRunner()
+    private var sourceSearchID: UUID?
+    private var sessionDisabledSourceIDs: Set<String> = []
 
     @Published private(set) var detail: BookDetailModel
     @Published private(set) var bookID: String
@@ -158,6 +161,14 @@ final class ChapterListViewModel: ObservableObject {
         }
     }
 
+    /// 本地书进度保存在 `LocalBookLibrary`，不经过在线进度仓库；由详情页直接同步过来。
+    func applyReadingProgress(_ entry: ReadingProgressEntry?) {
+        progress = entry
+        if let entry {
+            isPersistedBookshelfEntry = entry.isInBookshelf
+        }
+    }
+
     func hydrateBookExtraIfNeeded() async {
         guard let bookExtraRepository else { return }
         let expectedBookID = bookID
@@ -279,12 +290,23 @@ final class ChapterListViewModel: ObservableObject {
 
     func loadAvailableSources(forceRefresh: Bool = false) async {
         // 同 BookDetailViewModel：真缓存在 use case 层，VM 不再二级缓存。
-        guard !isLoadingSources else { return }
+        if isLoadingSources {
+            guard forceRefresh else { return }
+            candidateSearchRunner.cancel()
+        }
+        guard !Task.isCancelled else { return }
+        let searchID = UUID()
+        sourceSearchID = searchID
         isLoadingSources = true
         sourceSearchErrorMessage = nil
         sourceSearchProgress = nil
         if forceRefresh { availableSources = [] }
-        defer { isLoadingSources = false }
+        defer {
+            if sourceSearchID == searchID {
+                isLoadingSources = false
+                sourceSearchID = nil
+            }
+        }
         let perfStart = ProcessInfo.processInfo.systemUptime
         var perfFirstLogged = false
         defer {
@@ -292,7 +314,7 @@ final class ChapterListViewModel: ObservableObject {
         }
 
         do {
-            availableSources = try await candidateSearchRunner.run(
+            let sources = try await candidateSearchRunner.run(
                 useCase: switchBookSourceUseCase,
                 title: detail.displayTitle,
                 author: detail.author,
@@ -300,20 +322,32 @@ final class ChapterListViewModel: ObservableObject {
                 expectedSourceType: sourceType,
                 forceRefresh: forceRefresh,
                 onProgress: { [weak self] progress in
-                    guard let self, self.isLoadingSources else { return }
-                    if !perfFirstLogged, !progress.candidates.isEmpty {
+                    guard let self, self.sourceSearchID == searchID else { return }
+                    let filteredCandidates = progress.candidates.filter { !self.sessionDisabledSourceIDs.contains($0.sourceID) }
+                    let filteredUnmatched = progress.unmatchedSources.filter { !self.sessionDisabledSourceIDs.contains($0.sourceID) }
+                    let filteredProgress = CandidateSearchProgress(
+                        candidates: filteredCandidates,
+                        completedSources: progress.completedSources,
+                        failedSources: progress.failedSources,
+                        snapshotDate: progress.snapshotDate,
+                        unmatchedSources: filteredUnmatched
+                    )
+                    if !perfFirstLogged, !filteredCandidates.isEmpty {
                         perfFirstLogged = true
-                        PerfTrace.mark("switch.first", "ms=\(PerfTrace.elapsedMs(since: perfStart)) completed=\(progress.completedSources) from=catalog")
+                        PerfTrace.mark("switch.first", "ms=\(PerfTrace.elapsedMs(since: perfStart)) completed=\(filteredProgress.completedSources) from=catalog")
                     }
-                    self.sourceSearchProgress = progress
-                    if !progress.candidates.isEmpty || self.availableSources.isEmpty {
-                        self.availableSources = progress.candidates
+                    self.sourceSearchProgress = filteredProgress
+                    if !filteredCandidates.isEmpty || self.availableSources.isEmpty {
+                        self.availableSources = filteredCandidates
                     }
                 }
             )
+            guard sourceSearchID == searchID else { return }
+            availableSources = sources.filter { !sessionDisabledSourceIDs.contains($0.sourceID) }
         } catch is CancellationError {
-            // 用户停止：保留已收到的候选。
+            // 用户停止或被新的 forceRefresh 取代：保留已收到的候选。
         } catch {
+            guard sourceSearchID == searchID else { return }
             if availableSources.isEmpty {
                 sourceSearchErrorMessage = error.localizedDescription
             }
@@ -321,7 +355,49 @@ final class ChapterListViewModel: ObservableObject {
     }
 
     func cancelAlternativeSourceSearch() {
+        sourceSearchID = nil
         candidateSearchRunner.cancel()
+        isLoadingSources = false
+        retryingSourceID = nil
+    }
+
+    /// 仅重新搜索单个未命中书源（极简单飞策略）。
+    @discardableResult
+    func retryUnmatchedAlternativeSource(sourceID: String) async -> Bool {
+        let key = "\(bookID)|\(detail.displayTitle)|\(detail.sourceID)|\(SourceSwitchPreferences.requireAuthorMatch)"
+        return await candidateSearchRunner.retrySingleSource(
+            sourceID: sourceID,
+            useCase: switchBookSourceUseCase,
+            title: detail.displayTitle,
+            author: detail.author,
+            currentSourceID: detail.sourceID,
+            expectedSourceType: sourceType,
+            expectedBookKey: key,
+            currentBookKey: { [weak self] in
+                guard let self else { return nil }
+                return "\(self.bookID)|\(self.detail.displayTitle)|\(self.detail.sourceID)|\(SourceSwitchPreferences.requireAuthorMatch)"
+            },
+            disabledSourceIDs: { [weak self] in self?.sessionDisabledSourceIDs ?? [] },
+            readCurrentState: { [weak self] in
+                guard let self else { return ([], []) }
+                return (self.availableSources, self.unmatchedAlternativeSources)
+            },
+            applyMergedState: { [weak self] candidates, unmatched in
+                guard let self else { return }
+                self.availableSources = candidates
+                let prev = self.sourceSearchProgress
+                self.sourceSearchProgress = CandidateSearchProgress(
+                    candidates: candidates,
+                    completedSources: prev?.completedSources ?? 0,
+                    failedSources: prev?.failedSources ?? 0,
+                    snapshotDate: prev?.snapshotDate,
+                    unmatchedSources: unmatched
+                )
+            },
+            onRetryingChanged: { [weak self] retrying in
+                self?.retryingSourceID = retrying
+            }
+        )
     }
 
     /// 给候选书源打好/差评（Legado 式评分），并立即按新评分重排列表。
@@ -329,10 +405,24 @@ final class ChapterListViewModel: ObservableObject {
         availableSources = availableSources.ratingApplied(to: source, score: score)
     }
 
+    var unmatchedAlternativeSources: [UnmatchedSwitchSource] {
+        sourceSearchProgress?.unmatchedSources ?? []
+    }
+
     /// 禁用候选书源并从当前列表移除。
     func disableAlternativeSource(_ source: AlternativeSource) async throws {
-        try await switchBookSourceUseCase.disableCandidateSource(source)
-        availableSources.removeAll { $0.sourceID == source.sourceID }
+        try await disableAlternativeSource(sourceID: source.sourceID)
+    }
+
+    /// 按书源 ID 禁用换源列表中的书源（包括未命中/需验证书源）。
+    func disableAlternativeSource(sourceID: String) async throws {
+        try await switchBookSourceUseCase.disableSource(id: sourceID)
+        sessionDisabledSourceIDs.insert(sourceID)
+        availableSources.removeAll { $0.sourceID == sourceID }
+        if var progress = sourceSearchProgress {
+            progress.unmatchedSources.removeAll { $0.sourceID == sourceID }
+            sourceSearchProgress = progress
+        }
     }
 
     @discardableResult
@@ -521,8 +611,125 @@ final class ChapterListViewModel: ObservableObject {
         sourceSwitchConflict = nil
     }
 
+    var effectiveSourceType: String {
+        BookRuntimeKindStore.shared.resolvedSourceType(
+            sourceID: detail.sourceID,
+            bookID: bookID,
+            urls: [detail.chapterListUrl, detail.url, ReadingDataHealth.detailURL(from: bookID)],
+            fallbackSourceType: sourceType
+        ) ?? sourceType
+    }
+
+    var effectiveDestinationKind: ReaderDestinationKind {
+        ReaderDestinationKind(sourceType: effectiveSourceType)
+    }
+
     var supportsAudioPlayer: Bool {
-        normalizedSourceType(sourceType) == "audio"
+        effectiveDestinationKind == .audio
+    }
+
+    var supportsComicReader: Bool {
+        effectiveDestinationKind == .comic
+    }
+
+    var supportsVideoReader: Bool {
+        effectiveDestinationKind == .video
+    }
+
+    func makeComicLaunchContext(for chapter: ChapterItem) -> ComicLaunchContext {
+        let descriptors = chapters
+            .filter { !$0.isVolume }
+            .map {
+                ComicChapterDescriptor(
+                    index: $0.index,
+                    id: $0.id,
+                    url: $0.url,
+                    title: $0.title,
+                    bookURL: $0.bookUrl ?? detail.url ?? ReadingDataHealth.detailURL(from: bookID),
+                    tocURL: $0.baseUrl ?? $0.detailUrl ?? detail.chapterListUrl,
+                    ruleVariables: $0.ruleVariables
+                )
+            }
+        let resolvedDescriptors: [ComicChapterDescriptor]
+        if descriptors.isEmpty {
+            resolvedDescriptors = [
+                ComicChapterDescriptor(
+                    index: chapter.index,
+                    id: chapter.id,
+                    url: chapter.url,
+                    title: chapter.title,
+                    bookURL: chapter.bookUrl ?? detail.url ?? ReadingDataHealth.detailURL(from: bookID),
+                    tocURL: chapter.baseUrl ?? chapter.detailUrl ?? detail.chapterListUrl,
+                    ruleVariables: chapter.ruleVariables
+                )
+            ]
+        } else {
+            resolvedDescriptors = descriptors
+        }
+        return ComicLaunchContext(
+            bookID: bookID,
+            title: detail.displayTitle,
+            author: detail.author,
+            coverURL: detail.cover,
+            sourceID: detail.sourceID,
+            bookURL: detail.url ?? ReadingDataHealth.detailURL(from: bookID),
+            tocURL: detail.chapterListUrl,
+            chapters: resolvedDescriptors,
+            requestedStart: ComicNavigationTarget(chapterIndex: chapter.index, pageIndex: 0)
+        )
+    }
+
+    func makeVideoPlayerViewModel(
+        for chapter: ChapterItem,
+        sourceRepository: SQLiteSourceRepository,
+        webFallback: VideoReaderRoute?
+    ) -> VideoPlayerViewModel {
+        let chapterListURL = resolveChapterListURL()
+        let loader: () async throws -> [ChapterItem] = { [self] in
+            guard !chapterListURL.isEmpty else { return [] }
+            return try await self.fetchChapterListUseCase.execute(
+                sourceID: chapter.sourceID,
+                chapterListURL: chapterListURL,
+                forceRefresh: false,
+                refreshContext: nil,
+                bookContext: self.legadoBookContext(from: self.detail, url: chapterListURL)
+            ).0
+        }
+        let resolver = ResolveVideoStreamUseCase(
+            fetchChapterContentUseCase: fetchChapterContentUseCase,
+            sourceRepository: sourceRepository
+        )
+        return VideoPlayerViewModel(
+            bookID: bookID,
+            bookTitle: detail.displayTitle,
+            bookAuthor: detail.author,
+            bookCoverURL: detail.cover,
+            bookDetailURL: detail.url ?? ReadingDataHealth.detailURL(from: bookID),
+            sourceName: detail.sourceName,
+            chapter: chapter,
+            chapters: chapters,
+            chapterListLoader: loader,
+            webFallback: webFallback,
+            saveReadingProgressUseCase: saveReadingProgressUseCase,
+            isPersistedBookshelfEntry: isPersistedBookshelfEntry,
+            resolveStream: { targetChapter, next, context, refresh in
+                try await resolver.execute(
+                    chapter: targetChapter,
+                    nextChapterURL: next,
+                    bookContext: context,
+                    forceRefresh: refresh
+                )
+            }
+        )
+    }
+
+    /// 与书架页/详情页同一规则解析出的自定义封面：播放器没有本地路径时只能按远程地址取图，
+    /// 书上换过封面就会和书架页不一致。
+    var customCoverLocalPath: String? {
+        guard let name = bookExtra?.customCover,
+              let url = BookCustomCoverFiles.url(for: name),
+              FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url.path
     }
 
     func makeReaderViewModel(for chapter: ChapterItem) -> ReaderViewModel {
@@ -545,6 +752,7 @@ final class ChapterListViewModel: ObservableObject {
             bookTitle: detail.displayTitle,
             bookAuthor: detail.author,
             bookCoverURL: detail.cover,
+            bookCoverLocalPath: customCoverLocalPath,
             bookDetailURL: detail.url ?? ReadingDataHealth.detailURL(from: bookID),
             chapterListURL: chapterListURL,
             chapter: chapter,
@@ -582,6 +790,7 @@ final class ChapterListViewModel: ObservableObject {
             bookTitle: detail.displayTitle,
             bookAuthor: detail.author,
             bookCoverURL: detail.cover,
+            bookCoverLocalPath: customCoverLocalPath,
             bookDetailURL: detail.url ?? ReadingDataHealth.detailURL(from: bookID),
             chapter: chapter,
             chapters: chapters,
@@ -632,25 +841,4 @@ final class ChapterListViewModel: ObservableObject {
         return book.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
-    private func mergedSwitchedDetail(
-        _ resolved: BookDetailModel,
-        fallbackURL: String
-    ) -> BookDetailModel {
-        BookDetailModel(
-            sourceID: resolved.sourceID,
-            sourceName: resolved.sourceName,
-            title: resolved.title,
-            bookName: resolved.bookName ?? detail.bookName,
-            author: resolved.author ?? detail.author,
-            cover: resolved.cover ?? detail.cover,
-            desc: resolved.desc ?? detail.desc,
-            category: resolved.category ?? detail.category,
-            status: resolved.status ?? detail.status,
-            lastChapterTitle: resolved.lastChapterTitle ?? detail.lastChapterTitle,
-            updateTime: resolved.updateTime,
-            chapterListUrl: resolved.chapterListUrl ?? resolved.url ?? fallbackURL,
-            url: resolved.url ?? fallbackURL,
-            infoHtml: resolved.infoHtml ?? detail.infoHtml
-        )
-    }
 }

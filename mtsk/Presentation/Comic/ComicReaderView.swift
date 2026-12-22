@@ -29,7 +29,7 @@ import UIKit
     /// 与小说 barsHidden=true 一致：进书默认不展示工具栏，点按正文中央显示。
     @State private var isChromeVisible = false
     @State private var didRequestReaderExit = false
-    @AppStorage("r_popGestureType") private var popGestureType = ReaderPopGestureMode.guarded.rawValue
+    @AppStorage(ReaderPopGestureMode.comicPopGestureKey) private var popGestureType = ReaderPopGestureMode.guarded.rawValue
     @State private var isSettingsPresented = false
     @State private var isCacheActionPresented = false
     @State private var isPageTurnMenuPresented = false
@@ -111,7 +111,7 @@ import UIKit
                 .padding(.horizontal, AppSpacing.standard)
             }
             if isChromeVisible && !isSettingsPresented && !isCacheActionPresented && !isPageTurnMenuPresented {
-                ReaderChromeInteractionSurface(
+                ComicChromeInteractionSurface(
                     allowsReturn: allowsReaderBackGesture,
                     onHideChrome: { isChromeVisible = false },
                     onReturn: exitReader
@@ -271,10 +271,6 @@ import UIKit
         }
     }
 
-    private func refreshEngineContent() {
-        // 模式切换由 id 重建引擎；章节内容由会话缓冲驱动。
-    }
-
     // MARK: - 工具栏（参考漫画阅读页：深色顶栏导航 + 深色底栏四 tab + 右下进度浮标）
 
     /// chrome 常深色，不跟随系统浅色/深色模式；色板与文字阅读器共享。
@@ -283,17 +279,31 @@ import UIKit
 
     private var topToolbar: some View {
         HStack(spacing: AppSpacing.xSmall) {
-            Button(action: exitReader) {
-                Image("target_back")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 34, height: 34)
-                    .frame(width: 44, height: ReadingChromeStyle.topBarHeight)
-                    .contentShape(Rectangle())
+            if AppSkinLayout.active.readerBars.isInk {
+                // 新版主题顶栏与文字阅读器一致：SF Symbol + 统一按压反馈。
+                Button(action: exitReader) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(ReadingChromeStyle.iconTint)
+                        .frame(width: 44, height: ReadingChromeStyle.topBarHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(InkReaderPressStyle())
+                .accessibilityLabel("返回")
+                .accessibilityIdentifier("comic.back.button")
+            } else {
+                Button(action: exitReader) {
+                    Image("target_back")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 34, height: 34)
+                        .frame(width: 44, height: ReadingChromeStyle.topBarHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(ReaderAssetButtonStyle(highlightedAssetName: "target_back_hl", imageSize: 34))
+                .accessibilityLabel("返回")
+                .accessibilityIdentifier("comic.back.button")
             }
-            .buttonStyle(ReaderAssetButtonStyle(highlightedAssetName: "target_back_hl", imageSize: 34))
-            .accessibilityLabel("返回")
-            .accessibilityIdentifier("comic.back.button")
 
             // 香色顶栏只放书名；当前话数在右下进度浮标里。
             Text(bookTitle)
@@ -303,17 +313,30 @@ import UIKit
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityValue(viewModel.currentManifest?.title ?? "")
 
-            Button { isCacheActionPresented = true } label: {
-                Image("target_more")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 34, height: 34)
-                    .frame(width: 44, height: ReadingChromeStyle.topBarHeight)
-                    .contentShape(Rectangle())
+            if AppSkinLayout.active.readerBars.isInk {
+                Button { isCacheActionPresented = true } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(ReadingChromeStyle.iconTint)
+                        .frame(width: 44, height: ReadingChromeStyle.topBarHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(InkReaderPressStyle())
+                .accessibilityLabel("更多")
+                .accessibilityIdentifier("comic.more.button")
+            } else {
+                Button { isCacheActionPresented = true } label: {
+                    Image("target_more")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 34, height: 34)
+                        .frame(width: 44, height: ReadingChromeStyle.topBarHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(ReaderAssetButtonStyle(highlightedAssetName: "target_more_hl", imageSize: 34))
+                .accessibilityLabel("更多")
+                .accessibilityIdentifier("comic.more.button")
             }
-            .buttonStyle(ReaderAssetButtonStyle(highlightedAssetName: "target_more_hl", imageSize: 34))
-            .accessibilityLabel("更多")
-            .accessibilityIdentifier("comic.more.button")
         }
         .padding(.horizontal, 6)
         .padding(.leading, viewportSafeAreaInsets.leading)
@@ -541,8 +564,7 @@ import UIKit
 /// 漫画设置页（行与标题同参考漫画设置页逐项对齐；预加载开关为引擎内部默认，不占设置行）。
 @MainActor struct ComicReaderSettingsView: View {
     @ObservedObject var settings: ComicReaderSettings
-    /// 与小说偏好共用（参考 plist_settingComicRead 第 0 组直接复用 r_popGestureType）。
-    @AppStorage("r_popGestureType") private var popGestureType = ReaderPopGestureMode.guarded.rawValue
+    @AppStorage(ReaderPopGestureMode.comicPopGestureKey) private var popGestureType = ReaderPopGestureMode.guarded.rawValue
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -572,7 +594,7 @@ import UIKit
                     Toggle(ComicReaderSettings.titles[ComicReaderSettings.Key.showScrollIndicator] ?? "", isOn: $settings.showScrollIndicator)
                 }
             }
-            .navigationTitle("设置")
+            .navigationTitle("漫画阅读")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

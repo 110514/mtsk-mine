@@ -43,10 +43,16 @@ final class DependencyContainer: ObservableObject {
             },
             syncReadingProgress: { [weak self] entry in
                 guard let self else { return }
-                try await self.syncReadingProgressFromReadAloudUseCase.execute(entry)
+                if LocalBookReadAloudSource.isLocalBookID(entry.bookID) {
+                    await self.syncLocalReadingProgressFromReadAloudUseCase.execute(entry)
+                } else {
+                    try await self.syncReadingProgressFromReadAloudUseCase.execute(entry)
+                }
             }
         )
     }
+
+    private lazy var syncLocalReadingProgressFromReadAloudUseCase = SyncLocalReadingProgressFromReadAloudUseCase(library: localBookLibrary)
 
     let comicManifestRepository: SQLiteComicManifestRepository
     let comicReadingProgressRepository: SQLiteComicReadingProgressRepository
@@ -74,10 +80,16 @@ final class DependencyContainer: ObservableObject {
     /// 启动时由 `mtskApp` 开始监听已验证交易。
     lazy var entitlementStore: EntitlementStore = {
         let config = LifetimeEntitlementCacheConfiguration.resolve()
+        let installationID = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first.flatMap { LifetimeEntitlementCache.installationIdentifier(in: $0) }
         let recordStore = KeychainLifetimeEntitlementRecordStore(service: config.keychainService)
+        let snapshotStore = KeychainLifetimeEntitlementRecordStore(
+            service: config.keychainService, account: EntitlementSnapshotCache.keychainAccount
+        )
         return EntitlementStore(
             client: StoreKitPremiumClient(), logger: logger,
-            lifetimeCache: LifetimeEntitlementCache(store: recordStore, environment: config.environment, logger: logger)
+            lifetimeCache: LifetimeEntitlementCache(store: recordStore, environment: config.environment, installationID: installationID, logger: logger),
+            snapshotCache: EntitlementSnapshotCache(store: snapshotStore, environment: config.environment, logger: logger)
         )
     }()
     /// 付费功能判断；Pro 入口隐藏时不加锁。
@@ -586,6 +598,7 @@ final class DependencyContainer: ObservableObject {
     init(
         environment: AppEnvironment = .current,
         databaseFilename: String = "mtsk.sqlite",
+        coverStore: CoverStore = CoverStore(),
         cookieManager: CookieManager = .shared,
         readingWidgets: ReadingWidgetPublisher? = nil,
         onReadingDataChange: (@MainActor @Sendable () -> Void)? = nil
@@ -597,7 +610,7 @@ final class DependencyContainer: ObservableObject {
         PerfTrace.install { line in perfLogger.logRuntime(line, category: "diagnostic", level: .info) }
         PerfTrace.markOnce("coldStart.containerBegin")
         self.database = Database(filename: databaseFilename)
-        self.coverStore = CoverStore()
+        self.coverStore = coverStore
         let contentFileStore = ChapterContentFileStore()
         self.sourceRepository = SQLiteSourceRepository(database: database, fileStore: contentFileStore)
         // 全量解码过的书源会留着复用（见 `SQLiteSourceRepository.cachedAll`，SE 上约 70 MB），

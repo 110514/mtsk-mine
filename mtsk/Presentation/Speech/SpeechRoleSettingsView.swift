@@ -231,9 +231,6 @@ struct SpeechRoleSettingsView: View {
                     .accessibilityIdentifier("speech.roles.automatic")
                     Button("待确认对白") { openAIReview() }
                         .accessibilityIdentifier("speech.roles.ai.review")
-                    NavigationLink("AI 推荐角色音色") {
-                        OfficialRoleCastingView(text: chapterText, roles: chapterRoles, onConfirm: confirmCasting)
-                    }
                     NavigationLink("角色分析设置") { SpeechRoleAISettingsView() }
                 } header: { Text("自动分配") } footer: {
                     Text("默认离线识别说话人，无法确定的对白由旁白朗读。授权后可以获取 AI 建议。手动标注始终优先。")
@@ -413,27 +410,6 @@ struct SpeechRoleSettingsView: View {
     private func castingVoices(for narrator: SpeechRole) -> [SpeechCastingVoice] {
         let profiles = TTSProfileStore.shared
         return SpeechCastingVoice.installed(narrator: narrator, profiles: profiles.profiles, fallback: profiles.activeProfile)
-    }
-
-    private var chapterRoles: [SpeechRole] {
-        let digest = SpeechRoleConfiguration.chapterDigest(chapterText)
-        let ids = Set(configuration.annotations.filter {
-            $0.sourceID == sourceID && $0.chapterID == selection.chapterID && $0.chapterDigest == digest
-        }.map(\.roleID))
-        return configuration.roles.filter { role in
-            ids.contains(role.id) || role.attributionNames.contains { chapterText.contains($0) }
-        }
-    }
-
-    private func confirmCasting(_ voices: [UUID: String]) throws {
-        var latest = SpeechRoleStore.shared.configuration(for: bookID)
-        var applied = 0
-        for (id, voice) in voices {
-            if latest.confirmOfficialVoice(voice, for: id) { applied += 1 }
-        }
-        if applied > 0 { try SpeechRoleStore.shared.save(latest, for: bookID) }
-        configuration = latest
-        notice = String(localized: "已为 \(applied) 个角色保存音色。")
     }
 
     private func openAIReview() {
@@ -622,7 +598,7 @@ struct SpeechRoleEditor: View {
         return edited.profile(in: profiles.profiles, fallback: fallback ?? profiles.activeProfile)
     }
     private var availableProfiles: [TTSProviderProfile] {
-        let enabled = profiles.profiles.filter(\.isEnabled)
+        let enabled = profiles.profiles.filter { $0.isEnabled && !$0.isOfficial }
         return enabled.contains { $0.id == TTSProviderProfile.defaultSystem.id } ? enabled : [.defaultSystem] + enabled
     }
 

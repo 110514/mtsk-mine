@@ -73,6 +73,15 @@ enum SearchResultFilterMode: String, CaseIterable, Identifiable, Codable {
         let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines)
         return SearchResultFilterMode(rawValue: trimmed ?? "") ?? .noFilter
     }
+
+    var usesXBSKeywordPrefilter: Bool {
+        switch self {
+        case .noFilter, .authorContains:
+            return false
+        case .containsKeyword, .exactMatch:
+            return true
+        }
+    }
 }
 
 struct SearchBooksResponse {
@@ -166,10 +175,16 @@ enum SearchSchedulingPolicy {
     /// 一个源最多等多久。真机实测（10-28，906 源搜「斗破」）：成功的 285 个香色源里只有 1 个超过 8 秒，
     /// 而 106 个跑满 20 秒后被取消、一条结果都没有，白占了 81% 的并发名额时间。
     /// 全局搜索里普通源只等 10 秒；WebView 要先加载页面，单源搜索是用户点名要的，这两种仍按原来的 15–20 秒。
-    static func perSourceTimeout(requestTimeout: TimeInterval, isSingleSource: Bool, usesWebView: Bool) -> TimeInterval {
+    static func perSourceTimeout(
+        requestTimeout: TimeInterval,
+        isSingleSource: Bool,
+        usesWebView: Bool,
+        latencyMs: Int? = nil
+    ) -> TimeInterval {
         let patient = max(min(requestTimeout, 20), 15)
         if isSingleSource || usesWebView { return patient }
-        return min(patient, 10)
+        // 全局搜索：已知很快的源 8 秒就放行，慢源仍按原来的 10 秒，不因一次慢就掐断。
+        return SourceLatencyPolicy.adaptedTimeout(min(patient, 10), latencyMs: latencyMs)
     }
 
     /// 失败报告的前缀：`[blocked]` 被拦、`[empty]` 站点正常但没搜到、其余 `[fail]`。
@@ -191,11 +206,26 @@ enum SearchSchedulingPolicy {
 
     /// 排序：权重 → 用过的次数 → 名字；连续失败到阈值的源（站点管理里已标红）整体排到最后，
     /// 只是晚点轮到，不跳过——要不要停用由用户决定。
-    static func rank<Source: SearchRankable>(_ sources: [Source], usage: [String: Int], flagged: Set<String> = []) -> [Source] {
+    static func rank<Source: SearchRankable>(
+        _ sources: [Source],
+        usage: [String: Int],
+        flagged: Set<String> = [],
+        latencies: [String: Int] = [:]
+    ) -> [Source] {
         // Normalize once per source, rather than rematerializing a full source
         // (including its scripts) for every sort comparison.
-        sources.map { (source: $0, alias: $0.searchRankAlias, weight: $0.searchRankWeight, flagged: flagged.contains($0.searchRankAlias)) }.sorted {
+        sources.map {
+            (
+                source: $0,
+                alias: $0.searchRankAlias,
+                weight: $0.searchRankWeight,
+                flagged: flagged.contains($0.searchRankAlias),
+                speed: SourceLatencyPolicy.speed(for: latencies[$0.searchRankAlias]).rawValue
+            )
+        }.sorted {
             if $0.flagged != $1.flagged { return !$0.flagged }
+            // 慢源仍会跑，只是晚点排队：一个慢站不该长期占住前面的并发名额。
+            if $0.speed != $1.speed { return $0.speed < $1.speed }
             if $0.weight != $1.weight { return $0.weight > $1.weight }
             let lhsUsage = usage[$0.alias, default: 0]
             let rhsUsage = usage[$1.alias, default: 0]
@@ -218,6 +248,8 @@ struct SearchBooksUseCase {
     private let healthStore: SourceSearchHealthStore?
     /// 记下哪些源的结果完全一样（同一个站换了域名），供站点管理提示「每组留一个」。nil 时不记。
     private let mirrorStore: SourceMirrorStore?
+    /// 成功请求的耗时记忆：慢源排后面，快源早释放名额。失败/超时不写。
+    private let latencyStore: SourceLatencyStore
 
     init(
         environment: AppEnvironment,
@@ -228,7 +260,8 @@ struct SearchBooksUseCase {
         progressRepository: (any ProgressRepositoryProtocol)? = nil,
         userDefaults: UserDefaults = .standard,
         healthStore: SourceSearchHealthStore? = nil,
-        mirrorStore: SourceMirrorStore? = nil
+        mirrorStore: SourceMirrorStore? = nil,
+        latencyStore: SourceLatencyStore = .shared
     ) {
         self.environment = environment
         self.sourceRepository = sourceRepository
@@ -239,6 +272,7 @@ struct SearchBooksUseCase {
         self.userDefaults = userDefaults
         self.healthStore = healthStore
         self.mirrorStore = mirrorStore
+        self.latencyStore = latencyStore
     }
 
     /// 获取所有启用书源中出现过的可用分组列表
@@ -278,14 +312,37 @@ struct SearchBooksUseCase {
         } else {
             throw ReaderError.invalidSource("未找到指定书源：\(sourceID)")
         }
-        let perSourceTimeout = max(environment.requestTimeout, 30)
+        let perSourceTimeout = SearchSchedulingPolicy.perSourceTimeout(
+            requestTimeout: environment.requestTimeout,
+            isSingleSource: true,
+            usesWebView: false
+        )
         do {
             let (items, report) = try await withSearchSourceTimeout(seconds: perSourceTimeout) {
-                try await XBSSearchKeywordFilter.$isEnabled.withValue(resultFilter != .noFilter) {
-                    try await runner.runSearch(source: storedSource.normalized, keyword: trimmed, page: max(page, 1))
+                let usesPrefilter = resultFilter.usesXBSKeywordPrefilter
+                // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission.withPermit 注释），
+                // 旧系统通过普通参数传递过滤策略，避免触发 TaskLocal 写操作。
+                if #available(iOS 17.0, *) {
+                    return try await XBSSearchKeywordFilter.$isEnabled.withValue(usesPrefilter) {
+                        try await runner.runSearch(
+                            source: storedSource.normalized,
+                            keyword: trimmed,
+                            page: max(page, 1),
+                            usesXBSKeywordPrefilter: usesPrefilter
+                        )
+                    }
+                } else {
+                    return try await runner.runSearch(
+                        source: storedSource.normalized,
+                        keyword: trimmed,
+                        page: max(page, 1),
+                        usesXBSKeywordPrefilter: usesPrefilter
+                    )
                 }
             }
             return (items, report)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             let outcome = SourceExecutionOutcomeClassifier.classify(error)
             let taggedMessage = SearchSchedulingPolicy.taggedFailureMessage(for: error, outcome: outcome)
@@ -321,7 +378,8 @@ struct SearchBooksUseCase {
         resultFilter: SearchResultFilterMode = .noFilter,
         page: Int = 1,
         observer: SearchProgressObserver = NoOpSearchProgressObserver(),
-        excludingSourceIDs: Set<String> = []
+        excludingSourceIDs: Set<String> = [],
+        publishFirstNonemptyImmediately: Bool = false
     ) async throws -> SearchBooksResponse {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -353,8 +411,9 @@ struct SearchBooksUseCase {
             }
         }
         try Task.checkCancellation()
+        let latencies = latencyStore.latencies(for: executionPool.map(\.alias))
         let rankedSources = SearchSchedulingPolicy.rank(
-            executionPool, usage: usage, flagged: healthStore?.flaggedAliases() ?? []
+            executionPool, usage: usage, flagged: healthStore?.flaggedAliases() ?? [], latencies: latencies
         )
             .filter { !excludingSourceIDs.contains($0.alias) }
         if rankedSources.isEmpty {
@@ -405,6 +464,7 @@ struct SearchBooksUseCase {
         var hasAnySuccess = false
         var lastProgressAt: TimeInterval?
         var firstResultLogged = false
+        var didPublishNonemptyResults = false
         var timedOutCount = 0
         var mirrorSignatures: [String: String] = [:]
 
@@ -418,7 +478,8 @@ struct SearchBooksUseCase {
                 let timeout = SearchSchedulingPolicy.perSourceTimeout(
                     requestTimeout: environment.requestTimeout,
                     isSingleSource: isSingleSourceSearch,
-                    usesWebView: lanes[laneIndex].kind == .webView
+                    usesWebView: lanes[laneIndex].kind == .webView,
+                    latencyMs: latencies[source.alias]
                 )
                 group.addTask {
                     do {
@@ -445,8 +506,25 @@ struct SearchBooksUseCase {
                         }
                         try Task.checkCancellation()
                         let success = try await withSearchSourceTimeout(seconds: timeout) {
-                            try await XBSSearchKeywordFilter.$isEnabled.withValue(resultFilter != .noFilter) {
-                                try await runner.runSearch(source: stored.normalized, keyword: trimmed, page: searchPage)
+                            let usesPrefilter = resultFilter.usesXBSKeywordPrefilter
+                            // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission 注释），
+                            // 旧系统通过普通参数传递过滤策略，避免触发 TaskLocal 写操作。
+                            if #available(iOS 17.0, *) {
+                                return try await XBSSearchKeywordFilter.$isEnabled.withValue(usesPrefilter) {
+                                    try await runner.runSearch(
+                                        source: stored.normalized,
+                                        keyword: trimmed,
+                                        page: searchPage,
+                                        usesXBSKeywordPrefilter: usesPrefilter
+                                    )
+                                }
+                            } else {
+                                return try await runner.runSearch(
+                                    source: stored.normalized,
+                                    keyword: trimmed,
+                                    page: searchPage,
+                                    usesXBSKeywordPrefilter: usesPrefilter
+                                )
                             }
                         }
                         try Task.checkCancellation()
@@ -493,6 +571,9 @@ struct SearchBooksUseCase {
                 let filtered = Self.applyPerSourceFilter(result.items, keyword: trimmed, mode: resultFilter)
                 accumulatedRawItems.append(contentsOf: filtered)
                 allReports.append(result.report)
+                if result.report.success, result.report.elapsedMs > 0 {
+                    latencyStore.record(alias: result.report.sourceID, elapsedMs: result.report.elapsedMs)
+                }
                 if !result.items.isEmpty {
                     hasAnySuccess = true
                 }
@@ -513,7 +594,12 @@ struct SearchBooksUseCase {
                 let now = ProcessInfo.processInfo.systemUptime
                 // Merge at the producer: UI throttling alone still performs
                 // a full dedup/sort for every source in a burst.
-                if lastProgressAt == nil || now - (lastProgressAt ?? 0) >= SearchSchedulingPolicy.progressInterval {
+                let needsFirstResults = publishFirstNonemptyImmediately
+                    && !didPublishNonemptyResults
+                    && !filtered.isEmpty
+                let intervalElapsed = lastProgressAt == nil
+                    || now - (lastProgressAt ?? 0) >= SearchSchedulingPolicy.progressInterval
+                if needsFirstResults || intervalElapsed {
                     lastProgressAt = now
                     let incrementalDeduplicated = deduplicator.mergeSearchResults(
                         accumulatedRawItems, keyword: trimmed, mode: resultFilter
@@ -521,6 +607,9 @@ struct SearchBooksUseCase {
                     await observer.searchProgressUpdated(
                         incrementalDeduplicated, rawItems: accumulatedRawItems, reports: allReports
                     )
+                    if !incrementalDeduplicated.isEmpty {
+                        didPublishNonemptyResults = true
+                    }
                 }
             }
         }
@@ -694,6 +783,21 @@ struct SearchBooksUseCase {
         bookAuthorMatchText(text).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
     }
 
+    static func searchableAuthorQuery(_ rawAuthor: String?) -> String? {
+        guard let rawAuthor else { return nil }
+        let trimmed = rawAuthor.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let withoutPrefix = trimmed.replacingOccurrences(
+            of: #"^\s*作\s*者\s*[:：]\s*"#,
+            with: "",
+            options: .regularExpression
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !withoutPrefix.isEmpty, !SearchBookCoversUseCase.isUnknownAuthor(withoutPrefix) else {
+            return nil
+        }
+        return withoutPrefix
+    }
+
     static func normalizeForCompare(_ text: String) -> String {
         text
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -773,7 +877,18 @@ struct SearchLane {
     }
 }
 
-struct SearchSourceTimeoutError: Error {}
+struct SearchSourceTimeoutError: LocalizedError, Sendable {
+    let seconds: TimeInterval
+
+    init(seconds: TimeInterval = 30) {
+        self.seconds = seconds
+    }
+
+    var errorDescription: String? {
+        let rounded = max(1, Int(seconds.rounded()))
+        return "搜索超时，未在 \(rounded) 秒内返回结果"
+    }
+}
 
 /// 超时后立刻放行并取消、抛下仍在跑的操作，不再等它返回。
 /// 结构化任务组会等所有子任务结束才返回；某个书源卡在不响应取消的同步调用里时，
@@ -795,7 +910,7 @@ func withSearchSourceTimeout<T: Sendable>(
             // 才能恢复——池子不被占满这件事由 SourcePipelineAdmission 保证，两者缺一不可。
             // 回归：SourcePipelineAdmissionTests 的两条超时用例。
             let timer = DispatchWorkItem {
-                race.finish(.failure(SearchSourceTimeoutError()))
+                race.finish(.failure(SearchSourceTimeoutError(seconds: seconds)))
             }
             DispatchQueue.global(qos: .userInitiated)
                 .asyncAfter(deadline: .now() + max(0.1, seconds), execute: timer)
@@ -894,10 +1009,6 @@ struct SourceCheckResult: Codable, Hashable, Identifiable {
         case .success: return failureGroup != nil
         case .skipped, .cancelled: return false
         }
-    }
-
-    var resolvedCheckMode: SourceCheckMode {
-        checkMode ?? .full
     }
 }
 
@@ -1182,6 +1293,10 @@ struct SourceCheckService {
                     failureGroups.append("搜索失效")
                     collector.report(stage: "search", outcome: .fail, message: "搜索结果为空")
                 }
+            } else if firstDiscoveryAction(in: source)?.canRun == true {
+                // 发现专用源：没有搜索规则但有可用发现入口，属于健康源。
+                // 搜索阶段按跳过处理，不写失败组，避免全量检测+自动禁用时误伤。
+                collector.report(stage: "search", outcome: .skipped, message: "无搜索规则，走发现入口")
             } else {
                 failureGroups.append("搜索链接规则为空")
                 collector.report(stage: "search", outcome: .fail, message: "搜索链接规则为空")
@@ -1259,8 +1374,8 @@ struct SourceCheckService {
             return failureResult(source: source, keyword: keyword, group: "搜索失效", stages: collector.snapshot())
         }
         guard let discoveryAction = firstDiscoveryAction(in: source), discoveryAction.canRun else {
-            collector.report(stage: "discovery", outcome: .fail, message: "搜索链接规则为空")
-            return failureResult(source: source, keyword: keyword, group: "搜索链接规则为空", stages: collector.snapshot())
+            collector.report(stage: "discovery", outcome: .fail, message: "发现规则为空")
+            return failureResult(source: source, keyword: keyword, group: "发现规则为空", stages: collector.snapshot())
         }
         let output = try await runner.runBookWorld(
             source: normalized,
@@ -1318,7 +1433,7 @@ struct SourceCheckService {
             return []
         }
         let normalized = source.normalized
-        let searchBookContext = legadoBookContext(from: item)
+        let searchBookContext = SourceProbeBookContext.search(item)
         let detailOutput = try await runner.runBookDetail(
             source: normalized,
             inputURL: item.detailUrl,
@@ -1339,7 +1454,7 @@ struct SourceCheckService {
             return ["\(groupPrefix)目录失效"]
         }
 
-        let bookContext = legadoBookContext(from: item, detail: detail, chapterListURL: chapterListURL)
+        let bookContext = SourceProbeBookContext.catalog(searchBookContext, detail: detail, chapterListURL: chapterListURL)
         let chapterOutput = try await runner.runChapterList(
             source: normalized,
             inputURL: chapterListURL,
@@ -1359,13 +1474,15 @@ struct SourceCheckService {
         }
 
         let nextChapterURL = readableChapters.dropFirst().first?.url ?? firstChapter.url
-        let runtimeKind = await BookRuntimeKindStore.shared.sourceType(
+        let runtimeKind = await BookRuntimeKindStore.shared.automaticSourceType(
             sourceID: source.alias, urls: [item.detailUrl, detail.url, chapterListURL]
         )
         let itemKind = (item.sourceType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let kind = runtimeKind ?? (["audio", "comic", "video"].contains(itemKind) ? itemKind : normalized.sourceType.lowercased())
         try Task.checkCancellation()
-        let contentOutput = try await ChapterContentManifestOptions.$decodeInlineImages.withValue(kind != "comic") {
+        // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission 注释）。
+        // 老系统跳过：正文按默认 decodeInlineImages（true）解析，漫画封面探测行为略有差异但不崩。
+        let runChapterContentForProbe: () async throws -> (ChapterContentModel, SourceRunReport) = {
             try await runner.runChapterContent(
                 source: normalized,
                 inputURL: firstChapter.url,
@@ -1376,23 +1493,21 @@ struct SourceCheckService {
                 chapterVariables: firstChapter.ruleVariables
             )
         }
-        try Task.checkCancellation()
-        let readable: Bool
-        switch kind {
-        case "audio", "video":
-            let url = URL(string: contentOutput.0.cleanContent.trimmingCharacters(in: .whitespacesAndNewlines))
-            readable = ["http", "https"].contains(url?.scheme?.lowercased() ?? "") && url?.host?.isEmpty == false
-        case "comic":
-            if case .success(let images) = ComicImageListExtractor.extract(
-                from: contentOutput.0.rawContent, chapterURL: contentOutput.0.finalURL ?? firstChapter.url
-            ) {
-                readable = !images.isEmpty
-            } else {
-                readable = false
+        let contentOutput: (ChapterContentModel, SourceRunReport)
+        if #available(iOS 17.0, *) {
+            contentOutput = try await ChapterContentManifestOptions.$decodeInlineImages.withValue(kind != "comic") {
+                try await runChapterContentForProbe()
             }
-        default:
-            readable = ReadingDataHealth.isReadableChapterContent(contentOutput.0, requestedURL: firstChapter.url)
+        } else {
+            contentOutput = try await runChapterContentForProbe()
         }
+        try Task.checkCancellation()
+        let readable = Self.isProbeChapterContentReadable(
+            contentOutput.0,
+            report: contentOutput.1,
+            chapterURL: firstChapter.url,
+            expectedKind: kind
+        )
         guard readable else {
             collector.report(stage: "\(stagePrefix).chapterContent", outcome: .fail, message: "正文为空或不可读")
             return ["\(groupPrefix)正文失效"]
@@ -1400,6 +1515,51 @@ struct SourceCheckService {
         collector.report(stage: "\(stagePrefix).chapterContent", outcome: .success)
 
         return []
+    }
+
+    static func isProbeChapterContentReadable(
+        _ content: ChapterContentModel,
+        report: SourceRunReport? = nil,
+        chapterURL: String,
+        expectedKind: String
+    ) -> Bool {
+        let normalizedKind = expectedKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalizedKind {
+        case "audio", "video":
+            let url = URL(string: content.cleanContent.trimmingCharacters(in: .whitespacesAndNewlines))
+            return ["http", "https"].contains(url?.scheme?.lowercased() ?? "") && url?.host?.isEmpty == false
+        case "comic":
+            if case .success(let images) = ComicImageListExtractor.extract(
+                from: content.rawContent, chapterURL: content.finalURL ?? chapterURL
+            ) {
+                return !images.isEmpty
+            }
+            return false
+        default:
+            if ReadingDataHealth.isReadableChapterContent(content, requestedURL: chapterURL) {
+                return true
+            }
+            guard let detected = BookContentModeDetector.detect(
+                content: content,
+                chapterURL: chapterURL,
+                report: report
+            ) else {
+                return false
+            }
+            switch detected {
+            case .audio, .video:
+                return true
+            case .comic:
+                if case .success(let images) = ComicImageListExtractor.extract(
+                    from: content.rawContent, chapterURL: content.finalURL ?? chapterURL
+                ) {
+                    return !images.isEmpty
+                }
+                return false
+            case .text, .file:
+                return false
+            }
+        }
     }
 
     private func hasSearchRule(_ source: StoredSource) -> Bool {
@@ -1445,86 +1605,6 @@ struct SourceCheckService {
         return candidates
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty } ?? defaultKeyword
-    }
-
-    private func legadoBookContext(from item: SearchBookItem) -> [String: String] {
-        var book = [
-            "bookUrl": item.detailUrl,
-            "bookName": item.bookName,
-            "name": item.bookName,
-            "title": item.bookName,
-            "author": item.author ?? ""
-        ]
-        if let detailRequestUrl = item.detailRequestUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !detailRequestUrl.isEmpty {
-            book["detailRequestUrl"] = detailRequestUrl
-        }
-        if let cover = item.cover?.trimmingCharacters(in: .whitespacesAndNewlines), !cover.isEmpty {
-            book["coverUrl"] = cover
-            book["cover"] = cover
-        }
-        if let desc = item.desc?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
-            book["intro"] = desc
-            book["desc"] = desc
-        }
-        if let category = item.category?.trimmingCharacters(in: .whitespacesAndNewlines), !category.isEmpty {
-            book["kind"] = category
-            book["category"] = category
-        }
-        if let lastChapterTitle = item.lastChapterTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !lastChapterTitle.isEmpty {
-            book["latestChapterTitle"] = lastChapterTitle
-            book["lastChapterTitle"] = lastChapterTitle
-        }
-        if let infoHtml = item.infoHtml?.trimmingCharacters(in: .whitespacesAndNewlines), !infoHtml.isEmpty {
-            book["infoHtml"] = infoHtml
-        }
-        return book.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    }
-
-    private func legadoBookContext(
-        from item: SearchBookItem,
-        detail: BookDetailModel,
-        chapterListURL: String
-    ) -> [String: String] {
-        var book = legadoBookContext(from: item)
-        let detailURL = (detail.url ?? item.detailUrl).trimmingCharacters(in: .whitespacesAndNewlines)
-        if !detailURL.isEmpty {
-            book["bookUrl"] = detailURL
-            book["url"] = detailURL
-        }
-        let tocURL = chapterListURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !tocURL.isEmpty {
-            book["tocUrl"] = tocURL
-            book["chapterListUrl"] = tocURL
-        }
-        let title = detail.displayTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !title.isEmpty {
-            book["bookName"] = title
-            book["name"] = title
-            book["title"] = title
-        }
-        if let author = detail.author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
-            book["author"] = author
-        }
-        if let cover = detail.cover?.trimmingCharacters(in: .whitespacesAndNewlines), !cover.isEmpty {
-            book["coverUrl"] = cover
-            book["cover"] = cover
-        }
-        if let desc = detail.desc?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
-            book["intro"] = desc
-            book["desc"] = desc
-        }
-        if let category = detail.category?.trimmingCharacters(in: .whitespacesAndNewlines), !category.isEmpty {
-            book["kind"] = category
-            book["category"] = category
-        }
-        if let lastChapterTitle = detail.lastChapterTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !lastChapterTitle.isEmpty {
-            book["latestChapterTitle"] = lastChapterTitle
-            book["lastChapterTitle"] = lastChapterTitle
-        }
-        if let infoHtml = detail.infoHtml?.trimmingCharacters(in: .whitespacesAndNewlines), !infoHtml.isEmpty {
-            book["infoHtml"] = infoHtml
-        }
-        return book.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     private func failureGroup(for error: Error, fallback: String) -> String {

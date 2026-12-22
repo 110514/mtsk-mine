@@ -183,11 +183,11 @@ struct AppBookFeedRow: View {
     }
 }
 
-/// 书名：灯下宋体，其它皮肤原样。
+/// 书名：灯下系统字体，其它皮肤原样。
 private struct FeedRowTitleFont: ViewModifier {
     func body(content: Content) -> some View {
-        if AppBookFeedRowAppearanceKind.active.usesSerifTitle {
-            content.dengxiaSerif(size: 17, bold: true)
+        if AppBookFeedRowAppearanceKind.active.usesDengxiaTitleStyle {
+            content.dengxiaTitle(size: 17, bold: true)
         } else {
             content.appFont(size: 16.5, weight: .semibold)
         }

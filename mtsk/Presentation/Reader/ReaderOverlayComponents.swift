@@ -18,6 +18,7 @@ struct ReaderActionDescriptor: Identifiable {
     let systemImage: String?
     let role: ButtonRole?
     let prominence: ReaderActionProminence
+    let accessibilityIdentifier: String?
     let action: () -> Void
 
     init(
@@ -25,12 +26,14 @@ struct ReaderActionDescriptor: Identifiable {
         systemImage: String? = nil,
         role: ButtonRole? = nil,
         prominence: ReaderActionProminence = .secondary,
+        accessibilityIdentifier: String? = nil,
         action: @escaping () -> Void
     ) {
         self.title = title
         self.systemImage = systemImage
         self.role = role
         self.prominence = prominence
+        self.accessibilityIdentifier = accessibilityIdentifier
         self.action = action
     }
 }
@@ -56,6 +59,7 @@ struct ReaderToolbarPanelHeader: View {
     let title: String
     var backTitle: String?
     var onBack: (() -> Void)?
+    var trailingAccessory: AnyView? = nil
     let onClose: () -> Void
 
     @ViewBuilder
@@ -98,6 +102,10 @@ struct ReaderToolbarPanelHeader: View {
                     }
 
                     Spacer()
+
+                    if let trailingAccessory {
+                        trailingAccessory
+                    }
 
                     Button(action: {
                         AppHaptics.light()
@@ -156,6 +164,10 @@ struct ReaderToolbarPanelHeader: View {
                 }
 
                 Spacer()
+
+                if let trailingAccessory {
+                    trailingAccessory
+                }
 
                 Button(action: {
                     AppHaptics.light()
@@ -275,7 +287,7 @@ struct ReaderMessageCard: View {
             if let suggestion, !suggestion.isEmpty {
                 Text(suggestion)
                     .appChromeFont(size: 13)
-                    .foregroundStyle(ReadingChromeStyle.iconTint)
+                    .foregroundStyle(.white.opacity(0.74))
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -292,6 +304,7 @@ struct ReaderMessageCard: View {
                             }
                         }
                         .buttonStyle(readerButtonStyle(for: action.prominence))
+                        .optionalAccessibilityIdentifier(action.accessibilityIdentifier)
                     }
                 }
             }
@@ -924,6 +937,8 @@ struct ReaderSourceSwitchPanelContent: View {
     let currentSourceID: String
     let bookTitle: String
     let availableSources: [AlternativeSource]
+    var unmatchedSources: [UnmatchedSwitchSource] = []
+    var retryingSourceID: String? = nil
     let isLoadingSources: Bool
     let isSwitchingSource: Bool
     let switchingSourceID: String?
@@ -936,6 +951,12 @@ struct ReaderSourceSwitchPanelContent: View {
     let onSelectSource: (AlternativeSource) -> Void
     let onRateSource: (AlternativeSource, Int) -> Void
     let onDisableSource: (AlternativeSource) -> Void
+    var onLoginSource: ((_ sourceID: String, _ preferredURL: String?) -> Void)? = nil
+    var onOpenOriginWebPage: ((_ sourceID: String, _ preferredURL: String?) -> Void)? = nil
+    var onDisableUnmatchedSource: ((UnmatchedSwitchSource) -> Void)? = nil
+    var onRetryUnmatchedSource: ((UnmatchedSwitchSource) -> Void)? = nil
+
+    @State private var expandsUnmatchedSources = false
 
     private var sourceSearchProgressText: String {
         if let date = searchProgress?.snapshotDate {
@@ -960,6 +981,23 @@ struct ReaderSourceSwitchPanelContent: View {
                         .appChromeFont(size: 12)
                         .foregroundStyle(ReadingChromeStyle.iconTint)
                         .lineLimit(1)
+                }
+                .contentShape(Rectangle())
+                .contextMenu {
+                    if let onLoginSource {
+                        Button {
+                            onLoginSource(currentSourceID, nil)
+                        } label: {
+                            Label("登录书源", systemImage: "person.crop.circle")
+                        }
+                    }
+                    if let onOpenOriginWebPage {
+                        Button {
+                            onOpenOriginWebPage(currentSourceID, nil)
+                        } label: {
+                            Label("打开原网页（过验证）", systemImage: "safari")
+                        }
+                    }
                 }
                 Spacer()
                 if isLoadingSources {
@@ -1098,6 +1136,20 @@ struct ReaderSourceSwitchPanelContent: View {
                         .contentShape(Rectangle())
                         .disabled(isSwitchingSource || (switchingSourceID != nil && !isSwitchingThisSource))
                         .contextMenu {
+                            if let onLoginSource {
+                                Button {
+                                    onLoginSource(source.sourceID, source.detailUrl)
+                                } label: {
+                                    Label("登录书源", systemImage: "person.crop.circle")
+                                }
+                            }
+                            if let onOpenOriginWebPage {
+                                Button {
+                                    onOpenOriginWebPage(source.sourceID, source.detailUrl)
+                                } label: {
+                                    Label("打开原网页（过验证）", systemImage: "safari")
+                                }
+                            }
                             Button {
                                 onRateSource(source, source.bookScore > 0 ? 0 : 1)
                             } label: {
@@ -1117,6 +1169,112 @@ struct ReaderSourceSwitchPanelContent: View {
                         .accessibilityIdentifier("sourceswitch.candidate.\(source.sourceID)")
                         .accessibilityLabel("\(source.sourceName)，权重 \(source.weight)")
                         .accessibilityHint("双击切换到此书源")
+                    }
+                }
+            }
+
+            if !unmatchedSources.isEmpty {
+                let showsUnmatched = availableSources.isEmpty || expandsUnmatchedSources
+                VStack(alignment: .leading, spacing: AppSpacing.small) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            expandsUnmatchedSources.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("未命中 / 需验证书源（\(unmatchedSources.count)）")
+                                .appChromeFont(size: 12, weight: .semibold)
+                                .foregroundStyle(ReadingChromeStyle.onChrome(0.75))
+                            Spacer()
+                            if !availableSources.isEmpty {
+                                Image(systemName: showsUnmatched ? "chevron.up" : "chevron.down")
+                                    .appChromeFont(size: 11, weight: .semibold)
+                                    .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
+                            }
+                        }
+                        .padding(.top, 4)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(availableSources.isEmpty)
+
+                    if showsUnmatched {
+                        Text("长按书源可「登录」或「打开原网页（过 CF 盾）」，关闭后自动重新搜索。")
+                            .appChromeFont(size: 11)
+                            .foregroundStyle(ReadingChromeStyle.onChrome(0.5))
+
+                        LazyVStack(spacing: AppSpacing.small) {
+                            ForEach(unmatchedSources) { item in
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(item.sourceName)
+                                            .appChromeFont(size: 14, weight: .medium)
+                                            .foregroundStyle(ReadingChromeStyle.onChrome(0.9))
+                                            .lineLimit(1)
+                                        Text(item.message ?? (item.failed ? "搜索失败 · 长按可过验证或登录" : "未搜到结果 · 长按可打开原网页"))
+                                            .appChromeFont(size: 11)
+                                            .foregroundStyle(item.failed ? ReadingChromeStyle.accent.opacity(0.9) : ReadingChromeStyle.onChrome(0.48))
+                                            .lineLimit(2)
+                                    }
+                                    Spacer(minLength: 8)
+                                    if retryingSourceID == item.sourceID {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: item.failed ? "exclamationmark.shield" : "safari")
+                                            .appChromeFont(size: 13)
+                                            .foregroundStyle(item.failed ? ReadingChromeStyle.accent : ReadingChromeStyle.onChrome(0.45))
+                                    }
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: AppRadius.large, style: .continuous)
+                                        .fill(ReadingChromeStyle.onChrome(0.04))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: AppRadius.large, style: .continuous)
+                                        .stroke(ReadingChromeStyle.subtleFill, lineWidth: 1)
+                                )
+                                .contentShape(Rectangle())
+                                .contextMenu {
+                                    if let onRetryUnmatchedSource {
+                                        Button {
+                                            onRetryUnmatchedSource(item)
+                                        } label: {
+                                            Label(
+                                                isLoadingSources ? "单独重新搜索（全量搜索中）" : "单独重新搜索",
+                                                systemImage: "arrow.clockwise"
+                                            )
+                                        }
+                                        .disabled(isLoadingSources)
+                                    }
+                                    if let onLoginSource {
+                                        Button {
+                                            onLoginSource(item.sourceID, nil)
+                                        } label: {
+                                            Label("登录书源", systemImage: "person.crop.circle")
+                                        }
+                                    }
+                                    if let onOpenOriginWebPage, item.canOpenOriginWebPage != false {
+                                        Button {
+                                            onOpenOriginWebPage(item.sourceID, nil)
+                                        } label: {
+                                            Label("打开原网页（过验证）", systemImage: "safari")
+                                        }
+                                    }
+                                    if let onDisableUnmatchedSource {
+                                        Button(role: .destructive) {
+                                            onDisableUnmatchedSource(item)
+                                        } label: {
+                                            Label("禁用此书源", systemImage: "nosign")
+                                        }
+                                    }
+                                }
+                                .accessibilityIdentifier("sourceswitch.unmatched.\(item.sourceID)")
+                            }
+                        }
                     }
                 }
             }
@@ -1147,5 +1305,117 @@ private struct ReaderTapZonePreview: View {
                     .appChromeFont(size: 12, weight: .medium)
                     .foregroundStyle(.white.opacity(0.88))
             }
+    }
+}
+
+struct ReaderActionChoiceOption: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String?
+    let systemImage: String?
+    let role: ButtonRole?
+    let isSelected: Bool
+    let isDisabled: Bool
+    let accessibilityIdentifier: String?
+    let action: () -> Void
+
+    init(
+        id: String,
+        title: String,
+        subtitle: String? = nil,
+        systemImage: String? = nil,
+        role: ButtonRole? = nil,
+        isSelected: Bool = false,
+        isDisabled: Bool = false,
+        accessibilityIdentifier: String? = nil,
+        action: @escaping () -> Void
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.systemImage = systemImage
+        self.role = role
+        self.isSelected = isSelected
+        self.isDisabled = isDisabled
+        self.accessibilityIdentifier = accessibilityIdentifier
+        self.action = action
+    }
+}
+
+/// 替代原生 `.confirmationDialog` 的阅读器动作选择表：
+/// 规避 UIKit `UIAlertController` 在阅读器夜间模式（系统浅色）下回退为白天样式的问题，
+/// 并统一使用纸墨背景与选中态标记。
+struct ReaderActionChoiceSheet: View {
+    let title: String
+    var message: String? = nil
+    let options: [ReaderActionChoiceOption]
+    let onCancel: () -> Void
+
+    var body: some View {
+        if #available(iOS 16.0, *) {
+            sheetContent
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        } else {
+            sheetContent
+        }
+    }
+
+    private var sheetContent: some View {
+        CompatibleNavigationRoot {
+            List {
+                if let message, !message.isEmpty {
+                    Section {
+                        Text(message)
+                            .appFont(size: 14)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Section {
+                    ForEach(options) { option in
+                        Button(role: option.role) {
+                            option.action()
+                        } label: {
+                            HStack(spacing: 12) {
+                                if let systemImage = option.systemImage {
+                                    Image(systemName: systemImage)
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(option.role == .destructive ? .red : InkPaper.accent)
+                                        .frame(width: 22)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(option.title)
+                                        .appFont(size: 16, weight: option.isSelected ? .semibold : .regular)
+                                        .foregroundStyle(option.role == .destructive ? .red : .primary)
+                                    if let subtitle = option.subtitle, !subtitle.isEmpty {
+                                        Text(subtitle)
+                                            .appFont(size: 12.5)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer(minLength: 8)
+                                if option.isSelected {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(InkPaper.accent)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .disabled(option.isDisabled)
+                        .accessibilityIdentifier(option.accessibilityIdentifier ?? "reader.actionChoice.\(option.id)")
+                    }
+                }
+            }
+            .inkScrollBackground()
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", action: onCancel)
+                }
+            }
+        }
     }
 }

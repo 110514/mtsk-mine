@@ -14,6 +14,7 @@ struct DiscoverSourcePickerView: View {
     let current: SourceSummary?
     let selectedAlias: String?
     var isSearching = false
+    var onOpenSourceSettings: ((String) -> Void)? = nil
     let onSelect: (SourceSummary) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -32,15 +33,11 @@ struct DiscoverSourcePickerView: View {
             List {
                 if let current {
                     SwiftUI.Section {
-                        Button {
-                            scrollToTarget(sourceID: current.alias, proxy: proxy, animated: true, revealCollapsed: true)
-                        } label: {
-                            currentCard(current)
-                        }
-                        .buttonStyle(AppPressableButtonStyle())
-                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                        .listRowBackground(Color.clear)
+                        currentCard(current, proxy: proxy)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                            .listRowBackground(Color.clear)
                     }
+                    .id(Self.topAnchor)
                 }
                 if sections.allSatisfy({ $0.sources.isEmpty }) {
                     SwiftUI.Section {
@@ -93,8 +90,9 @@ struct DiscoverSourcePickerView: View {
             }
             .listStyle(.insetGrouped)
             .inkScrollBackground()
-            .safeAreaInset(edge: .trailing, spacing: 0) {
+            .overlay(alignment: .trailing) {
                 sectionIndex(groups, proxy: proxy)
+                    .padding(.trailing, 2)
             }
             .onAppear {
                 guard !hasInitialScrolled else { return }
@@ -116,8 +114,35 @@ struct DiscoverSourcePickerView: View {
     private func sectionIndex(_ groups: [Section], proxy: ScrollViewProxy) -> some View {
         let indexed = groups.filter { $0.id != "pinned" }
         if indexed.count > 1 {
-            VStack(spacing: 0) {
+            VStack(spacing: 1) {
+                Button {
+                    scrollTask?.cancel()
+                    hasInitialScrolled = true
+                    withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) {
+                        if current != nil {
+                            proxy.scrollTo(Self.topAnchor, anchor: .top)
+                        } else if let first = groups.first {
+                            proxy.scrollTo(Self.sectionAnchor(first.id), anchor: .top)
+                        }
+                    }
+                } label: {
+                    Text("Top")
+                        .appFont(size: 10, weight: .semibold)
+                        .foregroundStyle(accent)
+                        .frame(width: 24, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("回到顶部")
+                .accessibilityIdentifier("discover.sourcePicker.section.top")
+
                 ForEach(indexed) { section in
+                    Text("|")
+                        .appFont(size: 9, weight: .regular)
+                        .foregroundStyle(InkPaper.secondaryStyle.opacity(0.45))
+                        .frame(height: 10)
+                        .accessibilityHidden(true)
+
                     Button {
                         scrollTask?.cancel()
                         hasInitialScrolled = true
@@ -129,9 +154,9 @@ struct DiscoverSourcePickerView: View {
                         }
                     } label: {
                         Text(section.title.prefix(1))
-                            .appFont(size: 13, weight: .medium)
+                            .appFont(size: 11.5, weight: .medium)
                             .foregroundStyle(accent)
-                            .frame(width: 36, height: 44)
+                            .frame(width: 24, height: 22)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -139,10 +164,12 @@ struct DiscoverSourcePickerView: View {
                     .accessibilityIdentifier("discover.sourcePicker.section.\(section.id)")
                 }
             }
+            .padding(.vertical, 6)
             .frame(maxHeight: .infinity)
         }
     }
 
+    private static let topAnchor = "discover-source-top"
     private static func sectionAnchor(_ id: String) -> String { "discover-source-section-" + id }
 
     static func grouped(_ sections: [Section], pinned: Set<String>) -> [Section] {
@@ -218,31 +245,54 @@ struct DiscoverSourcePickerView: View {
         }
     }
 
-    private func currentCard(_ source: SourceSummary) -> some View {
-        HStack(spacing: AppSpacing.compact) {
-            SourceMonogram(name: source.name, tint: accent, size: 48)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("当前书源")
-                    .appFont(size: 12, weight: .medium)
-                    .foregroundStyle(accent)
-                Text(Self.displayName(source))
-                    .appFont(size: 17, weight: .semibold)
-                    .foregroundStyle(InkPaper.primaryStyle)
-                    .lineLimit(1)
-                if let host = Self.host(source) {
-                    Text(host)
-                        .appFont(size: 12)
-                        .foregroundStyle(InkPaper.secondaryStyle)
-                        .lineLimit(1)
+    private func currentCard(_ source: SourceSummary, proxy: ScrollViewProxy) -> some View {
+        HStack(spacing: AppSpacing.small) {
+            Button {
+                scrollToTarget(sourceID: source.alias, proxy: proxy, animated: true, revealCollapsed: true)
+            } label: {
+                HStack(spacing: AppSpacing.compact) {
+                    SourceMonogram(name: source.name, tint: accent, size: 48)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("当前书源")
+                            .appFont(size: 12, weight: .medium)
+                            .foregroundStyle(accent)
+                        Text(Self.displayName(source))
+                            .appFont(size: 17, weight: .semibold)
+                            .foregroundStyle(InkPaper.primaryStyle)
+                            .lineLimit(1)
+                        if let host = Self.host(source) {
+                            Text(host)
+                                .appFont(size: 12)
+                                .foregroundStyle(InkPaper.secondaryStyle)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
                 }
+                .contentShape(Rectangle())
             }
-            Spacer(minLength: 0)
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("当前书源 \(Self.displayName(source))，轻点定位至列表位置")
+
+            if let onOpenSourceSettings {
+                Button {
+                    onOpenSourceSettings(source.alias)
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(accent)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(AppPressableButtonStyle())
+                .accessibilityLabel("书源设置")
+                .accessibilityIdentifier("discover.sourcePicker.settings")
+            }
         }
         .padding(AppSpacing.standard)
         .appGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous),
                   fallback: Color.skin(.sourcePickerCurrentFill))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("当前书源 \(Self.displayName(source))，轻点定位至列表位置")
     }
 
     private func row(_ source: SourceSummary) -> some View {

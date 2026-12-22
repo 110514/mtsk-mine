@@ -100,6 +100,11 @@ final class ListeningMiniPillDismissal: ObservableObject {
 // MARK: - 两种会话的关闭方式
 
 extension ListeningMiniPillDismissal {
+    /// 本地全屏阅读器独立呈现播放页，不会触发全局会话的呈现通知。
+    func readAloudPlayerDidOpen() {
+        if pending?.kind == .readAloud { clear() }
+    }
+
     /// 朗读：先暂停（暂停本身会存进度），过时再 stop；只停同一本书的会话。
     func dismissReadAloud(_ session: ReadAloudSessionStore, window: TimeInterval = ListeningMiniPillDismissal.undoWindow) {
         let wasActive = session.isMiniPillActivelyPlaying

@@ -101,16 +101,7 @@ struct UnifiedBackButton: View {
                 minHeight: AppControlMetrics.minimumTouchTarget
             )
             // 玻璃圆形背景
-            .background {
-                if style.hasBackground {
-                    Circle()
-                        .fill(InkPaper.surface.opacity(0.6))
-                        .background {
-                            Circle()
-                                .fill(.ultraThinMaterial)
-                        }
-                }
-            }
+            .appCircularTopBarButtonBackground(enabled: style.hasBackground, interactive: false)
             .contentShape(Rectangle())
         }
         .buttonStyle(AppPressableButtonStyle())
@@ -176,103 +167,38 @@ struct UnifiedToolButton: View {
                 minWidth: AppControlMetrics.minimumTouchTarget,
                 minHeight: AppControlMetrics.minimumTouchTarget
             )
-            .background {
-                if style == .glassmorphic {
-                    Circle()
-                        .fill(InkPaper.surface.opacity(0.6))
-                        .background {
-                            Circle()
-                                .fill(.ultraThinMaterial)
-                        }
-                }
-            }
+            .appCircularTopBarButtonBackground(enabled: style == .glassmorphic, interactive: false)
             .contentShape(Rectangle())
         }
         .buttonStyle(AppPressableButtonStyle())
     }
 }
 
-// MARK: - 统一导航栏配置
+// MARK: - 圆形顶栏按钮背景
 
-/// 页面导航栏配置
-struct AppNavigationConfig {
-    /// 返回按钮样式
-    var backStyle: AppNavigationBackStyle = .standard
-    /// 返回按钮标题
-    var backTitle: String?
-    /// 返回按钮色调
-    var backTint: Color?
-    /// 是否隐藏导航栏
-    var hidesBar: Bool = false
-    /// 标题显示模式
-    var titleMode: NavigationBarItem.TitleDisplayMode = .inline
-    /// 工具按钮样式
-    var toolButtonStyle: AppNavigationToolButtonStyle = .standard
-    
-    /// 详情页配置 (玻璃圆形)
-    static var detailPage: AppNavigationConfig {
-        AppNavigationConfig(
-            backStyle: .glassmorphic,
-            hidesBar: true,
-            toolButtonStyle: .glassmorphic
-        )
-    }
-    
-    /// 标准页面配置
-    static var standardPage: AppNavigationConfig {
-        AppNavigationConfig(
-            backStyle: .standard,
-            hidesBar: false,
-            titleMode: .inline,
-            toolButtonStyle: .standard
-        )
-    }
-    
-    /// 阅读器配置 (玻璃圆形 + 隐藏栏)
-    static var readerOverlay: AppNavigationConfig {
-        AppNavigationConfig(
-            backStyle: .glassmorphic,
-            hidesBar: true,
-            toolButtonStyle: .glassmorphic
-        )
+private struct AppCircularTopBarButtonBackgroundModifier: ViewModifier {
+    let enabled: Bool
+    let interactive: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            // 统一走全 App 的 appGlass：iOS 26 原生玻璃 / iOS 18–25 超薄材质 / 更低与「降低透明度」用纸面实底。
+            content.appGlass(in: Circle(), interactive: interactive, opaqueFallback: InkPaper.surface)
+        } else {
+            content
+        }
     }
 }
 
 // MARK: - View Extension
 
 extension View {
-    /// 应用统一导航配置
-    func unifiedNavigation(
-        config: AppNavigationConfig,
-        onBack: (() -> Void)? = nil
-    ) -> some View {
-        self.modifier(UnifiedNavigationModifier(config: config, onBack: onBack))
+    /// 顶栏圆形按钮（返回、工具按钮、更多菜单）共享背景外观，不含交互或导航状态。
+    func appCircularTopBarButtonBackground(enabled: Bool = true, interactive: Bool = false) -> some View {
+        modifier(AppCircularTopBarButtonBackgroundModifier(enabled: enabled, interactive: interactive))
     }
-}
 
-private struct UnifiedNavigationModifier: ViewModifier {
-    let config: AppNavigationConfig
-    let onBack: (() -> Void)?
-    @Environment(\.dismiss) private var dismiss
-    
-    func body(content: Content) -> some View {
-        content
-            .navigationBarTitleDisplayMode(config.titleMode)
-            .toolbar {
-                if let onBack {
-                    ToolbarItem(placement: .navigationBarLeading) {
-                        UnifiedBackButton(
-                            title: config.backTitle,
-                            style: config.backStyle,
-                            tint: config.backTint,
-                            action: onBack
-                        )
-                    }
-                }
-            }
-            .navigationBarBackButtonHidden(onBack != nil)
-            .hidesNavigationBarCompat(config.hidesBar)
-    }
 }
 
 // MARK: - 兼容性扩展
@@ -281,10 +207,15 @@ extension View {
     /// 隐藏导航栏 (兼容多版本)
     @ViewBuilder
     func hidesNavigationBarCompat(_ hidden: Bool) -> some View {
-        if #available(iOS 16.0, *) {
+        if #available(iOS 17.0, *) {
             self.toolbar(hidden ? .hidden : .visible, for: .navigationBar)
         } else {
             self.navigationBarHidden(hidden)
         }
+    }
+
+    /// 沉浸式顶栏：隐藏系统导航栏背景，内容延伸到栏下。
+    func immersiveNavigationBarCompat() -> some View {
+        modifier(ImmersiveNavigationModifier())
     }
 }

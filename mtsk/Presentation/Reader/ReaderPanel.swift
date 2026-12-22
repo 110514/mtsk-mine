@@ -3,9 +3,9 @@ import Foundation
 enum ReaderPanel: String, Identifiable {
     case tools
     case settings
-    case typography
     case fonts
     case theme
+    case interaction
     case catalog
     case sourceSwitch
     case tutorial
@@ -19,10 +19,10 @@ enum ReaderPanel: String, Identifiable {
     var title: String {
         switch self {
         case .settings: return "阅读设置"
-        case .typography: return "排版方案"
         case .fonts: return "字体选择"
         case .paging: return "翻页方式"
         case .theme: return "主题与背景"
+        case .interaction: return "交互"
         case .tools: return "更多"
         case .speech: return "听书"
         case .cache: return "缓存"
@@ -34,17 +34,18 @@ enum ReaderPanel: String, Identifiable {
     }
 
     var isSettingsDetail: Bool {
-        [.typography, .fonts, .paging, .theme, .tools].contains(self)
+        [.fonts, .paging, .theme, .interaction, .tools].contains(self)
     }
 }
 
 /// Navigation inside one secondary panel, independent of its show/hide lifecycle.
-struct ReaderPanelNavigation: Equatable {
+/// 在线（`ReaderPanel`）与本地（本地 `Panel`）共用同一套路径栈，标题解析留给各自页面。
+struct ReaderPanelNavigation<Panel: Equatable> {
     enum Direction: Equatable { case replace, forward, backward }
-    private(set) var path: [ReaderPanel] = []
-    var parent: ReaderPanel? { path.dropLast().last }
+    private(set) var path: [Panel] = []
+    var parent: Panel? { path.dropLast().last }
 
-    mutating func open(_ panel: ReaderPanel, asDetail: Bool) -> Direction {
+    mutating func open(_ panel: Panel, asDetail: Bool) -> Direction {
         guard asDetail else {
             path = [panel]
             return .replace

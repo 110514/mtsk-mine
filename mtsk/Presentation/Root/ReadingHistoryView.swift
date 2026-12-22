@@ -2,8 +2,8 @@
 //  ReadingHistoryView.swift
 //  mtsk
 //
-//  阅读足迹页面：按最近阅读时间分组展示读过的每一本书及看到的位置，
-//  点击即可继续阅读，并支持按在架状态筛选、搜索、加入书架与安全清理未入书架足迹。
+//  阅读足迹页面：纯粹的阅读历史列表，按最近阅读时间分组展示读过的书与当前章节，
+//  点击即可快速续读；阅读统计与清空未入书架足迹收敛至右上角「···」菜单。
 //
 
 import SwiftUI
@@ -12,9 +12,15 @@ struct ReadingHistoryView: View {
     @StateObject var viewModel: ReadingHistoryViewModel
     let onOpenBook: (ReadingHistoryItem) -> Void
     let onOpenDetail: (ReadingHistoryItem) -> Void
+    var onOpenStats: (() -> Void)? = nil
     var refreshRevision: Int = 0
+    let detailZoomNamespace: Namespace.ID
     @State private var showsClearConfirmation = false
     @State private var hasAppearedOnce = false
+
+    private var showsMoreMenu: Bool {
+        onOpenStats != nil || viewModel.removableFootprintCount > 0
+    }
 
     var body: some View {
         Group {
@@ -23,7 +29,7 @@ struct ReadingHistoryView: View {
                     ProgressView()
                     Text("正在整理阅读足迹…")
                         .appFont(size: 14)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(InkPaper.inkSecondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if viewModel.items.isEmpty {
@@ -35,15 +41,15 @@ struct ReadingHistoryView: View {
             } else {
                 List {
                     Section {
-                        Picker("足迹筛选", selection: $viewModel.filter) {
-                            ForEach(ReadingHistoryFilter.allCases) { option in
-                                Text(option.title).tag(option)
-                            }
-                        }
-                        .pickerStyle(.segmented)
+                        AppSegmentedControl(
+                            options: ReadingHistoryFilter.allCases.map { ($0, $0.title) },
+                            selection: $viewModel.filter,
+                            style: .surface,
+                            height: 34,
+                            accessibilityIdentifier: "readingHistory.filter"
+                        )
                         .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                         .listRowBackground(Color.clear)
-                        .accessibilityIdentifier("readingHistory.filter")
                     }
 
                     if viewModel.sections.isEmpty {
@@ -121,11 +127,12 @@ struct ReadingHistoryView: View {
                             } header: {
                                 HStack {
                                     Text(section.title)
-                                        .appFont(size: 13, weight: .semibold)
+                                        .appFont(size: 13.5, weight: .semibold)
+                                        .foregroundStyle(InkPaper.inkSecondary)
                                     Spacer()
                                     Text("\(section.items.count) 本")
                                         .appFont(size: 12)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(InkPaper.inkTertiary)
                                 }
                             }
                         }
@@ -141,15 +148,35 @@ struct ReadingHistoryView: View {
         .inkScrollBackground()
         .navigationTitle("阅读足迹")
         .navigationBarTitleDisplayMode(.inline)
-        .hidesNavigationBarCompat(false)
-        .searchable(text: $viewModel.searchQuery, prompt: Text("搜索书名、作者或看到的章节"))
+        .immersiveNavigationBarCompat()
+        .searchable(text: $viewModel.searchQuery, prompt: Text("搜索书名、作者或章节"))
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
-                if viewModel.removableFootprintCount > 0 {
-                    Button("清空足迹") {
-                        showsClearConfirmation = true
+                if showsMoreMenu {
+                    Menu {
+                        if let onOpenStats {
+                            Button {
+                                AppHaptics.light()
+                                onOpenStats()
+                            } label: {
+                                Label("查看阅读统计", systemImage: "chart.bar")
+                            }
+                            .accessibilityIdentifier("readingHistory.statsButton")
+                        }
+                        if viewModel.removableFootprintCount > 0 {
+                            Button(role: .destructive) {
+                                showsClearConfirmation = true
+                            } label: {
+                                Label("清理未入书架的足迹", systemImage: "trash")
+                            }
+                            .accessibilityIdentifier("readingHistory.clearButton")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 17, weight: .regular))
                     }
-                    .accessibilityIdentifier("readingHistory.clearButton")
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("readingHistory.moreMenu")
                 }
             }
         }
@@ -196,7 +223,17 @@ struct ReadingHistoryView: View {
         }
     }
 
+    @ViewBuilder
     private func row(for item: ReadingHistoryItem) -> some View {
+        if item.onlineBookID != nil {
+            rowContent(for: item)
+                .appZoomSource(id: item.id, in: detailZoomNamespace)
+        } else {
+            rowContent(for: item)
+        }
+    }
+
+    private func rowContent(for item: ReadingHistoryItem) -> some View {
         let sourceID: String = {
             if case .online(_, let id, _, _, _, _, _) = item.origin { return id }
             return "local"
@@ -205,7 +242,7 @@ struct ReadingHistoryView: View {
             AppHaptics.light()
             onOpenBook(item)
         } label: {
-            HStack(alignment: .top, spacing: AppSpacing.compact) {
+            HStack(alignment: .center, spacing: 12) {
                 AppBookCoverView(
                     sourceID: sourceID,
                     coverURL: item.coverURL,
@@ -215,89 +252,83 @@ struct ReadingHistoryView: View {
                     preset: .shelfRow
                 )
 
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(item.title)
-                            .appFont(size: 16, weight: .semibold)
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        statusBadge(for: item)
-                    }
-
-                    Text("\(item.author) · \(item.sourceLabel)")
-                        .appFont(size: 12.5)
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.title)
+                        .appFont(size: 16, weight: .semibold)
+                        .foregroundStyle(InkPaper.ink)
                         .lineLimit(1)
 
-                    HStack(spacing: 4) {
-                        Image(systemName: "bookmark.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(Color.accentColor)
-                        Text(item.progressSummary)
-                            .appFont(size: 13, weight: .medium)
-                            .foregroundStyle(.primary.opacity(0.88))
-                            .lineLimit(1)
-                    }
+                    Text(cleanedProgressText(item.progressSummary))
+                        .appFont(size: 13, weight: .regular)
+                        .foregroundStyle(InkPaper.inkSecondary)
+                        .lineLimit(1)
 
-                    HStack {
-                        Text(ReadingHistoryViewModel.formattedReadTime(item.lastReadAt))
-                            .appFont(size: 11.5)
-                            .foregroundStyle(.tertiary)
-                        Spacer()
-                        if item.canAddToBookshelf {
-                            Text("右滑可加入书架")
-                                .appFont(size: 11)
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
+                    Text(metaSummaryText(for: item))
+                        .appFont(size: 11.5)
+                        .foregroundStyle(InkPaper.inkTertiary)
+                        .lineLimit(1)
                 }
+
+                Spacer(minLength: 6)
+
+                Text("续读")
+                    .appFont(size: 12, weight: .medium)
+                    .foregroundStyle(InkPaper.accent)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(InkPaper.accentSoft)
+                    )
             }
-            .padding(.vertical, 3)
+            .padding(.vertical, 4)
             .contentShape(Rectangle())
         }
         .buttonStyle(AppRowHighlightButtonStyle())
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(item.title)，\(item.author)，\(item.progressSummary)，\(ReadingHistoryViewModel.formattedReadTime(item.lastReadAt))")
+        .accessibilityLabel("\(item.title)，\(cleanedProgressText(item.progressSummary))，\(metaSummaryText(for: item))，点击续读")
         .accessibilityIdentifier("readingHistory.row.\(item.id)")
     }
 
-    private func statusBadge(for item: ReadingHistoryItem) -> some View {
-        let text: String
-        let foreground: Color
-        let background: Color
-        if item.isLocal {
-            text = String(localized: "本地")
-            foreground = .secondary
-            background = Color.secondary.opacity(0.14)
-        } else if item.isInBookshelf {
-            text = String(localized: "在书架")
-            foreground = Color.accentColor
-            background = Color.accentColor.opacity(0.14)
-        } else {
-            text = String(localized: "未入书架")
-            foreground = .orange
-            background = Color.orange.opacity(0.14)
+    private func cleanedProgressText(_ raw: String) -> String {
+        if raw.hasPrefix("看到：") {
+            return String(raw.dropFirst(3))
         }
-        return Text(text)
-            .appFont(size: 11, weight: .medium)
-            .foregroundStyle(foreground)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(Capsule(style: .continuous).fill(background))
+        return raw
     }
 
-    private func emptyState(symbol: String, title: String, subtitle: String) -> some View {
+    private func metaSummaryText(for item: ReadingHistoryItem) -> String {
+        let timeText = ReadingHistoryViewModel.formattedReadTime(item.lastReadAt)
+        let statusText: String
+        if item.isLocal {
+            statusText = String(localized: "本地")
+        } else if item.isInBookshelf {
+            statusText = String(localized: "已在书架")
+        } else {
+            statusText = String(localized: "未入书架")
+        }
+        let author = item.author.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !author.isEmpty && author != "未知作者" {
+            return "\(timeText) · \(author) · \(statusText)"
+        }
+        return "\(timeText) · \(statusText)"
+    }
+
+    private func emptyState(
+        symbol: String,
+        title: String,
+        subtitle: String
+    ) -> some View {
         VStack(spacing: 10) {
             Image(systemName: symbol)
                 .font(.system(size: 34, weight: .light))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(InkPaper.inkSecondary)
             Text(title)
                 .appFont(size: 16, weight: .semibold)
-                .foregroundStyle(.primary)
+                .foregroundStyle(InkPaper.ink)
             Text(subtitle)
                 .appFont(size: 13.5)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(InkPaper.inkSecondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 28)
         }

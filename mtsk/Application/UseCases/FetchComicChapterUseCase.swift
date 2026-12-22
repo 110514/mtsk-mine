@@ -14,8 +14,14 @@ extension ChapterContentManifestOptions {
     @TaskLocal static var preservesXBSConnectionErrors = false
 
     static func forComicReader<T>(_ operation: () async throws -> T) async rethrows -> T {
-        try await $preservesXBSConnectionErrors.withValue(true) {
-            try await $decodeInlineImages.withValue(false, operation: operation)
+        // iOS 16.0–16.3 TaskLocal.withValue 崩溃（详见 SourcePipelineAdmission.withPermit 注释）。
+        // 老系统跳过：漫画阅读默认 decodeInlineImages 行为，功能降级不崩。
+        if #available(iOS 17.0, *) {
+            return try await $preservesXBSConnectionErrors.withValue(true) {
+                try await $decodeInlineImages.withValue(false, operation: operation)
+            }
+        } else {
+            return try await operation()
         }
     }
 }
@@ -50,7 +56,7 @@ struct FetchComicChapterUseCase {
     ) async throws -> (ComicChapterManifest, SourceRunReport) {
         // 清单缓存优先：revision 与正文指纹一致才命中，原文变化自动失效。
         // 注意：命中判断需要正文 revision，因此仍需先拿到正文（缓存或网络）。
-        let (content, report) = try await ChapterContentManifestOptions.forComicReader {
+        var (content, report) = try await ChapterContentManifestOptions.forComicReader {
             try await chapterContent.execute(
                 sourceID: sourceID,
                 chapterURL: chapterURL,
@@ -62,6 +68,24 @@ struct FetchComicChapterUseCase {
                 validateReadability: false,
                 allowImageOnlyCache: true
             )
+        }
+        // 若此前旧版本曾缓存了把内置漫画 data:image 替换成占位符的损坏正文，自动刷新一次。
+        if !forceRefresh,
+           sourceID == BuiltinSampleKind.comic.alias,
+           !content.rawContent.localizedCaseInsensitiveContains("data:image/") {
+            (content, report) = try await ChapterContentManifestOptions.forComicReader {
+                try await chapterContent.execute(
+                    sourceID: sourceID,
+                    chapterURL: chapterURL,
+                    nextChapterURL: nextChapterURL,
+                    forceRefresh: true,
+                    chapterTitle: title,
+                    bookContext: bookContext,
+                    chapterVariables: chapterVariables,
+                    validateReadability: false,
+                    allowImageOnlyCache: true
+                )
+            }
         }
         let source = try await sourceRepository.resolveBookSource(alias: sourceID)
         let isLegacyHTML = report.runtimeEngine == "cache" && source?.format == .xiangse &&

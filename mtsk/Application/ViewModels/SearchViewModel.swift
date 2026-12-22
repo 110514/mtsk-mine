@@ -48,6 +48,11 @@ enum SearchEmptySuggestion: Equatable, Identifiable {
 
 @MainActor
 final class SearchViewModel: ObservableObject {
+    enum SessionMode: Equatable {
+        case standard
+        case temporaryAuthor
+    }
+
     @Published var keyword = ""
     @Published var scope: SearchScope = .all
     @Published var sourceTypeFilter: SearchSourceTypeFilter = .all
@@ -121,6 +126,8 @@ final class SearchViewModel: ObservableObject {
     private let saveSearchHistoryUseCase: SaveSearchHistoryUseCase
     private let userDefaults: UserDefaults
     private let logger: AppLogger
+    private let sessionMode: SessionMode
+    private var persistsFilterPreferences: Bool { sessionMode == .standard }
     private var currentPage = 1
     // Progress and final responses are snapshots of one page, not the whole session.
     private var rawItemsByPage: [Int: [SearchBookItem]] = [:]
@@ -154,20 +161,29 @@ final class SearchViewModel: ObservableObject {
         fetchSearchHistoryUseCase: FetchSearchHistoryUseCase,
         saveSearchHistoryUseCase: SaveSearchHistoryUseCase,
         userDefaults: UserDefaults = .standard,
-        logger: AppLogger
+        logger: AppLogger,
+        sessionMode: SessionMode = .standard
     ) {
         self.searchBooksUseCase = searchBooksUseCase
         self.fetchSearchHistoryUseCase = fetchSearchHistoryUseCase
         self.saveSearchHistoryUseCase = saveSearchHistoryUseCase
         self.userDefaults = userDefaults
         self.logger = logger
-        sourceTypeFilter = SearchSourceTypeFilter.fromPersistedValue(
-            userDefaults.string(forKey: StorageKey.sourceTypeFilter)
-        )
-        resultFilterMode = SearchResultFilterMode.fromPersistedValue(
-            userDefaults.string(forKey: StorageKey.resultFilterMode)
-        )
-        scope = sourceTypeFilter == .all ? .all : .type(sourceTypeFilter)
+        self.sessionMode = sessionMode
+        switch sessionMode {
+        case .standard:
+            sourceTypeFilter = SearchSourceTypeFilter.fromPersistedValue(
+                userDefaults.string(forKey: StorageKey.sourceTypeFilter)
+            )
+            resultFilterMode = SearchResultFilterMode.fromPersistedValue(
+                userDefaults.string(forKey: StorageKey.resultFilterMode)
+            )
+            scope = sourceTypeFilter == .all ? .all : .type(sourceTypeFilter)
+        case .temporaryAuthor:
+            sourceTypeFilter = .all
+            resultFilterMode = .authorContains
+            scope = .all
+        }
         updateSessionState()
     }
 
@@ -233,7 +249,8 @@ final class SearchViewModel: ObservableObject {
                 scope: context.scope,
                 resultFilter: context.resultFilterMode,
                 page: 1,
-                observer: SearchProgressSessionObserver(owner: self, sessionID: sessionID, operationID: operationID)
+                observer: SearchProgressSessionObserver(owner: self, sessionID: sessionID, operationID: operationID),
+                publishFirstNonemptyImmediately: true
             )
             guard isCurrentSearchOperation(sessionID, operationID: operationID) else { return }
             clearProgressThrottle()
@@ -373,7 +390,9 @@ final class SearchViewModel: ObservableObject {
 
     func setSourceTypeFilter(_ filter: SearchSourceTypeFilter) {
         sourceTypeFilter = filter
-        userDefaults.set(filter.rawValue, forKey: StorageKey.sourceTypeFilter)
+        if persistsFilterPreferences {
+            userDefaults.set(filter.rawValue, forKey: StorageKey.sourceTypeFilter)
+        }
         if filter == .all {
             scope = .all
         } else {
@@ -384,12 +403,15 @@ final class SearchViewModel: ObservableObject {
 
     func setResultFilterMode(_ mode: SearchResultFilterMode) {
         resultFilterMode = mode
-        userDefaults.set(mode.rawValue, forKey: StorageKey.resultFilterMode)
+        if persistsFilterPreferences {
+            userDefaults.set(mode.rawValue, forKey: StorageKey.resultFilterMode)
+        }
         updateSessionState()
     }
 
     @discardableResult
     func refreshSourceTypeFilterPreference() -> Bool {
+        guard persistsFilterPreferences else { return false }
         let preferredFilter = SearchSourceTypeFilter.fromPersistedValue(
             userDefaults.string(forKey: StorageKey.sourceTypeFilter)
         )
@@ -405,6 +427,25 @@ final class SearchViewModel: ObservableObject {
         return true
     }
 
+    @discardableResult
+    func refreshResultFilterModePreference() -> Bool {
+        guard persistsFilterPreferences else { return false }
+        let preferredMode = SearchResultFilterMode.fromPersistedValue(
+            userDefaults.string(forKey: StorageKey.resultFilterMode)
+        )
+        guard preferredMode != resultFilterMode else { return false }
+        resultFilterMode = preferredMode
+        updateSessionState()
+        return true
+    }
+
+    @discardableResult
+    func refreshFilterPreferences() -> Bool {
+        let didRefreshSourceType = refreshSourceTypeFilterPreference()
+        let didRefreshResultFilter = refreshResultFilterModePreference()
+        return didRefreshSourceType || didRefreshResultFilter
+    }
+
     func setScope(_ newScope: SearchScope) {
         scope = newScope
         switch newScope {
@@ -413,12 +454,16 @@ final class SearchViewModel: ObservableObject {
             preferredSourceName = sourceName
         case .type(let filter):
             sourceTypeFilter = filter
-            userDefaults.set(filter.rawValue, forKey: StorageKey.sourceTypeFilter)
+            if persistsFilterPreferences {
+                userDefaults.set(filter.rawValue, forKey: StorageKey.sourceTypeFilter)
+            }
             preferredSourceAlias = nil
             preferredSourceName = nil
         case .all:
             sourceTypeFilter = .all
-            userDefaults.set(SearchSourceTypeFilter.all.rawValue, forKey: StorageKey.sourceTypeFilter)
+            if persistsFilterPreferences {
+                userDefaults.set(SearchSourceTypeFilter.all.rawValue, forKey: StorageKey.sourceTypeFilter)
+            }
             preferredSourceAlias = nil
             preferredSourceName = nil
         case .group:
@@ -439,6 +484,7 @@ final class SearchViewModel: ObservableObject {
     func prepareForPresentation(sourceID: String, sourceName: String) {
         cancelSearch()
         setScope(.single(sourceID: sourceID, sourceName: sourceName))
+        refreshFilterPreferences()
         clearTransientSearchState()
     }
 
@@ -446,12 +492,15 @@ final class SearchViewModel: ObservableObject {
         cancelSearch()
         if let source {
             setScope(.single(sourceID: source.alias, sourceName: source.source.sourceName))
-        } else {
+        } else if persistsFilterPreferences {
             let preferredFilter = SearchSourceTypeFilter.fromPersistedValue(
                 userDefaults.string(forKey: StorageKey.sourceTypeFilter)
             )
             setScope(preferredFilter == .all ? .all : .type(preferredFilter))
+        } else {
+            setScope(.all)
         }
+        refreshFilterPreferences()
         clearTransientSearchState()
     }
 
@@ -727,21 +776,6 @@ final class SearchViewModel: ObservableObject {
         return String(localized: "输入书名或作者")
     }
 
-    var hotKeywords: [String] {
-        var seen = Set<String>()
-        var values: [String] = []
-        for item in histories {
-            let trimmed = item.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, !seen.contains(trimmed) else { continue }
-            seen.insert(trimmed)
-            values.append(trimmed)
-            if values.count >= 8 {
-                break
-            }
-        }
-        return values
-    }
-
     // MARK: - Bookshelf Status（对标安卓 SearchViewModel.isInBookShelf / bookshelf set）
 
     /// 从书架数据更新匹配键集合（对标安卓 init 块：bookDao.flowAll → bookshelf keys）
@@ -899,6 +933,12 @@ final class SearchViewModel: ObservableObject {
             }
             pendingProgressReports = reports
         }
+        if isSearching, !isLoadingNextPage, !isResuming,
+           activeResultPage == 1, results.isEmpty,
+           pendingProgressItems?.isEmpty == false {
+            flushPendingProgress(sessionID: sessionID)
+            return
+        }
         let elapsed = Date().timeIntervalSince(lastProgressFlushAt)
         if elapsed >= progressUpdateInterval {
             flushPendingProgress(sessionID: sessionID)
@@ -909,11 +949,16 @@ final class SearchViewModel: ObservableObject {
 
     private func scheduleProgressFlush(after delay: TimeInterval, sessionID: Int) {
         guard progressFlushTask == nil else { return }
+        let operationID = activeOperationID
         progressFlushTask = Task { [weak self] in
             let nanoseconds = UInt64(max(0, delay) * 1_000_000_000)
             try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
-                self?.flushPendingProgress(sessionID: sessionID)
+                guard !Task.isCancelled,
+                      let self,
+                      self.isCurrentSearchOperation(sessionID, operationID: operationID) else { return }
+                self.flushPendingProgress(sessionID: sessionID)
             }
         }
     }

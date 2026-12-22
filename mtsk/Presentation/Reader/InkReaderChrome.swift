@@ -45,25 +45,25 @@ enum InkReader {
         case "target_zihao", "target_zihao_hl": return "textformat.size"
         case "target_shuaxin", "target_shuaxin_hl": return "arrow.triangle.2.circlepath"
         case "target_fanye", "target_fanye_hl": return "book.pages"
+        case "target_back", "target_back_hl": return "chevron.left"
+        case "target_more", "target_more_hl": return "ellipsis"
+        case "target_shoucang", "target_shoucang_hl": return "bookmark"
         default: return nil
         }
     }
 }
 
 extension View {
-    /// 玻璃底：系统毛玻璃（随明暗）+ 纸色/墨色底 + 一圈极细高光 + 柔和投影。
-    /// 灯下不用毛玻璃：一张几乎不透明的纸，发丝描边，投影很淡。
-    func inkGlass<S: InsettableShape>(_ shape: S, shadow: Bool = true) -> some View {
+    /// 玻璃底：统一走全 App 的 `appGlass`（iOS 26 原生玻璃 / iOS 18–25 超薄材质 / 更低纯色）。
+    /// 灯下保留纸面：固定用不透明纸色底，不铺玻璃。
+    func inkGlass<S: InsettableShape>(_ shape: S) -> some View {
         let appearance = ReaderChromeAppearanceKind.active
-        return background {
-            ZStack {
-                if !appearance.usesOpaquePaperGlass { shape.fill(.ultraThinMaterial) }
-                shape.fill(InkReader.glassTint)
-                shape.strokeBorder(InkChrome.rim, lineWidth: appearance.glassRimWidth)
-            }
-            .shadow(color: .black.opacity(shadow ? appearance.glassShadowOpacity : 0),
-                    radius: appearance.glassShadowRadius, x: 0, y: appearance.glassShadowY)
-        }
+        return appGlass(
+            in: shape,
+            fallback: InkReader.glassTint,
+            opaqueFallback: InkReader.glassTint,
+            forceOpaque: appearance.usesOpaquePaperGlass
+        )
     }
 }
 
@@ -100,44 +100,19 @@ struct InkReaderSection<Content: View>: View {
     }
 }
 
-/// 新版分段控件（深色）：一条圆角轨道，选中段浮起一枚浅色滑块。
+/// 新版分段控件（深色）：统一复用 `AppSegmentedControl(.readerChrome)`。
 struct InkReaderSegmented<Value: Hashable>: View {
     let options: [(value: Value, title: String)]
     let selection: Value
     let onSelect: (Value) -> Void
 
-    @Namespace private var thumb
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     var body: some View {
-        HStack(spacing: 0) {
-            ForEach(options, id: \.value) { option in
-                let isSelected = option.value == selection
-                Button {
-                    guard !isSelected else { return }
-                    AppHaptics.selection()
-                    withAnimation(reduceMotion ? nil : InkReader.selectSpring) { onSelect(option.value) }
-                } label: {
-                    Text(option.title)
-                        .appChromeFont(size: 14.5, weight: isSelected ? .semibold : .regular)
-                        .foregroundStyle(isSelected ? InkReader.text : InkReader.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background {
-                            if isSelected {
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                    .fill(InkReader.fillStrong)
-                                    .padding(3)
-                                    .matchedGeometryEffect(id: "thumb", in: thumb)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
-            }
-        }
-        .frame(height: 40)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(InkReader.fill))
+        AppSegmentedControl(
+            options: options,
+            selection: Binding(get: { selection }, set: { onSelect($0) }),
+            style: .readerChrome,
+            height: 40
+        )
     }
 }
 
@@ -174,6 +149,7 @@ struct InkCapsuleSlider: View {
     var commitsOnRelease = true
     var accessibilityLabel: String
 
+    @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragValue: Double?
     private let height: CGFloat = 46
@@ -210,6 +186,7 @@ struct InkCapsuleSlider: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { gesture in
+                        guard isEnabled else { return }
                         let raw = range.lowerBound + Double((gesture.location.x - thumb / 2 - 3) / usable)
                             * (range.upperBound - range.lowerBound)
                         let stepped = InkSliderValuePolicy.stepped(raw, in: range, step: step)
@@ -218,16 +195,28 @@ struct InkCapsuleSlider: View {
                         if !commitsOnRelease { value = stepped }
                     }
                     .onEnded { _ in
+                        guard isEnabled else {
+                            dragValue = nil
+                            return
+                        }
                         if let dragValue, dragValue != value { value = dragValue }
                         dragValue = nil
                     }
             )
         }
         .frame(height: height)
+        .opacity(isEnabled ? 1 : 0.45)
+        .allowsHitTesting(isEnabled)
+        .onChangeCompat(of: isEnabled) { enabled in
+            if !enabled {
+                dragValue = nil
+            }
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityValue("\(Int(value.rounded()))")
         .accessibilityAdjustableAction { direction in
+            guard isEnabled else { return }
             switch direction {
             case .increment: value = InkSliderValuePolicy.stepped(value + step, in: range, step: step)
             case .decrement: value = InkSliderValuePolicy.stepped(value - step, in: range, step: step)
@@ -256,7 +245,7 @@ extension InkChrome {
     })
 }
 
-/// 新版阅读器底栏里的一个纯图标按钮（微信读书式，无文字）；选中时朱砂色。
+/// 新版阅读器底栏按钮（图标 + 下方文字标签，向香色闺阁靠齐）；选中时高亮。
 struct InkReaderBarIcon: View {
     let systemImage: String?
     var text: String? = nil
@@ -269,15 +258,22 @@ struct InkReaderBarIcon: View {
             AppHaptics.light()
             action()
         } label: {
-            Group {
-                if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.system(size: ReaderChromeAppearanceKind.active.barIconSize,
-                                      weight: ReaderChromeAppearanceKind.active.barIconWeight))
-                } else if let text {
-                    Text(text)
-                        .appChromeFont(size: 25, weight: .regular)
+            VStack(spacing: 3) {
+                Group {
+                    if let systemImage {
+                        Image(systemName: systemImage)
+                            .font(.system(size: min(ReaderChromeAppearanceKind.active.barIconSize, 19),
+                                          weight: isSelected ? .semibold : ReaderChromeAppearanceKind.active.barIconWeight))
+                    } else if let text {
+                        Text(text)
+                            .appChromeFont(size: 19, weight: isSelected ? .semibold : .medium)
+                    }
                 }
+                .frame(height: 22)
+
+                Text(accessibilityLabel)
+                    .appChromeFont(size: 11, weight: isSelected ? .semibold : .regular)
+                    .lineLimit(1)
             }
             .foregroundStyle(isSelected ? InkReader.accent : ReadingChromeStyle.onChrome(0.78))
             .frame(maxWidth: .infinity, minHeight: 50)

@@ -11,7 +11,6 @@ import UIKit
 //
 // 组件族：单独设计过的只有书籍详情（`bookDetail`）、书封（`bookCover`）、书架封面模式（`shelfCover`）
 // 和阅读器外框（`readerChrome`）；其余沿用纸墨结构，只取夜阑的色板。
-// 抽屉直接用黑洞那套结构（`drawerSidebar: .blackHole`），只换色。
 
 extension AppTheme {
     static let yelanID = "builtin.yelan"
@@ -19,6 +18,7 @@ extension AppTheme {
     static let yelan = AppTheme(
         id: yelanID, title: String(localized: "夜阑"), base: .refined,
         palette: .yelan, layout: .yelan, behavior: .yelan, tokens: .yelan,
+        presentationDefaults: .yelan,
         requiredFeature: .premiumThemes
     )
 }
@@ -98,7 +98,7 @@ extension AppSkinLayout {
         button: .ink, rowHighlight: .ink, topBarDivider: .ink, searchBar: .ink,
         pageState: .ink, bookCover: .yelan, bookFeedRow: .ink,
         listSurface: .ink, hairlineSeparator: .ink, drawerPush: .ink,
-        rootDrawer: .ink, homeHeader: .ink, drawerSidebar: .blackHole, shelfList: .ink,
+        rootDrawer: .ink, homeHeader: .ink, drawerSidebar: .yelan, shelfList: .ink,
         shelfCover: .yelan, shelfPlaceholder: .ink, localShelf: .ink, discoverTabs: .yelan,
         discoverCategory: .ink, searchScope: .ink, searchFooter: .ink, bookDetail: .yelan,
         catalog: .ink, sourceSwitchPage: .ink, siteManager: .ink,

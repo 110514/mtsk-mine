@@ -5,7 +5,10 @@
 //  Created by Codex on 2026/3/19.
 //
 
+import PhotosUI
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 struct BookDetailView: View {
     private enum ActiveReader: Identifiable {
@@ -32,11 +35,21 @@ struct BookDetailView: View {
         var id: String { "source-switch" }
     }
 
+    private struct AuthorSearchPresentation: Hashable, Identifiable {
+        let id = UUID()
+        let author: String
+    }
+
+    private enum MediaCatalogSource: Hashable {
+        case inkButton, classicRow
+    }
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var container: DependencyContainer
     @AppStorage("fanjianZi") private var globalFanjianMode = 0
+    @ObservedObject private var readingModeOverrides = BookReadingModeOverrideStore.shared
     @StateObject var viewModel: BookDetailViewModel
     @State private var showActionTips = false
     @State private var actionTipMessage = ""
@@ -47,6 +60,8 @@ struct BookDetailView: View {
     @State private var activeReader: ActiveReader?
     @State private var isOpeningReader = false
     @State private var isMediaCatalogPresented = false
+    @State private var mediaCatalogPresentation: MediaCatalogSource?
+    @State private var mediaCatalogReader: ActiveReader?
     @State private var pendingCatalogChapter: ChapterItem?
     @State private var sourceSwitchPresentation: SourceSwitchPresentation?
     /// 从本页打开的漫画阅读器里点「换源」：换源页挂在阅读器的导航目标里面，叠在阅读器上。
@@ -54,35 +69,86 @@ struct BookDetailView: View {
     @State private var readerSourceSwitchPresentation: SourceSwitchPresentation?
     /// 新版：简介展开状态。
     @State private var isIntroExpanded = false
+    @State private var editingField: LocalBookEditField?
+    @Namespace private var catalogTransitionNamespace
+    @StateObject private var editorScroll = LocalBookEditorScroll()
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private func titleAction(size: CGFloat, weight: UIFont.Weight, color: Color,
+                             alignment: NSTextAlignment = .natural, serif: Bool = false) -> LocalBookEditAction {
+        let scaled = AppScaledFont.scaledSize(size, dynamicTypeSize: dynamicTypeSize, cap: AppScaledFont.contentCap)
+        let system = UIFont.systemFont(ofSize: scaled, weight: weight)
+        let font: UIFont
+        if serif, !appearance.usesDengxiaTitleStyle, let descriptor = system.fontDescriptor.withDesign(.serif) {
+            font = UIFont(descriptor: descriptor, size: scaled)
+        } else {
+            font = system
+        }
+        return LocalBookEditAction(field: .title, active: $editingField, viewModel: viewModel,
+                                   keyboardScroll: editorScroll, titleFont: font, titleColor: color,
+                                   titleAlignment: alignment)
+    }
+
+    private var introductionAction: LocalBookEditAction {
+        LocalBookEditAction(field: .introduction, active: $editingField, viewModel: viewModel, keyboardScroll: editorScroll)
+    }
     /// 原生香色书源配了 `shupingList` 时才有值：详情页的「书评」入口。
     @State private var reviewContext: XBSCommunityContext?
     @State private var legadoContentSource: LegadoBookSource?
     @State private var isOpeningSourceReviews = false
     @State private var isReviewSheetPresented = false
     @State private var showsCoverPicker = false
+    @State private var activeAuthorSearch: AuthorSearchPresentation?
+    @State private var matchedCover = false
+    @StateObject private var swipeBackGuard = SwipeBackGuard()
     private let autoPresentSourceSwitch: Bool
     /// 书架上的阅读器请求换源时推入本页：换源成功后交回结果，由书架原地换掉下面那个阅读器，
     /// 而不是在本页上再推一个新阅读器（那样返回会回到换源前的旧阅读器）。
     private let onSourceSwitchCompleted: ((PreparedSourceSwitch) -> Void)?
+    private let authorSearchFactory: ((String) -> AnyView)?
+    private let allowsRootFullScreenBack: Bool
+    private let presentsReadersFullScreen: Bool
+    /// 本地书没有在线阅读器模型：点开始阅读或目录章节时交给书架层打开本地阅读器。
+    private let onOpenLocalReader: ((LocalBook, ChapterItem?) -> Void)?
 
     private var detailCoverAnchorID: String { "detail:\(viewModel.bookID)" }
+    private var isLocalBook: Bool { viewModel.isLocalBook }
 
-    private var effectiveFanjianMode: Int {
-        viewModel.bookExtra?.effectiveFanjianMode(global: globalFanjianMode) ?? globalFanjianMode
+    /// 在线书目录繁简跟随全局 `fanjianZi` 设置；本地书目录保持原文。
+    private var catalogConversionMode: Int {
+        isLocalBook ? 0 : globalFanjianMode
+    }
+
+    private func convertedCatalogText(_ text: String) -> String {
+        guard !isLocalBook else { return text }
+        return ChineseConverter.convert(text, mode: globalFanjianMode)
+    }
+
+    private var coverMenu: DetailCoverMenu {
+        DetailCoverMenu(viewModel: viewModel, notice: $bookshelfNotice)
     }
 
     init(
         viewModel: BookDetailViewModel,
         autoPresentSourceSwitch: Bool = false,
-        onSourceSwitchCompleted: ((PreparedSourceSwitch) -> Void)? = nil
+        onSourceSwitchCompleted: ((PreparedSourceSwitch) -> Void)? = nil,
+        authorSearchFactory: ((String) -> AnyView)? = nil,
+        allowsRootFullScreenBack: Bool = false,
+        presentsReadersFullScreen: Bool = false,
+        onOpenLocalReader: ((LocalBook, ChapterItem?) -> Void)? = nil
     ) {
         _viewModel = StateObject(wrappedValue: viewModel)
         self.autoPresentSourceSwitch = autoPresentSourceSwitch
         self.onSourceSwitchCompleted = onSourceSwitchCompleted
+        self.authorSearchFactory = authorSearchFactory
+        self.allowsRootFullScreenBack = allowsRootFullScreenBack
+        self.presentsReadersFullScreen = presentsReadersFullScreen
+        self.onOpenLocalReader = onOpenLocalReader
     }
 
     var body: some View {
         bodyContent
+            .ignoresSafeArea(.keyboard, edges: (isLocalBook || editingField != nil) ? .bottom : [])
             .overlay(alignment: .top) {
                 if let bookshelfNotice {
                     AppToastBanner(message: bookshelfNotice)
@@ -96,7 +162,7 @@ struct BookDetailView: View {
                 if !Task.isCancelled { bookshelfNotice = nil }
             }
             .task(id: viewModel.item.sourceID) {
-                guard !autoPresentSourceSwitch else { return }
+                guard !autoPresentSourceSwitch, !isLocalBook else { return }
                 legadoContentSource = nil
                 reviewContext = nil
                 guard let stored = try? await container.sourceRepository.fetchSource(alias: viewModel.item.sourceID) else { return }
@@ -105,23 +171,19 @@ struct BookDetailView: View {
                 legadoContentSource = stored.normalized.legadoSource
                 reviewContext = context?.source.supportsBookReviews == true ? context : nil
             }
+            .onChange(of: readingModeOverrides.revision) { _ in
+                Task { await viewModel.syncReadingModeOverrideFromStore() }
+            }
             .sheet(isPresented: $isMediaCatalogPresented, onDismiss: {
                 // 等目录收起再推阅读页：iOS 15/16 在 sheet 收起途中 push 会被吞掉。
                 guard let chapter = pendingCatalogChapter else { return }
                 pendingCatalogChapter = nil
                 startReading(at: chapter)
             }) {
-                MediaCatalogSheet(
-                    title: viewModel.detail?.displayTitle ?? viewModel.item.bookName,
-                    fanjianMode: effectiveFanjianMode,
-                    currentChapterURL: viewModel.currentProgress?.chapterURL,
-                    currentChapterTitle: viewModel.currentProgress?.chapterTitle,
-                    load: { await viewModel.loadMediaCatalog() },
-                    onSelect: { chapter in
-                        pendingCatalogChapter = chapter
-                        isMediaCatalogPresented = false
-                    }
-                )
+                mediaCatalog { chapter in
+                    pendingCatalogChapter = chapter
+                    isMediaCatalogPresented = false
+                }
             }
             .sheet(isPresented: $isReviewSheetPresented) {
                 if let reviewContext {
@@ -139,15 +201,21 @@ struct BookDetailView: View {
                 }
             }
             #if canImport(UIKit)
-            .sheet(isPresented: $showsCoverPicker) {
+            .sheet(isPresented: $showsCoverPicker, onDismiss: {
+                if matchedCover {
+                    matchedCover = false
+                    bookshelfNotice = String(localized: "匹配成功")
+                }
+            }) {
                 if let detail = viewModel.detail, viewModel.isInBookshelf {
                     SourceCoverPickerSheet(
                         initialTitle: detail.displayTitle,
                         author: detail.author,
-                        currentSourceID: detail.sourceID,
+                        currentSourceID: isLocalBook ? "" : detail.sourceID,
                         currentCoverURL: detail.cover,
                         preferredSourceType: viewModel.currentSourceType,
-                        useCase: container.searchBookCoversUseCase
+                        useCase: container.searchBookCoversUseCase,
+                        onMatchCover: localCoverMatchAction
                     ) { data in
                         try await viewModel.updateCustomCover(data)
                         bookshelfNotice = String(localized: "已更新书籍封面")
@@ -155,6 +223,14 @@ struct BookDetailView: View {
                 }
             }
             #endif
+    }
+
+    private var localCoverMatchAction: (@MainActor (Data, SearchBookItem) async throws -> Void)? {
+        guard isLocalBook else { return nil }
+        return { data, item in
+            try await viewModel.applyMatchedLocalCover(data, from: item)
+            matchedCover = true
+        }
     }
 
     private var bodyContent: some View {
@@ -190,13 +266,15 @@ struct BookDetailView: View {
                             detailSection(title: "简介") {
                                 introSection(detail: detail)
                             }
-                            separator
-                            detailSection(title: sourceSectionTitle) {
-                                sourceSection(detail: detail)
-                            }
-                            if viewModel.isInBookshelf {
+                            if !isLocalBook {
                                 separator
-                                detailSection(title: "书架设置") {
+                                detailSection(title: sourceSectionTitle) {
+                                    sourceSection(detail: detail)
+                                }
+                            }
+                            if viewModel.isInBookshelf, !isLocalBook {
+                                separator
+                                detailSection(title: "更新设置") {
                                     bookshelfSettingsSection
                                 }
                             }
@@ -221,10 +299,11 @@ struct BookDetailView: View {
         }
         .background(InkPaper.pageCanvas)
         .bookDetailBottomActionBar {
-            if !autoPresentSourceSwitch && !appearance.usesInkLayout {
+            if !autoPresentSourceSwitch && !appearance.usesInkLayout && editingField == nil {
                 bottomActionBar
             }
         }
+        .disableMisTouchDuringSwipeBack(swipeBackGuard)
         .task {
             guard !autoPresentSourceSwitch else { return }
             if viewModel.detail == nil {
@@ -233,11 +312,13 @@ struct BookDetailView: View {
                 await viewModel.refreshReadingProgress()
             }
         }
-        // 不再 navigationBarBackButtonHidden：iOS 26 起没有返回键的页面收不到系统左滑返回。
-        // 栏本身已由 hidesNavigationBarCompat 隐藏（iOS 26 起是全透明、不接触摸），返回键不会露出来。
+        // 普通详情页优先使用系统全屏右滑，独立换源页沿用默认返回范围。
         .hidesNavigationBarCompat(
             !autoPresentSourceSwitch || AppSkinLayout.active.sourceSwitchPage.isInk,
-            onBodySwipeBack: autoPresentSourceSwitch ? nil : { dismiss() }
+            fullScreenBack: autoPresentSourceSwitch ? nil : FullScreenBackAction(
+                guardState: swipeBackGuard, fallback: { dismiss() },
+                allowsRootPage: allowsRootFullScreenBack
+            )
         )
         .hidesTabBarOnPush()
         .alert("功能提示", isPresented: $showActionTips) {
@@ -289,47 +370,37 @@ struct BookDetailView: View {
                 onSourceSwitchCompleted(prepared)
                 return
             }
-            activeReader = .comic(ComicReaderBootstrapView.switchedContext(from: prepared))
-        }
-        .compatibleNavigationDestination(item: $activeReader) { presentation in
-            switch presentation {
-            case .text(let vm):
-                ReaderView(viewModel: vm)
-                    .environment(\.bookCloseAction, BookCloseAction { closeTextReader() })
-                    .environment(\.bookInteractiveCloseAction, BookInteractiveCloseAction(
-                        canBegin: { BookOpenAnimator.shared.canBeginInteractiveClose(bookID: detailCoverAnchorID) },
-                        begin: { BookOpenAnimator.shared.beginInteractiveClose(bookID: detailCoverAnchorID, onFinish: {
-                            BookOpenAnimator.shared.forgetCover(bookID: detailCoverAnchorID)
-                        }) },
-                        update: { BookOpenAnimator.shared.updateInteractiveClose(progress: $0) },
-                        finish: { BookOpenAnimator.shared.finishInteractiveClose() },
-                        commit: {
-                            BookOpenAnimator.shared.commitInteractiveClose {
-                                var transaction = Transaction()
-                                transaction.disablesAnimations = true
-                                withTransaction(transaction) { activeReader = nil }
-                            }
-                        },
-                        cancel: { BookOpenAnimator.shared.cancelInteractiveClose() }
-                    ))
-            case .comic(let context):
-                ComicReaderBootstrapView(
-                    context: context,
-                    container: container,
-                    onRequestSourceSwitch: { readerSourceSwitchPresentation = SourceSwitchPresentation() },
-                    onDismiss: { activeReader = nil }
-                )
-                .compatibleNavigationDestination(item: $readerSourceSwitchPresentation) { _ in
-                    sourceSwitchPage
-                }
-            case .video(let route):
-                VideoReaderView(route: route)
-            case .videoPlayer(let vm):
-                VideoPlayerView(viewModel: vm)
+            let nextReader = ComicReaderBootstrapView.switchedContext(from: prepared)
+            if mediaCatalogPresentation != nil {
+                mediaCatalogReader = .comic(nextReader)
+            } else {
+                activeReader = .comic(nextReader)
             }
+        }
+        .compatibleNavigationDestination(item: $mediaCatalogPresentation) { source in
+            mediaCatalog { chapter in
+                beginReading(at: chapter) { mediaCatalogReader = $0 }
+            }
+            .compatibleReaderDestination(item: $mediaCatalogReader, usesFullScreenCover: presentsReadersFullScreen) { presentation in
+                fullScreenReaderIfNeeded(
+                    readerDestination(presentation) {
+                        mediaCatalogReader = nil
+                    }
+                )
+            }
+            .appZoomDestination(id: source, in: catalogTransitionNamespace)
+        }
+        .compatibleReaderDestination(item: $activeReader, usesFullScreenCover: presentsReadersFullScreen) { presentation in
+            fullScreenReaderIfNeeded(readerDestination(presentation) { activeReader = nil })
         }
         .compatibleNavigationDestination(item: $sourceSwitchPresentation) { _ in
             sourceSwitchPage
+        }
+        .compatibleNavigationDestination(item: $activeAuthorSearch) { presentation in
+            if let authorSearchFactory {
+                authorSearchFactory(presentation.author)
+                    .id(presentation.id)
+            }
         }
         .pageLifecycleLog("BookDetailView") {
             "bookID=\(viewModel.bookID) loading=\(viewModel.isLoading) hasDetail=\(viewModel.detail != nil)"
@@ -343,12 +414,12 @@ struct BookDetailView: View {
     private static var inkGreen: Color { BookDetailAppearanceKind.active.primaryActionColor }
     /// 详情页外观，取值见 AppComponentAppearanceKinds.swift。
     private var appearance: BookDetailAppearanceKind { BookDetailAppearanceKind.active }
-    /// 平纸、发丝线、宋体标题，不铺卡片、不画色雾和彩色投影（灯下）。
+    /// 平纸、发丝线、系统字体标题，不铺卡片、不画色雾和彩色投影（灯下）。
     private var flat: Bool { appearance.usesFlatPaper }
     /// 顶栏按钮是半透明圆片（灯下）。
     private var roundTopBar: Bool { appearance.usesCircularTopBarButtons }
 
-    /// 封面模糊作底；封面在左，右侧标签 + 大号宋体书名 + 作者；下面主按钮、进度、
+    /// 封面模糊作底；封面在左，右侧标签 + 大号系统字体书名 + 作者；下面主按钮、进度、
     /// 三栏数据、简介、书源、目录。所有操作与经典完全一致。
     private var inkContent: some View {
         ZStack(alignment: .top) {
@@ -361,16 +432,18 @@ struct BookDetailView: View {
                     VStack(alignment: .leading, spacing: 16) {
                         if !appearance.usesCenteredCoverHero && !appearance.usesSpreadCoverHero {
                             inkHero(detail: detail)
-                            inkActionRow(detail: detail)
+                            detailActions
                         }
                         if viewModel.detail != nil {
                             if let list = viewModel.chapterListViewModel {
                                 InkDetailReadingProgress(list: list, progress: viewModel.currentProgress, accent: Self.inkGreen)
                             }
-                            inkCard(title: "简介") { inkIntro(detail: detail) }
-                            inkSourceRow(detail: detail)
-                            if viewModel.isInBookshelf {
-                                inkCard(title: "书架设置") { bookshelfSettingsSection }
+                            inkCard(title: "简介") {
+                                inkIntro(detail: detail)
+                            }
+                            if !isLocalBook { inkSourceRow(detail: detail) }
+                            if viewModel.isInBookshelf, !isLocalBook {
+                                inkCard(title: "更新设置") { bookshelfSettingsSection }
                             }
                             inkCatalogBlock(detail: detail)
                             if viewModel.isLoading {
@@ -457,17 +530,14 @@ struct BookDetailView: View {
                         .minimumScaleFactor(0.7)
                         .shadow(color: .black.opacity(0.62), radius: 26, x: 0, y: 2)
                         .accessibilityIdentifier("detail.yelan.title")
-                    Text(yelanMetaLine(detail: detail))
-                        .appFont(size: 12.5, weight: .medium)
-                        .foregroundStyle(YelanStyle.heroSecondaryText)
-                        .lineLimit(1)
-                        .accessibilityIdentifier("detail.yelan.metadata")
+                        .modifier(titleAction(size: 32, weight: .heavy, color: YelanStyle.heroText, alignment: .center))
+                    yelanMetaRow(detail: detail)
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 22)
                 .padding(.top, 262)
             }
-            yelanActionRow
+            detailActions
                 .padding(.horizontal, 20)
         }
     }
@@ -498,6 +568,7 @@ struct BookDetailView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("更换封面")
                 .accessibilityIdentifier("detail.changeCover.button")
+                .modifier(coverMenu)
             } else {
                 image
             }
@@ -556,95 +627,56 @@ struct BookDetailView: View {
         .accessibilityHidden(true)
     }
 
-    private func yelanMetaLine(detail: BookDetailModel) -> String {
-        var parts: [String] = []
-        if let author = detail.author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
-            parts.append(author)
-        }
-        if let category = inkCategoryText(detail: detail) { parts.append(category) }
-        if let status = inkStatusText(detail: detail) { parts.append(status) }
-        if let words = viewModel.item.wordCount?.nonEmptySingleLine { parts.append(words) }
-        return parts.isEmpty ? " " : parts.joined(separator: " · ")
-    }
+    @ViewBuilder
+    private func yelanMetaRow(detail: BookDetailModel) -> some View {
+        let trimmedAuthor = detail.author?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trailingParts = [
+            inkCategoryText(detail: detail),
+            inkStatusText(detail: detail),
+            viewModel.item.wordCount?.nonEmptySingleLine
+        ].compactMap { $0 }
+        let authorQuery = authorSearchQuery(for: detail)
 
-    /// 白底墨字（夜间）/ 墨底纸字（日间）的胶囊主按钮 + 两枚圆片。
-    private var yelanActionRow: some View {
-        let side = appearance.mediaCatalogButtonSize
-        let radius = appearance.actionButtonRadius
-        let catalogIcon = Image(systemName: "list.bullet.indent")
-            .font(.system(size: 19, weight: .semibold))
-            .foregroundStyle(InkPaper.ink)
-            .frame(width: side, height: side)
-            .background(Circle().fill(InkPaper.surface))
-            .overlay(Circle().strokeBorder(InkPaper.outline, lineWidth: 0.6))
-            .contentShape(Circle())
-        return HStack(spacing: 10) {
-            Button { startReading() } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: viewModel.supportsAudioPlayer ? "headphones" : "book.pages")
-                        .font(.system(size: 17, weight: .semibold))
-                    Text(readTitle)
-                        .appFont(size: 16, weight: .bold)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+        Group {
+            if trimmedAuthor.isEmpty && trailingParts.isEmpty {
+                Text(" ")
+            } else {
+                HStack(spacing: 0) {
+                    if !trimmedAuthor.isEmpty {
+                        if let authorQuery {
+                            Button {
+                                openAuthorSearch(authorQuery)
+                            } label: {
+                                HStack(spacing: 2) {
+                                    Text(trimmedAuthor)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .opacity(0.75)
+                                }
+                                .foregroundStyle(YelanStyle.accent)
+                                .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(AppPressableButtonStyle())
+                            .accessibilityLabel("搜索作者 \(authorQuery)")
+                            .accessibilityIdentifier("detail.author.searchButton")
+                        } else {
+                            Text(trimmedAuthor)
+                                .foregroundStyle(YelanStyle.accent)
+                                .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
+                        }
+                    }
+                    if !trailingParts.isEmpty {
+                        Text((trimmedAuthor.isEmpty ? "" : " · ") + trailingParts.joined(separator: " · "))
+                    }
                 }
-                .foregroundStyle(appearance.primaryActionTextColor)
-                .frame(maxWidth: .infinity)
-                .frame(height: appearance.actionButtonHeight)
-                .background(
-                    RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .fill(canRead ? appearance.primaryActionColor : Color(.systemGray4))
-                )
-                .shadow(color: .black.opacity(0.3), radius: 12, x: 0, y: 6)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .disabled(isOpeningReader || viewModel.detail == nil)
-            .accessibilityIdentifier("detail.startReading.button")
-
-            Button(action: toggleBookshelf) {
-                Image(systemName: viewModel.isInBookshelf ? "checkmark" : "plus")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(viewModel.isInBookshelf ? YelanStyle.accent : InkPaper.ink)
-                    .frame(width: side, height: side)
-                    .background(Circle().fill(InkPaper.surface))
-                    .overlay(Circle().strokeBorder(InkPaper.outline, lineWidth: 0.6))
-                    .contentShape(Circle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .disabled(viewModel.isBookshelfActionRunning || viewModel.detail == nil)
-            .contextMenu { bookshelfDestinationActions }
-            .accessibilityLabel(bookshelfActionTitle)
-            .accessibilityIdentifier(
-                viewModel.isInBookshelf
-                    ? "detail.removeFromBookshelf.button"
-                    : "detail.addToBookshelf.button"
-            )
-
-            if let chapterListViewModel = viewModel.chapterListViewModel,
-               viewModel.supportsTextReader || viewModel.supportsAudioPlayer {
-                NavigationLink {
-                    ChapterListView(viewModel: chapterListViewModel)
-                } label: {
-                    catalogIcon
-                }
-                .buttonStyle(AppPressableButtonStyle())
-                .accessibilityLabel("目录")
-                .accessibilityIdentifier("detail.hero.catalog.button")
-            } else if viewModel.detail != nil, viewModel.supportsComicReader || viewModel.supportsVideoReader {
-                Button {
-                    isMediaCatalogPresented = true
-                } label: {
-                    catalogIcon
-                }
-                .buttonStyle(AppPressableButtonStyle())
-                .accessibilityLabel("目录")
-                .accessibilityIdentifier("detail.hero.catalog.button")
             }
         }
+        .appFont(size: 12.5, weight: .medium)
+        .foregroundStyle(YelanStyle.heroSecondaryText)
+        .lineLimit(1)
+        .accessibilityIdentifier("detail.yelan.metadata")
     }
-
-    // MARK: 灯下详情顶部
 
     private var canRead: Bool {
         viewModel.supportsTextReader || viewModel.supportsAudioPlayer || viewModel.supportsComicReader || viewModel.supportsVideoReader
@@ -658,8 +690,8 @@ struct BookDetailView: View {
                      : (viewModel.currentProgress != nil ? "继续阅读" : "开始阅读"))))
     }
 
-    /// 整本封面立在页面正中，带柔和投影；下面墨色宋体书名、「作者 著」、
-    /// 暖色标签，陶土色开始阅读 + 半透明白底加入书架。不裁封面、不压暗。
+    /// 整本封面立在页面正中，带柔和投影；下面墨色系统字体书名、「作者 著」、
+    /// 次要色标签，陶土色开始阅读 + 半透明白底加入书架。不裁封面、不压暗。
     private func dengxiaHero(detail: BookDetailModel) -> some View {
         let tags = [inkTags(detail: detail).prefix(2).joined(separator: " · "),
                     viewModel.item.wordCount?.nonEmptySingleLine].compactMap { $0 }.filter { !$0.isEmpty }
@@ -671,67 +703,45 @@ struct BookDetailView: View {
                 .modifier(DengxiaLiftedShadow())
                 .bookCoverAnchor(detailCoverAnchorID)
                 .contentShape(Rectangle())
-                .onTapGesture { if viewModel.isInBookshelf { showsCoverPicker = true } }
+                .onTapGesture(perform: openCoverPicker)
+                .modifier(coverMenu)
             .padding(.top, 70)
             Text(detail.displayTitle)
                 .kerning(2)
-                .dengxiaSerif(size: 28, bold: true)
+                .dengxiaTitle(size: 28, bold: true)
                 .foregroundStyle(InkPaper.ink)
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
                 .minimumScaleFactor(0.7)
+                .modifier(titleAction(size: 28, weight: .semibold, color: InkPaper.ink, alignment: .center, serif: true))
                 .padding(.top, 26)
-            Text("\(detail.author ?? "未知作者")　著")
-                .appFont(size: 14)
-                .foregroundStyle(InkPaper.inkSecondary)
-                .lineLimit(1)
-                .padding(.top, 6)
+            authorNameView(
+                displayText: "\(displayAuthorText(for: detail))　著",
+                query: authorSearchQuery(for: detail),
+                fontSize: 14,
+                color: InkPaper.accent,
+                chevronSize: 10,
+                chevronOpacity: 0.65
+            )
+            .padding(.top, 6)
             if !tags.isEmpty {
                 Text(tags.joined(separator: " · "))
                     .kerning(1)
                     .appFont(size: 12, weight: .medium)
-                    .foregroundStyle(Dengxia.link)
+                    .foregroundStyle(InkPaper.inkSecondary)
                     .lineLimit(1)
                     .padding(.top, 8)
             }
-            HStack(spacing: 10) {
-                Button { startReading() } label: {
-                    Text(readTitle)
-                        .appFont(size: 16, weight: .medium)
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .background(Capsule().fill(canRead ? InkPaper.accent : Color(.systemGray3)))
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(AppPressableButtonStyle())
-                .disabled(isOpeningReader || viewModel.detail == nil)
-                .accessibilityIdentifier("detail.startReading.button")
-                Button(action: toggleBookshelf) {
-                    Text(viewModel.isInBookshelf ? "已在书架" : "加入书架")
-                        .appFont(size: 15)
-                        .foregroundStyle(InkPaper.ink)
-                        .padding(.horizontal, 20)
-                        .frame(height: 48)
-                        .background(Capsule().fill(InkPaper.surface.opacity(0.8)))
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(AppPressableButtonStyle())
-                .disabled(viewModel.isBookshelfActionRunning || viewModel.detail == nil)
-                .contextMenu { bookshelfDestinationActions }
-                .accessibilityLabel(bookshelfActionTitle)
-                .accessibilityIdentifier(viewModel.isInBookshelf
-                                         ? "detail.removeFromBookshelf.button" : "detail.addToBookshelf.button")
-            }
-            .padding(.top, 22)
+            detailActions
+                .padding(.top, 22)
             .padding(.horizontal, 24)
         }
         .frame(maxWidth: .infinity)
     }
 
-    /// 悬浮顶栏：左「‹ 返回」，右侧圆形「⋯」（切换书源 / 加入书架）。
+    /// 悬浮顶栏：左「‹ 返回」，右侧书评入口（如有）与圆形「⋯」更多菜单。
     private var inkTopBar: some View {
-        HStack {
+        HStack(spacing: 8) {
             UnifiedBackButton(
                 title: roundTopBar ? nil : "返回",
                 style: roundTopBar ? .glassmorphic : .standard,
@@ -743,8 +753,6 @@ struct BookDetailView: View {
 
             Spacer()
 
-            // 「切换书源」在书源卡片里，「加入书架」在下方操作按钮里，顶栏不再放 ⋯ 菜单。
-            // 书评入口只在书源提供书评时保留在右上角。
             if hasReviewsEntry {
                 UnifiedToolButton(
                     icon: "text.bubble",
@@ -754,12 +762,57 @@ struct BookDetailView: View {
                 }
                 .accessibilityLabel(reviewButtonTitle)
             }
+
+            if !isLocalBook {
+                detailMoreMenu(glassmorphic: true)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 2)
     }
 
-    /// 封面在左；右侧从顶部起依次为：书名、作者、类别、状态，各占一行。
+    private func detailMoreMenu(glassmorphic: Bool) -> some View {
+        Menu {
+            Section("书源阅读模式") {
+                ForEach(BookReadingModeOverride.allCases) { mode in
+                    Button {
+                        Task {
+                            await viewModel.setReadingModeOverride(mode)
+                            bookshelfNotice = mode == .auto
+                                ? String(localized: "当前书源已恢复自动识别")
+                                : String(localized: "当前书源已切换为\(mode.title)模式")
+                        }
+                    } label: {
+                        if viewModel.readingModeOverride == mode {
+                            Label(mode.title, systemImage: "checkmark")
+                        } else {
+                            Text(mode.title)
+                        }
+                    }
+                    .accessibilityIdentifier("detail.readingMode.\(mode.rawValue)")
+                }
+            }
+        } label: {
+            Image(systemName: glassmorphic ? "ellipsis" : "ellipsis.circle")
+                .font(.system(size: 18, weight: glassmorphic ? .semibold : .medium))
+                .foregroundStyle(glassmorphic ? InkPaper.ink : AppPalette.navigationTint)
+                .frame(
+                    width: glassmorphic ? 40 : nil,
+                    height: glassmorphic ? 40 : nil,
+                    alignment: .center
+                )
+                .frame(
+                    minWidth: AppControlMetrics.minimumTouchTarget,
+                    minHeight: AppControlMetrics.minimumTouchTarget
+                )
+                .appCircularTopBarButtonBackground(enabled: glassmorphic, interactive: true)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("更多")
+        .accessibilityIdentifier("detail.more.menu")
+    }
+
+    /// 封面在左；右侧从顶部起依次为：书名、作者、类别，各占一行。
     private func inkHero(detail: BookDetailModel) -> some View {
         HStack(alignment: .top, spacing: 18) {
             AppBookCoverView(
@@ -773,26 +826,26 @@ struct BookDetailView: View {
             .bookCoverAnchor(detailCoverAnchorID)
             .shadow(color: .black.opacity(appearance.heroCoverShadowOpacity), radius: appearance.heroCoverShadowRadius, x: 0, y: appearance.heroCoverShadowY)
             .contentShape(Rectangle())
-            .onTapGesture { if viewModel.isInBookshelf { showsCoverPicker = true } }
+            .onTapGesture(perform: openCoverPicker)
+            .modifier(coverMenu)
 
             VStack(alignment: .leading, spacing: 8) {
                 Text(detail.displayTitle)
-                    .modifier(DetailTitleFont(dengxia: appearance.usesSerifTitle))
+                    .modifier(DetailTitleFont(dengxia: appearance.usesDengxiaTitleStyle))
                     .foregroundStyle(InkPaper.ink)
                     .lineLimit(3)
                     .minimumScaleFactor(0.75)
-                Text(detail.author ?? "未知作者")
-                    .appFont(size: 15)
-                    .foregroundStyle(InkPaper.inkSecondary)
-                    .lineLimit(1)
+                    .modifier(titleAction(size: appearance.usesDengxiaTitleStyle ? 25 : 28, weight: .bold, color: InkPaper.ink, serif: true))
+                authorNameView(
+                    displayText: displayAuthorText(for: detail),
+                    query: authorSearchQuery(for: detail),
+                    fontSize: 15,
+                    color: InkPaper.accent,
+                    chevronSize: 10.5,
+                    chevronOpacity: 0.65
+                )
                 if let category = inkCategoryText(detail: detail) {
                     Text(category)
-                        .appFont(size: 13.5)
-                        .foregroundStyle(InkPaper.accent)
-                        .lineLimit(1)
-                }
-                if let status = inkStatusText(detail: detail) {
-                    Text(status)
                         .appFont(size: 13.5)
                         .foregroundStyle(InkPaper.inkSecondary)
                         .lineLimit(1)
@@ -814,6 +867,7 @@ struct BookDetailView: View {
         return unique.isEmpty ? nil : unique.joined(separator: " · ")
     }
 
+    /// 连载 / 完本等状态提示；书源没给状态时为 nil。
     private func inkStatusText(detail: BookDetailModel) -> String? {
         guard let status = detail.status?.trimmingCharacters(in: .whitespacesAndNewlines), !status.isEmpty else {
             return nil
@@ -821,81 +875,125 @@ struct BookDetailView: View {
         return status
     }
 
-    /// 墨绿主按钮 + 加入书架方钮 + 目录方钮。
-    private func inkActionRow(detail: BookDetailModel) -> some View {
-        let buttonHeight: CGFloat = appearance.actionButtonHeight
-        let radius: CGFloat = appearance.actionButtonRadius
-        return HStack(spacing: 12) {
-            Button { startReading() } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: viewModel.supportsAudioPlayer ? "headphones" : "book.pages")
-                        .font(.system(size: 17, weight: .semibold))
-                    Text(readTitle)
-                        .appFont(size: 17, weight: .bold)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-                .foregroundStyle(appearance.primaryActionTextColor)
-                .frame(maxWidth: .infinity)
-                .frame(height: buttonHeight)
-                .background(
-                    RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .fill(canRead ? Self.inkGreen : Color(.systemGray4))
-                )
-                .shadow(color: Self.inkGreen.opacity(canRead && appearance.primaryActionGlows ? 0.28 : 0), radius: 12, x: 0, y: 6)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .disabled(isOpeningReader || viewModel.detail == nil)
-            .accessibilityIdentifier("detail.startReading.button")
+    /// 共享操作触发器：统一维护行为、禁用条件、长按菜单、导航与无障碍标识；外观由独立布局/标签组件提供。
+    private func readingButton<Label: View>(
+        @ViewBuilder label: (_ state: DetailReadingActionState) -> Label
+    ) -> some View {
+        let state = DetailReadingActionState(
+            title: readTitle,
+            canRead: canRead,
+            isAudio: viewModel.supportsAudioPlayer
+        )
+        return Button {
+            startReading()
+        } label: {
+            label(state)
+        }
+        .disabled(isOpeningReader || viewModel.detail == nil)
+        .accessibilityLabel(Text(state.title))
+        .accessibilityIdentifier("detail.startReading.button")
+    }
 
+    @ViewBuilder
+    private func bookshelfButton<Label: View>(
+        @ViewBuilder label: (_ state: DetailBookshelfActionState) -> Label
+    ) -> some View {
+        if !isLocalBook {
+            let state = DetailBookshelfActionState(
+                isInBookshelf: viewModel.isInBookshelf,
+                title: bookshelfActionTitle
+            )
             Button(action: toggleBookshelf) {
-                Image(systemName: viewModel.isInBookshelf ? "checkmark" : "plus")
-                    .font(.system(size: 19, weight: flat ? .light : .semibold))
-                    .foregroundStyle(viewModel.isInBookshelf ? Self.inkGreen : InkPaper.ink)
-                    .frame(width: buttonHeight, height: buttonHeight)
-                    .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(flat ? Color.clear : InkPaper.surface))
-                    .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(flat ? InkPaper.outline : InkPaper.hairline, lineWidth: 0.6))
-                    .contentShape(Rectangle())
+                label(state)
             }
-            .buttonStyle(AppPressableButtonStyle())
             .disabled(viewModel.isBookshelfActionRunning || viewModel.detail == nil)
             .contextMenu { bookshelfDestinationActions }
-            .accessibilityLabel(bookshelfActionTitle)
+            .accessibilityLabel(state.title)
             .accessibilityIdentifier(
-                viewModel.isInBookshelf
+                state.isInBookshelf
                     ? "detail.removeFromBookshelf.button"
                     : "detail.addToBookshelf.button"
             )
+        }
+    }
 
-            if let chapterListViewModel = viewModel.chapterListViewModel,
-               viewModel.supportsTextReader || viewModel.supportsAudioPlayer {
-                NavigationLink {
-                    ChapterListView(viewModel: chapterListViewModel)
-                } label: {
-                    Image(systemName: "list.bullet.indent")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(InkPaper.ink)
-                        .frame(width: buttonHeight, height: buttonHeight)
-                        .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(flat ? Color.clear : InkPaper.surface))
-                        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(flat ? InkPaper.outline : InkPaper.hairline, lineWidth: 0.6))
-                }
-                .buttonStyle(AppPressableButtonStyle())
-                .accessibilityLabel("目录")
-            } else if viewModel.detail != nil, viewModel.supportsComicReader || viewModel.supportsVideoReader {
-                Button {
-                    isMediaCatalogPresented = true
-                } label: {
-                    Image(systemName: "list.bullet.indent")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(InkPaper.ink)
-                        .frame(width: appearance.mediaCatalogButtonSize, height: appearance.mediaCatalogButtonSize)
-                        .background(RoundedRectangle(cornerRadius: appearance.mediaCatalogButtonRadius, style: .continuous).fill(flat ? Color.clear : InkPaper.surface))
-                        .overlay(RoundedRectangle(cornerRadius: appearance.mediaCatalogButtonRadius, style: .continuous).strokeBorder(flat ? InkPaper.outline : InkPaper.hairline, lineWidth: 0.6))
-                }
-                .buttonStyle(AppPressableButtonStyle())
-                .accessibilityLabel("目录")
+    @ViewBuilder
+    private func heroCatalogButton<Label: View>(
+        @ViewBuilder label: @escaping () -> Label
+    ) -> some View {
+        if let chapterListViewModel = viewModel.chapterListViewModel,
+           viewModel.supportsTextReader || viewModel.supportsAudioPlayer {
+            catalogLink(chapterListViewModel, cornerRadius: 12) {
+                label()
             }
+            .disabled(waitingForPDFCatalog)
+            .accessibilityLabel("目录")
+            .accessibilityIdentifier("detail.hero.catalog.button")
+        } else if viewModel.detail != nil, viewModel.supportsComicReader || viewModel.supportsVideoReader {
+            mediaCatalogButton(.inkButton, cornerRadius: 12) {
+                label()
+            }
+            .accessibilityLabel("目录")
+            .accessibilityIdentifier("detail.hero.catalog.button")
+        }
+    }
+
+    /// 所有详情布局共用同一组触发器，各变体独立决定按钮外形、排列和位置。
+    @ViewBuilder
+    private var detailActions: some View {
+        switch appearance {
+        case .classic:
+            BookDetailClassicActionBar(order: AppTheme.current.detailActionOrder) {
+                bookshelfButton { state in
+                    BookDetailClassicBookshelfLabel(state: state)
+                }
+            } reading: {
+                readingButton { state in
+                    BookDetailClassicReadingLabel(state: state)
+                }
+            }
+            .buttonStyle(.plain)
+        case .ink:
+            BookDetailInkActionRow(order: AppTheme.current.detailActionOrder) {
+                readingButton { state in
+                    BookDetailInkReadingLabel(state: state, accent: Self.inkGreen)
+                }
+            } bookshelf: {
+                bookshelfButton { state in
+                    BookDetailInkBookshelfLabel(state: state, accent: Self.inkGreen)
+                }
+            } catalog: {
+                heroCatalogButton {
+                    BookDetailInkCatalogLabel()
+                }
+            }
+            .buttonStyle(AppPressableButtonStyle())
+        case .dengxia:
+            BookDetailDengxiaActionRow(order: AppTheme.current.detailActionOrder) {
+                readingButton { state in
+                    BookDetailDengxiaReadingLabel(state: state)
+                }
+            } bookshelf: {
+                bookshelfButton { state in
+                    BookDetailDengxiaBookshelfLabel(state: state)
+                }
+            }
+            .buttonStyle(AppPressableButtonStyle())
+        case .yelan:
+            BookDetailYelanActionRow(order: AppTheme.current.detailActionOrder) {
+                readingButton { state in
+                    BookDetailYelanReadingLabel(state: state)
+                }
+            } bookshelf: {
+                bookshelfButton { state in
+                    BookDetailYelanBookshelfLabel(state: state)
+                }
+            } catalog: {
+                heroCatalogButton {
+                    BookDetailYelanCatalogLabel()
+                }
+            }
+            .buttonStyle(AppPressableButtonStyle())
         }
     }
 
@@ -951,6 +1049,7 @@ struct BookDetailView: View {
             AppBookCoverView(
                 sourceID: detail.sourceID,
                 coverURL: detail.cover,
+                localPath: viewModel.customCoverLocalPath,
                 title: detail.title,
                 sourceType: viewModel.currentSourceType,
                 preset: .custom(width: proxy.size.width + 80, height: 420, cornerRadius: 0)
@@ -970,16 +1069,117 @@ struct BookDetailView: View {
         .accessibilityHidden(true)
     }
 
-    /// 「目录 共 N 章」标题 + 带序号的章节卡片（只用已缓存的目录，不额外发起网络请求）。
+    private func catalogLink<Label: View>(
+        _ list: ChapterListViewModel, cornerRadius: CGFloat, @ViewBuilder label: @escaping () -> Label
+    ) -> some View {
+        AppZoomLink(cornerRadius: cornerRadius) {
+            ChapterListView(
+                viewModel: list,
+                presentsReadersFullScreen: presentsReadersFullScreen,
+                onOpenLocalChapter: viewModel.localBook.map { book in
+                    { chapter in onOpenLocalReader?(book, chapter) }
+                }
+            )
+        } label: { label() }
+    }
+
+    /// 媒体目录在旧系统用 sheet，支持缩放时由详情页持有导航，选章后可返回目录。
+    private func mediaCatalogButton<Label: View>(
+        _ source: MediaCatalogSource, cornerRadius: CGFloat, @ViewBuilder label: () -> Label
+    ) -> some View {
+        Button {
+            if AppZoomTransition.isSupported {
+                mediaCatalogPresentation = source
+            } else {
+                isMediaCatalogPresented = true
+            }
+        } label: {
+            label().appZoomSource(id: source, in: catalogTransitionNamespace, cornerRadius: cornerRadius)
+        }
+    }
+
+    private func mediaCatalog(onSelect: @escaping (ChapterItem) -> Void) -> some View {
+        MediaCatalogSheet(
+            title: viewModel.detail?.displayTitle ?? viewModel.item.bookName,
+            fanjianMode: catalogConversionMode,
+            currentChapterURL: viewModel.currentProgress?.chapterURL,
+            currentChapterTitle: viewModel.currentProgress?.chapterTitle,
+            load: { await viewModel.loadMediaCatalog() },
+            onSelect: onSelect
+        )
+    }
+
+    @ViewBuilder
+    private func fullScreenReaderIfNeeded<Content: View>(_ content: Content) -> some View {
+        if presentsReadersFullScreen {
+            CompatibleNavigationRoot { content }
+        } else {
+            content
+        }
+    }
+
+    @ViewBuilder
+    private func readerDestination(_ presentation: ActiveReader, onDismiss: @escaping () -> Void) -> some View {
+        switch presentation {
+        case .text(let vm):
+            ReaderView(viewModel: vm)
+                .environment(\.bookCloseAction, BookCloseAction { closeTextReader() })
+                .environment(\.bookInteractiveCloseAction, BookInteractiveCloseAction(
+                    canBegin: { BookOpenAnimator.shared.canBeginInteractiveClose(bookID: detailCoverAnchorID) },
+                    begin: { BookOpenAnimator.shared.beginInteractiveClose(bookID: detailCoverAnchorID, onFinish: {
+                        BookOpenAnimator.shared.forgetCover(bookID: detailCoverAnchorID)
+                    }) },
+                    update: { BookOpenAnimator.shared.updateInteractiveClose(progress: $0) },
+                    finish: { BookOpenAnimator.shared.finishInteractiveClose() },
+                    commit: {
+                        BookOpenAnimator.shared.commitInteractiveClose {
+                            var transaction = Transaction()
+                            transaction.disablesAnimations = true
+                            withTransaction(transaction) { activeReader = nil }
+                        }
+                    },
+                    cancel: { BookOpenAnimator.shared.cancelInteractiveClose() }
+                ))
+        case .comic(let context):
+            ComicReaderBootstrapView(
+                context: context,
+                container: container,
+                onRequestSourceSwitch: { readerSourceSwitchPresentation = SourceSwitchPresentation() },
+                onDismiss: onDismiss
+            )
+            .compatibleNavigationDestination(item: $readerSourceSwitchPresentation) { _ in
+                sourceSwitchPage
+            }
+        case .video(let route):
+            VideoReaderView(route: route)
+        case .videoPlayer(let vm):
+            VideoPlayerView(viewModel: vm)
+        }
+    }
+
+    private var waitingForPDFCatalog: Bool {
+        viewModel.localBook?.format == .pdf && viewModel.chapterListViewModel?.chapters.isEmpty != false
+    }
+
+    @ViewBuilder private var pdfCatalogStatus: some View {
+        if viewModel.pdfCatalogFailed {
+            Text("无法读取 PDF 目录，请检查原文件。")
+        } else {
+            ProgressView("正在读取 PDF 目录…")
+        }
+    }
+
     @ViewBuilder
     private func inkCatalogBlock(detail: BookDetailModel) -> some View {
-        if let list = viewModel.chapterListViewModel,
+        if waitingForPDFCatalog {
+            inkCard(title: "目录") { pdfCatalogStatus }
+        } else if let list = viewModel.chapterListViewModel,
            viewModel.supportsTextReader || viewModel.supportsAudioPlayer {
-            NavigationLink {
-                ChapterListView(viewModel: list)
-            } label: {
+            catalogLink(list, cornerRadius: 22) {
                 InkDetailCatalogCard(list: list, progress: viewModel.currentProgress,
-                                     latestTitle: detail.lastChapterTitle, conversionMode: effectiveFanjianMode)
+                                     latestTitle: detail.lastChapterTitle,
+                                     conversionMode: catalogConversionMode,
+                                     showsPages: viewModel.localBook?.format == .pdf)
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("detail.catalog.button")
@@ -997,7 +1197,7 @@ struct BookDetailView: View {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
         }
-        if let status = detail.status?.trimmingCharacters(in: .whitespacesAndNewlines), !status.isEmpty {
+        if let status = inkStatusText(detail: detail) {
             tags.append(status)
         }
         var seen = Set<String>()
@@ -1017,7 +1217,7 @@ struct BookDetailView: View {
 
     /// 简介默认四行，较长时可展开 / 收起。
     private func inkIntro(detail: BookDetailModel) -> some View {
-        let text = detail.desc?.isEmpty == false ? detail.desc! : "暂无简介"
+        let text = introductionText(detail)
         let isLong = text.count > 90
         return VStack(alignment: .leading, spacing: 8) {
             Text(text)
@@ -1026,22 +1226,30 @@ struct BookDetailView: View {
                 .lineSpacing(flat ? 8 : 5)
                 .lineLimit(isIntroExpanded || !isLong ? nil : 4)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if isLong {
-                Button {
-                    AppHaptics.light()
-                    withAnimation(reduceMotion ? nil : AppMotion.standard) { isIntroExpanded.toggle() }
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(isIntroExpanded ? "收起" : "展开全部")
-                        Image(systemName: isIntroExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 10, weight: .bold))
-                    }
-                    .appFont(size: 13, weight: .semibold)
-                    .foregroundStyle(Self.inkGreen)
-                }
-                .buttonStyle(AppPressableButtonStyle())
+                .modifier(introductionAction)
+            if isLong && editingField != .introduction {
+                introExpandButton(tint: Self.inkGreen)
             }
         }
+    }
+
+    /// 简介的展开 / 收起按钮：固定在简介内容右下角，经典与新版共用。
+    private func introExpandButton(tint: Color) -> some View {
+        // 整行可点：按钮铺满宽度、文字靠右，点这一行任何位置都触发展开/收起。
+        Button {
+            AppHaptics.light()
+            withAnimation(reduceMotion ? nil : AppMotion.standard) { isIntroExpanded.toggle() }
+        } label: {
+            HStack(spacing: 3) {
+                Text(isIntroExpanded ? "收起" : "展开全部")
+                Image(systemName: isIntroExpanded ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 10, weight: .bold))
+            }
+            .appFont(size: 13, weight: .semibold)
+            .foregroundStyle(tint)
+        }
+        .buttonStyle(AppPressableButtonStyle())
+        .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
     private var topBar: some View {
@@ -1051,13 +1259,19 @@ struct BookDetailView: View {
             }
             .accessibilityIdentifier("detail.back.button")
         } trailing: {
-            if hasReviewsEntry {
-                Button(action: openReviews) {
-                    Label(reviewButtonTitle, systemImage: "text.bubble")
-                        .appFont(size: 15)
-                        .frame(minHeight: 44)
+            HStack(spacing: 4) {
+                if hasReviewsEntry {
+                    Button(action: openReviews) {
+                        Label(reviewButtonTitle, systemImage: "text.bubble")
+                            .appFont(size: 15)
+                            .frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier(reviewContext == nil ? "detail.legado.reviews" : "detail.xbs.reviews")
                 }
-                .accessibilityIdentifier(reviewContext == nil ? "detail.legado.reviews" : "detail.xbs.reviews")
+
+                if !isLocalBook {
+                    detailMoreMenu(glassmorphic: false)
+                }
             }
         }
     }
@@ -1074,16 +1288,22 @@ struct BookDetailView: View {
             )
             .bookCoverAnchor(detailCoverAnchorID)
             .contentShape(Rectangle())
-            .onTapGesture { if viewModel.isInBookshelf { showsCoverPicker = true } }
+            .onTapGesture(perform: openCoverPicker)
+            .modifier(coverMenu)
             VStack(alignment: .leading, spacing: 6) {
                 Text(detail.displayTitle)
                     .appFont(size: 18, weight: .semibold)
                     .foregroundStyle(.primary)
                     .lineLimit(2)
-                Text(detail.author ?? "未知作者")
-                    .appFont(size: 16)
-                    .foregroundStyle(XiangseStyle.accent)
-                    .lineLimit(1)
+                    .modifier(titleAction(size: 18, weight: .semibold, color: .primary))
+                authorNameView(
+                    displayText: displayAuthorText(for: detail),
+                    query: authorSearchQuery(for: detail),
+                    fontSize: 16,
+                    color: XiangseStyle.accent,
+                    chevronSize: 11,
+                    chevronOpacity: 0.72
+                )
                 if let category = detail.category, !category.isEmpty {
                     Text(category)
                         .appFont(size: 13)
@@ -1108,23 +1328,39 @@ struct BookDetailView: View {
     }
 
     private var sourceSectionTitle: String {
-        "书源(\(max(1, viewModel.availableSources.count + 1))+)"
+        return "书源(\(max(1, viewModel.availableSources.count + 1))+)"
+    }
+
+    private func introductionText(_ detail: BookDetailModel) -> String {
+        if let text = detail.desc, !text.isEmpty { return text }
+        return isLocalBook ? "点击添加简介" : "暂无简介"
     }
 
     private func introSection(detail: BookDetailModel) -> some View {
-        Text(detail.desc?.isEmpty == false ? detail.desc! : "暂无简介")
-            .appFont(size: 15)
-            .foregroundStyle(.secondary)
-            .lineSpacing(3)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        let text = introductionText(detail)
+        let isLong = text.count > 90
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(text)
+                .appFont(size: 15)
+                .foregroundStyle(.secondary)
+                .lineSpacing(3)
+                .lineLimit(isIntroExpanded || !isLong ? nil : 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .modifier(introductionAction)
+            if isLong && editingField != .introduction {
+                introExpandButton(tint: XiangseStyle.accent)
+            }
+        }
     }
 
     private func sourceSection(detail: BookDetailModel) -> some View {
         VStack(alignment: .leading, spacing: AppSpacing.small) {
-            Text("当前书源：\(detail.sourceName)")
-                .appFont(size: 15)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            if viewModel.isLoadingSources {
+                Text("当前书源：\(detail.sourceName)")
+                    .appFont(size: 15)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
             if let message = viewModel.unsupportedReaderMessage {
                 Text(message)
                     .appFont(size: 13)
@@ -1170,73 +1406,61 @@ struct BookDetailView: View {
                     .foregroundStyle(.primary)
             }
             .toggleStyle(.switch)
-
-            Divider()
-
-            HStack {
-                Text("繁简转换")
-                    .appFont(size: 15)
-                    .foregroundStyle(.primary)
-                Spacer()
-                Picker("繁简转换", selection: Binding(
-                    get: { viewModel.bookExtra?.fanjianMode ?? -1 },
-                    set: { value in
-                        Task {
-                            await viewModel.setFanjianMode(value >= 0 ? value : nil)
-                        }
-                    }
-                )) {
-                    ForEach(ChineseConversionMode.allCases) { mode in
-                        Text(mode.title).tag(mode.rawValue)
-                    }
-                }
-                .pickerStyle(.menu)
-                .accessibilityIdentifier("detail.fanjianMode.picker")
-            }
         }
     }
 
     private func catalogSection(detail: BookDetailModel) -> some View {
-        VStack(alignment: .leading, spacing: AppSpacing.small) {
-            if let lastChapter = detail.lastChapterTitle, !lastChapter.isEmpty {
-                Text(ChineseConverter.convert(lastChapter, mode: effectiveFanjianMode))
-                    .appFont(size: 15)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+        let convertedLastChapter = detail.lastChapterTitle.flatMap { $0.isEmpty ? nil : convertedCatalogText($0) }
+        let showsLastChapterInCatalogButton =
+            ((viewModel.supportsTextReader || viewModel.supportsAudioPlayer)
+                && viewModel.chapterListViewModel != nil
+                && !waitingForPDFCatalog)
+            || viewModel.supportsComicReader
+            || viewModel.supportsVideoReader
+
+        return VStack(alignment: .leading, spacing: AppSpacing.small) {
+            if waitingForPDFCatalog {
+                pdfCatalogStatus
+            } else if viewModel.localBook?.format == .pdf, let list = viewModel.chapterListViewModel {
+                Text("共 \(list.chapters.count) 页").appFont(size: 15).foregroundStyle(.secondary)
+            } else if let lastChapter = convertedLastChapter {
+                if !showsLastChapterInCatalogButton {
+                    Text(lastChapter)
+                        .appFont(size: 15)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             } else {
                 Text("无目录信息")
                     .appFont(size: 15)
                     .foregroundStyle(.secondary)
             }
             if let progress = viewModel.currentProgress {
-                Text("\(viewModel.supportsAudioPlayer ? "收听至" : "阅读至")：\(ChineseConverter.convert(progress.chapterTitle, mode: effectiveFanjianMode))")
+                Text("\(viewModel.supportsAudioPlayer ? "收听至" : "阅读至")：\(convertedCatalogText(progress.chapterTitle))")
                     .appFont(size: 15)
                     .foregroundStyle(.secondary)
             }
             if viewModel.supportsTextReader || viewModel.supportsAudioPlayer {
-                if let chapterListViewModel = viewModel.chapterListViewModel {
-                    NavigationLink {
-                        ChapterListView(viewModel: chapterListViewModel)
-                    } label: {
+                if let chapterListViewModel = viewModel.chapterListViewModel, !waitingForPDFCatalog {
+                    catalogLink(chapterListViewModel, cornerRadius: BookDetailAppearanceKind.active.usesInkLayout ? 14 : 10) {
                         detailNavigationRow(
                             title: "查看所有目录",
-                            subtitle: detail.lastChapterTitle.flatMap { $0.isEmpty ? nil : ChineseConverter.convert($0, mode: effectiveFanjianMode) }
+                            subtitle: convertedLastChapter
                         )
                     }
                     .buttonStyle(AppRowHighlightButtonStyle())
                     .accessibilityIdentifier("detail.catalog.button")
-                } else {
+                } else if !waitingForPDFCatalog {
                     Text("目录准备中…")
                         .appFont(size: 15)
                         .foregroundStyle(.secondary)
                 }
             } else if viewModel.supportsComicReader || viewModel.supportsVideoReader {
-                Button {
-                    isMediaCatalogPresented = true
-                } label: {
+                let rowRadius: CGFloat = BookDetailAppearanceKind.active.usesInkLayout ? 14 : 10
+                mediaCatalogButton(.classicRow, cornerRadius: rowRadius) {
                     detailNavigationRow(
                         title: "查看所有目录",
-                        subtitle: detail.lastChapterTitle.flatMap { $0.isEmpty ? nil : ChineseConverter.convert($0, mode: effectiveFanjianMode) }
+                        subtitle: convertedLastChapter
                     )
                 }
                 .buttonStyle(AppRowHighlightButtonStyle())
@@ -1301,66 +1525,24 @@ struct BookDetailView: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// 底部操作条：悬浮的两枚胶囊（iOS 26 为玻璃，开始阅读带主色），不再整宽贴底。
     private var bottomActionBar: some View {
-        let canRead = viewModel.supportsTextReader || viewModel.supportsAudioPlayer || viewModel.supportsComicReader || viewModel.supportsVideoReader
-        return AppGlassGroup(spacing: 12) {
-            HStack(spacing: 12) {
-                Button {
-                    toggleBookshelf()
-                } label: {
-                    Text(bookshelfActionTitle)
-                        .appFont(size: 16, weight: .medium)
-                        .foregroundStyle(Color.primary)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .appGlass(in: Capsule(), fallback: Color(.secondarySystemFill), interactive: true)
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(viewModel.isBookshelfActionRunning || viewModel.detail == nil)
-                .contextMenu { bookshelfDestinationActions }
-                .accessibilityIdentifier(
-                    viewModel.isInBookshelf
-                        ? "detail.removeFromBookshelf.button"
-                        : "detail.addToBookshelf.button"
-                )
-
-                Button {
-                    startReading()
-                } label: {
-                    Text(isOpeningReader ? "正在打开…" : (viewModel.supportsVideoReader ? "播放视频" : (viewModel.supportsAudioPlayer ? "开始收听" : (viewModel.supportsComicReader ? "开始看漫画" : "开始阅读"))))
-                        .appFont(size: 16, weight: .semibold)
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .appGlass(
-                            in: Capsule(),
-                            tint: canRead ? XiangseStyle.readerAccent : nil,
-                            fallback: canRead ? XiangseStyle.readerAccent : Color(.systemGray4),
-                            interactive: true
-                        )
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(isOpeningReader || viewModel.detail == nil)
-                .accessibilityIdentifier("detail.startReading.button")
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
+        detailActions
     }
 
     @ViewBuilder
     private var bookshelfDestinationActions: some View {
         let groups = BookshelfCustomGroups.decode(bookshelfGroupsJSON)
-        if !viewModel.isInBookshelf, !groups.isEmpty {
+        if !isLocalBook, !viewModel.isInBookshelf, !groups.isEmpty {
             Button("默认书架") { updateBookshelf(addingTo: .primary) }
             ForEach(groups) { group in
                 Button(group.name) { updateBookshelf(addingTo: .custom(group.id)) }
             }
         }
+    }
+
+    private func openCoverPicker() {
+        guard viewModel.isInBookshelf else { return }
+        showsCoverPicker = true
     }
 
     /// 加入 / 移出书架（经典与新版底栏共用）。
@@ -1369,6 +1551,7 @@ struct BookDetailView: View {
     }
 
     private func updateBookshelf(addingTo destination: BookshelfShelfSelection?) {
+        guard !isLocalBook else { return }
         Task {
             container.logger.log(
                 "bookshelf button tapped bookID=\(viewModel.bookID) inShelf=\(viewModel.isInBookshelf) detailLoaded=\(viewModel.detail != nil)",
@@ -1437,6 +1620,8 @@ struct BookDetailView: View {
     private var sourceSwitchPage: some View {
         SourceSwitchPage(
             sources: viewModel.availableSources,
+            unmatchedSources: viewModel.unmatchedAlternativeSources,
+            retryingSourceID: viewModel.retryingSourceID,
             currentSourceID: viewModel.detail?.sourceID ?? viewModel.item.sourceID,
             currentSourceName: viewModel.detail?.sourceName,
             currentSourceType: viewModel.currentSourceType,
@@ -1460,7 +1645,54 @@ struct BookDetailView: View {
             onDisable: { source in
                 (try? await viewModel.disableAlternativeSource(source)) != nil
             },
-            onRate: { source, score in viewModel.rateAlternativeSource(source, score: score) }
+            onDisableUnmatched: { item in
+                (try? await viewModel.disableAlternativeSource(sourceID: item.sourceID)) != nil
+            },
+            onRate: { source, score in viewModel.rateAlternativeSource(source, score: score) },
+            onLoginSource: { sourceID, preferredURL in
+                SourceSwitchAuthLauncher.openLogin(
+                    sourceID: sourceID,
+                    preferredURL: preferredURL,
+                    container: container,
+                    onMessage: { message in showTip(message) },
+                    onCompleted: {
+                        if !viewModel.isLoadingSources,
+                           viewModel.unmatchedAlternativeSources.contains(where: { $0.sourceID == sourceID }) {
+                            await viewModel.retryUnmatchedAlternativeSource(sourceID: sourceID)
+                        } else {
+                            await viewModel.loadAvailableSources(forceRefresh: true)
+                        }
+                    }
+                )
+            },
+            onOpenOriginWebPage: { sourceID, preferredURL in
+                SourceSwitchAuthLauncher.openOriginWebPage(
+                    sourceID: sourceID,
+                    preferredURL: preferredURL,
+                    container: container,
+                    onMessage: { message in showTip(message) },
+                    onDisableSource: {
+                        try await viewModel.disableAlternativeSource(sourceID: sourceID)
+                    },
+                    onCompleted: {
+                        if !viewModel.isLoadingSources,
+                           viewModel.unmatchedAlternativeSources.contains(where: { $0.sourceID == sourceID }) {
+                            await viewModel.retryUnmatchedAlternativeSource(sourceID: sourceID)
+                        } else {
+                            await viewModel.loadAvailableSources(forceRefresh: true)
+                        }
+                    }
+                )
+            },
+            onRetryUnmatchedSource: { item in
+                if viewModel.isLoadingSources {
+                    showTip("正在搜索全部书源，请稍候或先点击停止")
+                } else {
+                    Task {
+                        await viewModel.retryUnmatchedAlternativeSource(sourceID: item.sourceID)
+                    }
+                }
+            }
         )
         .task {
             await viewModel.loadSourceSwitchPage()
@@ -1484,6 +1716,14 @@ struct BookDetailView: View {
     /// 开始阅读：按书源类型选择阅读器（经典与新版底栏共用）。
     /// - Parameter chapter: 漫画/视频目录里点选的项；nil 时按进度或首章。
     private func startReading(at chapter: ChapterItem? = nil) {
+        beginReading(at: chapter) { activeReader = $0 }
+    }
+
+    private func beginReading(at chapter: ChapterItem?, assignReader: @escaping (ActiveReader) -> Void) {
+        if let localBook = viewModel.localBook {
+            onOpenLocalReader?(localBook, chapter)
+            return
+        }
                     Task {
                         guard !isOpeningReader else { return }
                         guard viewModel.supportsTextReader || viewModel.supportsAudioPlayer || viewModel.supportsComicReader || viewModel.supportsVideoReader else {
@@ -1508,9 +1748,9 @@ struct BookDetailView: View {
                             )
                             // 有选集就原生播放；目录取不到时退回网页。
                             if let playerVM = await viewModel.makeVideoPlayerViewModel(webFallback: route, startingAt: chapter) {
-                                activeReader = .videoPlayer(playerVM)
+                                assignReader(.videoPlayer(playerVM))
                             } else if let route {
-                                activeReader = .video(route)
+                                assignReader(.video(route))
                             } else {
                                 showTip("当前视频书源没有可打开的详情地址。")
                             }
@@ -1541,7 +1781,7 @@ struct BookDetailView: View {
                                     "reader seed \(viewModel.lastSeedDiagnostic ?? "nil")",
                                     category: "reader"
                                 )
-                                activeReader = .comic(context)
+                                assignReader(.comic(context))
                             } else {
                                 container.logger.log(
                                     "reader seed blocked \(viewModel.lastSeedDiagnostic ?? "nil") error=\(viewModel.errorMessage ?? "nil")",
@@ -1561,10 +1801,10 @@ struct BookDetailView: View {
                             let animated = BookOpenAnimator.shared.open(bookID: anchorID) {
                                 var transaction = Transaction()
                                 transaction.disablesAnimations = true
-                                withTransaction(transaction) { activeReader = .text(readerVM) }
+                                withTransaction(transaction) { assignReader(.text(readerVM)) }
                             }
                             if !animated {
-                                activeReader = .text(readerVM)
+                                assignReader(.text(readerVM))
                             }
                         } else {
                             container.logger.log(
@@ -1616,6 +1856,57 @@ struct BookDetailView: View {
         showActionTips = true
     }
 
+    private func displayAuthorText(for detail: BookDetailModel) -> String {
+        let trimmed = (detail.author ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "未知作者" : trimmed
+    }
+
+    private func authorSearchQuery(for detail: BookDetailModel) -> String? {
+        guard authorSearchFactory != nil else { return nil }
+        return SearchBooksUseCase.searchableAuthorQuery(detail.author)
+    }
+
+    private func openAuthorSearch(_ author: String) {
+        guard activeAuthorSearch == nil, activeReader == nil, sourceSwitchPresentation == nil else { return }
+        activeAuthorSearch = AuthorSearchPresentation(author: author)
+    }
+
+    @ViewBuilder
+    private func authorNameView(
+        displayText: String,
+        query: String?,
+        fontSize: CGFloat,
+        weight: Font.Weight = .regular,
+        color: Color,
+        chevronSize: CGFloat,
+        chevronOpacity: Double
+    ) -> some View {
+        if let query {
+            Button {
+                openAuthorSearch(query)
+            } label: {
+                HStack(spacing: 3) {
+                    Text(displayText)
+                        .appFont(size: fontSize, weight: weight)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: chevronSize, weight: .semibold))
+                        .opacity(chevronOpacity)
+                }
+                .foregroundStyle(color)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel("搜索作者 \(query)")
+            .accessibilityIdentifier("detail.author.searchButton")
+        } else {
+            Text(displayText)
+                .appFont(size: fontSize, weight: weight)
+                .foregroundStyle(color)
+                .lineLimit(1)
+        }
+    }
+
     private func presentAuthLoginForDetail(reason: String) {
         SourceAuthRecoveryLauncher.requestLoginAndResume(
             sourceID: viewModel.currentSourceID,
@@ -1641,11 +1932,61 @@ private extension View {
     }
 }
 
-/// 详情页书名：纸墨系统衬线，灯下宋体。
+private struct DetailCoverMenu: ViewModifier {
+    let viewModel: BookDetailViewModel
+    @Binding var notice: String?
+    @State private var pickingPhoto = false
+    @State private var importingFile = false
+    @State private var busy = false
+
+    func body(content: Content) -> some View {
+        if viewModel.isInBookshelf {
+            content
+                .contextMenu {
+                    Button { pickingPhoto = true } label: {
+                        Label("从照片选择", systemImage: "photo")
+                    }
+                    Button { importingFile = true } label: {
+                        Label("从文件选择", systemImage: "folder")
+                    }
+                    Button { save(nil) } label: {
+                        Label("恢复原封面", systemImage: "arrow.uturn.backward")
+                    }
+                    .disabled(viewModel.localBook?.customCoverPath == nil && viewModel.bookExtra?.customCover == nil)
+                }
+                .disabled(busy)
+                .modifier(BookCoverImporters(pickingPhoto: $pickingPhoto, importingFile: $importingFile,
+                                             busy: $busy) { result in
+                    switch result {
+                    case .success(let data): save(data)
+                    case .failure(let error): notice = error.localizedDescription
+                    }
+                })
+        } else {
+            content
+        }
+    }
+
+    private func save(_ data: Data?) {
+        guard !busy else { return }
+        busy = true
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                try await viewModel.updateCustomCover(data)
+                notice = data == nil ? String(localized: "已恢复原封面") : String(localized: "已更新书籍封面")
+            } catch {
+                notice = error.localizedDescription
+            }
+        }
+    }
+}
+
+/// 详情页书名：纸墨系统衬线，灯下系统字体。
 private struct DetailTitleFont: ViewModifier {
     let dengxia: Bool
     func body(content: Content) -> some View {
-        if dengxia { content.dengxiaSerif(size: 25, bold: true) }
+        if dengxia { content.dengxiaTitle(size: 25, bold: true) }
         else { content.font(.system(size: 28, weight: .bold, design: .serif)) }
     }
 }
@@ -1653,7 +1994,7 @@ private struct DetailTitleFont: ViewModifier {
 private struct DetailSectionTitleFont: ViewModifier {
     let dengxia: Bool
     func body(content: Content) -> some View {
-        if dengxia { content.dengxiaSerif(size: 17, bold: true) }
+        if dengxia { content.dengxiaTitle(size: 17, bold: true) }
         else { content.appFont(size: 18, weight: .bold) }
     }
 }
@@ -1661,7 +2002,7 @@ private struct DetailSectionTitleFont: ViewModifier {
 private struct DetailIntroFont: ViewModifier {
     let dengxia: Bool
     func body(content: Content) -> some View {
-        if dengxia { content.dengxiaSerif(size: 15.5) }
+        if dengxia { content.dengxiaTitle(size: 15.5) }
         else { content.appFont(size: 15.5) }
     }
 }
@@ -1681,6 +2022,74 @@ struct DetailSurface: ViewModifier {
                 .padding(padded ? 18 : 0)
                 .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(InkPaper.surface.opacity(0.92)))
                 .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(InkPaper.hairline, lineWidth: 0.6))
+        }
+    }
+}
+
+/// 详情页直接保存，编辑器先预览，两处共用图片选择和文件读取逻辑。
+struct BookCoverImporters: ViewModifier {
+    @Binding var pickingPhoto: Bool
+    @Binding var importingFile: Bool
+    @Binding var busy: Bool
+    let acceptImage: @MainActor (Result<Data, Error>) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $pickingPhoto) {
+                BookCoverPhotoPicker { result in
+                    pickingPhoto = false
+                    if let result { acceptImage(result) }
+                }
+            }
+            .fileImporter(isPresented: $importingFile, allowedContentTypes: [.image]) { result in
+                busy = true
+                Task { @MainActor in
+                    let image = await Task.detached(priority: .utility) {
+                        result.flatMap { url in Result { try BookCoverPhotoPicker.read(url) } }
+                    }.value
+                    busy = false
+                    acceptImage(image)
+                }
+            }
+    }
+}
+
+private struct BookCoverPhotoPicker: UIViewControllerRepresentable {
+    let onSelection: @MainActor (Result<Data, Error>?) -> Void
+
+    nonisolated static func read(_ url: URL) throws -> Data {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size > 0, size <= 20 * 1024 * 1024 else { throw LocalBookImportError.invalid(String(localized: "请选择 20 MB 以内的封面图片。")) }
+        return try Data(contentsOf: url)
+    }
+
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var config = PHPickerConfiguration()
+        config.filter = .images
+        config.selectionLimit = 1
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ controller: PHPickerViewController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(onSelection) }
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let onSelection: @MainActor (Result<Data, Error>?) -> Void
+        init(_ onSelection: @escaping @MainActor (Result<Data, Error>?) -> Void) { self.onSelection = onSelection }
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            guard let provider = results.first?.itemProvider else {
+                Task { @MainActor in onSelection(nil) }; return
+            }
+            provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, error in
+                let result = Result<Data, Error> {
+                    if let error { throw error }
+                    guard let url else { throw LocalBookImportError.invalid(String(localized: "无法读取封面图片。")) }
+                    return try BookCoverPhotoPicker.read(url)
+                }
+                Task { @MainActor in self.onSelection(result) }
+            }
         }
     }
 }

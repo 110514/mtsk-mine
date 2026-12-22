@@ -8,7 +8,6 @@ struct SiteManagerFilterPanel: View {
     @Binding var searchText: String
     let isEditingList: Bool
     let selectedCount: Int
-    let onExitEditing: () -> Void
 
     var body: some View {
         VStack(spacing: AppSpacing.small) {
@@ -19,22 +18,13 @@ struct SiteManagerFilterPanel: View {
                 clearAccessibilityLabel: "清除搜索"
             )
 
-            if AppSkinLayout.active.siteManager.isInk {
-                // 新版用纸墨分段控件（胶囊轨道 + 浮起滑块），与首页「书架/发现」同一套。
-                InkSegmentedControl(
-                    options: SiteReplicaStateFilter.allCases.map { ($0, $0.rawValue) },
-                    selection: $filterState,
-                    accessibilityIdentifier: "site.filter.state"
-                )
-            } else {
-                Picker("", selection: $filterState) {
-                    ForEach(SiteReplicaStateFilter.allCases) { filter in
-                        Text(filter.rawValue).tag(filter)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(height: 32)
-            }
+            AppSegmentedControl(
+                options: SiteReplicaStateFilter.allCases.map { ($0, $0.rawValue) },
+                selection: $filterState,
+                style: .surface,
+                height: 34,
+                accessibilityIdentifier: "site.filter.state"
+            )
 
             if filterFormat != .all || formatCounts.filter({ $0.value > 0 }).count > 1 {
                 formatPicker
@@ -50,13 +40,6 @@ struct SiteManagerFilterPanel: View {
                     Text("已选 \(selectedCount)")
                         .appFont(size: 12, weight: .semibold)
                         .foregroundStyle(XiangseStyle.readerAccent)
-
-                    Button("退出") {
-                        onExitEditing()
-                    }
-                    .buttonStyle(AppPressableButtonStyle())
-                    .appFont(size: 12, weight: .medium)
-                    .foregroundStyle(XiangseStyle.readerAccent)
                 }
                 .transition(.opacity)
             }
@@ -77,17 +60,13 @@ struct SiteManagerFilterPanel: View {
             guard let format = filter.format else { return (filter, filter.rawValue) }
             return (filter, "\(format.title) \(formatCounts[format, default: 0])")
         }
-        if AppSkinLayout.active.siteManager.isInk {
-            InkSegmentedControl(options: labeled, selection: $filterFormat, accessibilityIdentifier: "site.filter.format")
-        } else {
-            Picker("书源格式", selection: $filterFormat) {
-                ForEach(labeled, id: \.0) { option in
-                    Text(option.1).tag(option.0)
-                }
-            }
-            .pickerStyle(.segmented)
-            .frame(height: 32)
-        }
+        AppSegmentedControl(
+            options: labeled,
+            selection: $filterFormat,
+            style: .surface,
+            height: 34,
+            accessibilityIdentifier: "site.filter.format"
+        )
     }
 
 }

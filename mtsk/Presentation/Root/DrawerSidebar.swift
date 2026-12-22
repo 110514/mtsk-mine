@@ -14,11 +14,13 @@ enum DrawerMenuItem: Identifiable, Hashable {
     case readingHistory
     case cloudBackup
     case siteManager
+    case rssSubscriptions
     case coverMode
     case defaultShelf
     case customShelf(BookshelfCustomGroup)
     case selectBooks
     case manageGroups
+    case shelfCustomization
     case announcement
     case about
     case settings
@@ -28,11 +30,13 @@ enum DrawerMenuItem: Identifiable, Hashable {
         case .readingHistory: return "readingHistory"
         case .cloudBackup: return "cloudBackup"
         case .siteManager: return "siteManager"
+        case .rssSubscriptions: return "rssSubscriptions"
         case .coverMode: return "coverMode"
         case .defaultShelf: return "defaultShelf"
         case .customShelf(let group): return "customShelf.\(group.id)"
         case .selectBooks: return "selectBooks"
         case .manageGroups: return "manageGroups"
+        case .shelfCustomization: return "shelfCustomization"
         case .announcement: return "announcement"
         case .about: return "about"
         case .settings: return "settings"
@@ -54,31 +58,40 @@ struct DrawerSidebar: View {
     let onTapItem: (DrawerMenuItem) -> Void
 
     var shelfMenuItems: [DrawerMenuItem] {
-        [.defaultShelf] + customGroups.map { .customShelf($0) } + [.manageGroups]
+        [.defaultShelf] + customGroups.map { .customShelf($0) } + [.manageGroups, .shelfCustomization]
+    }
+
+    var toolMenuItems: [DrawerMenuItem] {
+        [.readingHistory, .siteManager, .rssSubscriptions, .cloudBackup]
     }
 
     /// 三组菜单，组间留出底色间隔（香色抽屉）。
     /// 「多选书籍」「书封模式」已在书架顶部操作区提供，这里不再重复。
     private var menuGroups: [[DrawerMenuItem]] {
         [
-            [.readingHistory, .cloudBackup, .siteManager],
+            toolMenuItems,
             shelfMenuItems,
-            [.about, .settings]
+            Array(infoMenuItems.reversed())
         ]
     }
 
     var body: some View {
-        // 经典、纸墨在本文件；灯下、黑洞在 DrawerSidebar+Dengxia.swift / DrawerSidebar+BlackHole.swift。
         switch DrawerSidebarAppearanceKind.active {
         case .classic: classicBody
         case .ink: inkBody
         case .dengxia: dengxiaBody
-        case .blackHole: blackHoleBody
+        case .yelan: yelanBody
         }
     }
 
-    // 以下三个灯下、黑洞抽屉共用（两个主题文件都会调用）。
-    func dengxiaCount(for item: DrawerMenuItem) -> Int? {
+    var infoMenuItems: [DrawerMenuItem] { [.settings, .about] }
+
+    func selectItem(_ item: DrawerMenuItem) {
+        AppHaptics.light()
+        onTapItem(item)
+    }
+
+    func menuCount(for item: DrawerMenuItem) -> Int? {
         switch item {
         case .defaultShelf: return defaultShelfCount
         case .customShelf(let group): return customShelfCounts[group.id, default: 0]
@@ -86,7 +99,7 @@ struct DrawerSidebar: View {
         }
     }
 
-    func dengxiaTitle(for item: DrawerMenuItem) -> String {
+    func menuTitle(for item: DrawerMenuItem) -> String {
         switch item {
         case .defaultShelf: return String(localized: "默认书架")
         case .customShelf(let group): return group.name
@@ -94,13 +107,15 @@ struct DrawerSidebar: View {
         }
     }
 
-    func dengxiaSymbol(for item: DrawerMenuItem) -> String {
+    func menuSymbol(for item: DrawerMenuItem) -> String {
         switch item {
         case .defaultShelf: return "books.vertical"
         case .customShelf: return "folder"
         case .selectBooks: return "checklist"
         case .manageGroups: return "folder.badge.plus"
+        case .shelfCustomization: return "textformat.size"
         case .siteManager: return "globe"
+        case .rssSubscriptions: return "dot.radiowaves.left.and.right"
         case .readingHistory: return "clock.arrow.circlepath"
         case .cloudBackup: return "icloud"
         case .coverMode: return "square.grid.2x2"
@@ -140,15 +155,13 @@ struct DrawerSidebar: View {
             }
             .accessibilityIdentifier("drawer.menu.scroll")
         }
+        // 经典主题保持原有香色配色：不透明深色抽屉底，与原有配色一致。
         .background(XiangseStyle.drawerBackground)
         .ignoresSafeArea()
     }
 
     private func row(for item: DrawerMenuItem) -> some View {
-        Button {
-            AppHaptics.light()
-            onTapItem(item)
-        } label: {
+        Button { selectItem(item) } label: {
             HStack(spacing: AppSpacing.small) {
                 Text(title(for: item))
                     .appFont(size: 18)
@@ -202,17 +215,19 @@ struct DrawerSidebar: View {
                                 inkRow(for: item)
                                 if index < group.count - 1 {
                                     Rectangle()
-                                        .fill(InkPaper.drawerHairline)
+                                        .fill(InkPaper.hairline)
                                         .frame(height: 0.5)
                                         .padding(.leading, AppSpacing.small + 2)
                                 }
                             }
                         }
-                        .background(InkPaper.drawerCard)
+                        // 浅色玻璃上沿用纸墨的「纸面卡片」：半透明白纸底 + 发丝描边，
+                        // 不再用深色墨底（整块抽屉跟随 App 的浅色纸面 + 液态玻璃，和旧版协调）。
+                        .background(InkPaper.surface.opacity(0.55))
                         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .stroke(Color.white.opacity(0.05), lineWidth: 0.5)
+                                .stroke(InkPaper.hairline, lineWidth: 0.5)
                         )
                         .padding(.horizontal, AppSpacing.small + 2)
                         // 视差：越靠下的组跟手越慢，拉出时有层次地滑入。
@@ -224,15 +239,8 @@ struct DrawerSidebar: View {
             }
             .accessibilityIdentifier("drawer.menu.scroll")
         }
-        .background {
-            ZStack {
-                LinearGradient(colors: [InkPaper.drawerTop, InkPaper.drawerBottom],
-                               startPoint: .top, endPoint: .bottom)
-                RadialGradient(colors: [InkPaper.accent.opacity(0.16), .clear],
-                               center: .topLeading, startRadius: 0, endRadius: 360)
-            }
-            .ignoresSafeArea()
-        }
+        // 纸墨抽屉：整片液态玻璃透出后面的浅色书架（灯下透出山水纸底）；经典主题仍用原香色深底。
+        .drawerGlassBackground()
         .ignoresSafeArea()
     }
 
@@ -241,14 +249,12 @@ struct DrawerSidebar: View {
         // 书封模式是开关：只打勾。书架是单选：用朱砂短条 + 浅色底片标出「当前所在」，不再重复打勾。
         let isToggle = item == .coverMode
         let marksCurrent = checked && !isToggle
-        return Button {
-            AppHaptics.light()
-            onTapItem(item)
-        } label: {
+        return Button { selectItem(item) } label: {
             HStack(spacing: AppSpacing.small) {
                 Text(title(for: item))
                     .appFont(size: 18, weight: checked ? .semibold : .regular)
-                    .foregroundStyle(InkPaper.drawerText.opacity(checked ? 1 : 0.88))
+                    // 浅色玻璃底上用墨色文字，跟随深浅色自动适配。
+                    .foregroundStyle(InkPaper.ink.opacity(checked ? 1 : 0.88))
                     .lineLimit(1)
                     .truncationMode(.middle)
                 if checked && isToggle {
@@ -321,9 +327,11 @@ struct DrawerSidebar: View {
         case .readingHistory:
             return String(localized: "阅读足迹")
         case .cloudBackup:
-            return String(localized: "云备份")
+            return String(localized: "备份与同步")
         case .siteManager:
-            return String(localized: "站点管理")
+            return String(localized: "书源管理")
+        case .rssSubscriptions:
+            return String(localized: "RSS 订阅")
         case .coverMode:
             return String(localized: "书封模式")
         case .defaultShelf:
@@ -334,6 +342,8 @@ struct DrawerSidebar: View {
             return String(localized: "多选书籍")
         case .manageGroups:
             return String(localized: "管理分组")
+        case .shelfCustomization:
+            return String(localized: "书架自定义")
         case .announcement:
             return String(localized: "公告")
         case .about:
@@ -357,7 +367,7 @@ private struct DrawerRowButtonStyle: ButtonStyle {
 private struct InkDrawerRowButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .background(Color.white.opacity(configuration.isPressed ? 0.09 : 0))
+            .background(Color.primary.opacity(configuration.isPressed ? 0.07 : 0))
             .animation(configuration.isPressed ? nil : .spring(response: 0.3, dampingFraction: 0.85),
                        value: configuration.isPressed)
     }
