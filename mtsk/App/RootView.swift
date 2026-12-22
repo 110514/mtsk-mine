@@ -379,6 +379,8 @@ struct RootView: View {
     @State private var showsWiFiTransfer = false
     @State private var externalSourceFiles = ExternalFileImportQueue()
     @State private var externalSourceImportTask: Task<Void, Never>?
+    /// 合并同一轮多次发布触发的外部队列续接任务。
+    @State private var externalSourceResumeTask: Task<Void, Never>?
     /// 从「文件」App 打开 `.mtskconfig` 时，用它拉起配置管理页并预载文件。
     @State private var pendingConfigurationImport: PendingConfigurationImport?
     @SceneStorage("root.navigation.path.snapshot") private var rootNavigationPathSnapshot = ""
@@ -984,11 +986,11 @@ struct RootView: View {
                 hasPreview: preview != nil,
                 isImporting: importing
             ) else { return }
-            processExternalSourceFilesIfNeeded()
+            scheduleExternalSourceResume()
         }
         .onReceive(sourceLibraryViewModel.$isExternalImportPreviewPending) { pending in
-            guard !pending else { return }
-            processExternalSourceFilesIfNeeded()
+            guard !pending, !externalSourceFiles.isEmpty else { return }
+            scheduleExternalSourceResume()
         }
         .onChangeCompat(of: discoverViewModel.isSourceSheetPresented) { isPresented in
             guard isPresented else { return }
@@ -2339,6 +2341,16 @@ struct RootView: View {
             preferences: preferences,
             previewContext: previewContext
         )
+    }
+
+    /// 续接推迟到 @Published 属性落值后的主线程任务，并合并同一轮多次发布变化；
+    /// 任务进入时 `processExternalSourceFilesIfNeeded()` 会重新读取属性并检查所有门槛。
+    private func scheduleExternalSourceResume() {
+        guard externalSourceResumeTask == nil else { return }
+        externalSourceResumeTask = ExternalSourceImportPreviewGate.scheduleResume { [self] in
+            externalSourceResumeTask = nil
+            processExternalSourceFilesIfNeeded()
+        }
     }
 
     /// 书源预览 / 解析 / 写入 / 待弹出的外部预览占用导入通道时为 true：外部队列必须暂停出队。

@@ -210,6 +210,16 @@ enum ExternalSourceImportPreviewGate {
             isExternalPreviewPending: isExternalPreviewPending
         )
     }
+
+    /// 把续接推迟到 `@Published` willSet 落值后的下一个主线程任务；
+    /// 任务进入时由调用方重新读取属性并检查全部门槛（发布回调里的值可能早于属性更新）。
+    @MainActor
+    static func scheduleResume(_ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        Task { @MainActor in
+            await Task.yield()
+            await operation()
+        }
+    }
 }
 
 /// Bounded, UTF-8-safe streaming top-level JSON structure inspector.

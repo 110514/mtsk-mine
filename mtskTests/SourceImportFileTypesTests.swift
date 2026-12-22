@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import UniformTypeIdentifiers
 import XCTest
@@ -198,5 +199,183 @@ final class SourceImportFileTypesTests: XCTestCase {
             queue.commit(resumedStep)
             XCTAssertTrue(queue.isEmpty)
         }
+    }
+
+    @MainActor
+    func testConfirmPreviewPublishResumesQueueAndPreviewsLateSourceOnce() async throws {
+        try await runPublishedPreviewResumeScenario(ending: .confirm)
+    }
+
+    @MainActor
+    func testCancelPreviewPublishResumesQueueAndPreviewsLateSourceOnce() async throws {
+        try await runPublishedPreviewResumeScenario(ending: .cancel)
+    }
+
+    @MainActor
+    private func runPublishedPreviewResumeScenario(
+        ending: PublishedPreviewEnding,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtsk-import-resume-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sourceA = directory.appendingPathComponent("甲.json")
+        let sourceB = directory.appendingPathComponent("乙.json")
+        try writePreviewSource(to: sourceA, name: "测试源A", sourceURL: "https://import-resume-a.example")
+        try writePreviewSource(to: sourceB, name: "测试源B", sourceURL: "https://import-resume-b.example")
+
+        let databaseFilename = "source-import-resume-\(UUID().uuidString).sqlite"
+        let appSupportDirectory = try XCTUnwrap(
+            FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        ).appendingPathComponent("mtsk")
+        defer {
+            for suffix in ["", "-wal", "-shm"] {
+                try? FileManager.default.removeItem(at: appSupportDirectory.appendingPathComponent(databaseFilename + suffix))
+            }
+        }
+
+        let container = DependencyContainer(databaseFilename: databaseFilename)
+        let viewModel = SourceLibraryViewModel(
+            importSourcesUseCase: container.importSourcesUseCase,
+            sourceRepository: container.sourceRepository,
+            logger: container.logger,
+            fetchSourceBookWorldUseCase: container.fetchSourceBookWorldUseCase,
+            replaySourceWorkflowUseCase: container.replaySourceWorkflowUseCase,
+            discoverEntryResolver: container.discoverEntryResolver,
+            sourceCheckService: container.sourceCheckService,
+            checkCoordinator: container.sourceCheckCoordinator
+        )
+        let harness = ExternalImportResumeHarness(viewModel: viewModel)
+
+        let openedA = await viewModel.previewFileImports(at: [sourceA])
+        XCTAssertEqual(openedA, true, "A 应打开书源预览", file: file, line: line)
+        viewModel.isExternalImportPreviewPending = true
+        viewModel.isExternalImportPreviewPending = false
+        let previewA = try XCTUnwrap(viewModel.importPreview, file: file, line: line)
+        XCTAssertEqual(previewA.items.map(\.sourceName), ["测试源A"], file: file, line: line)
+
+        // A 预览期间 B 才入队；随后确认或取消 A，续接必须由真实 @Published 发布驱动。
+        harness.enqueue(sourceB)
+        switch ending {
+        case .confirm:
+            let selection = Set(previewA.items.map(\.selectionAlias))
+            await viewModel.confirmImportPreview(selectedAliases: selection)
+            XCTAssertNil(viewModel.importPreview, "确认 A 完成后应清空预览", file: file, line: line)
+        case .cancel:
+            viewModel.cancelImportPreview()
+            XCTAssertNil(viewModel.importPreview, "取消 A 后应清空预览", file: file, line: line)
+        }
+        XCTAssertNotNil(harness.lastScheduledResume, "\(ending) 结束后应安排主线程续接任务", file: file, line: line)
+        await harness.waitForScheduledResume()
+        XCTAssertEqual(harness.openedPreviews.count, 1, "\(ending) A 后 B 必须且只能预览一次", file: file, line: line)
+        XCTAssertEqual(harness.openedPreviews.first?.items.map(\.sourceName) ?? [], ["测试源B"], file: file, line: line)
+        XCTAssertTrue(harness.queue.isEmpty, file: file, line: line)
+
+        // 清掉 B 预览，确认没有重复续接或重复预览。
+        viewModel.cancelImportPreview()
+        await Task.yield()
+        XCTAssertEqual(harness.openedPreviews.count, 1, "清理 B 预览不应再触发一次预览", file: file, line: line)
+    }
+
+    private func writePreviewSource(to url: URL, name: String, sourceURL: String) throws {
+        let json = """
+        [
+          {
+            "bookSourceName": "\(name)",
+            "bookSourceUrl": "\(sourceURL)",
+            "enabled": true,
+            "enabledExplore": true,
+            "exploreUrl": "推荐::\(sourceURL)/list?page={{page}}",
+            "ruleExplore": {
+              "bookList": ".item",
+              "name": ".title@text",
+              "bookUrl": ".title@href"
+            }
+          }
+        ]
+        """
+        try Data(json.utf8).write(to: url)
+    }
+}
+
+private enum PublishedPreviewEnding: String {
+    case confirm, cancel
+}
+
+/// 用真实 `SourceLibraryViewModel` 的 @Published 发布驱动外部队列续接，复现 RootView 的订阅时序。
+@MainActor
+private final class ExternalImportResumeHarness {
+    let viewModel: SourceLibraryViewModel
+    var queue = ExternalFileImportQueue()
+    private(set) var openedPreviews: [SourceImportPreview] = []
+    private(set) var lastScheduledResume: Task<Void, Never>?
+    private var resumeTask: Task<Void, Never>?
+    private var cancellables = Set<AnyCancellable>()
+
+    init(viewModel: SourceLibraryViewModel) {
+        self.viewModel = viewModel
+        viewModel.$importPreview
+            .combineLatest(viewModel.$isImporting)
+            .sink { [weak self] preview, importing in
+                guard let self else { return }
+                guard ExternalSourceImportPreviewGate.shouldAttemptResume(
+                    hasPendingFiles: !self.queue.isEmpty,
+                    hasPreview: preview != nil,
+                    isImporting: importing
+                ) else { return }
+                self.scheduleResume()
+            }
+            .store(in: &cancellables)
+        viewModel.$isExternalImportPreviewPending
+            .sink { [weak self] pending in
+                guard let self, !pending, !self.queue.isEmpty else { return }
+                self.scheduleResume()
+            }
+            .store(in: &cancellables)
+    }
+
+    func enqueue(_ url: URL) {
+        queue.append(url: url, didAccess: false)
+    }
+
+    private func scheduleResume() {
+        guard resumeTask == nil else { return }
+        let task = ExternalSourceImportPreviewGate.scheduleResume { [weak self] in
+            await self?.processQueuedSourceIfIdle()
+        }
+        resumeTask = task
+        lastScheduledResume = task
+    }
+
+    /// 续接任务进入时重新读取 ViewModel 属性并检查全部门槛；只处理队首书源批次。
+    private func processQueuedSourceIfIdle() async {
+        resumeTask = nil
+        guard ExternalSourceImportPreviewGate.canDequeueNext(
+            hasPendingFiles: !queue.isEmpty,
+            hasPreview: viewModel.importPreview != nil,
+            isImporting: viewModel.isImporting,
+            isExternalPreviewPending: viewModel.isExternalImportPreviewPending
+        ) else { return }
+        let snapshot = queue
+        guard let step = await snapshot.planNext(classify: { entry in
+            await Task.detached(priority: .userInitiated) {
+                ExternalFileImportKind(fileURL: entry.url)
+            }.value
+        }), case .sourceBatch(let batch) = step else { return }
+        queue.commit(step)
+        let opened = await viewModel.previewFileImports(at: batch.map(\.url))
+        if opened == true {
+            viewModel.isExternalImportPreviewPending = true
+            if let preview = viewModel.importPreview {
+                openedPreviews.append(preview)
+            }
+        }
+    }
+
+    func waitForScheduledResume() async {
+        guard let task = lastScheduledResume else { return }
+        await task.value
     }
 }
