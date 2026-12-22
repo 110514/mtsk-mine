@@ -37,6 +37,7 @@ struct ICloudBackupSection: View {
                     Text("每天").tag(24)
                     Text("每 3 天").tag(72)
                 }
+                .pickerStyle(.menu)
             }
             Button {
                 Task { do { try await controller.backup() } catch { handle(error) } }

@@ -798,6 +798,65 @@ final class BookshelfRowCustomizationTests: XCTestCase {
         XCTAssertEqual(compactTitle.frame.minY, ShelfRowLayoutEngine.topContentInset, accuracy: 0.01)
     }
 
+    func testAllPreviewSamplesUseUniformFieldHeightInEveryPreset() {
+        for preset in ShelfLayoutPreset.allCases {
+            var config = BookshelfRowCustomizationConfiguration()
+            config.lines = preset.lines
+            for sample in ShelfPreviewSample.allCases {
+                let result = layout(config, values: sample.values)
+                let ownHeights = result.blocks.map { fakeMeasure($0.field, $0.text, $0.style).height }
+                let expected = ownHeights.max() ?? 0
+                XCTAssertEqual(result.blocks.count, ownHeights.count)
+                for block in result.blocks {
+                    XCTAssertEqual(block.frame.height, expected, accuracy: 0.01,
+                                   "\(sample.title) / \(preset.title) 的「\(block.field.title)」应与整行字段等高")
+                }
+                if let top = result.blocks.map(\.frame.minY).min() {
+                    XCTAssertEqual(top, ShelfRowLayoutEngine.topContentInset, accuracy: 0.01)
+                }
+                assertNoOverlap(result)
+            }
+        }
+    }
+
+    func testLocalPDFUsesSameFieldHeightInAllDefaultPresets() {
+        let values = ShelfPreviewSample.pdf.values
+        var heights: [CGFloat] = []
+        for preset in ShelfLayoutPreset.allCases {
+            var config = BookshelfRowCustomizationConfiguration()
+            config.lines = preset.lines
+            let result = layout(config, values: values)
+            XCTAssertEqual(Set(result.blocks.map(\.field)), [.title, .percentage, .readingPosition])
+            heights.append(contentsOf: result.blocks.map(\.frame.height))
+        }
+        XCTAssertFalse(heights.isEmpty)
+        // 书名（17pt）是本地 PDF 可见字段中最高的一个，三个默认样式都应统一到同一字段高度。
+        let expected = fakeMeasure(.title, values.title, ShelfCustomField.title.defaultStyle).height
+        for height in heights {
+            XCTAssertEqual(height, expected, accuracy: 0.01)
+        }
+    }
+
+    func testUpdatesPresetGrowsRowToFitUniformFieldHeight() {
+        var config = BookshelfRowCustomizationConfiguration()
+        config.lines = ShelfLayoutPreset.updates.lines
+        let result = layout(config)
+        let fieldHeight = fakeMeasure(.title, sampleValues.title, config.style(for: .title)).height
+        XCTAssertEqual(fieldHeight, 21)
+        XCTAssertEqual(result.blocks.count, 6)
+        XCTAssertTrue(result.blocks.allSatisfy { abs($0.frame.height - fieldHeight) < 0.01 })
+        XCTAssertEqual(result.infoHeight,
+                       ShelfRowLayoutEngine.topContentInset + fieldHeight * 4 + 3 * 3, accuracy: 0.01)
+        XCTAssertEqual(result.infoHeight, 96)
+        XCTAssertEqual(result.rowHeight, result.infoHeight + 24)
+        assertNoOverlap(result)
+        // 日常三行仍落在 84pt 字段区内，行高不变。
+        config.lines = ShelfLayoutPreset.daily.lines
+        let daily = layout(config)
+        XCTAssertEqual(daily.infoHeight, 84)
+        XCTAssertTrue(daily.blocks.allSatisfy { abs($0.frame.height - fieldHeight) < 0.01 })
+    }
+
     @MainActor
     func testEditingDraftAutosavesWithoutChangingAppliedLibraryUntilApply() throws {
         let suiteName = "bookshelf.customization.draft.\(UUID().uuidString)"

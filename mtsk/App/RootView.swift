@@ -21,6 +21,8 @@ struct CompatibleNavigationRoot<Sidebar: View, Content: View>: View {
     private let prefersSplitNavigation: Bool
     private let sidebar: Sidebar
     private let content: Content
+    /// 模态呈现（sheet / fullScreenCover）时系统给出的值为已呈现；普通推入的栈根为 false。
+    @Environment(\.presentationMode) private var presentationMode
 
     init(
         prefersSplitNavigation: Bool,
@@ -36,26 +38,31 @@ struct CompatibleNavigationRoot<Sidebar: View, Content: View>: View {
         // iOS 16 的 NavigationStack 存在 AttributeGraph 无限布局循环（navigationDestination
         // 挂在已 push 的子视图上、以及 .searchable+.toolbar 组合），iOS 17 已修复。
         // iOS 16 回退到久经验证的 NavigationView，iOS 17+ 继续用 NavigationStack。
-        if #available(iOS 17.0, *) {
-            if prefersSplitNavigation {
-                NavigationSplitView {
-                    sidebar
-                } detail: {
+        Group {
+            if #available(iOS 17.0, *) {
+                if prefersSplitNavigation {
+                    NavigationSplitView {
+                        sidebar
+                    } detail: {
+                        NavigationStack {
+                            content
+                        }
+                    }
+                } else {
                     NavigationStack {
                         content
                     }
                 }
             } else {
-                NavigationStack {
+                NavigationView {
                     content
                 }
+                .navigationViewStyle(StackNavigationViewStyle())
             }
-        } else {
-            NavigationView {
-                content
-            }
-            .navigationViewStyle(StackNavigationViewStyle())
         }
+        // 把「导航栈由模态呈现」传给整棵子树（含推入的目标页），供 AppZoomTransition 判断：
+        // iOS 27 起模态栈里的 zoom 推入会把 sheet 藏掉，需要回退默认转场。
+        .environment(\.appZoomNavigationIsModal, presentationMode.wrappedValue.isPresented)
     }
 }
 
@@ -69,13 +76,18 @@ extension CompatibleNavigationRoot where Sidebar == EmptyView {
     }
 }
 
-/// RootView 专用的栈根容器：与 `CompatibleNavigationRoot` 相同的降级结构，但
-/// iOS 16.0–16.3 把根栈绑定到 `RootNavigationCoordinator.path`（path 驱动），
-/// 目的地用值注册（见 `rootRouteDestination`）。
-/// 背景：16.0–16.3 的 `navigationDestination(isPresented:)` 在主题重建视图 /
-/// 嵌套 / 栈 stale 场景下会"绑定置位不 push"（表现为点搜索、设置没反应，大退
-/// App 才能进）；path 驱动 + 值注册在该区间实测可靠（详情页 legacy 通路同源）。
-/// 16.4+ 与旧上游行为保持完全一致（isPresented 包装、无 path 绑定）。
+/// RootView 专用的栈根容器：与 `CompatibleNavigationRoot` 相同的降级结构，按
+/// `RootNavigationMechanism.current` 选择驱动方式——iOS 16.x（含 16.4–16.7）把根栈绑定到
+/// `RootNavigationCoordinator.path`（path 驱动），目的地用值注册（见 `rootRouteDestination`）；
+/// iOS 17+ 普通 `NavigationStack`（目的地由 `compatibleNavigationDestination` 的 isPresented
+/// 驱动）；iOS 15 回退 `NavigationView`。
+/// 背景：iOS 16 上 isPresented 包装不可靠——16.0–16.3 在主题重建视图 / 嵌套 / 栈 stale
+/// 场景下会"绑定置位不 push"（表现为点搜索、设置没反应，大退 App 才能进）；16.4–16.7
+/// 在 `compatibleNavigationDestination(item:)` 里退回隐藏的 `NavigationLink(isActive:)`，
+/// 而 NavigationStack 与遗留 NavigationLink 混用官方不支持，代码驱动的 pop（如切换书源页
+/// 选中书源后 `dismissPresentedRoute()`）在 16.6 上会留下一张空白页，要再返回一次才回到
+/// 发现页。path 驱动 + 值注册在整个 iOS 16 区间实测可靠（详情页 legacy 通路同源），
+/// 16.4+ 不再走隐藏链接。
 struct PathBoundNavigationRoot<Content: View>: View {
     @Binding var path: [AppRoute]
     private let content: () -> Content
@@ -89,13 +101,15 @@ struct PathBoundNavigationRoot<Content: View>: View {
     }
 
     var body: some View {
-        if #available(iOS 16.4, *) {
-            NavigationStack {
-                content()
-            }
-        } else if #available(iOS 16.0, *) {
-            NavigationStack(path: $path) {
-                content()
+        if #available(iOS 16.0, *) {
+            if RootNavigationMechanism.usesPathDrivenStack {
+                NavigationStack(path: $path) {
+                    content()
+                }
+            } else {
+                NavigationStack {
+                    content()
+                }
             }
         } else {
             NavigationView {
@@ -379,6 +393,7 @@ struct RootView: View {
     @AppStorage("sourceCheck.showBanner") private var showSourceCheckBanner = false
     @AppStorage("bookshelf.active.shelf") private var selectedShelfRaw = BookshelfShelfSelection.primary.rawValue
     @AppStorage(BookshelfCustomGroups.storageKey) private var customGroupsJSON = ""
+    @AppStorage(DrawerMenuConfiguration.storageKey) private var drawerMenuConfigurationJSON = ""
 
     init(container: DependencyContainer) {
         self.container = container
@@ -437,6 +452,10 @@ struct RootView: View {
         BookshelfCustomGroups.decode(customGroupsJSON)
     }
 
+    private var drawerMenuConfiguration: DrawerMenuConfiguration {
+        DrawerMenuConfiguration.decoded(from: drawerMenuConfigurationJSON, customGroups: customGroups)
+    }
+
     private var shelfCounts: (defaultCount: Int, customCounts: [String: Int]) {
         BookshelfCustomGroups.shelfCounts(
             onlineBooks: bookshelfViewModel.books,
@@ -450,22 +469,22 @@ struct RootView: View {
         return [
             SourcePickerSectionModel(
                 id: "text",
-                title: String(localized: "文本/小说"),
+                title: String(localized: "小说"),
                 sources: filteredSources.filter { normalizedSourceType($0) == "text" }
             ),
             SourcePickerSectionModel(
                 id: "comic",
-                title: String(localized: "图片/漫画/壁纸"),
+                title: String(localized: "漫画"),
                 sources: filteredSources.filter { normalizedSourceType($0) == "comic" }
             ),
             SourcePickerSectionModel(
                 id: "audio",
-                title: String(localized: "音频/音乐/听书"),
+                title: String(localized: "音频"),
                 sources: filteredSources.filter { normalizedSourceType($0) == "audio" }
             ),
             SourcePickerSectionModel(
                 id: "video",
-                title: String(localized: "视频/电影/电视剧"),
+                title: String(localized: "视频"),
                 sources: filteredSources.filter { normalizedSourceType($0) == "video" }
             )
         ]
@@ -491,6 +510,16 @@ struct RootView: View {
             return "discover.source.none"
         }
         return "discover.source.\(alias)"
+    }
+
+    /// 应用级默认明暗：夜阑外观设置优先；其余自定义/导入主题把页面底色固定为浅色或深色时，
+    /// 让状态栏信号、时间等图标跟着页面底色换明暗，其余情况继续跟随系统。
+    private var rootDefaultColorScheme: ColorScheme? {
+        if skinStore.theme.presetID == AppTheme.yelanID,
+           let yelanScheme = YelanAppearance.stored(yelanAppearanceRaw).colorScheme {
+            return yelanScheme
+        }
+        return skinStore.theme.fixedColorSchemeForSystemChrome
     }
 
     var body: some View {
@@ -623,7 +652,9 @@ struct RootView: View {
                         MeTabView(
                             viewModel: makeMeViewModel(),
                             initialDestination: initialDestination,
-                            localLibrary: localBookLibrary
+                            localLibrary: localBookLibrary,
+                            sourceLibrary: sourceLibraryViewModel,
+                            onNavigate: { navigationCoordinator.push($0) }
                         )
                     }
                 case .readingHistory:
@@ -648,6 +679,9 @@ struct RootView: View {
                             await deleteCustomGroup(groupID)
                         }
                     )
+                case .drawerMenuEditor:
+                    DrawerMenuEditorView(customGroups: customGroups)
+                        .hidesNavigationBarCompat(false)
                 case .search(let query, let scopeID):
                     searchRouteView(query: query, scopeID: scopeID)
                 case .discoverSourcePicker:
@@ -658,6 +692,11 @@ struct RootView: View {
                     makeChapterListView(sourceID: sourceID, detailURL: detailURL, bookID: bookID)
                 case .reader(let bookID, let sourceID, let locator):
                     makeReaderView(bookID: bookID, sourceID: sourceID, locator: locator)
+                // 根栈内二级页面（仅 iOS 16.x path 驱动时经此处渲染，其余系统仍由页面内目的地推送）。
+                // 单独隔离成方法：RootView.body 已经很大，集中写在这里会让类型推断变慢。
+                case .discoverCollectionList, .readerSourceSwitch, .historyTrialReader, .historyDetail, .readingStats,
+                     .meDestination, .meExtra:
+                    nestedRouteDestination(route)
                 }
             }
         }
@@ -730,7 +769,8 @@ struct RootView: View {
     .accessibilityHidden(usesAnyUITestFixture && !didCompleteBootstrap)
     // 书源脚本提示的根宿主：登录弹窗关闭后，未显示完的提示（如“登录成功”）在这里继续显示。
     .sheet(isPresented: $showsDocumentImport) {
-        LocalDocumentImportPicker(allowedContentTypes: LocalBook.importTypes, allowsMultipleSelection: true,
+        // 「导入书籍或书源」同时接收本地书（PDF / EPUB / TXT）和书源（JSON / JS / 香色 xbs）。
+        LocalDocumentImportPicker(allowedContentTypes: SourceImportFileTypes.bookOrSourceContentTypes, allowsMultipleSelection: true,
             onPick: { result in
                 showsDocumentImport = false
                 switch result {
@@ -893,6 +933,9 @@ struct RootView: View {
                 homeMode = .bookshelf
             }
         }
+        .onChangeCompat(of: drawerMenuConfigurationJSON) { _ in
+            reconcileSelectedShelfWithDrawerMenu()
+        }
         // 对标安卓：书架数据变化时同步更新搜索页的 bookshelf 匹配集合
         .onChangeCompat(of: bookshelfViewModel.books.count) { _ in
             searchViewModel.updateBookshelfKeys(from: bookshelfViewModel.books)
@@ -1030,12 +1073,7 @@ struct RootView: View {
         // Observe the selected theme here so controls update without relaunching.
         .tint(skinStore.theme.palette.optional(.appTint))
         .readerSystemStatusBarHost(
-            defaultColorScheme: {
-                switch skinStore.theme.presetID {
-                case AppTheme.yelanID: return YelanAppearance.stored(yelanAppearanceRaw).colorScheme
-                default: return nil
-                }
-            }(),
+            defaultColorScheme: rootDefaultColorScheme,
             isFullPlayerPresented: readAloudSession.isFullPlayerPresented || audioBookSession.isFullPlayerPresented
         )
         .overlay(alignment: .bottomLeading) {
@@ -1085,7 +1123,6 @@ struct RootView: View {
                         onToggleDisplayMode: {
                             bookshelfDisplayModeRaw = (bookshelfDisplayMode == .cover ? BookshelfDisplayMode.list : .cover).rawValue
                         },
-                        importActions: homeImportActions,
                         onCreateGroupAndMoveOnline: { bookID in
                             quickGroupMoveTarget = .online(bookID)
                         },
@@ -1136,7 +1173,10 @@ struct RootView: View {
                             onManageSources: { navigationCoordinator.present(.siteManager) },
                             onOpenSourceSettings: { navigationCoordinator.present(.sourceDetail(alias: $0)) },
                             onSearch: { query, sourceID in presentSearch(query: query, sourceID: sourceID) },
-                            onSelectBook: { discoverDetailBook = $0 }
+                            onSelectBook: { discoverDetailBook = $0 },
+                            onOpenCollectionList: { entry in
+                                navigationCoordinator.push(.discoverCollectionList(entry: entry))
+                            }
                         )
                     }
 
@@ -1177,7 +1217,9 @@ struct RootView: View {
                 customGroups: customGroups,
                 customShelfCounts: counts.customCounts,
                 revealProgress: menuWidth > 0 ? min(max(drawerOffset / menuWidth, 0), 1) : 1,
-                onTapItem: handleDrawerItem
+                menuConfiguration: drawerMenuConfiguration,
+                onTapItem: handleDrawerItem,
+                onEditMenu: handleDrawerEdit
             )
             .frame(width: menuWidth, height: pageHeight)
             .offset(x: drawerOffset - menuWidth)
@@ -1307,7 +1349,7 @@ struct RootView: View {
         .padding(.horizontal, metrics.discoverHorizontalPadding)
         .padding(.top, metrics.discoverTopPadding)
         .padding(.bottom, metrics.discoverBottomPadding)
-        .background(InkPaper.canvas)
+        // 不单独铺底：透出首页的页面底（灯下是山水宣纸底），和书架顶栏一样没有色块和接缝。
     }
 
     /// 纸墨的顶栏按钮底；灯下不铺底，只留图标和字。
@@ -1397,7 +1439,7 @@ struct RootView: View {
         .padding(.horizontal, metrics.discoverHorizontalPadding)
         .padding(.top, metrics.discoverTopPadding)
         .padding(.bottom, metrics.discoverBottomPadding)
-        .background(Color(.systemBackground))
+        // 与纸墨顶栏一致：不单独铺底，页面底由 homeRootPage 按主题统一提供。
     }
 
     @ViewBuilder
@@ -1466,7 +1508,12 @@ struct RootView: View {
                 if let selected = discoverViewModel.selectedSource, selected.alias == alias {
                     discoverViewModel.beginSettingsRoundTrip(for: selected)
                 }
-                sourcePickerSettingsAlias = alias
+                if RootNavigationMechanism.usesPathDrivenStack {
+                    // iOS 16.x：齿轮设置走根路由值注册，压在切换书源页之上。
+                    navigationCoordinator.push(.sourceDetail(alias: alias))
+                } else {
+                    sourcePickerSettingsAlias = alias
+                }
             }
         ) { source in
             pendingDiscoverSourceAlias = source.alias
@@ -1478,7 +1525,7 @@ struct RootView: View {
             navigationCoordinator.dismissPresentedRoute()
             discoverViewModel.startSourceSwitch(source)
         }
-        .compatibleNavigationDestination(item: $sourcePickerSettingsAlias) { alias in
+        .compatibleNestedNavigationDestination(item: $sourcePickerSettingsAlias) { alias in
             SourceDetailLoader(alias: alias, library: sourceLibraryViewModel)
                 .environmentObject(container)
         }
@@ -1489,11 +1536,22 @@ struct RootView: View {
             pendingDiscoverSourceAlias = discoverViewModel.selectedSource?.alias
         }
         .onDisappear {
+            // iOS 16.x path 驱动：齿轮进入书源设置是压在切换书源页之上的根路由 push，
+            // 此时选择页只是被盖住，不算关闭。
+            guard !isSourceDetailCoveringSourcePicker else { return }
             guard sourcePickerSettingsAlias == nil else { return }
             discoverViewModel.isSourceSheetPresented = false
             // 点「<」或左滑关掉也一样记下：保护期从选择页真正离开屏幕时算起。
             sourcePickerClosedAt = ProcessInfo.processInfo.systemUptime
         }
+    }
+
+    /// iOS 16.x path 驱动下，切换书源页之上是否压着齿轮进入的书源设置路由。
+    private var isSourceDetailCoveringSourcePicker: Bool {
+        guard RootNavigationMechanism.usesPathDrivenStack,
+              let last = navigationCoordinator.path.last else { return false }
+        if case .sourceDetail = last { return true }
+        return false
     }
 
     /// 切换书源页刚关上的一小会儿里，发现页不回书架，见 DiscoverBackGuard。
@@ -1538,13 +1596,32 @@ struct RootView: View {
             navigationCoordinator.present(.shelfGroups)
         case .shelfCustomization:
             navigationCoordinator.present(.meSettings(initialDestination: .shelfCustomization))
-        case .announcement:
-            navigationCoordinator.present(.announcement)
         case .about:
             navigationCoordinator.present(.about)
         case .settings:
             navigationCoordinator.present(.meSettings(initialDestination: nil))
+        case .readingStats:
+            navigationCoordinator.present(.readingStats)
+        case .cacheManagement:
+            navigationCoordinator.present(.meDestination(.cacheManagement))
+        case .themeManager:
+            navigationCoordinator.present(.meExtra(.themeManager))
         }
+    }
+
+    /// 编辑侧滑菜单：关闭抽屉后推入独立页面，返回或完成后回到书架。
+    private func handleDrawerEdit() {
+        closeDrawer(animated: true)
+        navigationCoordinator.present(.drawerMenuEditor)
+    }
+
+    /// 侧滑菜单配置即时生效：当前所在的自定义分组被隐藏时，回到默认书架。
+    private func reconcileSelectedShelfWithDrawerMenu() {
+        guard case .custom(let groupID) = selectedShelf else { return }
+        let entryID = DrawerMenuEntryID.customGroup(groupID)
+        guard !drawerMenuConfiguration.isEnabled(entryID) else { return }
+        selectedShelfRaw = BookshelfShelfSelection.primary.rawValue
+        appState.showToast(String(localized: "当前分组已隐藏，已回到默认书架"))
     }
 
     @MainActor
@@ -2003,17 +2080,6 @@ struct RootView: View {
         }
     }
 
-    private var currentKeyWindowSafeAreaInsets: UIEdgeInsets {
-        #if canImport(UIKit)
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
-        if let window = scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first {
-            return window.safeAreaInsets
-        }
-        #endif
-        return .zero
-    }
-
     private func handleExternalLayoutPresetImported(
         _ preset: ReaderCustomLayoutPreset,
         applyNow: Bool
@@ -2042,9 +2108,9 @@ struct RootView: View {
         let preferences = ReaderPreferencesStore()
         preferences.syncStandardPreferencesFromDefaults()
         let theme = ReaderAppearanceLibrary.shared.theme(for: preferences.themeIndex)
-        let previewContext = ReaderLivePreviewContext.sample(
-            referenceViewportSize: WindowMetrics.current.size,
-            referenceSafeAreaInsets: currentKeyWindowSafeAreaInsets,
+        let previewContext = ReaderLivePreviewContextFactory.sample(
+            viewportSize: WindowMetrics.current.size,
+            safeAreaInsets: ReaderViewportLayout.currentWindowSafeAreaInsets(),
             theme: theme,
             allowsDoubleColumn: preferences.iPadDoubleCol,
             turnPageType: preferences.turnPageType
@@ -2137,14 +2203,39 @@ struct RootView: View {
                     } catch { appState.showToast(error.localizedDescription) }
                 case .source:
                     // 先预览再导入：分享来的书源包常有几百上千个，与站点管理里的「导入」一致，由用户确认。
+                    // 一次多选进来的其他书源文件并成同一批：一次预览、一次确认；非书源文件留在队列里按原顺序继续处理。
+                    // 预览读文件期间保持安全作用域访问：首批文件在循环末尾结束，这里并入的其余文件在预览返回后结束。
+                    var batchFiles: [(url: URL, didAccess: Bool)] = [file]
+                    var scanIndex = 1
+                    while scanIndex < externalSourceFiles.count {
+                        let queued = externalSourceFiles[scanIndex]
+                        let queuedKind = await Task.detached(priority: .userInitiated) {
+                            ExternalFileImportKind(fileURL: queued.url)
+                        }.value
+                        if queuedKind == .source {
+                            batchFiles.append(queued)
+                            externalSourceFiles.remove(at: scanIndex)
+                        } else {
+                            scanIndex += 1
+                        }
+                    }
+                    let batchURLs = batchFiles.map(\.url)
                     navigationCoordinator.resetPath()
                     navigationCoordinator.present(.siteManager)
                     appState.showToast(String(localized: "正在解析共享的书源文件…"))
-                    let parsed = await sourceLibraryViewModel.previewFileImport(at: fileURL)
+                    let parsed: Bool?
+                    if batchURLs.count > 1 {
+                        parsed = await sourceLibraryViewModel.previewFileImports(at: batchURLs)
+                    } else {
+                        parsed = await sourceLibraryViewModel.previewFileImport(at: fileURL)
+                    }
                     if parsed == true {
                         sourceLibraryViewModel.isExternalImportPreviewPending = true
                     } else if parsed == false {
                         appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "书源文件解析失败"))
+                    }
+                    for queued in batchFiles.dropFirst() where queued.didAccess {
+                        queued.url.stopAccessingSecurityScopedResource()
                     }
                 case .publication:
                     appState.showToast(String(localized: "正在导入 \(fileURL.lastPathComponent)…"))
@@ -2292,10 +2383,6 @@ struct RootView: View {
                     homeMode = .bookshelf
                 }
             }
-    }
-
-    private func showRootToast(_ message: String) {
-        appState.showToast(message)
     }
 
     private func loadDiscoverUITestFixture() async {
@@ -2716,8 +2803,15 @@ struct RootView: View {
         locator: ReaderLocator?
     ) -> some View {
         if let item = bookshelfViewModel.books.first(where: { $0.bookID == bookID }) {
-            readerDestination(for: item, onSourceSwitch: { routedReaderSourceSwitchItem = item })
-                .compatibleNavigationDestination(item: $routedReaderSourceSwitchItem) { switching in
+            readerDestination(for: item, onSourceSwitch: {
+                if RootNavigationMechanism.usesPathDrivenStack {
+                    // iOS 16.x：阅读器换源详情走根路由值注册，压在阅读器之上。
+                    navigationCoordinator.push(.readerSourceSwitch(item: item))
+                } else {
+                    routedReaderSourceSwitchItem = item
+                }
+            })
+                .compatibleNestedNavigationDestination(item: $routedReaderSourceSwitchItem) { switching in
                     makeBookshelfDetailView(switching, autoPresentSourceSwitch: true) { prepared in
                         routedReaderSourceSwitchItem = nil
                         Task { @MainActor in
@@ -2797,19 +2891,23 @@ struct RootView: View {
                 openReadingHistoryDetail(item)
             },
             onOpenStats: {
-                historyStatsPresentationID = UUID()
+                if RootNavigationMechanism.usesPathDrivenStack {
+                    navigationCoordinator.push(.readingStats)
+                } else {
+                    historyStatsPresentationID = UUID()
+                }
             },
             refreshRevision: historyRefreshRevision,
             detailZoomNamespace: historyDetailZoomNamespace
         )
-        .compatibleNavigationDestination(item: $historyTrialReaderItem) { item in
+        .compatibleNestedNavigationDestination(item: $historyTrialReaderItem) { item in
             makeHistoryTrialReaderView(for: item)
         }
-        .compatibleNavigationDestination(item: $historyDetailItem) { item in
+        .compatibleNestedNavigationDestination(item: $historyDetailItem) { item in
             makeHistoryDetailView(for: item)
                 .appZoomDestination(id: item.id, in: historyDetailZoomNamespace)
         }
-        .compatibleNavigationDestination(item: $historyStatsPresentationID) { _ in
+        .compatibleNestedNavigationDestination(item: $historyStatsPresentationID) { _ in
             ReadingStatsPage(
                 viewModel: ReadingStatsViewModel(repository: container.readingStatsRepository)
             )
@@ -2865,16 +2963,26 @@ struct RootView: View {
                 presentReaderRoute(bookID: bookID, sourceID: sourceID, locator: locator)
                 return
             }
-            let resolvedSourceType = BookRuntimeKindStore.shared.sourceType(
+            let resolvedSourceType = BookRuntimeKindStore.shared.resolvedSourceType(
                 sourceID: sourceID,
-                urls: [detailURL, chapterURL].compactMap { $0 }
-            ) ?? item.sourceType
+                bookID: bookID,
+                urls: [detailURL, chapterURL].compactMap { $0 },
+                fallbackSourceType: item.sourceType
+            )
             let kind = ReaderDestinationKind(sourceType: resolvedSourceType)
             if kind == .text, !chapterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                historyTrialReaderItem = item
+                if RootNavigationMechanism.usesPathDrivenStack {
+                    navigationCoordinator.push(.historyTrialReader(item: item))
+                } else {
+                    historyTrialReaderItem = item
+                }
             } else if let resolvedDetail = detailURL ?? ReadingDataHealth.detailURL(from: bookID),
                       !resolvedDetail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                historyDetailItem = item
+                if RootNavigationMechanism.usesPathDrivenStack {
+                    navigationCoordinator.push(.historyDetail(item: item))
+                } else {
+                    historyDetailItem = item
+                }
             } else {
                 appState.showToast(String(localized: "该记录缺少章节或详情链接，无法打开"))
             }
@@ -2940,7 +3048,11 @@ struct RootView: View {
                 appState.showToast(String(localized: "该书籍缺少详情链接"))
                 return
             }
-            historyDetailItem = item
+            if RootNavigationMechanism.usesPathDrivenStack {
+                navigationCoordinator.push(.historyDetail(item: item))
+            } else {
+                historyDetailItem = item
+            }
             return
         }
         guard let resolvedDetail = detailURL ?? ReadingDataHealth.detailURL(from: bookID),
@@ -2948,7 +3060,11 @@ struct RootView: View {
             appState.showToast(String(localized: "该记录缺少详情链接"))
             return
         }
-        historyDetailItem = item
+        if RootNavigationMechanism.usesPathDrivenStack {
+            navigationCoordinator.push(.historyDetail(item: item))
+        } else {
+            historyDetailItem = item
+        }
     }
 
     @ViewBuilder
@@ -3032,9 +3148,9 @@ struct RootView: View {
     }
 
     private func readerDestinationKind(for item: BookshelfItemViewData) -> ReaderDestinationKind {
-        ReaderDestinationKind(sourceType: BookRuntimeKindStore.shared.sourceType(
-            sourceID: item.sourceID, urls: [item.detailURL]
-        ) ?? item.sourceType)
+        // 经统一入口解析（手动模式 > 已确认正文类型 > 目录脚本声明 > 书源默认类型），
+        // 带上 bookID 与详情/目录地址；聚合源里的漫画/听书不再落进文字阅读器。
+        item.resolvedReadingDestinationKind()
     }
 
     /// 有声书统一由根视图全屏呈现（与悬浮球、详情页、目录同一入口）。返回 false 时照常推阅读页。
@@ -3051,6 +3167,61 @@ struct RootView: View {
             return
         }
         navigationCoordinator.present(.reader(bookID: bookID, sourceID: sourceID, locator: locator))
+    }
+
+    /// 根栈内二级页面（仅 iOS 16.x path 驱动时经根路由值注册渲染）。
+    /// 内容与其余系统页面内 `compatibleNestedNavigationDestination` 的 destination 保持一致。
+    @ViewBuilder
+    private func nestedRouteDestination(_ route: AppRoute) -> some View {
+        switch route {
+        case .discoverCollectionList(let entry):
+            DiscoverCollectionListPage(
+                entry: entry,
+                sourceName: discoverSourceName,
+                viewModel: discoverViewModel,
+                onSelectBook: { discoverDetailBook = $0 }
+            )
+        case .readerSourceSwitch(let item):
+            makeBookshelfDetailView(item, autoPresentSourceSwitch: true) { prepared in
+                // 关掉换源详情回到阅读器，再把目标书的新源阅读页推到根路由。
+                navigationCoordinator.pop()
+                Task { @MainActor in
+                    await bookshelfViewModel.load()
+                    guard bookshelfViewModel.books.contains(where: { $0.bookID == prepared.targetBookID }) else { return }
+                    presentReaderRoute(bookID: prepared.targetBookID, sourceID: prepared.targetSourceID)
+                }
+            }
+        case .historyTrialReader(let item):
+            makeHistoryTrialReaderView(for: item)
+        case .historyDetail(let item):
+            makeHistoryDetailView(for: item)
+                .appZoomDestination(id: item.id, in: historyDetailZoomNamespace)
+        case .readingStats:
+            ReadingStatsPage(
+                viewModel: ReadingStatsViewModel(repository: container.readingStatsRepository)
+            )
+            .hidesNavigationBarCompat(false)
+        case .meDestination(let destination):
+            MeDestinationPage(
+                destination: destination,
+                viewModel: makeMeViewModel(),
+                localLibrary: localBookLibrary,
+                sourceLibrary: sourceLibraryViewModel,
+                onNavigate: { navigationCoordinator.push($0) }
+            )
+            .environmentObject(container)
+        case .meExtra(let extra):
+            MeExtraRoutePage(
+                extra: extra,
+                viewModel: makeMeViewModel(),
+                localLibrary: localBookLibrary,
+                sourceLibrary: sourceLibraryViewModel,
+                onNavigate: { navigationCoordinator.push($0) }
+            )
+            .environmentObject(container)
+        default:
+            EmptyView()
+        }
     }
 
     @ViewBuilder
@@ -3178,21 +3349,24 @@ private struct BookshelfVideoReaderView: View {
 // MARK: - View Extensions
 
 extension View {
-    /// 根栈路由目的地注册：iOS 16.0–16.3 用值注册（`navigationDestination(for:)`，
-    /// 与 `PathBoundNavigationRoot` 的 path 驱动配对）；16.4+ / iOS 15 维持
-    /// `compatibleNavigationDestination(item:)` 的既有机制不变。
-    /// 16.0–16.3 的 isPresented 包装在主题重建 / 栈 stale 时会"置位不 push"
-    /// （点搜索、设置没反应，大退 App 才能进），值注册由栈统一按 path 内容
-    /// 重新解析，重建后自动恢复。
+    /// 根栈路由目的地注册：由 `RootNavigationMechanism.current` 决定。iOS 16.x 用值注册
+    /// （`navigationDestination(for:)`，与 `PathBoundNavigationRoot` 的 path 驱动配对）；
+    /// iOS 17+ / iOS 15 维持 `compatibleNavigationDestination(item:)` 的既有机制不变。
+    /// iOS 16 的 isPresented 包装在主题重建 / 栈 stale 时会"置位不 push"
+    /// （点搜索、设置没反应，大退 App 才能进）；16.4–16.7 的兼容包装实际是隐藏的
+    /// `NavigationLink(isActive:)`，与 NavigationStack 混用时代码驱动的 pop 会留下
+    /// 空白页。值注册由栈统一按 path 内容解析，重建后自动恢复。
     @ViewBuilder
     func rootRouteDestination(
         route: Binding<AppRoute?>,
         @ViewBuilder destination: @escaping (AppRoute) -> some View
     ) -> some View {
-        if #available(iOS 16.4, *) {
-            self.compatibleNavigationDestination(item: route, destination: destination)
-        } else if #available(iOS 16.0, *) {
-            self.navigationDestination(for: AppRoute.self, destination: destination)
+        if #available(iOS 16.0, *) {
+            if RootNavigationMechanism.usesPathDrivenStack {
+                self.navigationDestination(for: AppRoute.self, destination: destination)
+            } else {
+                self.compatibleNavigationDestination(item: route, destination: destination)
+            }
         } else {
             self.compatibleNavigationDestination(item: route, destination: destination)
         }
@@ -3263,6 +3437,25 @@ extension View {
                 .frame(width: 0, height: 0)
                 .opacity(0)
             )
+        }
+    }
+
+    /// 根栈内页面自己的二级目的地（详情页里的目录、换源、历史记录开书等）。
+    /// iOS 16.x 的根栈是 path 驱动的 `NavigationStack`，页面内再挂隐藏的
+    /// `NavigationLink(isActive:)` 属于 NavigationStack 与遗留链接混用（不支持的组合）；
+    /// 因此 path 驱动的系统上由调用方改用 `navigationCoordinator.push(route)` 走根路由值注册
+    /// （目的地在 `RootView.rootRouteDestination` 的 switch 里），这里不再挂载页面内目的地。
+    /// 其余系统（iOS 17+ 的 `navigationDestination(isPresented:)`、iOS 15 的 NavigationView）
+    /// 维持 `compatibleNavigationDestination(item:)`。
+    @ViewBuilder
+    func compatibleNestedNavigationDestination<Item, Destination: View>(
+        item: Binding<Item?>,
+        @ViewBuilder destination: @escaping (Item) -> Destination
+    ) -> some View {
+        if RootNavigationMechanism.usesPathDrivenStack {
+            self
+        } else {
+            self.compatibleNavigationDestination(item: item, destination: destination)
         }
     }
 

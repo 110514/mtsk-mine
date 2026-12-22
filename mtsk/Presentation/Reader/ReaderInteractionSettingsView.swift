@@ -364,17 +364,15 @@ struct ReaderInteractionPanelView: View {
 
         Menu {
             ForEach(availableActions) { action in
-                Button {
-                    if binding.wrappedValue != action.rawValue {
+                Toggle(isOn: Binding(
+                    get: { !isUnsupportedInCurrentContext && selected == action },
+                    set: { isOn in
+                        guard isOn, binding.wrappedValue != action.rawValue else { return }
                         AppHaptics.light()
                         binding.wrappedValue = action.rawValue
                     }
-                } label: {
-                    if !isUnsupportedInCurrentContext && selected == action {
-                        Label(action.shortTitle, systemImage: "checkmark")
-                    } else {
-                        Text(action.shortTitle)
-                    }
+                )) {
+                    Text(action.shortTitle)
                 }
             }
         } label: {

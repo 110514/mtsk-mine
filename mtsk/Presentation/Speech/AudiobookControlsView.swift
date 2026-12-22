@@ -322,14 +322,14 @@ struct ListeningToolbar: View {
         HStack(spacing: 0) {
             Menu {
                 ForEach(Self.speeds, id: \.self) { rate in
-                    Button {
-                        session.playbackRate = Float(rate)
-                    } label: {
-                        if ListeningSpeed.matches(Double(session.playbackRate), rate) {
-                            Label(Self.speedTitle(rate), systemImage: "checkmark")
-                        } else {
-                            Text(Self.speedTitle(rate))
+                    Toggle(isOn: Binding(
+                        get: { ListeningSpeed.matches(Double(session.playbackRate), rate) },
+                        set: { isOn in
+                            guard isOn else { return }
+                            session.playbackRate = Float(rate)
                         }
+                    )) {
+                        Text(Self.speedTitle(rate))
                     }
                 }
             } label: {

@@ -115,7 +115,7 @@ extension AppSkinLayout {
         listSurface: .dengxia, hairlineSeparator: .dengxia, drawerPush: .dengxia,
         rootDrawer: .dengxia, homeHeader: .dengxia, drawerSidebar: .dengxia, shelfList: .dengxia,
         shelfCover: .dengxia, shelfPlaceholder: .dengxia, localShelf: .dengxia, discoverTabs: .dengxia,
-        discoverCategory: .dengxia, searchScope: .dengxia, searchFooter: .dengxia, bookDetail: .dengxia,
+        searchScope: .dengxia, searchFooter: .dengxia, bookDetail: .dengxia,
         catalog: .dengxia, sourceSwitchPage: .dengxia, siteManager: .dengxia,
         readerBars: .dengxia, readerTutorial: .dengxia, readerFontDrawer: .dengxia, readerSettings: .dengxia,
         readerChrome: .dengxia
@@ -159,25 +159,6 @@ enum Dengxia {
     static let gutter: CGFloat = 22
     /// 进度条：陶土色细线。
     static let progressHeight: CGFloat = 2
-}
-
-/// 分区标题：小号字距放宽的灰字，下面一条发丝线。
-struct DengxiaSectionLabel: View {
-    let title: String
-    var trailing: String? = nil
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(title).kerning(1.2).appFont(size: 12, weight: .medium)
-                .foregroundStyle(InkPaper.inkSecondary)
-            Spacer(minLength: 8)
-            if let trailing {
-                Text(trailing).appFont(size: 12).foregroundStyle(InkPaper.inkTertiary)
-            }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isHeader)
-    }
 }
 
 /// 陶土色细进度线。

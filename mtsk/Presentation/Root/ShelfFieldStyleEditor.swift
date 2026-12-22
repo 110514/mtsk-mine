@@ -75,7 +75,15 @@ struct ShelfFieldStyleEditor: View {
                 // 只跟踪宽度：弹层半屏 / 全屏切换只改高度，不触发预览和表单重算。
                 if abs(newWidth - contentWidth) > 0.5 { contentWidth = newWidth }
             }
-            .background(ShelfCustomizationTheme.canvas.ignoresSafeArea())
+            .background {
+                // iOS 16：弹层里 ScrollView 叠 ignoresSafeArea 背景 + 宽度 preference 回写状态，
+                // 容易在 AttributeGraph 里反复失效重排；老系统只铺内容区底色。
+                if #available(iOS 17.0, *) {
+                    ShelfCustomizationTheme.canvas.ignoresSafeArea()
+                } else {
+                    ShelfCustomizationTheme.canvas
+                }
+            }
             .navigationTitle(field.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

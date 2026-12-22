@@ -94,15 +94,15 @@ struct DiscoverExploreControlsView: View {
         }
         return Menu {
             ForEach(item.chars, id: \.self) { option in
-                Button {
-                    AppHaptics.selection()
-                    onPerform(item, option, textDrafts)
-                } label: {
-                    if option == current {
-                        Label(option, systemImage: "checkmark")
-                    } else {
-                        Text(option)
+                Toggle(isOn: Binding(
+                    get: { option == current },
+                    set: { isOn in
+                        guard isOn else { return }
+                        AppHaptics.selection()
+                        onPerform(item, option, textDrafts)
                     }
+                )) {
+                    Text(option)
                 }
             }
         } label: {
@@ -149,7 +149,8 @@ struct DiscoverExploreControlsView: View {
             if let trailing {
                 Image(systemName: trailing)
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                    // 显式系统语义色：Menu label 内层级样式 .tertiary 会叠在强调色上发淡。
+                    .foregroundStyle(Color(.tertiaryLabel))
             }
         }
         .padding(.horizontal, 10)

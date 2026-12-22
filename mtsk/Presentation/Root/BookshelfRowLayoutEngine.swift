@@ -74,22 +74,23 @@ enum ShelfRowLayoutEngine {
             lines: lines, canvasWidth: baseWidth, preferredGap: preferredGap
         )
 
-        let heights = lines.map { $0.map(\.size.height).max() ?? 0 }
-        let content = heights.reduce(0, +)
+        // 整行所有可见字段共用同一个字段高度（本行最高的文本块），行距也按该高度推进，
+        // 避免同一行内不同字号字段的选框高度、上下边缘不一致，例如本地 PDF 的书名 / 阅读进度 / 读到章节。
+        let lineHeights = lines.map { $0.map(\.size.height).max() ?? 0 }
+        let fieldHeight = lineHeights.max() ?? 0
         let gaps = CGFloat(max(0, lines.count - 1))
         let spacing = CGFloat(configuration.lineSpacing)
         let height = max(ShelfRowLayoutResult.baseInfoHeight,
-                         topContentInset + content + gaps * spacing)
+                         topContentInset + fieldHeight * CGFloat(lines.count) + gaps * spacing)
         var y = topContentInset
         var blocks: [ShelfRowBlockFrame] = []
         var separators: [CGRect] = []
-        for (line, lineHeight) in zip(lines, heights) {
+        for (line, lineHeight) in zip(lines, lineHeights) {
             let gap = gapWidth(configuration.separator, count: line.count, width: width)
             let available = width - CGFloat(line.count - 1) * gap
             let widths = distribute(line, available: available)
             var x: CGFloat = 0
             for (index, entry) in line.enumerated() {
-                let size = entry.size
                 let w = widths[index]
                 if entry.trailing {
                     // 靠右字段即使独占一行也贴住右边缘。
@@ -97,16 +98,17 @@ enum ShelfRowLayoutEngine {
                 } else if index > 0 {
                     if configuration.separator == .dot, gap >= 6 {
                         let h = min(lineHeight, 16)
-                        separators.append(CGRect(x: x + (gap - 6) / 2, y: y + (lineHeight - h) / 2,
+                        separators.append(CGRect(x: x + (gap - 6) / 2, y: y + (fieldHeight - h) / 2,
                                                  width: 6, height: h))
                     }
                     x += gap
                 }
-                let frame = CGRect(x: x, y: y + (lineHeight - size.height) / 2, width: w, height: size.height)
+                // 各字段文字仍在统一的字段框内垂直居中，同一行字段的框高度与上下边缘因此完全一致。
+                let frame = CGRect(x: x, y: y, width: w, height: fieldHeight)
                 blocks.append(ShelfRowBlockFrame(field: entry.field, style: entry.style, text: entry.text, frame: frame))
                 x += w
             }
-            y += lineHeight + spacing
+            y += fieldHeight + spacing
         }
         return ShelfRowLayoutResult(infoWidth: width, infoHeight: height, blocks: blocks, separators: separators,
                                     isExpanded: width > baseWidth + 0.5)

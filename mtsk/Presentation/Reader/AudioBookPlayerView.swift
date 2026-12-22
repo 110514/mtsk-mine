@@ -38,7 +38,16 @@ struct AudioBookPlayerView: View {
                     Text(viewModel.bookTitle)
                         .appChromeFont(size: 22, weight: .semibold)
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .multilineTextAlignment(.center)
+                        .modifier(AppTitleSafeRange(
+                            text: viewModel.bookTitle,
+                            designSize: 22,
+                            weight: .semibold,
+                            dynamicTypeCap: AppScaledFont.chromeCap,
+                            preferredLines: 1,
+                            scaleFloor: 0.75,
+                            maxLines: 3
+                        ))
                     if let author = viewModel.bookAuthor, !author.isEmpty {
                         Text(author)
                             .appChromeFont(size: 15)
@@ -120,11 +129,10 @@ struct AudioBookPlayerView: View {
                 Button {
                     viewModel.setSleepTimer(item.option)
                 } label: {
-                    if viewModel.sleepTimerOption == item.option {
-                        Label(item.title, systemImage: "checkmark")
-                    } else {
-                        Text(item.title)
-                    }
+                    Label(
+                        item.title,
+                        systemImage: viewModel.sleepTimerOption == item.option ? "checkmark.circle.fill" : "circle"
+                    )
                 }
             }
             Button("取消", role: .cancel) {}
@@ -266,14 +274,14 @@ struct AudioBookPlayerView: View {
         HStack(spacing: 0) {
             Menu {
                 ForEach(Self.speeds, id: \.self) { rate in
-                    Button {
-                        viewModel.setRate(Float(rate))
-                    } label: {
-                        if ListeningSpeed.matches(Double(viewModel.playbackRate), rate) {
-                            Label(ListeningToolbar.speedTitle(rate), systemImage: "checkmark")
-                        } else {
-                            Text(ListeningToolbar.speedTitle(rate))
+                    Toggle(isOn: Binding(
+                        get: { ListeningSpeed.matches(Double(viewModel.playbackRate), rate) },
+                        set: { isOn in
+                            guard isOn else { return }
+                            viewModel.setRate(Float(rate))
                         }
+                    )) {
+                        Text(ListeningToolbar.speedTitle(rate))
                     }
                 }
             } label: {

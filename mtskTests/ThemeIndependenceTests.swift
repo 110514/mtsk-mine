@@ -285,6 +285,39 @@ final class ThemeIndependenceTests: XCTestCase {
         XCTAssertEqual(DiscoverAppearanceKind.active.tabBarStyle, .capsule)
     }
 
+    func testDiscoverAppearancePropertiesMatchTheirVariants() {
+        let previous = AppTheme.current
+        defer { AppTheme.current = previous }
+
+        AppTheme.current = AppTheme.classic
+        XCTAssertFalse(DiscoverAppearanceKind.active.keepsActionsInSourceRow)
+        XCTAssertTrue(DiscoverAppearanceKind.active.usesGroupedCategoryFlow)
+        XCTAssertFalse(DiscoverAppearanceKind.active.highlightsSelectedCategory)
+        XCTAssertFalse(DiscoverAppearanceKind.active.usesSpreadHeroCard)
+        XCTAssertFalse(DiscoverAppearanceKind.active.usesCircularCollectionTopBarButtons)
+
+        AppTheme.current = AppTheme.refined
+        XCTAssertFalse(DiscoverAppearanceKind.active.keepsActionsInSourceRow)
+        XCTAssertTrue(DiscoverAppearanceKind.active.usesGroupedCategoryFlow)
+        XCTAssertTrue(DiscoverAppearanceKind.active.highlightsSelectedCategory)
+        XCTAssertFalse(DiscoverAppearanceKind.active.usesSpreadHeroCard)
+        XCTAssertFalse(DiscoverAppearanceKind.active.usesCircularCollectionTopBarButtons)
+
+        AppTheme.current = AppTheme.dengxia
+        XCTAssertTrue(DiscoverAppearanceKind.active.keepsActionsInSourceRow)
+        XCTAssertFalse(DiscoverAppearanceKind.active.usesGroupedCategoryFlow)
+        XCTAssertFalse(DiscoverAppearanceKind.active.highlightsSelectedCategory)
+        XCTAssertFalse(DiscoverAppearanceKind.active.usesSpreadHeroCard)
+        XCTAssertTrue(DiscoverAppearanceKind.active.usesCircularCollectionTopBarButtons)
+
+        AppTheme.current = AppTheme.yelan
+        XCTAssertFalse(DiscoverAppearanceKind.active.keepsActionsInSourceRow)
+        XCTAssertFalse(DiscoverAppearanceKind.active.usesGroupedCategoryFlow)
+        XCTAssertFalse(DiscoverAppearanceKind.active.highlightsSelectedCategory)
+        XCTAssertTrue(DiscoverAppearanceKind.active.usesSpreadHeroCard)
+        XCTAssertTrue(DiscoverAppearanceKind.active.usesCircularCollectionTopBarButtons)
+    }
+
     func testMixedImportedLayoutResolvesComponentKindsIndependently() throws {
         let previous = AppTheme.current
         defer { AppTheme.current = previous }

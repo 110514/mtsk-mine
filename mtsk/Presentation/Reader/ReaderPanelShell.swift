@@ -21,7 +21,6 @@ struct ReaderPanelShell<Content: View>: View {
     var toolbarHeight: CGFloat = 0
     /// 卡片底边再上抬的距离。
     var bottomOffset: CGFloat = 0
-    let animation: Animation
     var cardAccessibilityIdentifier: String? = nil
     var contentAccessibilityIdentifier: String? = "reader.panel.content"
     @ViewBuilder let content: () -> Content
@@ -52,13 +51,13 @@ struct ReaderPanelShell<Content: View>: View {
                     .clipped()
                     .optionalAccessibilityIdentifier(contentAccessibilityIdentifier)
                 }
+                .padding(.bottom, ReaderPanelMotion.seamOverlap)
                 .modifier(InkPanelCardShell())
                 .optionalAccessibilityIdentifier(cardAccessibilityIdentifier)
                 .padding(.leading, horizontalInsets.leading)
                 .padding(.trailing, horizontalInsets.trailing)
                 .padding(.bottom, bottomOffset)
             }
-            .animation(animation, value: allocation.outerHeight)
             .clipped()
         }
         .ignoresSafeArea(edges: .bottom)

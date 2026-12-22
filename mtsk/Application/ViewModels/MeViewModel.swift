@@ -717,6 +717,7 @@ enum BackupConstants {
         "tr_showFProgress": .bool,
         "tr_useLongPress": .bool,
         ReaderSelectionMenuConfiguration.storageKey: .string,
+        DrawerMenuConfiguration.storageKey: .string,
         "search_showHis": .bool,
         "search_showRel": .bool,
         "search_showFilterTip": .bool,
@@ -843,6 +844,30 @@ enum MeDestination: String, CaseIterable, Identifiable, Hashable, Codable, Senda
             return "info.circle"
         case .readingStats:
             return "chart.bar"
+        }
+    }
+}
+
+/// 设置页的二级页面（iOS 16.x 根栈 path 驱动时经根路由值注册推入）。
+/// 这些页面原来挂在设置页的隐藏 `NavigationLink` 上；在 `NavigationStack(path:)`
+/// 里混用会导致布局环 / 卡死（见 `RootNavigationMechanism`）。
+enum MeExtraRoute: String, Hashable, Codable, Sendable {
+    case themeManager
+    case appIconSettings
+    case ttsConfig
+    case readerInteraction
+    case voicePackManager
+    case configTransfer
+    case cloudBackupSources
+    case cloudBackupBookshelf
+    case cloudBackupReadingHistory
+
+    var backupCategory: BackupContentCategory? {
+        switch self {
+        case .cloudBackupSources: return .sources
+        case .cloudBackupBookshelf: return .bookshelf
+        case .cloudBackupReadingHistory: return .readingHistory
+        default: return nil
         }
     }
 }

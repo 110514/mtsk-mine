@@ -48,3 +48,29 @@ enum ReaderDestinationKind: Equatable {
 
     var isVideo: Bool { self == .video }
 }
+
+extension BookshelfItemViewData {
+    /// 缓存里的自动识别阅读类型（书源级手动模式 > 已确认正文类型 > 目录脚本声明）；未识别到返回 nil。
+    @MainActor
+    func cachedReadingSourceType(using store: BookRuntimeKindStore? = nil) -> String? {
+        (store ?? BookRuntimeKindStore.shared)
+            .sourceType(sourceID: sourceID, bookID: bookID, urls: readingModeLookupURLs)
+    }
+
+    /// 书架行解析后的阅读类型：自动识别结果优先，未识别时回退书架行自带的书源默认类型。
+    /// 书架打开、续读卡、历史列表与 CarPlay 共用这一处，避免各处漏传 `bookID` / 目录地址。
+    @MainActor
+    func resolvedReadingSourceType(using store: BookRuntimeKindStore? = nil) -> String? {
+        (store ?? BookRuntimeKindStore.shared).resolvedSourceType(
+            sourceID: sourceID,
+            bookID: bookID,
+            urls: readingModeLookupURLs,
+            fallbackSourceType: sourceType
+        )
+    }
+
+    @MainActor
+    func resolvedReadingDestinationKind(using store: BookRuntimeKindStore? = nil) -> ReaderDestinationKind {
+        ReaderDestinationKind(sourceType: resolvedReadingSourceType(using: store))
+    }
+}

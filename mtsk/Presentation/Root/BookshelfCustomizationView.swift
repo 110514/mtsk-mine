@@ -35,23 +35,25 @@ struct BookshelfCustomizationView: View {
             )
             let canPin = presentation.rowHeight + 44 < proxy.size.height * 0.46
             ScrollView {
-                LazyVStack(spacing: 0, pinnedViews: canPin ? [.sectionHeaders] : []) {
-                    Section {
-                        VStack(alignment: .leading, spacing: 16) {
-                            presets(availableWidth: min(width, 560) - 32)
-                            lineEditor
-                            spacingOptions
-                            libraryActions
+                if #available(iOS 17.0, *) {
+                    LazyVStack(spacing: 0, pinnedViews: canPin ? [.sectionHeaders] : []) {
+                        Section {
+                            customizationForm(availableWidth: width)
+                        } header: {
+                            preview(width: width, presentation: presentation)
                         }
-                        .padding(16)
-                        .frame(maxWidth: 560)
-                        .frame(maxWidth: .infinity)
-                    } header: {
+                    }
+                } else {
+                    // iOS 16（16.5.1 真机复现）：NavigationStack 里 LazyVStack 吸顶分区头会反复
+                    // 重排滚动位置（AttributeGraph 布局循环，主线程占满被 watchdog 杀掉）。
+                    // 老系统改为普通 VStack 滚动，预览随内容滚走。
+                    VStack(spacing: 0) {
                         preview(width: width, presentation: presentation)
+                        customizationForm(availableWidth: width)
                     }
                 }
             }
-            .background(ShelfCustomizationTheme.canvas.ignoresSafeArea())
+            .appCanvasBackgroundCompat(ShelfCustomizationTheme.canvas)
         }
         .tint(ShelfCustomizationTheme.accent)
         .navigationTitle("书架自定义")
@@ -102,6 +104,19 @@ struct BookshelfCustomizationView: View {
         .alert("样式未保存", isPresented: $failedToSave) {
             Button("好", role: .cancel) {}
         } message: { Text("请检查样式后重试，草稿会留在当前页面。") }
+    }
+
+    @ViewBuilder
+    private func customizationForm(availableWidth width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            presets(availableWidth: min(width, 560) - 32)
+            lineEditor
+            spacingOptions
+            libraryActions
+        }
+        .padding(16)
+        .frame(maxWidth: 560)
+        .frame(maxWidth: .infinity)
     }
 
     @ViewBuilder

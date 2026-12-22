@@ -172,7 +172,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     /// 下拉更新的结果提示（装配层转给全局 toast）。
     var onToast: ((String) -> Void)? = nil
     var onToggleDisplayMode: (() -> Void)? = nil
-    var importActions: HomeImportActions? = nil
     var onCreateGroupAndMoveOnline: ((String) -> Void)? = nil
     var onCreateGroupAndMoveLocal: ((String) -> Void)? = nil
     /// 第三个参数非空时：详情页是从书架阅读器里的「换源」推进来的，换源成功把结果交回这里，
@@ -632,6 +631,7 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         let count = filteredBooks.count + filteredLocalBooks.count
         let showsHeaderSort = ThemePresentationDefaults.active.bookshelfSortPlacement == .header
         let showsActions = showsShelfTopActions || isEditing
+        // 导入入口统一由根视图顶栏右侧的「+」菜单提供，刊头不再重复放置加号。
         return Group {
             switch ShelfCoverAppearanceKind.active.headerStyle {
             case .masthead:
@@ -647,10 +647,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                         .accessibilityIdentifier("bookshelf.activeGroup.banner")
                     } else {
                         DengxiaHeading(title: shelfDisplayTitle, count: String(localized: "\(count) 本"))
-                    }
-                } importMenu: {
-                    shelfImportMenu {
-                        BookshelfDengxiaHeaderIconLabel(systemImage: "plus", iconSize: 15)
                     }
                 } sort: {
                     if showsHeaderSort {
@@ -701,21 +697,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
                     .topShelfActionVisibility(showsActions)
                 }
             }
-        }
-    }
-
-    @ViewBuilder
-    private func shelfImportMenu<MenuLabel: View>(
-        @ViewBuilder label: () -> MenuLabel
-    ) -> some View {
-        if let importActions {
-            Menu {
-                HomeImportMenuItems(actions: importActions)
-            } label: {
-                label()
-            }
-            .accessibilityLabel("导入与书源管理")
-            .accessibilityIdentifier("root.siteManager.button")
         }
     }
 
@@ -846,58 +827,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         .accessibilityIdentifier("bookshelf.activeGroup.banner")
     }
 
-    /// 列表模式：手机上单列；iPad 等宽屏按最小列宽自动分成多列，行样式不变，
-    /// 避免一行拉满 800pt 只在左边放一本书。
-    @ViewBuilder
-    private func listView() -> some View {
-        if ShelfListAppearanceKind.active.usesInkLayout {
-            LazyVGrid(columns: listColumns, alignment: .leading, spacing: 0) {
-                ForEach(Array(filteredBooks.enumerated()), id: \.element.id) { index, item in
-                    listItem(item)
-                        .inkStaggeredAppear(index: index, enabled: AppSkinBehavior.active.staggeredShelfAppear && !hasRevealedRows)
-                }
-            }
-            .background(ShelfListAppearanceKind.active.hasTransparentBackground ? Color.clear : InkPaper.canvas)
-            .padding(.top, AppSpacing.xSmall)
-            .padding(.bottom, AppSpacing.large)
-            .onAppear {
-                // 只有第一次进入书架播放浮入；之后切书架、回到首页都直接显示。
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 1_200_000_000)
-                    hasRevealedRows = true
-                }
-            }
-        } else {
-            LazyVGrid(columns: listColumns, alignment: .leading, spacing: 0) {
-                ForEach(filteredBooks) { item in
-                    listItem(item)
-                }
-            }
-            .background(Color(.systemBackground))
-            .padding(.top, AppSpacing.xSmall)
-            .padding(.bottom, AppSpacing.large)
-        }
-    }
-
-    private func coverView() -> some View {
-        let fullColor = ShelfCoverAppearanceKind.active.usesFullColorCoverGrid
-        return BookshelfCoverGrid(viewportWidth: viewportWidth) { preset in
-            ForEach(Array(filteredBooks.enumerated()), id: \.element.id) { index, item in
-                coverItem(item, preset: preset)
-                    .inkStaggeredAppear(index: index, enabled: !fullColor && AppSkinBehavior.active.staggeredShelfAppear && !hasRevealedRows)
-            }
-        }
-        .padding(.bottom, AppSpacing.extraLarge)
-        .onAppear {
-            // 和列表一样只在第一次出现时浮入；懒加载的格子滚回来不再重播。
-            guard !fullColor, AppSkinBehavior.active.staggeredShelfAppear, !hasRevealedRows else { return }
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                hasRevealedRows = true
-            }
-        }
-    }
-
     private func fullColorCard(_ item: BookshelfItemViewData, preset: AppBookCoverPreset) -> some View {
         let appearance = ShelfCoverAppearanceKind.active
         let card = VStack(alignment: .leading, spacing: 7) {
@@ -942,10 +871,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         }
         .frame(width: preset.width, alignment: .leading)
         return card
-    }
-
-    private var listColumns: [GridItem] {
-        ShelfCustomRowMetrics.columns(for: viewportWidth)
     }
 
     private var sortMode: BookshelfSortMode {
@@ -1071,10 +996,14 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
         }
         // 书架行只带目录摘要：没预载完整目录的书先从缓存读一份（一次解码），开书时目录完整、离线也能翻章。
         // 目录长的书还要在后台建好目录快照，不让阅读器在主线程上建。
-        if viewModel.needsPreparationBeforeOpening(item) {
+        // 默认会进文字阅读器、但还没自动识别过类型的书（聚合源漫画/听书），先等目录脚本声明类型再选阅读器。
+        if viewModel.needsPreparationBeforeOpening(item) || viewModel.needsMediaTypeResolution(for: item) {
             transitioningBookID = item.bookID
             Task { @MainActor in
-                let ready = await viewModel.itemReadyForOpening(item)
+                let resolved = await viewModel.resolveMediaTypeBeforeOpening(item)
+                let ready = viewModel.needsPreparationBeforeOpening(resolved)
+                    ? await viewModel.itemReadyForOpening(resolved)
+                    : resolved
                 transitioningBookID = nil
                 presentReader(ready)
             }
@@ -1350,12 +1279,9 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
     }
 
     private func resolvedSourceType(for item: BookshelfItemViewData) -> String? {
+        // 读 revision 是为了让 SwiftUI 在书源级阅读模式变化时重算。
         _ = readingModeOverrides.revision
-        return BookRuntimeKindStore.shared.sourceType(
-            sourceID: item.sourceID,
-            bookID: item.bookID,
-            urls: [item.detailURL]
-        ) ?? item.sourceType
+        return item.resolvedReadingSourceType()
     }
 
     private func isAudioBook(_ item: BookshelfItemViewData) -> Bool {

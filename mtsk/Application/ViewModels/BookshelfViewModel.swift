@@ -59,6 +59,8 @@ final class BookshelfViewModel: ObservableObject {
     private let bookExtraRepository: BookExtraRepositoryProtocol?
     private let removeBookFromBookshelfUseCase: RemoveBookFromBookshelfUseCase
     private let commitPreparedSourceSwitchUseCase: any CommitPreparedSourceSwitchUseCaseProtocol
+    /// 打开前自动识别阅读类型时读书源规则用（判断目录是否声明 book.type）。
+    private let sourceRepository: SourceRepositoryProtocol?
 
     init(
         fetchBookshelfUseCase: FetchBookshelfUseCase,
@@ -70,7 +72,8 @@ final class BookshelfViewModel: ObservableObject {
         progressRepository: ProgressRepositoryProtocol,
         removeBookFromBookshelfUseCase: RemoveBookFromBookshelfUseCase,
         commitPreparedSourceSwitchUseCase: any CommitPreparedSourceSwitchUseCaseProtocol,
-        bookExtraRepository: BookExtraRepositoryProtocol? = nil
+        bookExtraRepository: BookExtraRepositoryProtocol? = nil,
+        sourceRepository: SourceRepositoryProtocol? = nil
     ) {
         self.fetchBookshelfUseCase = fetchBookshelfUseCase
         self.searchBooksUseCase = searchBooksUseCase
@@ -82,6 +85,7 @@ final class BookshelfViewModel: ObservableObject {
         self.removeBookFromBookshelfUseCase = removeBookFromBookshelfUseCase
         self.commitPreparedSourceSwitchUseCase = commitPreparedSourceSwitchUseCase
         self.bookExtraRepository = bookExtraRepository
+        self.sourceRepository = sourceRepository
     }
 
     /// 请求重载书架（合并成串的请求）。`onLoaded` 在覆盖了这次请求的那次加载完成后调用。
@@ -178,12 +182,7 @@ final class BookshelfViewModel: ObservableObject {
         catalogHydrationTask?.cancel()
         let targets = books.enumerated()
             .filter { index, item in
-                let resolvedType = BookRuntimeKindStore.shared.sourceType(
-                    sourceID: item.sourceID,
-                    bookID: item.bookID,
-                    urls: [item.detailURL]
-                ) ?? item.sourceType
-                return index < Self.hydratedCatalogCount || ReaderDestinationKind(sourceType: resolvedType) == .comic
+                return index < Self.hydratedCatalogCount || item.resolvedReadingDestinationKind() == .comic
                     || item.comicChapterFinished != nil
             }
             .map(\.element)
@@ -201,6 +200,84 @@ final class BookshelfViewModel: ObservableObject {
                 self.books[index].attachCachedChapters(chapters)
             }
         }
+    }
+
+    /// 这本书的阅读类型还没被自动识别过（无手动模式 / 已确认正文 / 脚本声明缓存），
+    /// 且默认会落到文字阅读器：打开前需先跑一次书源脚本类型探测。
+    func needsMediaTypeResolution(for item: BookshelfItemViewData) -> Bool {
+        guard sourceRepository != nil else { return false }
+        let store = BookRuntimeKindStore.shared
+        if item.cachedReadingSourceType(using: store) != nil { return false }
+        if store.wasChecked(sourceID: item.sourceID, urls: item.readingModeLookupURLs) { return false }
+        return ReaderDestinationKind(sourceType: item.sourceType) == .text
+    }
+
+    /// 打开阅读器前补跑目录脚本的类型声明（聚合源里按书标成漫画 / 听书的书），
+    /// 与详情页「开始阅读」共用 `BookMediaTypeAutoResolver` 的判定；普通书源只查一次规则，不发请求。
+    func resolveMediaTypeBeforeOpening(_ item: BookshelfItemViewData) async -> BookshelfItemViewData {
+        guard needsMediaTypeResolution(for: item), let sourceRepository else { return item }
+        let resolver = BookMediaTypeAutoResolver(
+            sourceRepository: sourceRepository,
+            fetchChapterListUseCase: fetchChapterListUseCase
+        )
+        // 先看规则：只有目录规则里写了 book.type 的聚合源才需要取详情补上下文、跑目录开头。
+        guard await resolver.sourceDeclaresBookType(sourceID: item.sourceID) else { return item }
+        var tocURL = (item.cachedChapterListURL ?? item.detailURL ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tocURL.isEmpty else { return item }
+        var bookContext = scriptBookContext(item: item, detail: nil, tocURL: tocURL)
+        var lookupURLs = item.readingModeLookupURLs
+        if let detailURL = item.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines), !detailURL.isEmpty,
+           let (detail, _) = try? await fetchBookDetailUseCase.execute(
+               sourceID: item.sourceID, detailURL: detailURL, book: bookContext
+           ) {
+            let resolvedTOC = preferredChapterListURL(for: detail, fallback: detailURL)
+            if !resolvedTOC.isEmpty { tocURL = resolvedTOC }
+            bookContext = scriptBookContext(item: item, detail: detail, tocURL: tocURL)
+            // 查类型时把详情给出的目录/详情地址也带上，保证脚本记下的键总能命中。
+            lookupURLs = [item.detailURL, detail.chapterListUrl, detail.url, resolvedTOC, item.cachedChapterListURL]
+        }
+        await resolver.detectScriptDeclaredTypeIfNeeded(
+            sourceID: item.sourceID,
+            bookID: item.bookID,
+            urls: lookupURLs,
+            chapterListURL: tocURL,
+            bookContext: bookContext
+        )
+        return item
+    }
+
+    /// 书源目录脚本用的 `book` 上下文（对齐详情页 `BookDetailViewModel.legadoBookContext` 的主要字段）。
+    private func scriptBookContext(
+        item: BookshelfItemViewData,
+        detail: BookDetailModel?,
+        tocURL: String
+    ) -> [String: String] {
+        let fallbackTitle = (item.originalTitle ?? item.title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (detail?.displayTitle ?? fallbackTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+        var book: [String: String] = [
+            "bookUrl": detail?.url ?? item.detailURL ?? tocURL,
+            "tocUrl": tocURL
+        ]
+        if !title.isEmpty {
+            book["bookName"] = title
+            book["name"] = title
+            book["title"] = title
+        }
+        if let author = detail?.author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
+            book["author"] = author
+        }
+        if let infoHtml = detail?.infoHtml?.trimmingCharacters(in: .whitespacesAndNewlines), !infoHtml.isEmpty {
+            book["infoHtml"] = infoHtml
+        }
+        if let tocHtml = detail?.tocHtml?.trimmingCharacters(in: .whitespacesAndNewlines), !tocHtml.isEmpty {
+            book["tocHtml"] = tocHtml
+        }
+        if let category = detail?.category?.trimmingCharacters(in: .whitespacesAndNewlines), !category.isEmpty {
+            book["kind"] = category
+            book["category"] = category
+        }
+        return book.filter { !$0.value.isEmpty }
     }
 
     /// 打开前要不要先走 `itemReadyForOpening`：还没补上完整目录，或者目录长到该在后台建快照。

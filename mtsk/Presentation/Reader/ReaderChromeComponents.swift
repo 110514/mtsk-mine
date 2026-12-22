@@ -19,9 +19,8 @@ extension View {
     }
 }
 
+/// 经典皮肤底栏按钮（纸墨皮肤由 `ReaderBottomBar` 的 `InkReaderBarIcon` 分支负责，皮肤判定统一走 `readerBars.isInk`）。
 struct ReaderBottomToolbarButton: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     let title: String
     let assetName: String
     let selectedAssetName: String
@@ -32,53 +31,7 @@ struct ReaderBottomToolbarButton: View {
     /// 可选测试标识（文字阅读器传 nil；漫画透传 comic.tab.*）。
     var accessibilityID: String? = nil
 
-    @ViewBuilder
     var body: some View {
-        if AppSkinLayout.active.readerChrome.isInk {
-            inkBody
-        } else {
-            classicBody
-        }
-    }
-
-    /// 新版：线性 SF 图标 + 小字；选中时图标落在一枚朱砂浅底胶囊里。
-    private var inkBody: some View {
-        Button(action: action) {
-            VStack(spacing: 3) {
-                Group {
-                    if let symbol = InkReader.symbol(forAsset: assetName) {
-                        Image(systemName: symbol)
-                            .font(.system(size: 18, weight: isSelected ? .semibold : .regular))
-                    } else {
-                        Image(isSelected ? selectedAssetName : assetName)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 24, height: 24)
-                    }
-                }
-                .frame(width: 48, height: 28)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(InkReader.accentSoft)
-                        .opacity(isSelected ? 1 : 0)
-                        .scaleEffect(isSelected ? 1 : 0.6)
-                )
-                Text(title)
-                    .appChromeFont(size: 11, weight: isSelected ? .semibold : .regular)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .foregroundStyle(isSelected ? InkReader.accent : InkReader.secondary)
-            .animation(reduceMotion ? nil : InkReader.selectSpring, value: isSelected)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(InkReaderPressStyle())
-        .frame(maxWidth: .infinity, minHeight: ReadingChromeStyle.toolbarHeight)
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .optionalAccessibilityIdentifier(accessibilityID)
-    }
-
-    private var classicBody: some View {
         Button(action: action) {
             VStack(spacing: 2) {
                 Image(isSelected ? selectedAssetName : assetName)
@@ -155,7 +108,8 @@ struct ReaderBottomChapterStepper: View {
 
     @ViewBuilder
     var body: some View {
-        if AppSkinLayout.active.readerChrome.isInk {
+        // 底栏部件统一按 `readerBars` 判定皮肤，避免与 `ReaderBottomBar` 各自读不同字段。
+        if AppSkinLayout.active.readerBars.isInk {
             inkBody
         } else {
             classicBody
@@ -329,7 +283,7 @@ struct ReaderToolbarProgressSlider: View {
 
     @ViewBuilder
     private var sliderBody: some View {
-        if AppSkinLayout.active.readerChrome.isInk {
+        if AppSkinLayout.active.readerBars.isInk {
             inkSlider
         } else {
             classicSlider

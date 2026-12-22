@@ -2,10 +2,22 @@ import Foundation
 import UniformTypeIdentifiers
 
 enum SourceImportFileTypes {
-    /// Keep both source pickers consistent. Data/text remain available for legacy source formats.
+    /// 香色书源包（与导出侧、Info.plist 的 `xsreader.config.xbs` 是同一个类型标识）。
+    static let xbs = SourceExportBuilder.xbsType
+
+    /// 书源管理的文件选择器。Data/text remain available for legacy source formats.
     static var contentTypes: [UTType] {
-        var types: [UTType] = [.json, .javaScript, .plainText, .data]
-        if let xbs = UTType(filenameExtension: "xbs") { types.append(xbs) }
+        [.json, .javaScript, .plainText, .data, xbs]
+    }
+
+    /// 书架右上角「导入书籍或书源」：本地书格式 + 书源格式（JSON / Legado 单文件 JS / 香色 XBS）。
+    /// 保留 `.data`：微信、QQ、网盘转存来的 `.xbs` 常拿不到声明的类型，只列具体类型会被置灰选不了；
+    /// 选中后统一交给 `ExternalFileImportKind` 按扩展名分流，不支持的格式会提示。
+    static var bookOrSourceContentTypes: [UTType] {
+        var types = LocalBook.importTypes
+        for type in contentTypes where !types.contains(type) {
+            types.append(type)
+        }
         return types
     }
 }
@@ -180,20 +192,6 @@ enum ExternalJSONStructureInspector {
             return nil
         }
         return inspection
-    }
-
-    static func inspect(
-        data: Data,
-        maximumBytes: Int = BackupConstants.maxDataBytes
-    ) -> Inspection? {
-        guard !data.isEmpty, maximumBytes > 0 else { return nil }
-        let bounded = data.prefix(maximumBytes)
-        var scanner = StreamingScanner()
-        bounded.withUnsafeBytes { rawBuffer in
-            let bytes = rawBuffer.bindMemory(to: UInt8.self)
-            scanner.feed(bytes)
-        }
-        return scanner.result
     }
 
     private static func inspectCoordinatedFile(at url: URL, maximumBytes: Int) -> Inspection? {

@@ -13,6 +13,15 @@ import SwiftUI
 /// 终结旧“OpenAI Key 写进 MiniMax / 切 MiMo 删 Key”串扰；豆包按 schema 出完整字段。
 struct TTSConfigSettingsView: View {
     @Environment(\.dismiss) private var dismiss
+    /// iOS 16.x path 根栈上「语音包管理」经根路由推入；其余系统沿用页面内 NavigationLink。
+    var onOpenVoicePackManager: (() -> Void)? = nil
+    private var usesRootRouteNavigation: Bool {
+        RootNavigationMechanism.usesPathDrivenStack && onOpenVoicePackManager != nil
+    }
+
+    init(onOpenVoicePackManager: (() -> Void)? = nil) {
+        self.onOpenVoicePackManager = onOpenVoicePackManager
+    }
     @ObservedObject private var store = TTSProfileStore.shared
     @ObservedObject private var session = ReadAloudSessionStore.shared
     @AppStorage(ReadAloudPositionPreference.defaultsKey) private var positionPreference = ReadAloudPositionPreference.ask
@@ -266,37 +275,50 @@ struct TTSConfigSettingsView: View {
 
     private var voicePackSection: some View {
         Section(header: Text("语音包")) {
-            NavigationLink {
-                VoicePackManagerView()
-            } label: {
-                HStack(spacing: AppSpacing.compact) {
-                    settingsIcon("waveform.and.mic", isSelected: store.activeProfile.isImportedVoicePack)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("语音包管理")
-                            .appChromeFont(size: 15, weight: .medium)
-                            .foregroundStyle(InkPaper.primaryText)
-                        if store.activeProfile.isImportedVoicePack {
-                            Text("当前使用：\(store.activeProfile.name)")
-                                .appChromeFont(size: 12)
-                                .foregroundStyle(XiangseStyle.readerAccent)
-                        } else {
-                            Text("已导入 \(store.importedVoicePacks.count) 个 · 支持 Legado httpTTS、链接、剪贴板")
-                                .appChromeFont(size: 12)
-                                .foregroundStyle(InkPaper.secondaryText)
-                        }
-                    }
-
-                    Spacer()
-
-                    if !allowsCustomThirdParty {
-                        PremiumFeatureBadge()
-                    } else if store.activeProfile.isImportedVoicePack {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(XiangseStyle.readerAccent)
-                            .appChromeFont(size: 18)
-                    }
+            if usesRootRouteNavigation {
+                Button {
+                    onOpenVoicePackManager?()
+                } label: {
+                    voicePackRowLabel
                 }
+                .buttonStyle(AppRowHighlightButtonStyle())
+            } else {
+                NavigationLink {
+                    VoicePackManagerView()
+                } label: {
+                    voicePackRowLabel
+                }
+            }
+        }
+    }
+
+    private var voicePackRowLabel: some View {
+        HStack(spacing: AppSpacing.compact) {
+            settingsIcon("waveform.and.mic", isSelected: store.activeProfile.isImportedVoicePack)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("语音包管理")
+                    .appChromeFont(size: 15, weight: .medium)
+                    .foregroundStyle(InkPaper.primaryText)
+                if store.activeProfile.isImportedVoicePack {
+                    Text("当前使用：\(store.activeProfile.name)")
+                        .appChromeFont(size: 12)
+                        .foregroundStyle(XiangseStyle.readerAccent)
+                } else {
+                    Text("已导入 \(store.importedVoicePacks.count) 个 · 支持 Legado httpTTS、链接、剪贴板")
+                        .appChromeFont(size: 12)
+                        .foregroundStyle(InkPaper.secondaryText)
+                }
+            }
+
+            Spacer()
+
+            if !allowsCustomThirdParty {
+                PremiumFeatureBadge()
+            } else if store.activeProfile.isImportedVoicePack {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(XiangseStyle.readerAccent)
+                    .appChromeFont(size: 18)
             }
         }
     }
@@ -429,12 +451,24 @@ struct TTSConfigSettingsView: View {
                                 .lineLimit(2)
                         }
                     }
-                    NavigationLink("切换 / 管理语音包") {
-                        VoicePackManagerView()
+                    if usesRootRouteNavigation {
+                        Button("切换 / 管理语音包") {
+                            onOpenVoicePackManager?()
+                        }
+                    } else {
+                        NavigationLink("切换 / 管理语音包") {
+                            VoicePackManagerView()
+                        }
                     }
                 } else {
-                    NavigationLink("选择或导入语音包") {
-                        VoicePackManagerView()
+                    if usesRootRouteNavigation {
+                        Button("选择或导入语音包") {
+                            onOpenVoicePackManager?()
+                        }
+                    } else {
+                        NavigationLink("选择或导入语音包") {
+                            VoicePackManagerView()
+                        }
                     }
                 }
             }

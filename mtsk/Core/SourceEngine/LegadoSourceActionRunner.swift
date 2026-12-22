@@ -4912,14 +4912,6 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
         return values
     }
 
-    private func queryItemsContext(_ items: [URLQueryItem]) -> [String: String] {
-        var values: [String: String] = [:]
-        for item in items {
-            addContextValue(item.value ?? "", for: item.name, into: &values)
-        }
-        return values
-    }
-
     private func stringContext(from dictionary: [String: Any]) -> [String: String] {
         var values: [String: String] = [:]
         for (key, value) in dictionary {

@@ -21,25 +21,50 @@ enum DrawerMenuItem: Identifiable, Hashable {
     case selectBooks
     case manageGroups
     case shelfCustomization
-    case announcement
     case about
     case settings
+    case readingStats
+    case cacheManagement
+    case themeManager
 
     var id: String {
         switch self {
-        case .readingHistory: return "readingHistory"
-        case .cloudBackup: return "cloudBackup"
-        case .siteManager: return "siteManager"
-        case .rssSubscriptions: return "rssSubscriptions"
+        case .readingHistory: return DrawerMenuEntryID.readingHistory
+        case .cloudBackup: return DrawerMenuEntryID.cloudBackup
+        case .siteManager: return DrawerMenuEntryID.siteManager
+        case .rssSubscriptions: return DrawerMenuEntryID.rssSubscriptions
         case .coverMode: return "coverMode"
-        case .defaultShelf: return "defaultShelf"
-        case .customShelf(let group): return "customShelf.\(group.id)"
+        case .defaultShelf: return DrawerMenuEntryID.defaultShelf
+        case .customShelf(let group): return DrawerMenuEntryID.customGroup(group.id)
         case .selectBooks: return "selectBooks"
-        case .manageGroups: return "manageGroups"
-        case .shelfCustomization: return "shelfCustomization"
-        case .announcement: return "announcement"
-        case .about: return "about"
-        case .settings: return "settings"
+        case .manageGroups: return DrawerMenuEntryID.manageGroups
+        case .shelfCustomization: return DrawerMenuEntryID.shelfCustomization
+        case .about: return DrawerMenuEntryID.about
+        case .settings: return DrawerMenuEntryID.settings
+        case .readingStats: return DrawerMenuEntryID.readingStats
+        case .cacheManagement: return DrawerMenuEntryID.cacheManagement
+        case .themeManager: return DrawerMenuEntryID.themeManager
+        }
+    }
+
+    init?(menuEntryID: String, customGroups: [BookshelfCustomGroup]) {
+        switch menuEntryID {
+        case DrawerMenuEntryID.readingHistory: self = .readingHistory
+        case DrawerMenuEntryID.cloudBackup: self = .cloudBackup
+        case DrawerMenuEntryID.siteManager: self = .siteManager
+        case DrawerMenuEntryID.rssSubscriptions: self = .rssSubscriptions
+        case DrawerMenuEntryID.defaultShelf: self = .defaultShelf
+        case DrawerMenuEntryID.manageGroups: self = .manageGroups
+        case DrawerMenuEntryID.shelfCustomization: self = .shelfCustomization
+        case DrawerMenuEntryID.about: self = .about
+        case DrawerMenuEntryID.settings: self = .settings
+        case DrawerMenuEntryID.readingStats: self = .readingStats
+        case DrawerMenuEntryID.cacheManagement: self = .cacheManagement
+        case DrawerMenuEntryID.themeManager: self = .themeManager
+        default:
+            guard let groupID = DrawerMenuEntryID.customGroupID(from: menuEntryID),
+                  let group = customGroups.first(where: { $0.id == groupID }) else { return nil }
+            self = .customShelf(group)
         }
     }
 }
@@ -47,7 +72,6 @@ enum DrawerMenuItem: Identifiable, Hashable {
 struct DrawerSidebar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @AppStorage(AppAnnouncements.lastReadIDKey) var lastReadAnnouncementID = ""
     let isCoverMode: Bool
     let selectedShelf: BookshelfShelfSelection
     let defaultShelfCount: Int
@@ -55,24 +79,27 @@ struct DrawerSidebar: View {
     let customShelfCounts: [String: Int]
     /// 抽屉拉出进度（0 收起 … 1 全开），新版用来做分组视差；经典不读。
     var revealProgress: CGFloat = 1
+    let menuConfiguration: DrawerMenuConfiguration
     let onTapItem: (DrawerMenuItem) -> Void
+    let onEditMenu: () -> Void
 
-    var shelfMenuItems: [DrawerMenuItem] {
-        [.defaultShelf] + customGroups.map { .customShelf($0) } + [.manageGroups, .shelfCustomization]
+    struct MenuGroup: Identifiable {
+        let section: DrawerMenuSection
+        let items: [DrawerMenuItem]
+        var id: DrawerMenuSection { section }
     }
 
-    var toolMenuItems: [DrawerMenuItem] {
-        [.readingHistory, .siteManager, .rssSubscriptions, .cloudBackup]
-    }
-
-    /// 三组菜单，组间留出底色间隔（香色抽屉）。
-    /// 「多选书籍」「书封模式」已在书架顶部操作区提供，这里不再重复。
-    private var menuGroups: [[DrawerMenuItem]] {
-        [
-            toolMenuItems,
-            shelfMenuItems,
-            Array(infoMenuItems.reversed())
-        ]
+    /// 菜单分组、顺序和开关来自共享配置；四套主题只负责自己的外观。
+    /// 关闭的菜单项不渲染，没有可见项的分组整组省略。
+    var visibleMenuGroups: [MenuGroup] {
+        menuConfiguration.resolved(customGroups: customGroups).sections.compactMap { section in
+            let items = section.entries.compactMap { entry -> DrawerMenuItem? in
+                guard entry.isEnabled else { return nil }
+                return DrawerMenuItem(menuEntryID: entry.id, customGroups: customGroups)
+            }
+            guard !items.isEmpty else { return nil }
+            return MenuGroup(section: section.section, items: items)
+        }
     }
 
     var body: some View {
@@ -83,8 +110,6 @@ struct DrawerSidebar: View {
         case .yelan: yelanBody
         }
     }
-
-    var infoMenuItems: [DrawerMenuItem] { [.settings, .about] }
 
     func selectItem(_ item: DrawerMenuItem) {
         AppHaptics.light()
@@ -109,51 +134,51 @@ struct DrawerSidebar: View {
 
     func menuSymbol(for item: DrawerMenuItem) -> String {
         switch item {
-        case .defaultShelf: return "books.vertical"
-        case .customShelf: return "folder"
-        case .selectBooks: return "checklist"
-        case .manageGroups: return "folder.badge.plus"
-        case .shelfCustomization: return "textformat.size"
-        case .siteManager: return "globe"
-        case .rssSubscriptions: return "dot.radiowaves.left.and.right"
-        case .readingHistory: return "clock.arrow.circlepath"
-        case .cloudBackup: return "icloud"
         case .coverMode: return "square.grid.2x2"
-        case .settings: return "slider.horizontal.3"
-        case .announcement: return "bell"
-        case .about: return "info.circle"
+        case .selectBooks: return "checklist"
+        default: return DrawerMenuEntryMetadata.symbolName(for: item.id)
         }
     }
 
     private var classicBody: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // 首行上沿与首页导航栏下沿对齐。
-            Color.clear
-                .frame(height: topSpacerHeight)
+        ZStack(alignment: .topTrailing) {
+            VStack(alignment: .leading, spacing: 0) {
+                // 首行上沿与首页导航栏下沿对齐。
+                Color.clear
+                    .frame(height: topSpacerHeight)
 
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(menuGroups.enumerated()), id: \.offset) { groupIndex, group in
-                        if groupIndex > 0 {
-                            Color.clear
-                                .frame(height: XiangseStyle.drawerGroupGap)
-                        }
-                        VStack(spacing: 0) {
-                            ForEach(Array(group.enumerated()), id: \.element.id) { index, item in
-                                row(for: item)
-                                if index < group.count - 1 {
-                                    Rectangle()
-                                        .fill(Color.black.opacity(0.28))
-                                        .frame(height: 0.5)
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(visibleMenuGroups.enumerated()), id: \.element.id) { groupIndex, group in
+                            if groupIndex > 0 {
+                                Color.clear
+                                    .frame(height: XiangseStyle.drawerGroupGap)
+                            }
+                            VStack(spacing: 0) {
+                                ForEach(Array(group.items.enumerated()), id: \.element.id) { index, item in
+                                    row(for: item)
+                                    if index < group.items.count - 1 {
+                                        Rectangle()
+                                            .fill(Color.black.opacity(0.28))
+                                            .frame(height: 0.5)
+                                    }
                                 }
                             }
                         }
                     }
+                    // Leave room below the last button for the home indicator.
+                    .padding(.bottom, AppControlMetrics.homeBarHeight)
                 }
-                // Leave room below the last button for the home indicator.
-                .padding(.bottom, AppControlMetrics.homeBarHeight)
+                .accessibilityIdentifier("drawer.menu.scroll")
             }
-            .accessibilityIdentifier("drawer.menu.scroll")
+
+            DrawerMenuEditButton(
+                foreground: Color.white.opacity(0.92),
+                fill: Color.white.opacity(0.10),
+                action: onEditMenu
+            )
+            .padding(.trailing, 10)
+            .padding(.top, max(0, topSpacerHeight - 44))
         }
         .background(XiangseStyle.drawerBackground)
         .ignoresSafeArea()
@@ -174,14 +199,6 @@ struct DrawerSidebar: View {
                         .foregroundStyle(Color.white.opacity(0.92))
                 }
                 Spacer(minLength: 0)
-                if item == .announcement, lastReadAnnouncementID != AppAnnouncements.current.id {
-                    Text("新")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor, in: Capsule())
-                }
             }
             .padding(.horizontal, AppSpacing.large)
             .frame(maxWidth: .infinity, minHeight: XiangseStyle.drawerRowHeight, alignment: .leading)
@@ -198,43 +215,53 @@ struct DrawerSidebar: View {
     /// 行高、组间距、文字起点都与经典相同；每组变成内缩 10pt 的圆角卡片，行内再缩 10pt，
     /// 所以文字仍在距左缘 20pt 处。
     private var inkBody: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Color.clear
-                .frame(height: topSpacerHeight)
+        ZStack(alignment: .topTrailing) {
+            VStack(alignment: .leading, spacing: 0) {
+                Color.clear
+                    .frame(height: topSpacerHeight)
 
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(menuGroups.enumerated()), id: \.offset) { groupIndex, group in
-                        if groupIndex > 0 {
-                            Color.clear
-                                .frame(height: XiangseStyle.drawerGroupGap)
-                        }
-                        VStack(spacing: 0) {
-                            ForEach(Array(group.enumerated()), id: \.element.id) { index, item in
-                                inkRow(for: item)
-                                if index < group.count - 1 {
-                                    Rectangle()
-                                        .fill(InkPaper.drawerHairline)
-                                        .frame(height: 0.5)
-                                        .padding(.leading, AppSpacing.small + 2)
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(visibleMenuGroups.enumerated()), id: \.element.id) { groupIndex, group in
+                            if groupIndex > 0 {
+                                Color.clear
+                                    .frame(height: XiangseStyle.drawerGroupGap)
+                            }
+                            VStack(spacing: 0) {
+                                ForEach(Array(group.items.enumerated()), id: \.element.id) { index, item in
+                                    inkRow(for: item)
+                                    if index < group.items.count - 1 {
+                                        Rectangle()
+                                            .fill(InkPaper.drawerHairline)
+                                            .frame(height: 0.5)
+                                            .padding(.leading, AppSpacing.small + 2)
+                                    }
                                 }
                             }
+                            .background(InkPaper.drawerCard)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .stroke(Color.white.opacity(0.05), lineWidth: 0.5)
+                            )
+                            .padding(.horizontal, AppSpacing.small + 2)
+                            // 视差：越靠下的组跟手越慢，拉出时有层次地滑入。
+                            .offset(x: reduceMotion ? 0 : -26 * (1 - revealProgress) * (1 + 0.4 * CGFloat(groupIndex)))
+                            .opacity(0.35 + 0.65 * revealProgress)
                         }
-                        .background(InkPaper.drawerCard)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .stroke(Color.white.opacity(0.05), lineWidth: 0.5)
-                        )
-                        .padding(.horizontal, AppSpacing.small + 2)
-                        // 视差：越靠下的组跟手越慢，拉出时有层次地滑入。
-                        .offset(x: reduceMotion ? 0 : -26 * (1 - revealProgress) * (1 + 0.4 * CGFloat(groupIndex)))
-                        .opacity(0.35 + 0.65 * revealProgress)
                     }
+                    .padding(.bottom, AppControlMetrics.homeBarHeight)
                 }
-                .padding(.bottom, AppControlMetrics.homeBarHeight)
+                .accessibilityIdentifier("drawer.menu.scroll")
             }
-            .accessibilityIdentifier("drawer.menu.scroll")
+
+            DrawerMenuEditButton(
+                foreground: InkPaper.drawerText,
+                fill: InkPaper.drawerCard,
+                action: onEditMenu
+            )
+            .padding(.trailing, AppSpacing.small + 12)
+            .padding(.top, max(0, topSpacerHeight - 44))
         }
         .background {
             ZStack {
@@ -267,19 +294,6 @@ struct DrawerSidebar: View {
                         .transition(.scale.combined(with: .opacity))
                 }
                 Spacer(minLength: 0)
-                if item == .announcement, lastReadAnnouncementID != AppAnnouncements.current.id {
-                    Text("新")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2.5)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(LinearGradient(colors: [InkPaper.accent.opacity(0.9), InkPaper.accent],
-                                                     startPoint: .top, endPoint: .bottom))
-                        )
-                        .shadow(color: InkPaper.accent.opacity(0.45), radius: 4, x: 0, y: 1)
-                }
             }
             .padding(.horizontal, AppSpacing.small + 2)
             .frame(maxWidth: .infinity, minHeight: XiangseStyle.drawerRowHeight, alignment: .leading)
@@ -327,33 +341,42 @@ struct DrawerSidebar: View {
 
     private func title(for item: DrawerMenuItem) -> String {
         switch item {
-        case .readingHistory:
-            return String(localized: "阅读足迹")
-        case .cloudBackup:
-            return String(localized: "云备份")
-        case .siteManager:
-            return String(localized: "书源管理")
-        case .rssSubscriptions:
-            return String(localized: "RSS 订阅")
-        case .coverMode:
-            return String(localized: "书封模式")
         case .defaultShelf:
             return String(localized: "默认书架 (\(defaultShelfCount)本)")
         case .customShelf(let group):
             return "\(group.name) (\(customShelfCounts[group.id, default: 0])本)"
+        case .coverMode:
+            return String(localized: "书封模式")
         case .selectBooks:
             return String(localized: "多选书籍")
-        case .manageGroups:
-            return String(localized: "管理分组")
-        case .shelfCustomization:
-            return String(localized: "书架自定义")
-        case .announcement:
-            return String(localized: "公告")
-        case .about:
-            return String(localized: "关于我们")
-        case .settings:
-            return String(localized: "设置")
+        default:
+            return DrawerMenuEntryMetadata.title(for: item.id, customGroups: customGroups)
         }
+    }
+}
+
+/// 右上角编辑入口：系统图标按钮，四套主题只传入各自的前景色与圆形底色。
+struct DrawerMenuEditButton: View {
+    let foreground: Color
+    let fill: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button {
+            AppHaptics.light()
+            action()
+        } label: {
+            Image(systemName: "square.and.pencil")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(foreground)
+                .frame(width: 34, height: 34)
+                .background(Circle().fill(fill))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(AppPressableButtonStyle())
+        .accessibilityLabel(Text("编辑侧滑菜单"))
+        .accessibilityIdentifier("drawer.editMenu.button")
     }
 }
 

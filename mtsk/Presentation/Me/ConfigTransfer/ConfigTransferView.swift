@@ -703,11 +703,4 @@ private enum ConfigTransferAlert: Identifiable {
 // MARK: - Preview
 
 #if DEBUG
-struct ConfigTransferView_Previews: PreviewProvider {
-    static var previews: some View {
-        NavigationView {
-            ConfigTransferView(defaults: UserDefaults(suiteName: "config.transfer.preview") ?? .standard)
-        }
-    }
-}
 #endif

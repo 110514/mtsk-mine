@@ -51,14 +51,14 @@ struct BookshelfMoveGroupMenu: View {
 
     @ViewBuilder
     private func groupButton(title: String, groupID: String?, isCurrent: Bool) -> some View {
-        Button {
-            onSelectGroup(groupID)
-        } label: {
-            if isCurrent {
-                Label(title, systemImage: "checkmark")
-            } else {
-                Text(title)
+        Toggle(isOn: Binding(
+            get: { isCurrent },
+            set: { isOn in
+                guard isOn, !isCurrent else { return }
+                onSelectGroup(groupID)
             }
+        )) {
+            Text(title)
         }
     }
 }

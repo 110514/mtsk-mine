@@ -383,9 +383,20 @@ actor SQLiteSourceRepository: SourceRepositoryProtocol {
     }
 
     func fetchSource(alias: String) async throws -> StoredSource? {
+        // 同一个 source_url 可能对应多个香色书源（同站多源），`OR` 命中多行时
+        // 必须优先精确 alias / id，否则分组等按 alias 的写操作会落到同网址的另一行上。
         let rows = try await database.query(
-            "SELECT * FROM sources WHERE alias = ? OR id = ? OR book_source_url = ? OR source_url = ? LIMIT 1;",
-            bindings: [.text(alias), .text(alias), .text(alias), .text(alias)]
+            """
+            SELECT * FROM sources
+            WHERE alias = ? OR id = ? OR book_source_url = ? OR source_url = ?
+            ORDER BY CASE WHEN alias = ? THEN 0 WHEN id = ? THEN 1
+                          WHEN book_source_url = ? THEN 2 ELSE 3 END
+            LIMIT 1;
+            """,
+            bindings: [
+                .text(alias), .text(alias), .text(alias), .text(alias),
+                .text(alias), .text(alias), .text(alias)
+            ]
         )
         guard let row = rows.first else {
             return nil
@@ -399,9 +410,15 @@ actor SQLiteSourceRepository: SourceRepositoryProtocol {
         let rows = try await database.query(
             """
             SELECT updated_at, json_extract(normalized_json, '$.ruleEngine') AS rule_engine FROM sources
-            WHERE alias = ? OR id = ? OR book_source_url = ? OR source_url = ? LIMIT 1;
+            WHERE alias = ? OR id = ? OR book_source_url = ? OR source_url = ?
+            ORDER BY CASE WHEN alias = ? THEN 0 WHEN id = ? THEN 1
+                          WHEN book_source_url = ? THEN 2 ELSE 3 END
+            LIMIT 1;
             """,
-            bindings: [.text(alias), .text(alias), .text(alias), .text(alias)]
+            bindings: [
+                .text(alias), .text(alias), .text(alias), .text(alias),
+                .text(alias), .text(alias), .text(alias)
+            ]
         )
         guard let row = rows.first else { return nil }
         let engine = row.string("rule_engine")

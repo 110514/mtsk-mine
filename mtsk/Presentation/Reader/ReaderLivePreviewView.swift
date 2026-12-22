@@ -448,6 +448,7 @@ struct ReaderLivePreviewView: View {
     @Environment(\.windowMetrics) private var windowMetrics
 
     @State private var renderedOutput: MTSKReaderTypesettingOutput?
+    @State private var showsInitialRenderPlaceholder = false
     @State private var committedRenderState: ReaderLivePreviewRenderState?
     @State private var inFlightRenderState: ReaderLivePreviewRenderState?
     @State private var latestOverlayLayout: ReaderViewportLayout?
@@ -677,7 +678,24 @@ struct ReaderLivePreviewView: View {
                             )
                     }
                 } else {
-                    context.theme.fallbackBackgroundColor
+                    ZStack {
+                        context.theme.fallbackBackgroundColor
+                        // 首次排版在后台进行；延迟显示占位，避免快速渲染时闪一下加载圈。
+                        if showsInitialRenderPlaceholder {
+                            VStack(spacing: 8) {
+                                ProgressView()
+                                    .progressViewStyle(.circular)
+                                    .tint(context.theme.subTextColor)
+                                Text("正在排版预览…")
+                                    .appChromeFont(size: 12, weight: .medium)
+                                    .foregroundStyle(context.theme.subTextColor)
+                            }
+                            .allowsHitTesting(false)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityLabel("正在排版预览")
+                            .accessibilityIdentifier("reader.preview.rendering")
+                        }
+                    }
                 }
 
                 if !isFullscreen && context.isSampleContent {
@@ -710,6 +728,15 @@ struct ReaderLivePreviewView: View {
         }
         .onAppear {
             handleInputChange()
+        }
+        .task(id: renderedOutput == nil) {
+            guard renderedOutput == nil else {
+                if showsInitialRenderPlaceholder { showsInitialRenderPlaceholder = false }
+                return
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, renderedOutput == nil else { return }
+            showsInitialRenderPlaceholder = true
         }
         .onChangeCompat(of: inputTrigger) { _ in
             handleInputChange()
