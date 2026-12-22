@@ -38,9 +38,8 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
         // 新首页（Dock）只在 iOS 26+ 渲染（对应 App 侧 HomeDockSettings.systemSupportsNewUI）。
         // 支持的模拟器上必须出现 Dock：缺失就是新首页回归（白屏或 Dock 未渲染），
         // 不能再拿旧抽屉/模式切换控件兜底，否则回归会被当成通过。
-        let dock = app.descendants(matching: .any)["home.dock"].firstMatch
         if systemSupportsHomeDock {
-            guard dock.waitForExistence(timeout: 25) else {
+            guard waitForHomeDock() else {
                 attachScreenshot(named: "Home dock missing")
                 XCTFail("Home dock did not render on iOS 26+ (white screen or new home UI regression)")
                 return
@@ -71,8 +70,7 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
             throw XCTSkip("Home dock requires iOS 26+; current system does not support the new home UI")
         }
 
-        let dock = app.descendants(matching: .any)["home.dock"].firstMatch
-        guard dock.waitForExistence(timeout: 25) else {
+        guard waitForHomeDock() else {
             attachScreenshot(named: "Home dock missing")
             XCTFail("Home dock not present on iOS 26+ (new home UI regression)")
             return
@@ -84,6 +82,16 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
                 "Missing dock item: \(identifier)"
             )
         }
+    }
+
+    /// Dock 是否已渲染：先看容器标识 `home.dock`，取不到时回退到 Dock 的入口按钮。
+    /// iOS 26 上容器标识可能被外层视图覆盖或被玻璃容器合并，入口按钮是稳定的可访问元素；
+    /// 两者都等不到才算 Dock 未渲染（回归）。
+    @MainActor
+    private func waitForHomeDock(timeout: TimeInterval = 25) -> Bool {
+        let dock = app.descendants(matching: .any)["home.dock"].firstMatch
+        if dock.waitForExistence(timeout: timeout) { return true }
+        return app.descendants(matching: .any)["home.dock.bookshelf"].firstMatch.waitForExistence(timeout: 8)
     }
 
     /// 当前系统是否支持新首页（底部 Dock）：与 App 侧 `HomeDockSettings.systemSupportsNewUI` 一致。

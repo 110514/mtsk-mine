@@ -1238,7 +1238,8 @@ struct RootView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, bottomSafeAreaInset + 6)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .accessibilityIdentifier("home.dock.host")
+                    // 不在这里加 accessibilityIdentifier：外层标识会覆盖 HomeDockView 自己的
+                    // "home.dock"，UI 冒烟测试就再也找不到 Dock 容器。
                     .onChangeCompat(of: homeMode) { _ in
                         if dockShrunk { dockShrunk = false }
                     }
