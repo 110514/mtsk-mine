@@ -138,7 +138,9 @@ final class DiscoverThemeDefaultsSmokeTests: XCTestCase {
     @MainActor
     func testDengxiaDiscoverHeaderRendersSourceSwitchAndLoginButton() throws {
         app = XCUIApplication()
+        continueAfterFailure = false
         app.launchArguments = ["-ui-testing", "-ui.homeDock.mode.v2", "2", "-ui-test-reading-fixture", "-ui-test-discover-login-fixture",
+                               "-discover.preferredSourceAlias", "c15-reading-flow",
                                "-premium.entryVisible", "NO",
                                "-app.skin", "refined", "-app.theme", "builtin.dengxia"]
         app.launchEnvironment["MTSK_UI_TEST_DATABASE"] = "mtsk-dengxia-discover-header-\(UUID().uuidString).sqlite"
