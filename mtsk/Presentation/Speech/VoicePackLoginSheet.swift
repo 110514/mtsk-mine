@@ -68,6 +68,11 @@ struct VoicePackLoginSheet: View {
                                 Button(field.name) { submitLogin(field) }
                             } else if ["select", "toggle"].contains(kind), !field.chars.isEmpty {
                                 Picker(field.name, selection: selection(for: field)) {
+                                    if let current = fieldValues[field.name],
+                                       !current.isEmpty,
+                                       !field.chars.contains(current) {
+                                        Text(current).tag(current)
+                                    }
                                     ForEach(field.chars, id: \.self) { Text($0).tag($0) }
                                 }
                                 .pickerStyle(.menu)
