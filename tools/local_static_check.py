@@ -114,8 +114,9 @@ def run_parse(files: list[Path]) -> int:
     raw_errors = [line for line in stderr.splitlines() if ": error:" in line]
 
     # 旧编译器不认识的新语法：降级为提示，不算失败
-    noise = [line for line in raw_errors if _is_version_noise(line)]
-    real = [line for line in raw_errors if not _is_version_noise(line)]
+    may_lack_syntax_support = (0, 0) < (major, minor) < (5, 10)
+    noise = [line for line in raw_errors if may_lack_syntax_support and _is_version_noise(line)]
+    real = [line for line in raw_errors if line not in noise]
 
     if noise:
         print(f"  ⚠ 跳过 {len(noise)} 条「新语法不被 Swift {major}.{minor} 支持」提示"
@@ -126,6 +127,9 @@ def run_parse(files: list[Path]) -> int:
             print("   ", line)
         if len(real) > 40:
             print(f"    … 还有 {len(real) - 40} 处")
+        return 1
+    if result.returncode != 0 and not noise:
+        print(stderr.strip() or "  ✗ Swift 语法检查未能运行")
         return 1
     print("  ✓ 语法检查通过（无真实语法错误）")
     return 0
