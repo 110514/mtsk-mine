@@ -84,14 +84,12 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
         }
     }
 
-    /// Dock 是否已渲染：先看容器标识 `home.dock`，取不到时回退到 Dock 的入口按钮。
-    /// iOS 26 上容器标识可能被外层视图覆盖或被玻璃容器合并，入口按钮是稳定的可访问元素；
-    /// 两者都等不到才算 Dock 未渲染（回归）。
+    /// Dock 是否已渲染：只认 Dock 容器 `home.dock`（HomeDockView 根节点，
+    /// `.accessibilityElement(children: .contain)` + `accessibilityIdentifier("home.dock")`）。
+    /// 不再回退到入口按钮：iOS 26+ 上容器标识缺失本身就是回归，必须让用例失败并留截图。
     @MainActor
     private func waitForHomeDock(timeout: TimeInterval = 25) -> Bool {
-        let dock = app.descendants(matching: .any)["home.dock"].firstMatch
-        if dock.waitForExistence(timeout: timeout) { return true }
-        return app.descendants(matching: .any)["home.dock.bookshelf"].firstMatch.waitForExistence(timeout: 8)
+        app.descendants(matching: .any)["home.dock"].firstMatch.waitForExistence(timeout: timeout)
     }
 
     /// 当前系统是否支持新首页（底部 Dock）：与 App 侧 `HomeDockSettings.systemSupportsNewUI` 一致。
