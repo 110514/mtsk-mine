@@ -178,11 +178,19 @@ struct BookshelfProgressSnapshot: Sendable {
     let entry: ReadingProgressEntry
     let comic: ComicPosition?
     let groupID: String?
+    let customTitle: String?
+    let customCover: String?
+    let stopUpdate: Bool
+    let totalChapterNum: Int
 
-    init(entry: ReadingProgressEntry, comic: ComicPosition?, groupID: String? = nil) {
+    init(entry: ReadingProgressEntry, comic: ComicPosition?, extra: BookExtraEntry? = nil) {
         self.entry = entry
         self.comic = comic
-        self.groupID = groupID
+        groupID = extra?.groupID
+        customTitle = extra?.customTitle
+        customCover = extra?.customCover
+        stopUpdate = extra?.stopUpdate ?? false
+        totalChapterNum = extra?.totalChapterNum ?? 0
     }
 }
 
@@ -306,11 +314,6 @@ protocol ComicReadingProgressRepositoryProtocol: Sendable {
     func remove(bookID: String) async throws
 }
 
-
-
-/// Removes every record whose lifecycle is owned by a bookshelf entry.
-/// Chapter caches are intentionally excluded because their schema is keyed by
-/// source/chapter URL and the same cached response may be shared by another entry.
 protocol BookshelfRemovalRepositoryProtocol: Sendable {
     func remove(bookID: String) async throws
 }
