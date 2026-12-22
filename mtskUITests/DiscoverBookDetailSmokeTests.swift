@@ -9,7 +9,7 @@ final class DiscoverBookDetailSmokeTests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
-        app.launchArguments = ["-ui-testing", "-ui-test-reading-fixture", "-ui-test-collection-fixture",
+        app.launchArguments = ["-ui-testing", "-ui.homeDock.mode.v2", "2", "-ui-test-reading-fixture", "-ui-test-collection-fixture",
                                "-app.skin", "refined", "-app.theme", "builtin.refined",
                                "-discover.displayMode", "curated"]
         app.launchEnvironment["MTSK_UI_TEST_DATABASE"] = "mtsk-reading-flow-\(UUID().uuidString).sqlite"
@@ -94,7 +94,7 @@ final class DiscoverThemeDefaultsSmokeTests: XCTestCase {
     @MainActor
     func testRefinedFollowThemeDefaultsToListWithoutModePicker() throws {
         app = XCUIApplication()
-        app.launchArguments = ["-ui-testing", "-ui-test-reading-fixture", "-ui-test-collection-fixture",
+        app.launchArguments = ["-ui-testing", "-ui.homeDock.mode.v2", "2", "-ui-test-reading-fixture", "-ui-test-collection-fixture",
                                "-app.skin", "refined", "-app.theme", "builtin.refined"]
         app.launchEnvironment["MTSK_UI_TEST_DATABASE"] = "mtsk-refined-defaults-\(UUID().uuidString).sqlite"
         app.launchInSimplifiedChinese()
@@ -109,9 +109,9 @@ final class DiscoverThemeDefaultsSmokeTests: XCTestCase {
     }
 
     @MainActor
-    func testDengxiaFollowThemeDefaultsToCuratedWithSharedHeader() throws {
+    func testDengxiaFollowThemeDefaultsToCuratedWithDiscoverHeader() throws {
         app = XCUIApplication()
-        app.launchArguments = ["-ui-testing", "-ui-test-reading-fixture", "-ui-test-collection-fixture",
+        app.launchArguments = ["-ui-testing", "-ui.homeDock.mode.v2", "2", "-ui-test-reading-fixture", "-ui-test-collection-fixture",
                                "-premium.entryVisible", "NO",
                                "-app.skin", "refined", "-app.theme", "builtin.dengxia"]
         app.launchEnvironment["MTSK_UI_TEST_DATABASE"] = "mtsk-dengxia-defaults-\(UUID().uuidString).sqlite"
@@ -119,13 +119,48 @@ final class DiscoverThemeDefaultsSmokeTests: XCTestCase {
 
         let rootModePicker = app.descendants(matching: .any)["home.mode.picker"].firstMatch
         XCTAssertTrue(rootModePicker.waitForExistence(timeout: 10), "首页未加载")
+        XCTAssertTrue(app.buttons["root.drawer.button"].waitForExistence(timeout: 5), "灯下书架页应显示抽屉按钮")
         rootModePicker.buttons["发现"].tap()
 
-        XCTAssertTrue(rootModePicker.waitForExistence(timeout: 5), "灯下发现页应保留共用顶栏模式切换")
+        let backButton = app.buttons["root.discover.back.button"]
+        XCTAssertTrue(backButton.waitForExistence(timeout: 5), "灯下发现页应显示返回书架按钮")
+        XCTAssertFalse(rootModePicker.exists, "灯下发现页应切换为发现顶栏，不保留首页分段切换")
         XCTAssertFalse(app.segmentedControls["discover.mode"].exists, "首屏不应出现列表/精选分段器")
-        let sourceButton = app.buttons["discover.source.c15-reading-flow"]
-        XCTAssertTrue(sourceButton.waitForExistence(timeout: 10), "灯下发现页正文顶部应显示书源入口")
+        let sourceButton = app.buttons["discover.source.c15-reading-flow"].firstMatch
+        XCTAssertTrue(sourceButton.waitForExistence(timeout: 10), "灯下发现页应显示书源入口")
         let hero = app.descendants(matching: .any)["dengxia.discover.hero.0"].firstMatch
         XCTAssertTrue(hero.waitForExistence(timeout: 10), "灯下跟随主题默认应进入精选模式")
+
+        backButton.tap()
+        XCTAssertTrue(rootModePicker.waitForExistence(timeout: 5), "点击返回后应恢复灯下书架顶栏")
+    }
+
+    @MainActor
+    func testDengxiaDiscoverHeaderRendersSourceSwitchAndLoginButton() throws {
+        app = XCUIApplication()
+        continueAfterFailure = false
+        app.launchArguments = ["-ui-testing", "-ui.homeDock.mode.v2", "2", "-ui-test-reading-fixture", "-ui-test-discover-login-fixture",
+                               "-discover.preferredSourceAlias", "c15-reading-flow",
+                               "-premium.entryVisible", "NO",
+                               "-app.skin", "refined", "-app.theme", "builtin.dengxia"]
+        app.launchEnvironment["MTSK_UI_TEST_DATABASE"] = "mtsk-dengxia-discover-header-\(UUID().uuidString).sqlite"
+        app.launchInSimplifiedChinese()
+
+        let rootModePicker = app.descendants(matching: .any)["home.mode.picker"].firstMatch
+        XCTAssertTrue(rootModePicker.waitForExistence(timeout: 10), "首页未加载")
+        rootModePicker.buttons["发现"].tap()
+
+        XCTAssertTrue(app.buttons["root.discover.back.button"].waitForExistence(timeout: 5), "灯下发现页应显示返回书架按钮")
+        XCTAssertFalse(rootModePicker.exists, "灯下发现页应切换为发现顶栏，不保留首页分段切换")
+        let sourceButton = app.buttons["discover.source.c15-reading-flow"].firstMatch
+        XCTAssertTrue(sourceButton.waitForExistence(timeout: 10), "灯下发现页顶栏应显示书源切换入口")
+        sourceButton.tap()
+
+        let loginSourceRow = app.staticTexts["发现登录测试书源"].firstMatch
+        XCTAssertTrue(loginSourceRow.waitForExistence(timeout: 10), "书源切换列表应包含登录测试书源")
+        loginSourceRow.tap()
+
+        XCTAssertTrue(app.buttons["discover.source.c15-reading-flow-login"].firstMatch.waitForExistence(timeout: 10), "切换后顶栏应更新为登录测试书源")
+        XCTAssertTrue(app.buttons["root.discover.login.button"].firstMatch.waitForExistence(timeout: 10), "灯下发现页顶栏应显示当前书源登录入口")
     }
 }

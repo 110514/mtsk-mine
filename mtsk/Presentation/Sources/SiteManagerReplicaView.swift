@@ -65,7 +65,11 @@ struct SiteManagerReplicaView: View {
                     // 与 totalCount 同一范围（当前搜索 / 启用筛选后的结果），不会出现「共 2 个 · 已启用 169」。
                     enabledCount: snapshot.filteredSources.reduce(0) { $0 + ($1.isEnabled ? 1 : 0) },
                     onBack: { dismiss() },
-                    onImport: { isImportMenuPresented = true },
+                    isImportPresented: $isImportMenuPresented,
+                    onScanQRCode: { dismissImportMenuThen { isQRScannerPresented = true } },
+                    onClipboardImport: { dismissImportMenuThen { importFromClipboard() } },
+                    onURLImport: { dismissImportMenuThen { isURLImportPresented = true } },
+                    onLocalFileImport: { dismissImportMenuThen { isLocalFilePickerPresented = true } },
                     moreMenu: {
                         siteMoreMenuContent(
                             filteredSources: snapshot.filteredSources,
@@ -285,23 +289,6 @@ struct SiteManagerReplicaView: View {
         } message: {
             Text(disableRedundantMirrorsMessage)
         }
-        .confirmationDialog("导入书源", isPresented: $isImportMenuPresented, titleVisibility: .visible) {
-            Button("扫码导入书源") {
-                isQRScannerPresented = true
-            }
-            Button("从剪贴板一键导入") {
-                importFromClipboard()
-            }
-            Button("从 URL 导入") {
-                isURLImportPresented = true
-            }
-            Button("从本地文件选择") {
-                isLocalFilePickerPresented = true
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("支持香色 (.xbs) 与阅读 (.json) 书源直链、一键导入链接、二维码扫描或本地文件导入。")
-        }
         .sheet(isPresented: $isQRScannerPresented) {
             SourceQRCodeScannerSheet { scannedText in
                 Task {
@@ -496,14 +483,6 @@ struct SiteManagerReplicaView: View {
 
     private var filteredSources: [SourceSummary] {
         Array(listSnapshot.filteredSources)
-    }
-
-    private func makeFilteredSources() -> SiteManagerSourceCollection {
-        SiteManagerSourceCollection(viewModel.sources).filtering(state: filterState, format: filterFormat, query: searchText)
-    }
-
-    private func makeSectionModels(from sources: SiteManagerSourceCollection) -> [SiteManagerSectionModel] {
-        sources.sectionModels(pinnedTopIDs: pinnedTopIDs)
     }
 
     private var siteListBottomPadding: CGFloat {
@@ -817,129 +796,6 @@ struct SiteManagerReplicaView: View {
         isEditingList ? selectedRealSources : filteredSources
     }
 
-    /// Single bottom container for check UI. Exactly one card renders from
-    /// the coordinator display state: parallel progress/toast/resume props
-    /// only feed content, never compete.
-    @ViewBuilder
-    private var checkDisplayCard: some View {
-        switch viewModel.checkDisplay {
-        case .idle:
-            EmptyView()
-        case .running, .paused, .cancelling:
-            if let checkProgress = viewModel.sourceCheckProgress {
-                VStack(spacing: AppSpacing.small) {
-                    Spacer()
-                    SiteCheckProgressBanner(progress: checkProgress)
-                        .padding(.horizontal, 14)
-                        .allowsHitTesting(false)
-                    HStack(spacing: AppSpacing.small) {
-                        if viewModel.isCheckPaused {
-                            Button("继续") { viewModel.resumeCheck() }
-                                .buttonStyle(SiteCheckControlButtonStyle())
-                            Button("取消", role: .cancel) { viewModel.cancelCheck() }
-                                .buttonStyle(SiteCheckControlButtonStyle())
-                        } else if !checkProgress.isFinished {
-                            Button("暂停") { viewModel.pauseCheck() }
-                                .buttonStyle(SiteCheckControlButtonStyle())
-                            Button("取消", role: .cancel) { viewModel.cancelCheck() }
-                                .buttonStyle(SiteCheckControlButtonStyle())
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 28)
-                }
-            }
-        case .completed(_, let passed, let failed, let timeout, let skipped, let cancelled, let disabled):
-            let total = passed + failed + timeout + skipped + cancelled
-            checkResultCard(
-                title: checkCompletionTitle(
-                    total: total, passed: passed, failed: failed,
-                    timeout: timeout, skipped: skipped, cancelled: cancelled,
-                    disabled: disabled
-                ),
-                primaryTitle: nil,
-                primaryAction: nil,
-                dismissTitle: "关闭"
-            )
-        case .cancelled(_, let done, let total):
-            checkResultCard(
-                title: "已取消检测（\(done)/\(total)）",
-                primaryTitle: "继续剩余",
-                primaryAction: {
-                    Task { await viewModel.resumePendingCheck() }
-                },
-                dismissTitle: "关闭"
-            )
-        case .resumable(_, let remaining):
-            checkResultCard(
-                title: viewModel.resumableCheckLine ?? "上次检测未完成（剩余 \(remaining) 个）",
-                primaryTitle: "继续",
-                primaryAction: {
-                    Task { await viewModel.resumePendingCheck() }
-                },
-                dismissTitle: "关闭"
-            )
-        }
-    }
-
-    private func checkCompletionTitle(
-        total: Int, passed: Int, failed: Int,
-        timeout: Int, skipped: Int, cancelled: Int, disabled: Int
-    ) -> String {
-        var segments = ["检测完成 \(total) 个", "通过 \(passed)", "失败 \(failed)"]
-        if timeout > 0 {
-            segments.append("超时 \(timeout)")
-        }
-        if skipped > 0 {
-            segments.append("跳过 \(skipped)")
-        }
-        if cancelled > 0 {
-            segments.append("取消 \(cancelled)")
-        }
-        var text = segments.joined(separator: "，")
-        if disabled > 0 {
-            text += "，已自动禁用 \(disabled) 个"
-        }
-        return text
-    }
-
-    private func checkResultCard(
-        title: String,
-        primaryTitle: String?,
-        primaryAction: (() -> Void)?,
-        dismissTitle: String
-    ) -> some View {
-        VStack {
-            Spacer()
-            HStack(spacing: 6) {
-                Text(title)
-                    .appFont(size: 12, weight: .semibold)
-                    .foregroundStyle(Color.primary)
-                    .lineLimit(3)
-                Spacer(minLength: 8)
-                if let primaryTitle, let primaryAction {
-                    Button(primaryTitle, action: primaryAction)
-                        .appFont(size: 12, weight: .semibold)
-                        .foregroundStyle(Color.teal)
-                }
-                Button(dismissTitle) { viewModel.dismissCheckDisplay() }
-                    .appFont(size: 12, weight: .semibold)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(Color(uiColor: .systemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .stroke(AppPalette.hairline, lineWidth: 0.5)
-            }
-            .appFloatingShadow()
-        }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 28)
-    }
-
     private var currentCheckTargets: [SourceSummary] {
         // Explicit selection (editing) and the disabled tab always run as
         // shown, so banned sources can be re-verified on purpose. Everywhere
@@ -1136,6 +992,14 @@ struct SiteManagerReplicaView: View {
             }
         }
         #endif
+    }
+
+    /// 先收起导入浮层，再执行动作（避免 popover 与后续 sheet 同时呈现）。
+    private func dismissImportMenuThen(_ action: @escaping () -> Void) {
+        isImportMenuPresented = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            action()
+        }
     }
 
     private func importFromClipboard() {
