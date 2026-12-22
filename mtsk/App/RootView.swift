@@ -1400,6 +1400,8 @@ struct RootView: View {
 
         if homeMode == .discover {
             discoverHomeHeader(metrics: metrics)
+        } else if HomeHeaderAppearanceKind.active.headerStyle == .dengxia {
+            dengxiaHomeHeader(metrics: metrics, menuWidth: menuWidth)
         } else {
             ZStack {
                 AppSegmentedControl(
@@ -1423,6 +1425,56 @@ struct RootView: View {
             .padding(.top, metrics.bookshelfTopPadding)
             .padding(.bottom, metrics.bookshelfBottomPadding)
         }
+    }
+
+    private func dengxiaHomeHeader(metrics: RootHomeHeaderMetrics, menuWidth: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            Button {
+                if homeMode != .bookshelf {
+                    homeMode = .bookshelf
+                    Task { @MainActor in
+                        await Task.yield()
+                        toggleDrawer(menuWidth: menuWidth)
+                    }
+                } else {
+                    toggleDrawer(menuWidth: menuWidth)
+                }
+            } label: {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 19, weight: .regular))
+                    .foregroundStyle(InkPaper.ink)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel("打开菜单")
+            .accessibilityIdentifier("root.drawer.button")
+            Spacer(minLength: 8)
+            AppSegmentedControl(
+                options: visibleHomeModes.map { (value: $0, title: $0.title) },
+                selection: $homeMode,
+                style: .surface,
+                height: 34,
+                accessibilityIdentifier: "home.mode.picker",
+                segmentAccessibilityIdentifier: { "home.mode.\($0.accessibilityKey)" },
+                providesSelectionFeedback: false
+            )
+            .frame(width: metrics.modePickerWidth(count: visibleHomeModes.count))
+            Spacer(minLength: 8)
+            Button { presentSearch() } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 18, weight: .regular))
+                    .foregroundStyle(InkPaper.ink)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel("搜索")
+            .accessibilityIdentifier("root.search.button")
+        }
+        .frame(minHeight: 50)
+        .padding(.horizontal, 10)
+        .padding(.top, 2)
     }
 
     @ViewBuilder
@@ -3382,6 +3434,7 @@ extension View {
         if usesFullScreenCover {
             self.fullScreenCover(item: item) { value in
                 destination(value)
+                    .readerSystemStatusBarHost(defaultColorScheme: nil)
             }
         } else {
             self.compatibleNavigationDestination(item: item) { value in
