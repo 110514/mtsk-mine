@@ -179,6 +179,39 @@ struct ExternalFileImportQueue {
     }
 }
 
+/// 外部文件队列与书源导入预览之间的暂停 / 续接规则。
+/// 书源预览未确认 / 取消前（已弹出预览、正在解析或写库、外部预览待弹出）不得继续出队，
+/// 否则预览期间后入队的文件会被提前 `commit` 出去，随后被 `runImportPreview` 拒绝而丢失。
+enum ExternalSourceImportPreviewGate {
+    static func isBusy(hasPreview: Bool, isImporting: Bool, isExternalPreviewPending: Bool) -> Bool {
+        hasPreview || isImporting || isExternalPreviewPending
+    }
+
+    /// 预览成功打开（返回 true）后，本轮队列循环应停止并保留剩余条目，等待确认 / 取消后重新驱动。
+    static func shouldPauseQueue(afterPreviewOpened opened: Bool?) -> Bool {
+        opened == true
+    }
+
+    /// 预览 / 写入状态发布变化、队列仍有待处理项且导入通道空闲时，可以尝试续接队列。
+    static func shouldAttemptResume(hasPendingFiles: Bool, hasPreview: Bool, isImporting: Bool) -> Bool {
+        hasPendingFiles && !hasPreview && !isImporting
+    }
+
+    /// 当前是否可以继续规划下一批出队；书源预览占用导入通道期间只保留队列，不出队、不提交。
+    static func canDequeueNext(
+        hasPendingFiles: Bool,
+        hasPreview: Bool,
+        isImporting: Bool,
+        isExternalPreviewPending: Bool
+    ) -> Bool {
+        hasPendingFiles && !isBusy(
+            hasPreview: hasPreview,
+            isImporting: isImporting,
+            isExternalPreviewPending: isExternalPreviewPending
+        )
+    }
+}
+
 /// Bounded, UTF-8-safe streaming top-level JSON structure inspector.
 ///
 /// Scans raw UTF-8 bytes in fixed chunks without allocating nested arrays/objects,
@@ -268,6 +301,20 @@ enum ExternalJSONStructureInspector {
             return nil
         }
         return inspection
+    }
+
+    static func inspect(
+        data: Data,
+        maximumBytes: Int = BackupConstants.maxDataBytes
+    ) -> Inspection? {
+        guard !data.isEmpty, maximumBytes > 0 else { return nil }
+        let bounded = data.prefix(maximumBytes)
+        var scanner = StreamingScanner()
+        bounded.withUnsafeBytes { rawBuffer in
+            let bytes = rawBuffer.bindMemory(to: UInt8.self)
+            scanner.feed(bytes)
+        }
+        return scanner.result
     }
 
     private static func inspectCoordinatedFile(at url: URL, maximumBytes: Int) -> Inspection? {

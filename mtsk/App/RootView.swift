@@ -7,6 +7,7 @@
 
 import SwiftUI
 import Foundation
+import Combine
 import UniformTypeIdentifiers
 import CoreSpotlight
 #if canImport(UIKit)
@@ -976,6 +977,18 @@ struct RootView: View {
             Task {
                 await discoverViewModel.refreshSourceCatalog()
             }
+        }
+        .onReceive(sourceLibraryViewModel.$importPreview.combineLatest(sourceLibraryViewModel.$isImporting)) { preview, importing in
+            guard ExternalSourceImportPreviewGate.shouldAttemptResume(
+                hasPendingFiles: !externalSourceFiles.isEmpty,
+                hasPreview: preview != nil,
+                isImporting: importing
+            ) else { return }
+            processExternalSourceFilesIfNeeded()
+        }
+        .onReceive(sourceLibraryViewModel.$isExternalImportPreviewPending) { pending in
+            guard !pending else { return }
+            processExternalSourceFilesIfNeeded()
         }
         .onChangeCompat(of: discoverViewModel.isSourceSheetPresented) { isPresented in
             guard isPresented else { return }
@@ -2275,6 +2288,17 @@ struct RootView: View {
         }
     }
 
+    private var currentKeyWindowSafeAreaInsets: UIEdgeInsets {
+        #if canImport(UIKit)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        if let window = scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first {
+            return window.safeAreaInsets
+        }
+        #endif
+        return .zero
+    }
+
     private func handleExternalLayoutPresetImported(
         _ preset: ReaderCustomLayoutPreset,
         applyNow: Bool
@@ -2317,6 +2341,15 @@ struct RootView: View {
         )
     }
 
+    /// 书源预览 / 解析 / 写入 / 待弹出的外部预览占用导入通道时为 true：外部队列必须暂停出队。
+    private var isSourceImportChannelBusy: Bool {
+        ExternalSourceImportPreviewGate.isBusy(
+            hasPreview: sourceLibraryViewModel.importPreview != nil,
+            isImporting: sourceLibraryViewModel.isImporting,
+            isExternalPreviewPending: sourceLibraryViewModel.isExternalImportPreviewPending
+        )
+    }
+
     private func processExternalSourceFilesIfNeeded() {
         guard didCompleteBootstrap,
               externalSourceImportTask == nil,
@@ -2325,10 +2358,18 @@ struct RootView: View {
               pendingExternalLayoutPreset == nil,
               queuedExternalLayoutTrial == nil,
               pendingExternalLayoutTrial == nil,
+              !isSourceImportChannelBusy,
               !externalSourceFiles.isEmpty else { return }
         externalSourceImportTask = Task { @MainActor in
             defer { externalSourceImportTask = nil }
             while !externalSourceFiles.isEmpty {
+                // 书源预览未结束前暂停出队：后到的文件保留在队列中，确认 / 取消后再由发布回调续接。
+                guard ExternalSourceImportPreviewGate.canDequeueNext(
+                    hasPendingFiles: !externalSourceFiles.isEmpty,
+                    hasPreview: sourceLibraryViewModel.importPreview != nil,
+                    isImporting: sourceLibraryViewModel.isImporting,
+                    isExternalPreviewPending: sourceLibraryViewModel.isExternalImportPreviewPending
+                ) else { break }
                 closeDrawer(animated: false)
                 // 在后台单次读取顶层结构完成分流，避免主线程重复读取大文件。
                 let snapshot = externalSourceFiles
@@ -2359,6 +2400,10 @@ struct RootView: View {
                         appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "书源文件解析失败"))
                     }
                     batchFiles.forEach { if $0.didAccess { $0.url.stopAccessingSecurityScopedResource() } }
+                    if ExternalSourceImportPreviewGate.shouldPauseQueue(afterPreviewOpened: parsed) {
+                        // 书源预览已打开：保留队列中后到的文件，确认 / 取消后由 onReceive 重新驱动。
+                        return
+                    }
                 case .single(let file, let kind):
                     let fileURL = file.url
                     switch kind {

@@ -136,4 +136,67 @@ final class SourceImportFileTypesTests: XCTestCase {
         queue.commit(step)
         XCTAssertEqual(queue.entries.map(\.url), [late], "分类期间新打开的文件不能被提交结果覆盖")
     }
+
+    func testLateSourceFileSurvivesPreviewAndResumesAfterConfirmOrCancel() async {
+        // 回归：A 正在书源预览时后追加 B，不能提前出队；A 确认完成或取消后仍应预览 B。
+        let first = URL(fileURLWithPath: "/tmp/甲.xbs")
+        let late = URL(fileURLWithPath: "/tmp/乙.xbs")
+        for (ending, channelImporting, shouldResumeDuringEnding) in [
+            ("确认写入中", true, false),
+            ("取消或确认完成", false, true)
+        ] {
+            var queue = ExternalFileImportQueue()
+            queue.append(url: first, didAccess: true)
+            let snapshot = queue
+            let firstStep = await snapshot.planNext { _ in ExternalFileImportKind.source }
+            guard let firstStep, case .sourceBatch(let firstBatch) = firstStep else {
+                return XCTFail("首份书源应进入预览批次")
+            }
+            XCTAssertEqual(firstBatch.map(\.url), [first])
+            queue.commit(firstStep)
+
+            // A 的预览已打开；预览期间 B 才打开并入队，不在 A 的批次快照里。
+            let previewOpened = true
+            XCTAssertTrue(ExternalSourceImportPreviewGate.shouldPauseQueue(afterPreviewOpened: previewOpened))
+            queue.append(url: late, didAccess: true)
+            XCTAssertEqual(queue.entries.map(\.url), [late], "A 预览期间 B 留在队列，不能提前出队")
+            XCTAssertFalse(ExternalSourceImportPreviewGate.canDequeueNext(
+                hasPendingFiles: !queue.isEmpty,
+                hasPreview: previewOpened,
+                isImporting: false,
+                isExternalPreviewPending: true
+            ), "书源预览未结束时不得继续出队、提交 B")
+            XCTAssertFalse(ExternalSourceImportPreviewGate.shouldAttemptResume(
+                hasPendingFiles: !queue.isEmpty,
+                hasPreview: previewOpened,
+                isImporting: false
+            ))
+
+            // A 进入收尾：确认写入期间 isImporting 仍为 true，取消或确认完成后才能续接。
+            XCTAssertEqual(
+                ExternalSourceImportPreviewGate.shouldAttemptResume(
+                    hasPendingFiles: !queue.isEmpty,
+                    hasPreview: false,
+                    isImporting: channelImporting
+                ),
+                shouldResumeDuringEnding,
+                ending
+            )
+            XCTAssertTrue(ExternalSourceImportPreviewGate.canDequeueNext(
+                hasPendingFiles: !queue.isEmpty,
+                hasPreview: false,
+                isImporting: false,
+                isExternalPreviewPending: false
+            ))
+            let resumedStep = await queue.planNext { entry in
+                entry.url == late ? ExternalFileImportKind.source : nil
+            }
+            guard let resumedStep, case .sourceBatch(let resumedBatch) = resumedStep else {
+                return XCTFail("A 确认 / 取消后 B 仍应能进入下一次预览")
+            }
+            XCTAssertEqual(resumedBatch.map(\.url), [late])
+            queue.commit(resumedStep)
+            XCTAssertTrue(queue.isEmpty)
+        }
+    }
 }
