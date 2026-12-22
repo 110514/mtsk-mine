@@ -59,7 +59,7 @@ struct OpenAICompatibleTTSProviderTests {
             [
               {"name":"音色","type":"select","chars":["豆包","零一万物"],"default":"零一万物","action":"setVoice(result['音色'])"},
               {"name":"保存音色","type":"button","action":"saveVoice()"},
-              {"name":"开关","type":"toggle","chars":["开","关"],"default":true}
+              {"name":"开关","type":"toggle","chars":["开","关",3],"default":true}
             ]
             """
         )
@@ -73,6 +73,7 @@ struct OpenAICompatibleTTSProviderTests {
         #expect(fields[1].action == "saveVoice()")
         #expect(fields[2].isSelect)
         #expect(fields[2].defaultValue == "true")
+        #expect(fields[2].chars == ["开", "关", "3"])
     }
 }
 
