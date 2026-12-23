@@ -316,11 +316,21 @@ actor LocalBookLibraryWorker {
         return books
     }
 
-    /// 写入最终的作者、标签和简介；三者均由调用方决定，nil 标签或简介表示清空。
-    func updateInfo(id: String, author: String, tags: [String]?, introduction: String?) throws -> [LocalBook] {
+    /// 写入最终的书名（可选）、作者、标签和简介；nil 书名表示保留原书名，nil 标签或简介表示清空。
+    func updateInfo(id: String, title: String? = nil, author: String, tags: [String]?, introduction: String?) throws -> [LocalBook] {
         var books = try load()
         guard let index = books.firstIndex(where: { $0.id == id }) else {
             throw LocalBookImportError.invalid("书籍已不存在。")
+        }
+        let finalTitle: String
+        if let title {
+            let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedTitle.isEmpty else {
+                throw LocalBookImportError.invalid("书名不能为空。")
+            }
+            finalTitle = trimmedTitle
+        } else {
+            finalTitle = books[index].title
         }
         let trimmedAuthor = author.trimmingCharacters(in: .whitespacesAndNewlines)
         var seen = Set<String>()
@@ -333,9 +343,11 @@ actor LocalBookLibraryWorker {
         let finalIntroduction = introduction.flatMap { text -> String? in
             text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
         }
-        guard books[index].author != trimmedAuthor
+        guard books[index].title != finalTitle
+            || books[index].author != trimmedAuthor
             || books[index].tags != finalTags
             || books[index].introduction != finalIntroduction else { return books }
+        books[index].title = finalTitle
         books[index].author = trimmedAuthor
         books[index].tags = finalTags
         books[index].introduction = finalIntroduction
@@ -716,8 +728,8 @@ final class LocalBookLibrary: ObservableObject {
     func updateIntroduction(id: String, text: String) async throws {
         books = try await worker.updateIntroduction(id: id, text: text)
     }
-    func updateInfo(id: String, author: String, tags: [String]?, introduction: String?) async throws {
-        books = try await worker.updateInfo(id: id, author: author, tags: tags, introduction: introduction)
+    func updateInfo(id: String, title: String? = nil, author: String, tags: [String]?, introduction: String?) async throws {
+        books = try await worker.updateInfo(id: id, title: title, author: author, tags: tags, introduction: introduction)
     }
     func edit(id: String, title: String, coverData: Data?, removeCustomCover: Bool,
               matchedInfo: LocalBookMatchedInfo? = nil) async throws {

@@ -98,6 +98,7 @@ struct BookDetailView: View {
     @State private var isOpeningSourceReviews = false
     @State private var isReviewSheetPresented = false
     @State private var sourcePickerMode: SourceCoverPickerSheet.Mode?
+    @State private var showsLocalInfoEditor = false
     @State private var activeAuthorSearch: AuthorSearchPresentation?
     @State private var pendingMatchNotice: String?
     @StateObject private var swipeBackGuard = SwipeBackGuard()
@@ -200,13 +201,21 @@ struct BookDetailView: View {
                     )
                 }
             }
-            #if canImport(UIKit)
-            .sheet(item: $sourcePickerMode, onDismiss: {
-                if let notice = pendingMatchNotice {
-                    pendingMatchNotice = nil
-                    bookshelfNotice = notice
+            .sheet(isPresented: $showsLocalInfoEditor, onDismiss: flushPendingMatchNotice) {
+                if let book = viewModel.localBook {
+                    LocalBookInfoEditorSheet(book: book) { title, author, tags, introduction in
+                        try await viewModel.updateLocalBookInfo(
+                            title: title,
+                            author: author,
+                            tags: tags,
+                            introduction: introduction
+                        )
+                        pendingMatchNotice = String(localized: "已更新书籍信息")
+                    }
                 }
-            }) { mode in
+            }
+            #if canImport(UIKit)
+            .sheet(item: $sourcePickerMode, onDismiss: flushPendingMatchNotice) { mode in
                 if let detail = viewModel.detail, viewModel.isInBookshelf {
                     SourceCoverPickerSheet(
                         initialTitle: detail.displayTitle,
@@ -225,6 +234,12 @@ struct BookDetailView: View {
                 }
             }
             #endif
+    }
+
+    private func flushPendingMatchNotice() {
+        guard let notice = pendingMatchNotice else { return }
+        pendingMatchNotice = nil
+        bookshelfNotice = notice
     }
 
     private var localMatchAction: (@MainActor (Data?, SearchBookItem, Bool) async throws -> Void)? {
@@ -788,6 +803,13 @@ struct BookDetailView: View {
     private func detailMoreMenu(glassmorphic: Bool) -> some View {
         Menu {
             if isLocalBook {
+                Button {
+                    openLocalInfoEditor()
+                } label: {
+                    Label("编辑书籍信息", systemImage: "square.and.pencil")
+                }
+                .accessibilityIdentifier("detail.local.editInfo")
+
                 Button {
                     openLocalInfoMatcher()
                 } label: {
@@ -1575,6 +1597,12 @@ struct BookDetailView: View {
         guard viewModel.isInBookshelf else { return }
         cancelInlineEditing()
         sourcePickerMode = .cover
+    }
+
+    private func openLocalInfoEditor() {
+        guard viewModel.isInBookshelf, isLocalBook else { return }
+        cancelInlineEditing()
+        showsLocalInfoEditor = true
     }
 
     private func openLocalInfoMatcher() {

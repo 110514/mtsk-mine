@@ -87,3 +87,101 @@ private struct LocalBookDetailHost: View {
             }
     }
 }
+
+/// 本地书籍信息手动编辑表单：覆盖书名、作者、标签与简介。
+struct LocalBookInfoEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var title: String
+    @State private var author: String
+    @State private var tagsText: String
+    @State private var introduction: String
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+    private let onSave: @MainActor (String, String, [String]?, String?) async throws -> Void
+
+    init(
+        book: LocalBook,
+        onSave: @escaping @MainActor (String, String, [String]?, String?) async throws -> Void
+    ) {
+        _title = State(initialValue: book.title)
+        _author = State(initialValue: book.author)
+        _tagsText = State(initialValue: (book.tags ?? []).joined(separator: "、"))
+        _introduction = State(initialValue: book.introduction ?? "")
+        self.onSave = onSave
+    }
+
+    private var canSave: Bool {
+        !isSaving && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        CompatibleNavigationRoot {
+            Form {
+                Section("基本信息") {
+                    TextField("书名（必填）", text: $title)
+                        .accessibilityIdentifier("localBook.infoEditor.title")
+                    TextField("作者", text: $author)
+                        .accessibilityIdentifier("localBook.infoEditor.author")
+                    TextField("标签（用逗号或空格分隔）", text: $tagsText)
+                        .accessibilityIdentifier("localBook.infoEditor.tags")
+                }
+
+                Section("简介") {
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $introduction)
+                            .frame(minHeight: 140)
+                            .accessibilityIdentifier("localBook.infoEditor.introduction")
+                        if introduction.isEmpty {
+                            Text("输入书籍简介（留空可清除）")
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 8)
+                                .padding(.leading, 4)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .disabled(isSaving)
+            .navigationTitle("编辑书籍信息")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                        .disabled(isSaving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save() }
+                        .disabled(!canSave)
+                        .accessibilityIdentifier("localBook.infoEditor.save")
+                }
+            }
+        }
+        .interactiveDismissDisabled(isSaving)
+    }
+
+    private func save() {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty, !isSaving else { return }
+        let parsedTags = LocalBookMatchedInfo.parseTags(tagsText)
+        let finalTags = parsedTags.isEmpty ? nil : parsedTags
+        isSaving = true
+        errorMessage = nil
+        Task { @MainActor in
+            defer { isSaving = false }
+            do {
+                try await onSave(trimmedTitle, author, finalTags, introduction)
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}

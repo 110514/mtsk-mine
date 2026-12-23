@@ -653,6 +653,18 @@ final class BookDetailViewModel: ObservableObject {
         syncLocalBookSnapshot()
     }
 
+    func updateLocalBookInfo(title: String, author: String, tags: [String]?, introduction: String?) async throws {
+        guard let localLibrary, let localBook else { throw LocalBookImportError.invalid("书籍已不存在。") }
+        try await localLibrary.updateInfo(
+            id: localBook.id,
+            title: title,
+            author: author,
+            tags: tags,
+            introduction: introduction
+        )
+        syncLocalBookSnapshot()
+    }
+
     /// 在线书把用户修改的简介保存在书架扩展资料中；清空后记录为空串，不再回退到书源简介。
     func updateOnlineIntroduction(_ text: String) async throws {
         guard !isLocalBook else { throw LocalBookImportError.invalid("当前书籍不是在线书。") }

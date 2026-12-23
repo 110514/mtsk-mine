@@ -60,6 +60,42 @@ struct LocalBookDetailSnapshotTests {
         #expect(clearedBook.detailModel.category == "TXT")
     }
 
+    @Test func updateInfoUpdatesTitleAndRejectsBlankTitle() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let book = makeBook()
+        try JSONEncoder().encode([book]).write(to: root.appendingPathComponent("library.json"))
+
+        let worker = LocalBookLibraryWorker(rootURL: root)
+        let updated = try await worker.updateInfo(
+            id: book.id,
+            title: "  新书名  ",
+            author: "  新作者  ",
+            tags: ["仙侠", "仙侠", " 完结 "],
+            introduction: "手动填写的简介"
+        )
+        let saved = try #require(updated.first)
+        #expect(saved.title == "新书名")
+        #expect(saved.author == "新作者")
+        #expect(saved.tags == ["仙侠", "完结"])
+        #expect(saved.introduction == "手动填写的简介")
+
+        do {
+            _ = try await worker.updateInfo(id: book.id, title: "   ", author: "新作者", tags: nil, introduction: nil)
+            Issue.record("Expected blank title to throw")
+        } catch {
+            #expect(error.localizedDescription.contains("书名不能为空"))
+        }
+
+        let cleared = try await worker.updateInfo(id: book.id, title: "新书名", author: "", tags: nil, introduction: " \n")
+        let clearedBook = try #require(cleared.first)
+        #expect(clearedBook.title == "新书名")
+        #expect(clearedBook.author == "")
+        #expect(clearedBook.tags == nil)
+        #expect(clearedBook.introduction == nil)
+    }
+
     @Test @MainActor func coverMatchSavesTogetherAndKeepsMissingFields() async throws {
         var book = makeBook()
         book.introduction = "原简介"
