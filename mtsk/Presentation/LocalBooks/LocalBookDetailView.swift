@@ -118,12 +118,7 @@ struct LocalBookInfoEditorSheet: View {
     /// 未修改标签文本时原样保留旧数组（避免拆分含空格的多词标签）；修改后按标点分隔并保留词内空格。
     static func resolvedTags(input: String, initialInput: String, original: [String]?) -> [String]? {
         guard input != initialInput else { return original }
-        var seen = Set<String>()
-        let separators = CharacterSet(charactersIn: ",，|/、·\r\n")
-        let parsed = input
-            .components(separatedBy: separators)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        let parsed = LocalBookMatchedInfo.parseTags(input, splittingWhitespace: false)
         return parsed.isEmpty ? nil : parsed
     }
 

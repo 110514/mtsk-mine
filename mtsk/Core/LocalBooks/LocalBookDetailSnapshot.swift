@@ -6,10 +6,16 @@ struct LocalBookMatchedInfo: Sendable {
     let tags: [String]
     let introduction: String?
 
-    static func parseTags(_ raw: String?) -> [String] {
+    static func parseTags(_ raw: String?, splittingWhitespace: Bool = true) -> [String] {
         var seen = Set<String>()
-        let separators = CharacterSet(charactersIn: ",，|/、·").union(.whitespacesAndNewlines)
-        return (raw ?? "").components(separatedBy: separators).filter { !$0.isEmpty && seen.insert($0).inserted }
+        var separators = CharacterSet(charactersIn: ",，|/、·").union(.newlines)
+        if splittingWhitespace {
+            separators.formUnion(.whitespaces)
+        }
+        return (raw ?? "")
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
     init?(title: String? = nil, author: String?, category: String?, introduction: String?) {

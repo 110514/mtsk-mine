@@ -614,6 +614,12 @@ final class BackupImportCompatibilityTests: XCTestCase {
         XCTAssertThrowsError(try BackupPackage.validatedSettings([
             BackupSettingRecord(key: "app.appearance", kind: .string, value: "invalid")
         ]))
+        XCTAssertThrowsError(try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "yelan.appearance", kind: .string, value: " night ")
+        ]))
+        XCTAssertThrowsError(try BackupPackage.validatedSettings([
+            BackupSettingRecord(key: "app.appearance", kind: .string, value: " night ")
+        ]))
 
         let suite = "LegacyAppearanceBackup.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

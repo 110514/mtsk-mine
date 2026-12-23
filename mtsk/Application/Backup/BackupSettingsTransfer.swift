@@ -138,11 +138,9 @@ enum BackupSettingsTransfer {
             $0.key != BackupSettingFormatLimits.rssSubscriptionsKey
                 && $0.key != BackupSettingFormatLimits.rssArticlesKey
         }
-        if ordinarySettings.contains(where: { $0.key == AppSettingLegacyNormalizer.canonicalDiscoverModeKey }) {
-            userDefaults.removeObject(forKey: AppSettingLegacyNormalizer.legacyDiscoverCuratedKey)
-        }
-        if ordinarySettings.contains(where: { $0.key == AppSettingLegacyNormalizer.canonicalAppAppearanceKey }) {
-            userDefaults.removeObject(forKey: AppSettingLegacyNormalizer.legacyYelanAppearanceKey)
+        let incomingKeys = Set(ordinarySettings.map(\.key))
+        for mapping in AppSettingLegacyNormalizer.mappings where incomingKeys.contains(mapping.canonicalKey) {
+            userDefaults.removeObject(forKey: mapping.legacyKey)
         }
 
         // WebDAV 连接变更统一走 `WebDAVConnectionChangeGuard`，保证凭据作用域保留、暂停自动备份与清理调度时间顺序唯一。

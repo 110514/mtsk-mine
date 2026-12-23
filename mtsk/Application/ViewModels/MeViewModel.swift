@@ -397,29 +397,17 @@ struct BackupPackage: Codable, Sendable {
         }
 
         var totalValueBytes = 0
-        let hasCanonicalDiscoverMode = settings.contains { $0.key == AppSettingLegacyNormalizer.canonicalDiscoverModeKey }
-        let hasCanonicalAppAppearance = settings.contains { $0.key == AppSettingLegacyNormalizer.canonicalAppAppearanceKey }
+        let presentKeys = Set(settings.map(\.key))
         return try settings.compactMap { setting in
             let normalizedSetting: BackupSettingRecord
-            if setting.key == AppSettingLegacyNormalizer.legacyDiscoverCuratedKey {
-                guard !hasCanonicalDiscoverMode else { return nil }
-                guard setting.kind == .bool,
-                      let mapped = AppSettingLegacyNormalizer.discoverModeValue(fromLegacyRaw: setting.value) else {
+            if let legacy = AppSettingLegacyNormalizer.mapping(forLegacyKey: setting.key) {
+                guard !presentKeys.contains(legacy.canonicalKey) else { return nil }
+                guard setting.kind == legacy.legacyKind,
+                      let mapped = legacy.mapValue(setting.value) else {
                     throw ReaderError.storageFailure(String(localized: "备份包含未授权或无效的设置项：\(setting.key)"))
                 }
                 normalizedSetting = BackupSettingRecord(
-                    key: AppSettingLegacyNormalizer.canonicalDiscoverModeKey,
-                    kind: .string,
-                    value: mapped
-                )
-            } else if setting.key == AppSettingLegacyNormalizer.legacyYelanAppearanceKey {
-                guard !hasCanonicalAppAppearance else { return nil }
-                guard setting.kind == .string,
-                      let mapped = AppSettingLegacyNormalizer.appearanceModeValue(from: setting.value) else {
-                    throw ReaderError.storageFailure(String(localized: "备份包含未授权或无效的设置项：\(setting.key)"))
-                }
-                normalizedSetting = BackupSettingRecord(
-                    key: AppSettingLegacyNormalizer.canonicalAppAppearanceKey,
+                    key: legacy.canonicalKey,
                     kind: .string,
                     value: mapped
                 )
