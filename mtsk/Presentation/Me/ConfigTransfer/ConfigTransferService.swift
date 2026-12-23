@@ -341,6 +341,15 @@ enum ConfigTransferService {
                         value: .string(legacy ? DiscoverDisplayModePreference.curated.rawValue : DiscoverDisplayModePreference.list.rawValue)
                     )
                 }
+                if item.key == AppSettingLegacyNormalizer.canonicalAppAppearanceKey,
+                   defaults.object(forKey: item.key) == nil,
+                   let raw = defaults.string(forKey: AppSettingLegacyNormalizer.legacyYelanAppearanceKey),
+                   let mapped = AppSettingLegacyNormalizer.appearanceModeValue(from: raw) {
+                    return ConfigTransferEntry(
+                        switchKey: item.key,
+                        value: .string(mapped)
+                    )
+                }
                 return nil
             }
             // 设备绑定的值（如本机自定义背景的负数索引）在别的设备上没有意义，不导出。
@@ -385,6 +394,9 @@ enum ConfigTransferService {
         let hasCanonicalDiscoverMode = package.entries.contains {
             $0.key == DiscoverDisplayModePreference.discoverModeStorageKey
         }
+        let hasCanonicalAppAppearance = package.entries.contains {
+            $0.key == AppSettingLegacyNormalizer.canonicalAppAppearanceKey
+        }
 
         for entry in package.entries {
             if entry.key == DiscoverDisplayModePreference.legacyBoolKey {
@@ -403,6 +415,23 @@ enum ConfigTransferService {
                 )
                 if seen.insert(item.key).inserted {
                     accepted.append((item, normalized))
+                }
+                continue
+            }
+            if entry.key == AppSettingLegacyNormalizer.legacyYelanAppearanceKey {
+                if hasCanonicalAppAppearance { continue }
+                guard let item = ConfigTransferCatalog.switchesByKey[AppSettingLegacyNormalizer.canonicalAppAppearanceKey] else {
+                    ignored.append(entry.key)
+                    continue
+                }
+                guard seen.insert(entry.key).inserted else { continue }
+                guard entry.kind == .string,
+                      case .string(let raw) = entry.decodedValue(),
+                      let mapped = AppSettingLegacyNormalizer.appearanceModeValue(from: raw) else {
+                    throw ConfigTransferError.invalidValue(key: entry.key, title: item.title)
+                }
+                if seen.insert(item.key).inserted {
+                    accepted.append((item, .string(mapped)))
                 }
                 continue
             }
@@ -542,14 +571,21 @@ enum ConfigTransferService {
                 continue
             }
             let current = defaults.object(forKey: entry.item.key).flatMap(ConfigTransferValue.init(rawObject:))
-            let isDiscoverMode = entry.item.key == DiscoverDisplayModePreference.discoverModeStorageKey
-            let legacyKey = DiscoverDisplayModePreference.legacyBoolKey
-            let hasLegacy = isDiscoverMode && defaults.object(forKey: legacyKey) != nil
+            let legacyKey: String?
+            switch entry.item.key {
+            case DiscoverDisplayModePreference.discoverModeStorageKey:
+                legacyKey = DiscoverDisplayModePreference.legacyBoolKey
+            case AppSettingLegacyNormalizer.canonicalAppAppearanceKey:
+                legacyKey = AppSettingLegacyNormalizer.legacyYelanAppearanceKey
+            default:
+                legacyKey = nil
+            }
+            let hasLegacy = legacyKey.map { defaults.object(forKey: $0) != nil } ?? false
             let currentLegacy = hasLegacy
-                ? defaults.object(forKey: legacyKey).flatMap(ConfigTransferValue.init(rawObject:))
+                ? legacyKey.flatMap { defaults.object(forKey: $0).flatMap(ConfigTransferValue.init(rawObject:)) }
                 : nil
             if current == entry.value {
-                if hasLegacy {
+                if let legacyKey, hasLegacy {
                     if let currentLegacy { undo[legacyKey] = currentLegacy }
                     defaults.removeObject(forKey: legacyKey)
                     written += 1
@@ -560,7 +596,7 @@ enum ConfigTransferService {
             }
             undo[entry.item.key] = current
             entry.value.write(to: defaults, forKey: entry.item.key)
-            if hasLegacy {
+            if let legacyKey, hasLegacy {
                 if let currentLegacy { undo[legacyKey] = currentLegacy }
                 defaults.removeObject(forKey: legacyKey)
             }
@@ -630,8 +666,11 @@ enum ConfigTransferService {
                 changed += 1
             }
         }
-        if defaults.object(forKey: DiscoverDisplayModePreference.legacyBoolKey) != nil {
-            defaults.removeObject(forKey: DiscoverDisplayModePreference.legacyBoolKey)
+        for legacyKey in [
+            DiscoverDisplayModePreference.legacyBoolKey,
+            AppSettingLegacyNormalizer.legacyYelanAppearanceKey
+        ] where defaults.object(forKey: legacyKey) != nil {
+            defaults.removeObject(forKey: legacyKey)
             changed += 1
         }
         defaults.synchronize()

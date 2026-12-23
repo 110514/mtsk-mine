@@ -397,7 +397,8 @@ struct BackupPackage: Codable, Sendable {
         }
 
         var totalValueBytes = 0
-        let hasCanonicalDiscoverMode = settings.contains { $0.key == "discover.displayMode" }
+        let hasCanonicalDiscoverMode = settings.contains { $0.key == AppSettingLegacyNormalizer.canonicalDiscoverModeKey }
+        let hasCanonicalAppAppearance = settings.contains { $0.key == AppSettingLegacyNormalizer.canonicalAppAppearanceKey }
         return try settings.compactMap { setting in
             let normalizedSetting: BackupSettingRecord
             if setting.key == AppSettingLegacyNormalizer.legacyDiscoverCuratedKey {
@@ -408,6 +409,17 @@ struct BackupPackage: Codable, Sendable {
                 }
                 normalizedSetting = BackupSettingRecord(
                     key: AppSettingLegacyNormalizer.canonicalDiscoverModeKey,
+                    kind: .string,
+                    value: mapped
+                )
+            } else if setting.key == AppSettingLegacyNormalizer.legacyYelanAppearanceKey {
+                guard !hasCanonicalAppAppearance else { return nil }
+                guard setting.kind == .string,
+                      let mapped = AppSettingLegacyNormalizer.appearanceModeValue(from: setting.value) else {
+                    throw ReaderError.storageFailure(String(localized: "备份包含未授权或无效的设置项：\(setting.key)"))
+                }
+                normalizedSetting = BackupSettingRecord(
+                    key: AppSettingLegacyNormalizer.canonicalAppAppearanceKey,
                     kind: .string,
                     value: mapped
                 )
@@ -481,6 +493,9 @@ struct BackupPackage: Codable, Sendable {
             }
             if setting.key == "bookshelf.resumeCardMode" {
                 return ["followTheme", "show", "hide"].contains(setting.value)
+            }
+            if setting.key == AppSettingLegacyNormalizer.canonicalAppAppearanceKey {
+                return AppSettingLegacyNormalizer.appearanceModeValue(from: setting.value) != nil
             }
             return true
         case .bool:

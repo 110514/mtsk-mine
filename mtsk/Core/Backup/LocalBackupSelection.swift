@@ -170,6 +170,7 @@ enum LocalBackupSettingPartition {
             throw ReaderError.storageFailure(String(localized: "备份包含过多设置项。"))
         }
         let hasCanonicalDiscover = records.contains { $0.key == AppSettingLegacyNormalizer.canonicalDiscoverModeKey }
+        let hasCanonicalAppearance = records.contains { $0.key == AppSettingLegacyNormalizer.canonicalAppAppearanceKey }
         var seen = Set<String>()
         var totalValueBytes = 0
         var result: [BackupSettingRecord] = []
@@ -188,6 +189,19 @@ enum LocalBackupSettingPartition {
                     throw ReaderError.storageFailure(String(localized: "备份设置项取值无效：\(item.key)"))
                 }
                 raw = BackupSettingRecord(key: AppSettingLegacyNormalizer.canonicalDiscoverModeKey, kind: .string, value: mapped)
+            } else if item.key == AppSettingLegacyNormalizer.legacyYelanAppearanceKey {
+                guard allowedKeys.contains(AppSettingLegacyNormalizer.canonicalAppAppearanceKey) else {
+                    if rejectUnknownKeys {
+                        throw ReaderError.storageFailure(String(localized: "备份包含超出模块范围的设置项：\(item.key)"))
+                    }
+                    continue
+                }
+                if hasCanonicalAppearance { continue }
+                guard item.kind == .string,
+                      let mapped = AppSettingLegacyNormalizer.appearanceModeValue(from: item.value) else {
+                    throw ReaderError.storageFailure(String(localized: "备份设置项取值无效：\(item.key)"))
+                }
+                raw = BackupSettingRecord(key: AppSettingLegacyNormalizer.canonicalAppAppearanceKey, kind: .string, value: mapped)
             } else {
                 raw = item
             }

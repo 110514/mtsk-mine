@@ -97,17 +97,34 @@ struct LocalBookInfoEditorSheet: View {
     @State private var introduction: String
     @State private var isSaving = false
     @State private var errorMessage: String?
+    private let originalTags: [String]?
+    private let initialTagsText: String
     private let onSave: @MainActor (String, String, [String]?, String?) async throws -> Void
 
     init(
         book: LocalBook,
         onSave: @escaping @MainActor (String, String, [String]?, String?) async throws -> Void
     ) {
+        let initialTags = (book.tags ?? []).joined(separator: "、")
         _title = State(initialValue: book.title)
         _author = State(initialValue: book.author)
-        _tagsText = State(initialValue: (book.tags ?? []).joined(separator: "、"))
+        _tagsText = State(initialValue: initialTags)
         _introduction = State(initialValue: book.introduction ?? "")
+        self.originalTags = book.tags
+        self.initialTagsText = initialTags
         self.onSave = onSave
+    }
+
+    /// 未修改标签文本时原样保留旧数组（避免拆分含空格的多词标签）；修改后按标点分隔并保留词内空格。
+    static func resolvedTags(input: String, initialInput: String, original: [String]?) -> [String]? {
+        guard input != initialInput else { return original }
+        var seen = Set<String>()
+        let separators = CharacterSet(charactersIn: ",，|/、·\r\n")
+        let parsed = input
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        return parsed.isEmpty ? nil : parsed
     }
 
     private var canSave: Bool {
@@ -122,7 +139,7 @@ struct LocalBookInfoEditorSheet: View {
                         .accessibilityIdentifier("localBook.infoEditor.title")
                     TextField("作者", text: $author)
                         .accessibilityIdentifier("localBook.infoEditor.author")
-                    TextField("标签（用逗号或空格分隔）", text: $tagsText)
+                    TextField("标签（用逗号或顿号分隔）", text: $tagsText)
                         .accessibilityIdentifier("localBook.infoEditor.tags")
                 }
 
@@ -170,8 +187,7 @@ struct LocalBookInfoEditorSheet: View {
     private func save() {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedTitle.isEmpty, !isSaving else { return }
-        let parsedTags = LocalBookMatchedInfo.parseTags(tagsText)
-        let finalTags = parsedTags.isEmpty ? nil : parsedTags
+        let finalTags = Self.resolvedTags(input: tagsText, initialInput: initialTagsText, original: originalTags)
         isSaving = true
         errorMessage = nil
         Task { @MainActor in

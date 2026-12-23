@@ -96,6 +96,28 @@ struct LocalBookDetailSnapshotTests {
         #expect(clearedBook.introduction == nil)
     }
 
+    @Test func infoEditorPreservesUntouchedMultiWordTagsAndAllowsPunctuationEditing() async throws {
+        let original = ["Science Fiction", "科幻"]
+        let initial = original.joined(separator: "、")
+        #expect(LocalBookInfoEditorSheet.resolvedTags(input: initial, initialInput: initial, original: original) == original)
+        #expect(LocalBookInfoEditorSheet.resolvedTags(input: "\(initial)、悬疑", initialInput: initial, original: original) == ["Science Fiction", "科幻", "悬疑"])
+        #expect(LocalBookInfoEditorSheet.resolvedTags(input: "   ", initialInput: initial, original: original) == nil)
+
+        var book = makeBook()
+        book.tags = original
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try JSONEncoder().encode([book]).write(to: root.appendingPathComponent("library.json"))
+
+        let worker = LocalBookLibraryWorker(rootURL: root)
+        let keptTags = LocalBookInfoEditorSheet.resolvedTags(input: initial, initialInput: initial, original: book.tags)
+        let updated = try await worker.updateInfo(id: book.id, title: "仅改书名", author: book.author, tags: keptTags, introduction: book.introduction)
+        let saved = try #require(updated.first)
+        #expect(saved.title == "仅改书名")
+        #expect(saved.tags == ["Science Fiction", "科幻"])
+    }
+
     @Test @MainActor func coverMatchSavesTogetherAndKeepsMissingFields() async throws {
         var book = makeBook()
         book.introduction = "原简介"

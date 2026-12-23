@@ -141,6 +141,9 @@ enum BackupSettingsTransfer {
         if ordinarySettings.contains(where: { $0.key == AppSettingLegacyNormalizer.canonicalDiscoverModeKey }) {
             userDefaults.removeObject(forKey: AppSettingLegacyNormalizer.legacyDiscoverCuratedKey)
         }
+        if ordinarySettings.contains(where: { $0.key == AppSettingLegacyNormalizer.canonicalAppAppearanceKey }) {
+            userDefaults.removeObject(forKey: AppSettingLegacyNormalizer.legacyYelanAppearanceKey)
+        }
 
         // WebDAV 连接变更统一走 `WebDAVConnectionChangeGuard`，保证凭据作用域保留、暂停自动备份与清理调度时间顺序唯一。
         let incomingEndpoint = ordinarySettings.last(where: { $0.key == "webdav.endpoint" })?.value
