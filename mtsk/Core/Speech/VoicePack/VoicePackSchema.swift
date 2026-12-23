@@ -707,14 +707,14 @@ struct TTSVoicePackConfig: Codable, Equatable, Sendable {
         self.offlinePack = offlinePack
     }
 
-    /// True when switching `profile.voice` actually changes synthesis output.
-    /// For HTTP TTS rules, the rule template/script must reference the runtime `voice` variable.
+    /// True when the pack declares selectable voices. Declaring
+    /// `availableVoices` is the pack author's opt-in: the selected voice id is
+    /// always passed to the rule as the runtime `voice` variable, so do not
+    /// additionally require the template/script to textually reference it.
+    /// (Scripts may read it indirectly, e.g. via a login-panel fallback, and
+    /// the textual check made such packs show "音色固定" with no picker.)
     var supportsVoiceSelection: Bool {
-        guard !availableVoices.isEmpty else { return false }
-        if let httpRule {
-            return httpRule.supportsVoiceSelection
-        }
-        return true
+        !availableVoices.isEmpty
     }
 
     var contentFingerprint: String {

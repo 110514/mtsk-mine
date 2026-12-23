@@ -283,12 +283,14 @@ struct HTTPTTSVoiceSelectionTests {
             voice: "voiceA",
             voicePackConfig: fixedConfig
         )
-        #expect(!fixedConfig.supportsVoiceSelection)
+        // Declaring availableVoices opts in to the picker even when the rule
+        // template does not textually reference `voice` (it may be read
+        // indirectly); the selected id is still passed at runtime.
+        #expect(fixedConfig.supportsVoiceSelection)
         let fixedProvider = HTTPTTSProvider(profile: fixedProfile, secureStore: credentials)
-        #expect(!fixedProvider.capabilities.supportsVoiceList)
+        #expect(fixedProvider.capabilities.supportsVoiceList)
         let fixedVoices = try await fixedProvider.voices()
-        #expect(fixedVoices.count == 1)
-        #expect(fixedVoices.first?.name == "固定纳米包")
+        #expect(fixedVoices.map(\.id) == ["voiceA", "voiceB"])
 
         let offlineConfig = TTSVoicePackConfig(
             origin: .localOfflineModel,
