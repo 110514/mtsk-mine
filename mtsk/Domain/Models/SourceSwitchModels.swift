@@ -551,6 +551,14 @@ func chapterURLMatches(_ lhs: String?, _ rhs: String?) -> Bool {
     return !normalizedLHS.isEmpty && normalizedLHS == normalizedRHS
 }
 
+/// True when the URL still carries a Legado options suffix. Legacy
+/// progress that lost its suffix has none; a URL that retains complete
+/// options must only ever match strictly, never via the stripped key.
+func chapterURLHasURLOptions(_ value: String?) -> Bool {
+    guard let raw = trimmedNonEmptyString(value) else { return false }
+    return LegadoURLOptionSplitter.splitRawURLOptions(raw).options != nil
+}
+
 /// Identity with Legado URL options removed. Only for matching legacy
 /// progress that was persisted after the options suffix was stripped;
 /// callers must require an unambiguous (single) candidate, because

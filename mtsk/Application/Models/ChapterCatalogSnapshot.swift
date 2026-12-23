@@ -137,12 +137,15 @@ struct ChapterCatalogSnapshot: Sendable {
     func firstProgressMatch(url: String?, title: String, includingEmptyURL: Bool = true) -> ChapterItem? {
         let urlKey = normalizedChapterURLMatchText(url)
         var urlOffset = (!includingEmptyURL && urlKey.isEmpty) ? nil : firstOffsetByURL[urlKey]
-        if urlOffset == nil, !urlKey.isEmpty {
+        if urlOffset == nil, !urlKey.isEmpty, !chapterURLHasURLOptions(url) {
             // Legacy progress may have lost the `,{"type":...}` options
             // suffix when persisted. Fall back to the stripped identity
-            // only when it names exactly one chapter; same-path chapters
-            // distinguished by request options stay ambiguous and do not
-            // match here (title/index relocation remains available).
+            // only when the saved URL itself has no options left and the
+            // stripped key names exactly one chapter. A saved URL that
+            // retains complete options but fails strict matching is a
+            // different request, not legacy progress: it must not match
+            // a same-path chapter via the stripped key, so the caller's
+            // keep-current-position protection still applies.
             urlOffset = unambiguousLegacyOffsetByStrippedURL[legacyStrippedChapterURLMatchText(url)]
         }
         let titleOffset = (!includingEmptyURL && title.isEmpty) ? nil : firstOffsetByTitle[title]
@@ -156,6 +159,9 @@ struct ChapterCatalogSnapshot: Sendable {
     /// persisted). Nil when strict identity already differs for multiple
     /// same-path chapters. Progress/restore entry points only.
     func legacyProgressURLMatch(_ url: String?) -> ChapterItem? {
+        // Only progress that actually lost its options suffix may use
+        // the stripped key; retained options mean strict identity only.
+        guard !chapterURLHasURLOptions(url) else { return nil }
         let key = legacyStrippedChapterURLMatchText(url)
         guard !key.isEmpty, let offset = unambiguousLegacyOffsetByStrippedURL[key] else { return nil }
         return chapters[offset]

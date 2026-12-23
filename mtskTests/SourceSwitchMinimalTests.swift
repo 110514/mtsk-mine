@@ -931,4 +931,31 @@ private extension SourceSwitchMinimalTests {
         )
     }
 
+    func testLegacyProgressFallbackRejectsRetainedDifferentOptions() {
+        // Saved progress retains complete options for page=1, but the
+        // refreshed catalog only has the same path with page=2. The
+        // stripped key is unique here, yet this is a different request,
+        // not legacy progress that lost its suffix: no fallback match,
+        // so ReaderStore keeps the current reading position.
+        let page2 = ChapterItem(
+            sourceID: "origin", title: "目录二",
+            url: "https://example.com/catalog,{\"method\":\"POST\",\"body\":\"page=2\"}", index: 0)
+        let snapshot = ChapterCatalogSnapshot(chapters: [page2])
+        let savedPage1 = "https://example.com/catalog,{\"method\":\"POST\",\"body\":\"page=1\"}"
+        XCTAssertNil(snapshot.legacyProgressURLMatch(savedPage1))
+        XCTAssertNil(snapshot.firstProgressMatch(url: savedPage1, title: "", includingEmptyURL: false))
+        // Same for a retained type-only suffix that no longer matches.
+        let typed = ChapterItem(
+            sourceID: "origin", title: "第一章",
+            url: "https://example.com/book/1.html,{\"type\":\"other\"}", index: 0)
+        let typedSnapshot = ChapterCatalogSnapshot(chapters: [typed])
+        XCTAssertNil(typedSnapshot.legacyProgressURLMatch(
+            "https://example.com/book/1.html,{\"type\":\"qdreader\"}"))
+        // Progress that really lost the suffix still relocates.
+        XCTAssertEqual(
+            snapshot.legacyProgressURLMatch("https://example.com/catalog")?.url,
+            page2.url
+        )
+    }
+
 }

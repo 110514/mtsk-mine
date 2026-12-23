@@ -580,4 +580,63 @@ struct HTTPTTSVoiceSelectionTests {
         #expect(urls[2].contains("voice=nami_fixed"))
         #expect(urls[3].contains("voice=nami_fixed"))
     }
+
+    // A loginUrl helper counts only when the synthesis script actually
+    // pulls it in. Called helper: picker shown and the stub request
+    // changes with the selection. Uncalled helper mentioning `voice`
+    // in login-only code: fixed rule, no picker, request unchanged.
+    @Test func stubRequestsDistinguishCalledLoginHelperFromUncalled() async throws {
+        StubURLProtocol.reset()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let credentials = InMemoryCredentialStore()
+        let voices = [TTSVoiceOption(id: "voiceA", name: "A"), TTSVoiceOption(id: "voiceB", name: "B")]
+        let loginHelper = "globalThis.selectedVoice = function() { return (typeof voice === \"string\" && voice) ? voice : \"fallback\"; };"
+
+        let calledRule = LegadoHTTPTTSRule(
+            id: 601,
+            name: "CalledLoginHelper",
+            url: #"@js:eval(source.loginUrl); "https://tts.example.test/login-helper?voice=" + encodeURIComponent(selectedVoice()) + "&text=" + encodeURIComponent(speakText)"#,
+            loginUrl: loginHelper
+        )
+        #expect(calledRule.supportsVoiceSelection)
+        let calledProfile = TTSProviderProfile(
+            name: "CalledLoginHelper", kind: .httpTTS, endpoint: "https://tts.example.test", voice: "voiceA",
+            synthesisOptions: TTSSynthesisOptions(speed: 1.0, format: .wav, sampleRate: 8000),
+            voicePackConfig: TTSVoicePackConfig(origin: .legadoHTTPTTS, httpRule: calledRule, availableVoices: voices)
+        )
+        let calledProvider = HTTPTTSProvider(profile: calledProfile, secureStore: credentials, urlSession: session)
+        #expect(calledProvider.capabilities.supportsVoiceList)
+        for voice in ["voiceA", "voiceB"] {
+            _ = try await calledProvider.synthesize(
+                TTSSynthesisRequest(text: "你好", voice: voice, speed: 1.0, format: .wav, sampleRate: 8000))
+        }
+
+        let uncalledRule = LegadoHTTPTTSRule(
+            id: 602,
+            name: "UncalledLoginHelper",
+            url: "https://tts.example.test/fixed?voice=nami_fixed&text={{speakText}}",
+            loginUrl: loginHelper
+        )
+        #expect(!uncalledRule.supportsVoiceSelection)
+        let uncalledProfile = TTSProviderProfile(
+            name: "UncalledLoginHelper", kind: .httpTTS, endpoint: "https://tts.example.test", voice: "voiceA",
+            synthesisOptions: TTSSynthesisOptions(speed: 1.0, format: .wav, sampleRate: 8000),
+            voicePackConfig: TTSVoicePackConfig(origin: .legadoHTTPTTS, httpRule: uncalledRule, availableVoices: voices)
+        )
+        let uncalledProvider = HTTPTTSProvider(profile: uncalledProfile, secureStore: credentials, urlSession: session)
+        #expect(!uncalledProvider.capabilities.supportsVoiceList)
+        for voice in ["voiceA", "voiceB"] {
+            _ = try await uncalledProvider.synthesize(
+                TTSSynthesisRequest(text: "你好", voice: voice, speed: 1.0, format: .wav, sampleRate: 8000))
+        }
+
+        let urls = StubURLProtocol.capturedRequests().compactMap { $0.url?.absoluteString }
+        #expect(urls.count == 4)
+        #expect(urls[0].contains("voice=voiceA"))
+        #expect(urls[1].contains("voice=voiceB"))
+        #expect(urls[2].contains("voice=nami_fixed"))
+        #expect(urls[3].contains("voice=nami_fixed"))
+    }
 }
