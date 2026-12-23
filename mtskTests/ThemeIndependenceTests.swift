@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 import XCTest
 @testable import mtsk
 
@@ -289,6 +292,39 @@ final class ThemeIndependenceTests: XCTestCase {
         XCTAssertEqual(DiscoverAppearanceKind.active.tabBarStyle, .capsule)
     }
 
+    func testDiscoverAppearancePropertiesMatchTheirVariants() {
+        let previous = AppTheme.current
+        defer { AppTheme.current = previous }
+
+        AppTheme.current = AppTheme.classic
+        XCTAssertFalse(DiscoverAppearanceKind.active.keepsActionsInSourceRow)
+        XCTAssertTrue(DiscoverAppearanceKind.active.usesGroupedCategoryFlow)
+        XCTAssertFalse(DiscoverAppearanceKind.active.highlightsSelectedCategory)
+        XCTAssertFalse(DiscoverAppearanceKind.active.usesSpreadHeroCard)
+        XCTAssertFalse(DiscoverAppearanceKind.active.usesCircularCollectionTopBarButtons)
+
+        AppTheme.current = AppTheme.refined
+        XCTAssertFalse(DiscoverAppearanceKind.active.keepsActionsInSourceRow)
+        XCTAssertTrue(DiscoverAppearanceKind.active.usesGroupedCategoryFlow)
+        XCTAssertTrue(DiscoverAppearanceKind.active.highlightsSelectedCategory)
+        XCTAssertFalse(DiscoverAppearanceKind.active.usesSpreadHeroCard)
+        XCTAssertFalse(DiscoverAppearanceKind.active.usesCircularCollectionTopBarButtons)
+
+        AppTheme.current = AppTheme.dengxia
+        XCTAssertTrue(DiscoverAppearanceKind.active.keepsActionsInSourceRow)
+        XCTAssertFalse(DiscoverAppearanceKind.active.usesGroupedCategoryFlow)
+        XCTAssertFalse(DiscoverAppearanceKind.active.highlightsSelectedCategory)
+        XCTAssertFalse(DiscoverAppearanceKind.active.usesSpreadHeroCard)
+        XCTAssertTrue(DiscoverAppearanceKind.active.usesCircularCollectionTopBarButtons)
+
+        AppTheme.current = AppTheme.yelan
+        XCTAssertFalse(DiscoverAppearanceKind.active.keepsActionsInSourceRow)
+        XCTAssertFalse(DiscoverAppearanceKind.active.usesGroupedCategoryFlow)
+        XCTAssertFalse(DiscoverAppearanceKind.active.highlightsSelectedCategory)
+        XCTAssertTrue(DiscoverAppearanceKind.active.usesSpreadHeroCard)
+        XCTAssertTrue(DiscoverAppearanceKind.active.usesCircularCollectionTopBarButtons)
+    }
+
     func testMixedImportedLayoutResolvesComponentKindsIndependently() throws {
         let previous = AppTheme.current
         defer { AppTheme.current = previous }
@@ -366,6 +402,14 @@ final class ThemeIndependenceTests: XCTestCase {
         XCTAssertNil(defaults.object(forKey: ReaderCatalogDismissDirectionPreference.storageKey))
         XCTAssertTrue(ConfigTransferCatalog.excludedKeys.contains(ReaderCatalogDismissDirectionPreference.storageKey))
         XCTAssertNil(ConfigTransferCatalog.switchesByKey[ReaderCatalogDismissDirectionPreference.storageKey])
+    }
+
+    func testBuiltinThemesShelfStaggeredAppearDefaults() {
+        // 纸墨、灯下、夜阑在书架首次出现时逐行浮入；经典保持直接显示。
+        XCTAssertFalse(AppTheme.classic.behavior.staggeredShelfAppear)
+        XCTAssertTrue(AppTheme.refined.behavior.staggeredShelfAppear)
+        XCTAssertTrue(AppTheme.dengxia.behavior.staggeredShelfAppear)
+        XCTAssertTrue(AppTheme.yelan.behavior.staggeredShelfAppear)
     }
 
     func testCatalogDismissDirectionPerThemeIsolationSwitchPersistenceAndReset() throws {
@@ -499,4 +543,36 @@ final class ThemeIndependenceTests: XCTestCase {
         XCTAssertEqual(overriddenResolution.source, .localPreference)
         XCTAssertEqual(overriddenResolution.legacyConflict?.effectiveDirection, .left)
     }
+
+    #if canImport(UIKit)
+    func testShelfResumeCardArrowForegroundUsesOpaqueHighContrastForYelanPalette() {
+        for style in [UIUserInterfaceStyle.dark, .light] {
+            let traits = UITraitCollection(userInterfaceStyle: style)
+            let foreground = ShelfResumeCard.arrowForegroundUI(in: AppTheme.yelan.palette, traitCollection: traits)
+                .resolvedColor(with: traits)
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            XCTAssertTrue(foreground.getRed(&r, green: &g, blue: &b, alpha: &a))
+            XCTAssertEqual(a, 1.0, accuracy: 0.001)
+            XCTAssertEqual(r, 1.0, accuracy: 0.001)
+            XCTAssertEqual(g, 1.0, accuracy: 0.001)
+            XCTAssertEqual(b, 1.0, accuracy: 0.001)
+        }
+    }
+
+    func testShelfResumeCardArrowForegroundSwitchesToOpaqueDarkOnLightAccentCustomTheme() throws {
+        let dark = UITraitCollection(userInterfaceStyle: .dark)
+        let lightAccentData = Data(
+            ##"{"schemaVersion":2,"id":"test.light-accent","name":"浅强调暗色","version":"1.0.0","base":"refined","colors":{"inkCanvas":"#121212","inkSurface":"#202020","inkAccent":"#F5E4B0"}}"##.utf8
+        )
+        let parsed = try ThemeManifest.parse(lightAccentData)
+        let foreground = ShelfResumeCard.arrowForegroundUI(in: parsed.theme.palette, traitCollection: dark)
+            .resolvedColor(with: dark)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        XCTAssertTrue(foreground.getRed(&r, green: &g, blue: &b, alpha: &a))
+        XCTAssertEqual(a, 1.0, accuracy: 0.001)
+        XCTAssertLessThan(r, 0.2)
+        XCTAssertLessThan(g, 0.2)
+        XCTAssertLessThan(b, 0.2)
+    }
+    #endif
 }

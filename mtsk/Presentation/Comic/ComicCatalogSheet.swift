@@ -2,29 +2,28 @@
 //  ComicCatalogSheet.swift
 //  mtsk
 //
-//  漫画目录：复用文字阅读器的 CatalogPageView。
+//  漫画目录：复用文字阅读器的 CatalogPageView 与统一全屏目录壳子（ReaderCatalogSwipeDismissContainer）。
 //
 
 import SwiftUI
 
-/// 漫画目录的内容由全屏缩放和旧版覆盖层共用。
+/// 漫画目录内容：由统一全屏目录壳子承载，使用阅读器全屏目录布局与手势退场。
 struct ComicCatalogPanel: View {
     let chapters: [ComicChapterDescriptor]
     let sourceID: String
     let bookURL: String?
-    let bookTitle: String
     let currentChapterIndex: Int
     let onSelectChapter: (Int) -> Void
     var onRequestSourceSwitch: (() -> Void)? = nil
     var onClose: (() -> Void)? = nil
+    /// 外层全屏目录转场正在跟手拖动退出时，暂停行内手势与快速栏收起。
+    var isInteractiveDismissing: Bool = false
 
     @State private var isReversed = false
-    @State private var selectedSegment = 0
     @State private var searchText = ""
 
     var body: some View {
         CatalogPageView(
-            bookTitle: bookTitle,
             chapters: chapterItems,
             currentChapterID: currentChapterID,
             cachedChapterIDs: [],
@@ -32,31 +31,22 @@ struct ComicCatalogPanel: View {
             showsBookmarks: false,
             isLoading: false,
             errorMessage: nil,
-            continuationTitle: nil,
             isReversed: $isReversed,
-            selectedSegment: $selectedSegment,
+            selectedSegment: .constant(0),
             searchText: $searchText,
             onClose: { onClose?() },
             onSelectChapter: { item in onSelectChapter(item.index) },
             onSelectBookmark: { _ in },
             onRefresh: nil,
-            onSwitchSource: onRequestSourceSwitch
+            onSwitchSource: onRequestSourceSwitch,
+            presentationContext: .readerFullscreen,
+            isInteractiveDismissing: isInteractiveDismissing,
+            closeButtonSystemImage: nil
         )
     }
 
     private var chapterItems: [ChapterItem] {
-        chapters.map {
-            ChapterItem(
-                sourceID: sourceID,
-                title: $0.title,
-                url: $0.url,
-                baseUrl: $0.tocURL,
-                detailUrl: $0.tocURL,
-                bookUrl: $0.bookURL ?? bookURL,
-                index: $0.index,
-                ruleVariables: $0.ruleVariables
-            )
-        }
+        chapters.map { $0.chapterItem(sourceID: sourceID, fallbackBookURL: bookURL) }
     }
 
     private var currentChapterID: String? {

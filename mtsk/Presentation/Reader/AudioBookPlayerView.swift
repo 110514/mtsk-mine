@@ -13,7 +13,6 @@ struct AudioBookPlayerView: View {
     @ObservedObject var viewModel: AudioBookPlayerViewModel
     @State private var isChapterListPresented = false
     @State private var isChapterListReversed = false
-    @State private var chapterListSegment = 0
     @State private var chapterListSearchText = ""
     @State private var bookshelfSaveError: String?
     @State private var authUnavailableMessage: String?
@@ -38,7 +37,16 @@ struct AudioBookPlayerView: View {
                     Text(viewModel.bookTitle)
                         .appChromeFont(size: 22, weight: .semibold)
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .multilineTextAlignment(.center)
+                        .modifier(AppTitleSafeRange(
+                            text: viewModel.bookTitle,
+                            designSize: 22,
+                            weight: .semibold,
+                            dynamicTypeCap: AppScaledFont.chromeCap,
+                            preferredLines: 1,
+                            scaleFloor: 0.75,
+                            maxLines: 3
+                        ))
                     if let author = viewModel.bookAuthor, !author.isEmpty {
                         Text(author)
                             .appChromeFont(size: 15)
@@ -120,11 +128,10 @@ struct AudioBookPlayerView: View {
                 Button {
                     viewModel.setSleepTimer(item.option)
                 } label: {
-                    if viewModel.sleepTimerOption == item.option {
-                        Label(item.title, systemImage: "checkmark")
-                    } else {
-                        Text(item.title)
-                    }
+                    Label(
+                        item.title,
+                        systemImage: viewModel.sleepTimerOption == item.option ? "checkmark.circle.fill" : "circle"
+                    )
                 }
             }
             Button("取消", role: .cancel) {}
@@ -266,14 +273,10 @@ struct AudioBookPlayerView: View {
         HStack(spacing: 0) {
             Menu {
                 ForEach(Self.speeds, id: \.self) { rate in
-                    Button {
+                    Toggle(isOn: .radio(isOn: ListeningSpeed.matches(Double(viewModel.playbackRate), rate)) {
                         viewModel.setRate(Float(rate))
-                    } label: {
-                        if ListeningSpeed.matches(Double(viewModel.playbackRate), rate) {
-                            Label(ListeningToolbar.speedTitle(rate), systemImage: "checkmark")
-                        } else {
-                            Text(ListeningToolbar.speedTitle(rate))
-                        }
+                    }) {
+                        Text(ListeningToolbar.speedTitle(rate))
                     }
                 }
             } label: {
@@ -301,7 +304,6 @@ struct AudioBookPlayerView: View {
 
             toolbarButton(symbol: "list.bullet", title: "目录", active: false) {
                 chapterListSearchText = ""
-                chapterListSegment = 0
                 isChapterListPresented = true
             }
             .accessibilityLabel("章节目录")
@@ -359,7 +361,6 @@ struct AudioBookPlayerView: View {
             viewModel: viewModel,
             isPresented: $isChapterListPresented,
             isReversed: $isChapterListReversed,
-            selectedSegment: $chapterListSegment,
             searchText: $chapterListSearchText
         )
     }
@@ -369,12 +370,10 @@ struct AudioBookChapterListSheet: View {
     @ObservedObject var viewModel: AudioBookPlayerViewModel
     @Binding var isPresented: Bool
     @Binding var isReversed: Bool
-    @Binding var selectedSegment: Int
     @Binding var searchText: String
 
     var body: some View {
         CatalogPageView(
-            bookTitle: viewModel.bookTitle,
             chapters: viewModel.chapters,
             currentChapterID: viewModel.resolvedCurrentChapterID,
             cachedChapterIDs: [],
@@ -382,9 +381,8 @@ struct AudioBookChapterListSheet: View {
             showsBookmarks: false,
             isLoading: viewModel.isLoadingChapters && viewModel.chapters.count <= 1,
             errorMessage: nil,
-            continuationTitle: nil,
             isReversed: $isReversed,
-            selectedSegment: $selectedSegment,
+            selectedSegment: .constant(0),
             searchText: $searchText,
             onClose: { isPresented = false },
             onSelectChapter: { chapter in

@@ -202,6 +202,230 @@ enum CatalogChapterIdentity {
     }
 }
 
+/// 转场方向角色：区分当前目录页是正在推入、正在离开还是无关转场。
+enum CatalogTransitionDirection: String, Equatable, Sendable {
+    case none
+    case incoming
+    case outgoing
+    case other
+}
+
+/// 纯策略：统一决定目录页当前是否处于退出/反向退回态。
+enum CatalogTransitionExitPolicy {
+    static func isExiting(
+        isDisappearing: Bool,
+        isReversingAppear: Bool,
+        direction: CatalogTransitionDirection,
+        isInteractive: Bool,
+        isCancelled: Bool
+    ) -> Bool {
+        if isDisappearing || isReversingAppear { return true }
+        switch direction {
+        case .outgoing:
+            return !isCancelled
+        case .incoming:
+            return isInteractive || isCancelled
+        case .none, .other:
+            return false
+        }
+    }
+}
+
+/// 页面级共享的目录转场退出状态，同时供表格容器与快捷操作栏读取。
+@MainActor
+final class CatalogTransitionGuard: ObservableObject {
+    @Published private(set) var isExiting = false
+    fileprivate weak var observer: CatalogTransitionObserver.Controller?
+
+    var isExitingTransition: Bool {
+        observer?.evaluateIsExiting() ?? isExiting
+    }
+
+    func attach(_ controller: CatalogTransitionObserver.Controller) {
+        controller.guardState = self
+        observer = controller
+    }
+
+    fileprivate func syncPublishedState(_ exiting: Bool) {
+        if isExiting != exiting {
+            isExiting = exiting
+        }
+    }
+}
+
+/// 零尺寸 UIKit 转场观察器，挂在目录页结构分支外层，不依赖表格是否存在。
+struct CatalogTransitionObserver: UIViewControllerRepresentable {
+    let guardState: CatalogTransitionGuard
+
+    func makeUIViewController(context: Context) -> Controller {
+        let controller = Controller()
+        guardState.attach(controller)
+        return controller
+    }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        guardState.attach(controller)
+    }
+
+    static func dismantleUIViewController(_ controller: Controller, coordinator: ()) {
+        controller.markDismantled()
+    }
+
+    final class Controller: UIViewController {
+        weak var guardState: CatalogTransitionGuard?
+        private(set) var isDisappearing = false
+        private(set) var isReversingAppear = false
+        private var isDismantled = false
+
+        override func loadView() {
+            view = UIView(frame: .zero)
+            view.isUserInteractionEnabled = false
+        }
+
+        fileprivate func markDismantled() {
+            isDismantled = true
+            if guardState?.observer === self {
+                guardState?.observer = nil
+            }
+            guardState = nil
+        }
+
+        private func resolveTransitionContext() -> (direction: CatalogTransitionDirection, isInteractive: Bool, isCancelled: Bool) {
+            let nav = navigationController
+            var pageVC: UIViewController = self
+            if let nav {
+                var candidate: UIViewController? = self
+                while let current = candidate {
+                    if current.parent === nav {
+                        pageVC = current
+                        break
+                    }
+                    candidate = current.parent
+                }
+            }
+            guard let tc = transitionCoordinator ?? pageVC.transitionCoordinator ?? nav?.transitionCoordinator else {
+                return (.none, false, false)
+            }
+            let direction: CatalogTransitionDirection
+            if tc.viewController(forKey: .to) === pageVC {
+                direction = .incoming
+            } else if tc.viewController(forKey: .from) === pageVC {
+                direction = .outgoing
+            } else {
+                direction = .other
+            }
+            return (direction, tc.isInteractive, tc.isCancelled)
+        }
+
+        func evaluateIsExiting() -> Bool {
+            let snapshot = resolveTransitionContext()
+            return CatalogTransitionExitPolicy.isExiting(
+                isDisappearing: isDisappearing,
+                isReversingAppear: isReversingAppear,
+                direction: snapshot.direction,
+                isInteractive: snapshot.isInteractive,
+                isCancelled: snapshot.isCancelled
+            )
+        }
+
+        func handleAppearInteractionChanged(isInteractive: Bool, isCancelled: Bool) {
+            guard !isDismantled else { return }
+            isReversingAppear = isInteractive || isCancelled
+            guardState?.syncPublishedState(evaluateIsExiting())
+        }
+
+        func handleAppearTransitionEnd(isCancelled: Bool) {
+            guard !isDismantled else { return }
+            if !isCancelled {
+                isDisappearing = false
+                isReversingAppear = false
+            }
+            guardState?.syncPublishedState(evaluateIsExiting())
+        }
+
+        func handleDisappearStart(isInteractive: Bool) {
+            guard !isDismantled else { return }
+            isDisappearing = true
+            guardState?.syncPublishedState(true)
+        }
+
+        func handleDisappearInteractionChanged(isInteractive: Bool, isCancelled: Bool) {
+            guard !isDismantled else { return }
+            if !isInteractive && isCancelled {
+                isDisappearing = false
+                isReversingAppear = false
+            }
+            guardState?.syncPublishedState(evaluateIsExiting())
+        }
+
+        func handleDisappearTransitionEnd(isCancelled: Bool) {
+            guard !isDismantled else { return }
+            if isCancelled {
+                isDisappearing = false
+                isReversingAppear = false
+            }
+            guardState?.syncPublishedState(evaluateIsExiting())
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            let tc = transitionCoordinator ?? parent?.transitionCoordinator ?? navigationController?.transitionCoordinator
+            if tc?.isInteractive != true {
+                isDisappearing = false
+                isReversingAppear = false
+            }
+            guardState?.syncPublishedState(evaluateIsExiting())
+            tc?.notifyWhenInteractionChanges { [weak self] context in
+                self?.handleAppearInteractionChanged(isInteractive: context.isInteractive, isCancelled: context.isCancelled)
+            }
+            tc?.animate(alongsideTransition: nil) { [weak self] context in
+                self?.handleAppearTransitionEnd(isCancelled: context.isCancelled)
+            }
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            isDisappearing = false
+            isReversingAppear = false
+            guardState?.syncPublishedState(false)
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            let tc = transitionCoordinator ?? parent?.transitionCoordinator ?? navigationController?.transitionCoordinator
+            handleDisappearStart(isInteractive: tc?.isInteractive == true)
+            tc?.notifyWhenInteractionChanges { [weak self] context in
+                self?.handleDisappearInteractionChanged(isInteractive: context.isInteractive, isCancelled: context.isCancelled)
+            }
+            tc?.animate(alongsideTransition: nil) { [weak self] context in
+                self?.handleDisappearTransitionEnd(isCancelled: context.isCancelled)
+            }
+        }
+    }
+}
+
+/// Visual text-color role for classic catalog rows.
+enum CatalogClassicRowTextTone: Equatable, Sendable {
+    case current
+    case primary
+    case cached
+    case unread
+
+    static func resolve(
+        isCurrent: Bool,
+        isVolume: Bool,
+        isRead: Bool,
+        isCached: Bool,
+        hasProgress: Bool
+    ) -> Self {
+        if isCurrent { return .current }
+        if isVolume || isRead { return .primary }
+        if isCached { return .cached }
+        if !hasProgress { return .primary }
+        return .unread
+    }
+}
+
 /// UIKit-backed catalog chapter list providing synchronous, exact current-chapter centering across
 /// variable-height rows and animated drawer/push presentations.
 struct CatalogChapterTableView: UIViewRepresentable {
@@ -226,12 +450,11 @@ struct CatalogChapterTableView: UIViewRepresentable {
     let onSelectChapter: (ChapterItem) -> Void
     let onRefresh: (() -> Void)?
     let onEdgeTargetChange: (Bool) -> Void
-    /// Reader fullscreen mode enables continuous numbering layout, reverse-anchor preservation,
-    /// overlay top spacing, and Row 2 scroll-collapse notifications without altering standard callers.
-    var usesReaderFullscreenLayout: Bool = false
-    var displayNumbersByOffset: [Int?]? = nil
+    /// Unified continuous numbering, overlay top spacing, and quick-bar scroll collapse callbacks.
+    let displayNumbersByOffset: [Int?]
     var topOverlayInset: CGFloat = 0
     var isInteractiveDismissing: Bool = false
+    var transitionGuard: CatalogTransitionGuard? = nil
     var onQuickBarCollapsedChange: ((Bool) -> Void)? = nil
     var onCanScrollChange: ((Bool) -> Void)? = nil
     #if DEBUG
@@ -266,6 +489,9 @@ struct CatalogChapterTableView: UIViewRepresentable {
         container.onLayout = { [weak coordinator] in
             coordinator?.handleTableLayoutPass()
         }
+        container.shouldBlockInteraction = { [weak coordinator] in
+            coordinator?.isInteractionBlocked ?? false
+        }
         coordinator.configureRefreshControl(on: tableView, hasRefresh: onRefresh != nil)
         coordinator.sync(from: self, dynamicTypeSize: dynamicTypeSize, isInitial: true)
         return container
@@ -275,6 +501,9 @@ struct CatalogChapterTableView: UIViewRepresentable {
         let coordinator = context.coordinator
         coordinator.controller = controller
         controller.coordinator = coordinator
+        container.shouldBlockInteraction = { [weak coordinator] in
+            coordinator?.isInteractionBlocked ?? false
+        }
         let bgColor = (isInk || usesPaperRows) ? InkPaper.uiCanvas : AppSkinPalette.active.ui(.pageCanvas)
         if container.backgroundColor != bgColor {
             container.backgroundColor = bgColor
@@ -284,7 +513,8 @@ struct CatalogChapterTableView: UIViewRepresentable {
         coordinator.configureRefreshControl(on: container.tableView, hasRefresh: onRefresh != nil)
     }
 
-    static func dismantleUIView(_ uiView: CatalogTableContainerView, coordinator: Coordinator) {
+    static func dismantleUIView(_ container: CatalogTableContainerView, coordinator: Coordinator) {
+        container.shouldBlockInteraction = nil
         coordinator.cancelDeferredWork()
     }
 
@@ -394,10 +624,9 @@ struct CatalogChapterTableView: UIViewRepresentable {
         static func shouldPreserveVisibleAnchorOnReverse(
             previous: TriggerState?,
             next: TriggerState,
-            isInitial: Bool,
-            usesReaderFullscreenLayout: Bool
+            isInitial: Bool
         ) -> Bool {
-            guard !isInitial, usesReaderFullscreenLayout, let previous else { return false }
+            guard !isInitial, let previous else { return false }
             return previous.generationKey == next.generationKey
                 && previous.isSearchActive == next.isSearchActive
                 && previous.isVisible == next.isVisible
@@ -440,8 +669,7 @@ struct CatalogChapterTableView: UIViewRepresentable {
             let onlyReverseChanged = Self.shouldPreserveVisibleAnchorOnReverse(
                 previous: lastTrigger,
                 next: trigger,
-                isInitial: isInitial,
-                usesReaderFullscreenLayout: next.usesReaderFullscreenLayout
+                isInitial: isInitial
             )
 
             let reverseAnchor: (id: String, offsetFromTop: CGFloat)? = {
@@ -725,7 +953,6 @@ struct CatalogChapterTableView: UIViewRepresentable {
         }
 
         func resetQuickBarScrollTracking(forceExpand: Bool) {
-            guard parent.usesReaderFullscreenLayout else { return }
             let effectiveY: CGFloat? = tableView.map { tv in
                 let top = -tv.adjustedContentInset.top
                 let bottom = max(top, tv.contentSize.height + tv.adjustedContentInset.bottom - tv.bounds.height)
@@ -840,7 +1067,7 @@ struct CatalogChapterTableView: UIViewRepresentable {
         }
 
         private func updateQuickBarTracking(isUserScrolling: Bool? = nil) {
-            guard parent.usesReaderFullscreenLayout, let tableView else { return }
+            guard let tableView else { return }
             let userScrolling = isUserScrolling ?? (tableView.isDragging || tableView.isDecelerating)
             let isRefreshing = isRefreshingInFlight || parent.isLoading || (tableView.refreshControl?.isRefreshing == true)
             let isPaused = parent.isInteractiveDismissing
@@ -917,12 +1144,9 @@ struct CatalogChapterTableView: UIViewRepresentable {
             let isCached = parent.cachedChapterIDs.contains(row.id)
             let isRead = parent.currentIndex.map { chapter.index < $0 } ?? false
             let title = displayTitle(for: row, chapter: chapter)
-            let resolvedNumber: Int? = {
-                if let numbers = parent.displayNumbersByOffset {
-                    return numbers.indices.contains(row.offset) ? numbers[row.offset] : nil
-                }
-                return chapter.isVolume ? nil : (chapter.index + 1)
-            }()
+            let resolvedNumber = parent.displayNumbersByOffset.indices.contains(row.offset)
+                ? parent.displayNumbersByOffset[row.offset]
+                : nil
 
             if let dengxiaCell = cell as? CatalogDengxiaChapterCell {
                 dengxiaCell.configure(
@@ -937,7 +1161,6 @@ struct CatalogChapterTableView: UIViewRepresentable {
                 inkCell.configure(
                     chapter: chapter,
                     displayNumber: resolvedNumber,
-                    usesLeadingNumber: parent.usesReaderFullscreenLayout,
                     title: title,
                     isCurrent: isCurrent,
                     isCached: isCached,
@@ -945,11 +1168,20 @@ struct CatalogChapterTableView: UIViewRepresentable {
                     dynamicTypeSize: dynamicTypeSize
                 )
             } else if let classicCell = cell as? CatalogClassicChapterCell {
+                let tone = CatalogClassicRowTextTone.resolve(
+                    isCurrent: isCurrent,
+                    isVolume: chapter.isVolume,
+                    isRead: isRead,
+                    isCached: isCached,
+                    hasProgress: parent.currentIndex != nil
+                )
                 let textColor: UIColor = {
-                    if isCurrent { return UIColor(parent.accentColor) }
-                    if chapter.isVolume || isRead { return AppSkinPalette.active.ui(.labelText) }
-                    if isCached { return UIColor(parent.accentColor.opacity(0.55)) }
-                    return AppSkinPalette.active.ui(.secondaryLabelText).withAlphaComponent(0.8)
+                    switch tone {
+                    case .current: return UIColor(parent.accentColor)
+                    case .primary: return AppSkinPalette.active.ui(.labelText)
+                    case .cached: return UIColor(parent.accentColor.opacity(0.55))
+                    case .unread: return AppSkinPalette.active.ui(.secondaryLabelText).withAlphaComponent(0.8)
+                    }
                 }()
                 let numberText: String = {
                     if chapter.isVolume { return "卷" }
@@ -973,6 +1205,17 @@ struct CatalogChapterTableView: UIViewRepresentable {
 
         // MARK: - UITableViewDelegate
 
+        var isInteractionBlocked: Bool {
+            parent.isInteractiveDismissing || parent.transitionGuard?.isExitingTransition == true
+        }
+
+        private func selectableRow(at indexPath: IndexPath, in tableView: UITableView) -> Bool {
+            guard tableView.window != nil, !isInteractionBlocked,
+                  parent.rows.indices.contains(indexPath.row) else { return false }
+            let row = parent.rows[indexPath.row]
+            return !parent.chapters[row.offset].isVolume
+        }
+
         func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
             if parent.isInk || parent.usesPaperRows {
                 return UITableView.automaticDimension
@@ -980,18 +1223,19 @@ struct CatalogChapterTableView: UIViewRepresentable {
             return 46
         }
 
+        func tableView(_ tableView: UITableView, shouldHighlightRowAt indexPath: IndexPath) -> Bool {
+            selectableRow(at: indexPath, in: tableView)
+        }
+
         func tableView(_ tableView: UITableView, willSelectRowAt indexPath: IndexPath) -> IndexPath? {
-            guard parent.rows.indices.contains(indexPath.row) else { return nil }
-            let row = parent.rows[indexPath.row]
-            return parent.chapters[row.offset].isVolume ? nil : indexPath
+            selectableRow(at: indexPath, in: tableView) ? indexPath : nil
         }
 
         func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
             tableView.deselectRow(at: indexPath, animated: true)
-            guard parent.rows.indices.contains(indexPath.row) else { return }
+            guard selectableRow(at: indexPath, in: tableView) else { return }
             let row = parent.rows[indexPath.row]
             let chapter = parent.chapters[row.offset]
-            guard !chapter.isVolume else { return }
             userInteractedSinceTrigger = true
             pendingAutoCenter = false
             deferredCenter?.cancel()
@@ -1030,6 +1274,7 @@ struct CatalogChapterTableView: UIViewRepresentable {
 final class CatalogTableContainerView: UIView {
     let tableView = UITableView(frame: .zero, style: .plain)
     var onLayout: (() -> Void)?
+    var shouldBlockInteraction: (() -> Bool)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1046,6 +1291,11 @@ final class CatalogTableContainerView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if shouldBlockInteraction?() == true { return nil }
+        return super.hitTest(point, with: event)
     }
 
     override func didMoveToWindow() {
@@ -1240,7 +1490,6 @@ final class CatalogInkChapterCell: UITableViewCell {
     private var rowLeadingConstraint: NSLayoutConstraint?
     private var hairlineLeadingConstraint: NSLayoutConstraint?
     private var leadingIndexMinWidth: NSLayoutConstraint?
-    private var isIndexLeading = false
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         let stack = UIStackView()
@@ -1267,6 +1516,7 @@ final class CatalogInkChapterCell: UITableViewCell {
         titleLabel.isAccessibilityElement = false
 
         indexLabel.translatesAutoresizingMaskIntoConstraints = false
+        indexLabel.textAlignment = .left
         indexLabel.isAccessibilityElement = false
         indexLabel.setContentHuggingPriority(.required, for: .horizontal)
         indexLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -1278,7 +1528,6 @@ final class CatalogInkChapterCell: UITableViewCell {
 
         trailingGroup.addArrangedSubview(updateTimeLabel)
         trailingGroup.addArrangedSubview(cacheLabel)
-        trailingGroup.addArrangedSubview(indexLabel)
         trailingGroup.translatesAutoresizingMaskIntoConstraints = false
         trailingGroup.axis = .horizontal
         trailingGroup.alignment = .center
@@ -1287,6 +1536,7 @@ final class CatalogInkChapterCell: UITableViewCell {
         trailingGroup.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         rowStack.addArrangedSubview(iconView)
+        rowStack.addArrangedSubview(indexLabel)
         rowStack.addArrangedSubview(titleLabel)
         rowStack.addArrangedSubview(trailingGroup)
         rowStack.translatesAutoresizingMaskIntoConstraints = false
@@ -1323,28 +1573,9 @@ final class CatalogInkChapterCell: UITableViewCell {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private func setIndexLeading(_ leading: Bool) {
-        guard isIndexLeading != leading else { return }
-        isIndexLeading = leading
-        indexLabel.removeFromSuperview()
-        if leading {
-            if let titleIndex = rowStack.arrangedSubviews.firstIndex(of: titleLabel) {
-                rowStack.insertArrangedSubview(indexLabel, at: titleIndex)
-            } else {
-                rowStack.insertArrangedSubview(indexLabel, at: 0)
-            }
-            indexLabel.textAlignment = .left
-        } else {
-            trailingGroup.addArrangedSubview(indexLabel)
-            indexLabel.textAlignment = .right
-            leadingIndexMinWidth?.isActive = false
-        }
-    }
-
     func configure(
         chapter: ChapterItem,
-        displayNumber: Int? = nil,
-        usesLeadingNumber: Bool = false,
+        displayNumber: Int?,
         title: String,
         isCurrent: Bool,
         isCached: Bool,
@@ -1355,8 +1586,6 @@ final class CatalogInkChapterCell: UITableViewCell {
         backgroundColor = canvas
         contentView.backgroundColor = canvas
         hairlineView.backgroundColor = InkPaper.uiHairline
-
-        setIndexLeading(usesLeadingNumber)
 
         updateTimeLabel.configure(chapter, color: InkPaper.uiInkSecondary)
         let indent: CGFloat = chapter.isVolume ? 0 : (hasVolumes ? 16 : 0)
@@ -1383,16 +1612,10 @@ final class CatalogInkChapterCell: UITableViewCell {
             titleLabel.text = title
 
             cacheLabel.isHidden = true
-            if usesLeadingNumber {
-                indexLabel.isHidden = true
-                indexLabel.text = nil
-                leadingIndexMinWidth?.isActive = false
-            } else {
-                indexLabel.isHidden = false
-                indexLabel.text = "\(chapter.index + 1)"
-                indexLabel.textColor = InkPaper.uiInkTertiary
-            }
-            trailingGroup.isHidden = updateTimeLabel.isHidden && cacheLabel.isHidden && (isIndexLeading || indexLabel.isHidden)
+            indexLabel.isHidden = true
+            indexLabel.text = nil
+            leadingIndexMinWidth?.isActive = false
+            trailingGroup.isHidden = updateTimeLabel.isHidden && cacheLabel.isHidden
             selectionStyle = .none
 
             isAccessibilityElement = true
@@ -1424,8 +1647,8 @@ final class CatalogInkChapterCell: UITableViewCell {
             indexLabel.isHidden = false
             indexLabel.text = "\(resolvedNumber)"
             indexLabel.textColor = isCurrent ? InkPaper.uiAccent : InkPaper.uiInkTertiary
-            leadingIndexMinWidth?.isActive = usesLeadingNumber
-            trailingGroup.isHidden = updateTimeLabel.isHidden && cacheLabel.isHidden && (isIndexLeading || indexLabel.isHidden)
+            leadingIndexMinWidth?.isActive = true
+            trailingGroup.isHidden = updateTimeLabel.isHidden && cacheLabel.isHidden
             selectionStyle = .default
 
             isAccessibilityElement = true
@@ -1558,7 +1781,7 @@ final class CatalogDengxiaChapterCell: UITableViewCell {
 
     func configure(
         chapter: ChapterItem,
-        displayNumber: Int? = nil,
+        displayNumber: Int?,
         title: String,
         isCurrent: Bool,
         isCached: Bool,
