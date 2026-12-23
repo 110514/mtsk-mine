@@ -179,6 +179,7 @@ enum AppSettingRegistry {
         // 外观与漫画设置（comicAndAppearanceSettings）
         .init("app.skin", .string, owner: .comicAndAppearanceSettings),
         .init("drawer.menu.configuration.v1", .string, owner: .comicAndAppearanceSettings),
+        .init("app.appearance", .string, owner: .comicAndAppearanceSettings),
         .init("yelan.appearance", .string, owner: .comicAndAppearanceSettings),
         .init("app.haptics.enabled", .bool, owner: .comicAndAppearanceSettings),
         .init("cr_pageType", .string, owner: .comicAndAppearanceSettings),

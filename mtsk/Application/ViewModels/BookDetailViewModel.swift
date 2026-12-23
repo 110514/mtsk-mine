@@ -666,7 +666,7 @@ final class BookDetailViewModel: ObservableObject {
         bookExtra = updated
     }
 
-    func applyMatchedLocalCover(_ data: Data, from item: SearchBookItem) async throws {
+    func applyMatchedLocalInfo(from item: SearchBookItem, coverData: Data?) async throws {
         let detail: BookDetailModel?
         do {
             let result = try await fetchBookDetailUseCase.execute(
@@ -694,9 +694,13 @@ final class BookDetailViewModel: ObservableObject {
             category: firstNonEmpty([detail?.category, item.category]),
             introduction: firstNonEmpty([detail?.desc, item.desc])
         ) else {
-            throw LocalBookImportError.invalid("未获取到书籍信息，请选择其他封面或关闭「匹配信息」。")
+            throw LocalBookImportError.invalid(
+                coverData == nil
+                    ? "未获取到可用的书名、作者或简介信息，请选择其他结果。"
+                    : "未获取到书籍信息，请选择其他封面或关闭「匹配信息」。"
+            )
         }
-        try await editLocalBook(title: info.title, coverData: data, matchedInfo: info)
+        try await editLocalBook(title: info.title, coverData: coverData, removeCustomCover: false, matchedInfo: info)
     }
 
     private func editLocalBook(title: String?, coverData: Data?, removeCustomCover: Bool = false,

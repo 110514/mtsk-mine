@@ -5,15 +5,18 @@ struct LocalBookDetailRoute: View {
     @EnvironmentObject private var container: DependencyContainer
     @ObservedObject var library: LocalBookLibrary
     let book: LocalBook
+    var authorSearchFactory: ((String) -> AnyView)? = nil
     let onOpenReader: (LocalBook, ChapterItem?) -> Void
 
     init(
         book: LocalBook,
         library: LocalBookLibrary,
+        authorSearchFactory: ((String) -> AnyView)? = nil,
         onOpenReader: @escaping (LocalBook, ChapterItem?) -> Void
     ) {
         self.book = book
         self.library = library
+        self.authorSearchFactory = authorSearchFactory
         self.onOpenReader = onOpenReader
     }
 
@@ -22,6 +25,7 @@ struct LocalBookDetailRoute: View {
             container: container,
             book: book,
             library: library,
+            authorSearchFactory: authorSearchFactory,
             onOpenReader: onOpenReader
         )
     }
@@ -30,15 +34,18 @@ struct LocalBookDetailRoute: View {
 private struct LocalBookDetailHost: View {
     @StateObject private var viewModel: BookDetailViewModel
     @ObservedObject var library: LocalBookLibrary
+    let authorSearchFactory: ((String) -> AnyView)?
     let onOpenReader: (LocalBook, ChapterItem?) -> Void
 
     init(
         container: DependencyContainer,
         book: LocalBook,
         library: LocalBookLibrary,
+        authorSearchFactory: ((String) -> AnyView)? = nil,
         onOpenReader: @escaping (LocalBook, ChapterItem?) -> Void
     ) {
         self.library = library
+        self.authorSearchFactory = authorSearchFactory
         self.onOpenReader = onOpenReader
         _viewModel = StateObject(wrappedValue: BookDetailViewModel(
             item: SearchBookItem.localBook(book),
@@ -61,7 +68,11 @@ private struct LocalBookDetailHost: View {
     }
 
     var body: some View {
-        BookDetailView(viewModel: viewModel, onOpenLocalReader: onOpenReader)
+        BookDetailView(
+            viewModel: viewModel,
+            authorSearchFactory: authorSearchFactory,
+            onOpenLocalReader: onOpenReader
+        )
             .task {
                 guard let book = viewModel.localBook, book.format == .pdf,
                       viewModel.chapterListViewModel?.chapters.isEmpty != false else { return }

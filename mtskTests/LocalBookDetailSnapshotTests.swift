@@ -86,6 +86,46 @@ struct LocalBookDetailSnapshotTests {
         #expect(saved.introduction == "原简介")
     }
 
+    @Test func infoCandidatesKeepCoverlessItemsAndPrioritizeIntroductions() {
+        let coverlessWithIntro = SearchBookItem(
+            sourceID: "src-a", sourceName: "书源 A", sourceType: "text", weight: 0,
+            bookName: "示例小说", author: "张三", detailUrl: "https://a.example/1",
+            url: nil, cover: nil, desc: "这是一段完整的书源简介。", category: "玄幻",
+            status: nil, lastChapterTitle: nil, wordCount: nil
+        )
+        let coverlessNoIntro = SearchBookItem(
+            sourceID: "src-b", sourceName: "书源 B", sourceType: "text", weight: 0,
+            bookName: "示例小说", author: "张三", detailUrl: "https://b.example/1",
+            url: nil, cover: nil, desc: nil, category: "玄幻",
+            status: nil, lastChapterTitle: nil, wordCount: nil
+        )
+        let coverOnly = SearchBookItem(
+            sourceID: "src-c", sourceName: "书源 C", sourceType: "text", weight: 0,
+            bookName: "示例小说", author: "张三", detailUrl: "https://c.example/1",
+            url: nil, cover: "https://c.example/cover.jpg", desc: nil, category: "玄幻",
+            status: nil, lastChapterTitle: nil, wordCount: nil
+        )
+        let coverMode = SearchBookCoversUseCase.makeCoverCandidates(
+            from: [coverlessWithIntro, coverlessNoIntro, coverOnly],
+            preferredTitle: "示例小说",
+            preferredAuthor: "张三",
+            includeDifferentAuthor: false,
+            requiresCover: true
+        )
+        #expect(coverMode.map(\.sourceID) == ["src-c"])
+
+        let infoMode = SearchBookCoversUseCase.makeCoverCandidates(
+            from: [coverlessNoIntro, coverlessWithIntro, coverOnly],
+            preferredTitle: "示例小说",
+            preferredAuthor: "张三",
+            includeDifferentAuthor: false,
+            requiresCover: false
+        )
+        #expect(infoMode.count == 3)
+        #expect(infoMode.first?.sourceID == "src-a")
+        #expect(infoMode.first?.rawCoverURL == "")
+    }
+
     @Test func introductionSurvivesReloadAndCanBeCleared() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
