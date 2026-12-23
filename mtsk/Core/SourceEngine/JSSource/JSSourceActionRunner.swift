@@ -57,7 +57,7 @@ struct JSSourceActionRunner: SourceActionRunning, SearchKeywordPrefilterConfigur
         )
         let json = try JSSourceMarshaller.requiredText(result, function: "search")
         let items = try JSSourceMarshaller.parseSearchBooks(json, source: legado, sourceID: source.alias)
-        await recordAudioItems(items, source: legado, alias: source.alias)
+        await recordDeclaredItemKinds(items, source: legado, alias: source.alias)
         return (items, report(source, actionID: "searchBook", message: "legado.js.search items=\(items.count)", started: started))
     }
 
@@ -95,7 +95,7 @@ struct JSSourceActionRunner: SourceActionRunning, SearchKeywordPrefilterConfigur
         )
         let json = try JSSourceMarshaller.requiredText(result, function: "explore")
         let items = try JSSourceMarshaller.parseSearchBooks(json, source: legado, sourceID: source.alias)
-        await recordAudioItems(items, source: legado, alias: source.alias)
+        await recordDeclaredItemKinds(items, source: legado, alias: source.alias)
         return (
             items,
             report(
@@ -143,7 +143,10 @@ struct JSSourceActionRunner: SourceActionRunning, SearchKeywordPrefilterConfigur
         }
         // 详情返回的 type 优先（Android 先跑脚本再合并），其次是脚本直接给 book.type 赋的值。
         let rawType: Any? = merged.type ?? outcome.book["type"]
-        await recordKind(rawType, alias: source.alias, urls: [inputURL, merged.bookUrl, merged.tocUrl])
+        await recordKind(
+            rawType, alias: source.alias, urls: [inputURL, merged.bookUrl, merged.tocUrl],
+            sourceDefaultType: legado.sourceTypeString
+        )
         let title = merged.name.isEmpty ? (book["name"] ?? book["bookName"] ?? inputURL) : merged.name
         let detail = BookDetailModel(
             sourceID: source.alias,
@@ -199,7 +202,10 @@ struct JSSourceActionRunner: SourceActionRunning, SearchKeywordPrefilterConfigur
         }
         // 混合媒体书源在目录函数里按书设置 book.type（例如听书分类）：与声明式路径一样记下来，
         // 详情页据此选择文字阅读器还是听书播放器。
-        await recordKind(outcome.book["type"], alias: source.alias, urls: [tocUrl, state.bookUrl])
+        await recordKind(
+            outcome.book["type"], alias: source.alias, urls: [tocUrl, state.bookUrl],
+            sourceDefaultType: legado.sourceTypeString
+        )
         return (
             chapters,
             report(source, actionID: "chapterList", requestURL: tocUrl, message: "legado.js.getChapters chapters=\(chapters.count)", started: started)
@@ -416,17 +422,25 @@ struct JSSourceActionRunner: SourceActionRunning, SearchKeywordPrefilterConfigur
     }
 
     /// 与声明式目录路径同一套：按「书源 + 书/目录地址」记住每本书的类型（`BookRuntimeKindStore`）。
-    private func recordKind(_ rawType: Any?, alias: String, urls: [String?]) async {
+    private func recordKind(_ rawType: Any?, alias: String, urls: [String?], sourceDefaultType: String) async {
         guard let kind = BookRuntimeKindStore.sourceType(fromBookType: rawType) else { return }
-        await BookRuntimeKindStore.shared.record(sourceType: kind, sourceID: alias, urls: urls)
+        await BookRuntimeKindStore.shared.record(
+            sourceType: kind, sourceID: alias, urls: urls, sourceDefaultType: sourceDefaultType
+        )
     }
 
-    /// 搜索 / 发现结果里单本书声明的音频类型（`type: 32`）。与书源默认类型相同的不用记。
-    private func recordAudioItems(_ items: [SearchBookItem], source: LegadoBookSource, alias: String) async {
-        guard source.sourceTypeString != "audio" else { return }
-        let urls = items.filter { $0.sourceType == "audio" }.map { Optional($0.detailUrl) }
-        guard !urls.isEmpty else { return }
-        await BookRuntimeKindStore.shared.record(sourceType: "audio", sourceID: alias, urls: urls)
+    /// 搜索 / 发现结果里单本书声明的类型（`type` 位标志：8 文字 / 32 音频 / 64 漫画 / 4 视频）。
+    /// 与声明式路径一致按详情地址记下：与书源默认类型不同的每本书都落表（书源默认不是文字时也包括文字书），
+    /// 书架 / 详情 / 历史才能按书识别出漫画、听书、视频与文字书。
+    private func recordDeclaredItemKinds(_ items: [SearchBookItem], source: LegadoBookSource, alias: String) async {
+        let defaultKind = source.sourceTypeString
+        for kind in ["audio", "comic", "video", "text"] where kind != defaultKind {
+            let urls = items.filter { $0.sourceType == kind }.map { Optional($0.detailUrl) }
+            guard !urls.isEmpty else { continue }
+            await BookRuntimeKindStore.shared.record(
+                sourceType: kind, sourceID: alias, urls: urls, sourceDefaultType: defaultKind
+            )
+        }
     }
 
     private func nonBlank(_ text: String?) -> String? {

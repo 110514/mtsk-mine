@@ -487,7 +487,8 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                 await BookRuntimeKindStore.shared.record(
                     sourceType: itemKind,
                     sourceID: source.alias,
-                    urls: [detailResolution.displayURL, detailResolution.requestURL]
+                    urls: [detailResolution.displayURL, detailResolution.requestURL],
+                    sourceDefaultType: source.sourceType
                 )
             }
             items.append(SearchBookItem(
@@ -722,7 +723,8 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
             await BookRuntimeKindStore.shared.record(
                 sourceType: entry.kind,
                 sourceID: source.alias,
-                urls: entry.urls
+                urls: entry.urls,
+                sourceDefaultType: source.sourceType
             )
         }
         for entry in pendingDetailRequestURLs {
@@ -860,7 +862,8 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
             await BookRuntimeKindStore.shared.record(
                 sourceType: kind,
                 sourceID: source.alias,
-                urls: [inputURL, response.finalURL, detail.url, detail.chapterListUrl]
+                urls: [inputURL, response.finalURL, detail.url, detail.chapterListUrl],
+                sourceDefaultType: source.sourceType
             )
         }
         if let cachedHtml = detail.tocHtml ?? detail.infoHtml {
@@ -1106,7 +1109,8 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                     await BookRuntimeKindStore.shared.record(
                         sourceType: kind,
                         sourceID: source.alias,
-                        urls: [inputURL, rootBookContext["bookUrl"], rootBookContext["url"]]
+                        urls: [inputURL, rootBookContext["bookUrl"], rootBookContext["url"]],
+                        sourceDefaultType: source.sourceType
                     )
                     trace.mark("catalogKindRecordFinished")
                 }
