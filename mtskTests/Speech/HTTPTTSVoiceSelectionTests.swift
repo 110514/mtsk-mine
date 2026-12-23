@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import mtsk
 
-@Suite("HTTP TTS voice selection and passthrough")
+@Suite("HTTP TTS voice selection and passthrough", .serialized)
 struct HTTPTTSVoiceSelectionTests {
 
     private final class InMemoryCredentialStore: SecureCredentialStoring, @unchecked Sendable {
