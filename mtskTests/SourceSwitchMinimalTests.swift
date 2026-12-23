@@ -869,4 +869,24 @@ private extension SourceSwitchMinimalTests {
             commitPreparedSourceSwitchUseCase: commitSpy
         )
     }
+
+    func testChapterURLMatchingIgnoresLegadoURLOptionsSuffix() {
+        XCTAssertTrue(chapterURLMatches(
+            "https://example.com/book/1.html,{\"type\":\"qdreader\"}",
+            "https://example.com/book/1.html"
+        ))
+        XCTAssertTrue(chapterURLMatches(
+            "data:chapter_info;base64,aGVsbG8=,{\"type\":\"Z_8404\",\"info\":\"1#2\"}",
+            "data:chapter_info;base64,aGVsbG8="
+        ))
+        XCTAssertFalse(chapterURLMatches(
+            "https://example.com/book/1.html,{\"type\":\"qdreader\"}",
+            "https://example.com/book/2.html"
+        ))
+        // A comma inside the URL itself is not an options suffix.
+        XCTAssertFalse(chapterURLMatches(
+            "https://example.com/book/1,2.html",
+            "https://example.com/book/1.html"
+        ))
+    }
 }

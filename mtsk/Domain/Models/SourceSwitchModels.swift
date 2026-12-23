@@ -552,7 +552,12 @@ func chapterURLMatches(_ lhs: String?, _ rhs: String?) -> Bool {
 }
 
 func normalizedChapterURLMatchText(_ value: String?) -> String {
-    guard let trimmed = trimmedNonEmptyString(value) else { return "" }
+    guard let raw = trimmedNonEmptyString(value) else { return "" }
+    // Legado chapter URLs may carry a `,{"type":...}` URL-options suffix.
+    // The same chapter can be stored with the suffix (fresh catalog) and
+    // without it (bookshelf restore strips it), so identity matching must
+    // ignore the options or the catalog collapses to a single chapter.
+    let trimmed = LegadoURLOptionSplitter.splitRawURLOptions(raw).url
     guard var components = URLComponents(string: trimmed) else {
         return fallbackNormalizedChapterURL(trimmed)
     }
