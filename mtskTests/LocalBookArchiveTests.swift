@@ -192,8 +192,7 @@ struct LocalBookArchiveTests {
         expectedSourceOffset: Int? = nil,
         expectedTextOffset: Int,
         marker: String,
-        expectedPattern: String? = nil,
-        checkPattern: Bool = false,
+        expectNilPattern: Bool = false,
         expectedCatalogVersion: Int? = nil
     ) async throws -> LocalBook {
         let library = LocalBookLibrary(rootURL: base.appendingPathComponent(name, isDirectory: true))
@@ -203,8 +202,8 @@ struct LocalBookArchiveTests {
         #expect(restored.chapters.count == chapterCount)
         #expect(restored.chapterIndex == chapterIndex)
         #expect(restored.txtCatalogVersion == expectedCatalogVersion)
-        if checkPattern {
-            #expect(restored.txtChapterPattern == expectedPattern)
+        if expectNilPattern {
+            #expect(restored.txtChapterPattern == nil)
         }
         if let expectedTitle {
             #expect(restored.chapters[chapterIndex].title == expectedTitle)
@@ -254,7 +253,7 @@ struct LocalBookArchiveTests {
         _ = try await assertRestoredTXT(
             zip: bracketZip, bookID: bracketID, in: base, name: "RestoredBracket",
             chapterCount: 1, chapterIndex: 0, expectedTextOffset: bracketOffset, marker: marker,
-            checkPattern: true, expectedPattern: nil, expectedCatalogVersion: nil
+            expectNilPattern: true, expectedCatalogVersion: nil
         )
 
         // 2. 固定旧版含前导 U+00A0 伪标题、卷标与连续空格（txtChapterPattern == nil）→ 不误拆、不合卷标、不压空格
@@ -335,7 +334,7 @@ struct LocalBookArchiveTests {
         _ = try await assertRestoredTXT(
             zip: unmatchedZip, bookID: unmatchedBook.id, in: base, name: "RestoredModernUnmatched",
             chapterCount: 1, chapterIndex: 0, expectedTextOffset: unmatchedOffset, marker: marker,
-            checkPattern: true, expectedPattern: nil, expectedCatalogVersion: LocalTXTChapterCatalog.currentCatalogVersion
+            expectNilPattern: true, expectedCatalogVersion: LocalTXTChapterCatalog.currentCatalogVersion
         )
 
         // 6. 新版自动分章导出（3 章，txtChapterPattern != nil，txtCatalogVersion == 2）恢复为 3 章并回到第 2 章原段落
