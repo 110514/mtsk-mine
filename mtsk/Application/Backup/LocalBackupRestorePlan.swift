@@ -767,6 +767,7 @@ extension BackupLocalBookShelfMetadataRecord {
                   introduction: book.introduction, txtChapterPattern: book.txtChapterPattern,
                   txtChapterTitleReplacement: book.txtChapterTitleReplacement,
                   txtEncodingName: book.txtEncodingName,
+                  txtCatalogVersion: book.txtCatalogVersion,
                   fanjianMode: book.fanjianMode, customCoverArchivePath: coverPath)
     }
 }

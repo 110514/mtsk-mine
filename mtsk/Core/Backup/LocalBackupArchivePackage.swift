@@ -244,6 +244,7 @@ struct BackupLocalBookShelfMetadataRecord: Codable, Equatable, Sendable {
     let txtChapterPattern: String?
     let txtChapterTitleReplacement: String?
     let txtEncodingName: String?
+    let txtCatalogVersion: Int?
     let fanjianMode: Int?
     let customCoverArchivePath: String?
 
@@ -256,6 +257,7 @@ struct BackupLocalBookShelfMetadataRecord: Codable, Equatable, Sendable {
         txtChapterPattern: String?,
         txtChapterTitleReplacement: String?,
         txtEncodingName: String? = nil,
+        txtCatalogVersion: Int? = nil,
         fanjianMode: Int?,
         customCoverArchivePath: String?
     ) {
@@ -267,6 +269,7 @@ struct BackupLocalBookShelfMetadataRecord: Codable, Equatable, Sendable {
         self.txtChapterPattern = txtChapterPattern
         self.txtChapterTitleReplacement = txtChapterTitleReplacement
         self.txtEncodingName = txtEncodingName
+        self.txtCatalogVersion = txtCatalogVersion
         self.fanjianMode = fanjianMode
         self.customCoverArchivePath = customCoverArchivePath
     }

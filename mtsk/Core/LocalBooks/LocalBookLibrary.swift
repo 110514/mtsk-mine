@@ -160,6 +160,7 @@ actor LocalBookLibraryWorker {
                 book = LocalBook(id: id, title: title, author: "", format: .txt,
                                  chapters: catalog.chapters, navigation: [],
                                  txtChapterPattern: nil, txtChapterTitleReplacement: nil,
+                                 txtCatalogVersion: nil,
                                  coverPath: nil, importedAt: Date())
             } else {
                 let (catalog, sample) = try LocalTXTChapterCatalog.buildAutoWithSample(from: original, writingTo: staging)
@@ -171,6 +172,7 @@ actor LocalBookLibraryWorker {
                 book = LocalBook(id: id, title: extracted.title, author: extracted.author, format: .txt,
                                  chapters: catalog.chapters, navigation: [],
                                  txtChapterPattern: catalog.appliedPattern, txtChapterTitleReplacement: catalog.appliedReplacement,
+                                 txtCatalogVersion: LocalTXTChapterCatalog.currentCatalogVersion,
                                  coverPath: nil, introduction: extracted.introduction, importedAt: Date())
             }
         }
@@ -497,26 +499,34 @@ actor LocalBookLibraryWorker {
         let replacement: String
         let encodingName: String?
         let allowUnmatchedFallback: Bool
+        let legacyCompatibility: Bool
     }
 
     static func txtRebuildSpec(
         current: LocalBook,
         restoredPattern: String?,
         restoredReplacement: String?,
-        restoredEncodingName: String?
+        restoredEncodingName: String?,
+        restoredCatalogVersion: Int? = nil
     ) -> TXTRebuildSpec? {
         guard current.format == .txt else { return nil }
         let targetPattern = restoredPattern?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? restoredPattern : nil
         let targetReplacement = targetPattern != nil ? (restoredReplacement ?? "") : (current.txtChapterTitleReplacement ?? "")
+        let targetCatalogVersion = restoredCatalogVersion ?? (restoredEncodingName != nil ? LocalTXTChapterCatalog.currentCatalogVersion : nil)
+        let legacyCompatibility = targetCatalogVersion == nil
         let needsPatternRebuild = targetPattern != nil
             && (targetPattern != current.txtChapterPattern || targetReplacement != (current.txtChapterTitleReplacement ?? ""))
         let needsEncodingRebuild = restoredEncodingName != current.txtEncodingName
-        guard needsPatternRebuild || needsEncodingRebuild else { return nil }
+        let needsVersionRebuild = targetCatalogVersion != current.txtCatalogVersion
+        guard needsPatternRebuild || needsEncodingRebuild || needsVersionRebuild else { return nil }
+        let fallbackPattern = legacyCompatibility ? LocalTXTChapterCatalog.legacyDefaultPattern : LocalTXTChapterCatalog.defaultPattern
+        let pattern = targetPattern ?? (legacyCompatibility && current.txtCatalogVersion != nil ? fallbackPattern : (current.txtChapterPattern ?? fallbackPattern))
         return TXTRebuildSpec(
-            pattern: targetPattern ?? current.txtChapterPattern ?? LocalTXTChapterCatalog.legacyDefaultPattern,
+            pattern: pattern,
             replacement: targetReplacement,
             encodingName: restoredEncodingName,
-            allowUnmatchedFallback: targetPattern == nil
+            allowUnmatchedFallback: targetPattern == nil,
+            legacyCompatibility: legacyCompatibility
         )
     }
 
@@ -585,6 +595,7 @@ actor LocalBookLibraryWorker {
             updated.txtChapterPattern = catalog.appliedPattern
             updated.txtChapterTitleReplacement = catalog.appliedReplacement
             updated.txtEncodingName = normalizedEncoding
+            updated.txtCatalogVersion = legacyCompatibility ? nil : LocalTXTChapterCatalog.currentCatalogVersion
             updated.chapterIndex = target; updated.textOffset = offset
             updated.progression = Double(offset) / Double(max(targetText.length, 1))
             updated.lastResourcePath = chapters[target].path
@@ -738,6 +749,7 @@ final class LocalBookLibrary: ObservableObject {
         txtChapterPattern: String?,
         txtChapterTitleReplacement: String?,
         txtEncodingName: String? = nil,
+        txtCatalogVersion: Int? = nil,
         fanjianMode: Int?,
         coverData: Data?
     ) async throws -> Bool {
@@ -760,14 +772,16 @@ final class LocalBookLibrary: ObservableObject {
             current: refreshed,
             restoredPattern: txtChapterPattern,
             restoredReplacement: txtChapterTitleReplacement,
-            restoredEncodingName: txtEncodingName
+            restoredEncodingName: txtEncodingName,
+            restoredCatalogVersion: txtCatalogVersion
         ) {
             try await rebuildTXTChapters(
                 id: id,
                 pattern: spec.pattern,
                 replacement: spec.replacement,
                 encodingName: spec.encodingName,
-                allowUnmatchedFallback: spec.allowUnmatchedFallback
+                allowUnmatchedFallback: spec.allowUnmatchedFallback,
+                legacyCompatibility: spec.legacyCompatibility
             )
         }
         return true

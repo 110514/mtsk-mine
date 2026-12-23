@@ -204,33 +204,17 @@ enum LocalBookArchive {
             current: imported,
             restoredPattern: saved.txtChapterPattern,
             restoredReplacement: saved.txtChapterTitleReplacement,
-            restoredEncodingName: saved.txtEncodingName
+            restoredEncodingName: saved.txtEncodingName,
+            restoredCatalogVersion: saved.txtCatalogVersion
         ) {
             try await library.rebuildTXTChapters(
                 id: imported.id,
                 pattern: spec.pattern,
                 replacement: spec.replacement,
                 encodingName: spec.encodingName,
-                allowUnmatchedFallback: spec.allowUnmatchedFallback
+                allowUnmatchedFallback: spec.allowUnmatchedFallback,
+                legacyCompatibility: spec.legacyCompatibility
             )
-            if saved.txtEncodingName == nil, !saved.chapters.isEmpty {
-                let rebuilt = library.books.first(where: { $0.id == imported.id })?.chapters ?? []
-                let matchesSaved = rebuilt.count == saved.chapters.count
-                    && !zip(rebuilt, saved.chapters).contains {
-                        $0.title != $1.title
-                            || ($1.sourceUTF16Offset != nil && $0.sourceUTF16Offset != $1.sourceUTF16Offset)
-                    }
-                if !matchesSaved {
-                    try await library.rebuildTXTChapters(
-                        id: imported.id,
-                        pattern: spec.pattern,
-                        replacement: spec.replacement,
-                        encodingName: spec.encodingName,
-                        allowUnmatchedFallback: spec.allowUnmatchedFallback,
-                        legacyCompatibility: true
-                    )
-                }
-            }
         }
         guard saved.lastReadAt != nil || saved.chapterIndex > 0 || saved.progression > 0 else { return }
         let chapters = library.books.first(where: { $0.id == imported.id })?.chapters ?? []
