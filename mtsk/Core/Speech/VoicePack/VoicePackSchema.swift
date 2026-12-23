@@ -173,6 +173,14 @@ struct LegadoHTTPTTSRule: Codable, Equatable, Sendable {
         if let jsLib, !jsLib.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             fragments.append(jsLib)
         }
+        // Indirect reads: helpers defined in loginUrl/loginCheckJs and
+        // pulled into the synthesis script (e.g. `eval(loginUrl)`) may be
+        // the only place the runtime `voice` is read.
+        for helper in [loginUrl, loginCheckJs] {
+            if let helper, !helper.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                fragments.append(helper)
+            }
+        }
         return fragments.contains { Self.scriptReferencesRuntimeVoice($0) }
     }
 
@@ -707,14 +715,17 @@ struct TTSVoicePackConfig: Codable, Equatable, Sendable {
         self.offlinePack = offlinePack
     }
 
-    /// True when the pack declares selectable voices. Declaring
-    /// `availableVoices` is the pack author's opt-in: the selected voice id is
-    /// always passed to the rule as the runtime `voice` variable, so do not
-    /// additionally require the template/script to textually reference it.
-    /// (Scripts may read it indirectly, e.g. via a login-panel fallback, and
-    /// the textual check made such packs show "音色固定" with no picker.)
+    /// True when switching `profile.voice` actually changes synthesis
+    /// output. For HTTP TTS rules the rule must read the runtime `voice`
+    /// variable (directly, via jsLib, or via loginUrl/loginCheckJs
+    /// helpers); a fixed rule that merely declares `availableVoices`
+    /// must not show a picker that changes nothing.
     var supportsVoiceSelection: Bool {
-        !availableVoices.isEmpty
+        guard !availableVoices.isEmpty else { return false }
+        if let httpRule {
+            return httpRule.supportsVoiceSelection
+        }
+        return true
     }
 
     var contentFingerprint: String {

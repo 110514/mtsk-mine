@@ -870,18 +870,20 @@ private extension SourceSwitchMinimalTests {
         )
     }
 
-    func testChapterURLMatchingIgnoresLegadoURLOptionsSuffix() {
-        XCTAssertTrue(chapterURLMatches(
+    func testChapterURLIdentityRetainsRequestOptions() {
+        // Strict identity keeps request-semantic options: same path with
+        // different POST bodies is a different chapter/catalog page.
+        XCTAssertFalse(chapterURLMatches(
+            "https://example.com/book/1.html,{\"method\":\"POST\",\"body\":\"page=1\"}",
+            "https://example.com/book/1.html,{\"method\":\"POST\",\"body\":\"page=2\"}"
+        ))
+        XCTAssertFalse(chapterURLMatches(
             "https://example.com/book/1.html,{\"type\":\"qdreader\"}",
             "https://example.com/book/1.html"
         ))
         XCTAssertTrue(chapterURLMatches(
-            "data:chapter_info;base64,aGVsbG8=,{\"type\":\"Z_8404\",\"info\":\"1#2\"}",
-            "data:chapter_info;base64,aGVsbG8="
-        ))
-        XCTAssertFalse(chapterURLMatches(
-            "https://example.com/book/1.html,{\"type\":\"qdreader\"}",
-            "https://example.com/book/2.html"
+            "https://example.com/book/1.html,{\"method\":\"POST\",\"body\":\"page=1\"}",
+            "https://example.com/book/1.html,{\"method\":\"POST\",\"body\":\"page=1\"}"
         ))
         // A comma inside the URL itself is not an options suffix.
         XCTAssertFalse(chapterURLMatches(
@@ -889,4 +891,44 @@ private extension SourceSwitchMinimalTests {
             "https://example.com/book/1.html"
         ))
     }
+
+    func testLegacyProgressFallbackRequiresUnambiguousChapter() {
+        let only = ChapterItem(
+            sourceID: "origin", title: "第一章",
+            url: "https://example.com/book/1.html,{\"type\":\"qdreader\"}", index: 0)
+        let snapshot = ChapterCatalogSnapshot(chapters: [only])
+        // Legacy progress lost the suffix: unambiguous, so it relocates.
+        XCTAssertEqual(
+            snapshot.firstProgressMatch(url: "https://example.com/book/1.html", title: "", includingEmptyURL: false)?.url,
+            only.url
+        )
+        XCTAssertEqual(snapshot.legacyProgressURLMatch("https://example.com/book/1.html")?.url, only.url)
+
+        // Same path distinguished only by POST body: stripped identity is
+        // ambiguous, legacy fallback must not guess.
+        let page1 = ChapterItem(
+            sourceID: "origin", title: "目录一",
+            url: "https://example.com/catalog,{\"method\":\"POST\",\"body\":\"page=1\"}", index: 0)
+        let page2 = ChapterItem(
+            sourceID: "origin", title: "目录二",
+            url: "https://example.com/catalog,{\"method\":\"POST\",\"body\":\"page=2\"}", index: 1)
+        let ambiguous = ChapterCatalogSnapshot(chapters: [page1, page2])
+        XCTAssertNil(ambiguous.legacyProgressURLMatch("https://example.com/catalog"))
+        XCTAssertNil(ambiguous.firstProgressMatch(url: "https://example.com/catalog", title: "", includingEmptyURL: false))
+        // Catalog pagination: page=2 on the same path is not a known
+        // chapter just because page=1 was seen.
+        let next = ChapterListPaginationResolver.nextURL(
+            from: [page2.url],
+            currentURL: page1.url,
+            visited: [ChapterListPaginationResolver.visitedKey(for: page1.url)],
+            knownChapterURLs: [normalizedChapterURLMatchText(page1.url)]
+        )
+        XCTAssertEqual(next, page2.url)
+        // Strict progress still matches its own page exactly.
+        XCTAssertEqual(
+            ambiguous.firstProgressMatch(url: page2.url, title: "", includingEmptyURL: false)?.url,
+            page2.url
+        )
+    }
+
 }
