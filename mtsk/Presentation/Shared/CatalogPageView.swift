@@ -102,6 +102,7 @@ struct CatalogPageView: View {
     #endif
     @StateObject private var displayProjection = CatalogDisplayProjection()
     @StateObject private var scrollController = CatalogScrollController()
+    @StateObject private var transitionGuard = CatalogTransitionGuard()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var readingColor: Color { accent }
@@ -121,6 +122,7 @@ struct CatalogPageView: View {
             resolvedCurrentID: resolvedCurrentID,
             numbering: numbering
         )
+        .allowsHitTesting(!transitionGuard.isExiting)
         Group {
             if isReaderFullscreen {
                 unifiedContent
@@ -183,6 +185,14 @@ struct CatalogPageView: View {
             debouncedSearchText = searchText
             searchExpanded = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             isQuickBarCollapsed = false
+        }
+        .background {
+            if !isReaderFullscreen {
+                CatalogTransitionObserver(guardState: transitionGuard)
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
         }
         .onDisappear {
             searchDebounceTask?.cancel()
@@ -759,6 +769,7 @@ struct CatalogPageView: View {
             displayNumbersByOffset: displayNumbersByOffset,
             topOverlayInset: topOverlayInset,
             isInteractiveDismissing: isInteractiveDismissing,
+            transitionGuard: isReaderFullscreen ? nil : transitionGuard,
             onQuickBarCollapsedChange: { collapsed in
                 if isQuickBarCollapsed != collapsed {
                     isQuickBarCollapsed = collapsed
