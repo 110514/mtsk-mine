@@ -386,6 +386,68 @@ struct LocalTXTChapterCatalogTests {
         #expect(meta.introduction?.contains("走出山门") == false)
     }
 
+    @Test func metadataExtractorHandlesChenYuanAndHighFrequencyPatterns() {
+        let chenYuanHeader = """
+        ==========================================================
+        更多精校小说尽在知轩藏书下载：http://example.invalid/
+        ==========================================================
+        尘缘 作者：烟雨江南
+
+        内容简介：
+        　　仙界天河边的一块青石，得以脱却石体，修成仙胎。
+
+        序章
+        正文内容。
+        """
+        let chenYuan = LocalTXTMetadataExtractor.extract(
+            filenameTitle: "《尘缘》（校对版全本）作者：烟雨江南 2",
+            sampleText: chenYuanHeader
+        )
+        #expect(chenYuan.title == "尘缘")
+        #expect(chenYuan.author == "烟雨江南")
+        #expect(chenYuan.introduction?.contains("仙界天河边的一块青石") == true)
+        #expect(chenYuan.introduction?.contains("序章") == false)
+
+        let bracketAuthor = LocalTXTMetadataExtractor.extract(filenameTitle: "《庆余年》(猫腻著) (1)", sampleText: "")
+        #expect(bracketAuthor.title == "庆余年")
+        #expect(bracketAuthor.author == "猫腻")
+
+        let byAuthor = LocalTXTMetadataExtractor.extract(filenameTitle: "《庆余年》by 猫腻 2", sampleText: "")
+        #expect(byAuthor.title == "庆余年")
+        #expect(byAuthor.author == "猫腻")
+
+        let suffixZhu = LocalTXTMetadataExtractor.extract(filenameTitle: "诡秘之主 - 爱潜水的乌贼著", sampleText: "")
+        #expect(suffixZhu.title == "诡秘之主")
+        #expect(suffixZhu.author == "爱潜水的乌贼")
+
+        #expect(LocalTXTMetadataExtractor.extract(filenameTitle: "《剑来》全本精校版 2", sampleText: "").title == "剑来")
+
+        // 噪音位于作者之后 / 无空格冒号。
+        let noiseAfterAuthor = LocalTXTMetadataExtractor.extract(filenameTitle: "《尘缘》作者：烟雨江南（校对版全本）", sampleText: "")
+        #expect(noiseAfterAuthor.title == "尘缘")
+        #expect(noiseAfterAuthor.author == "烟雨江南")
+        let byWithNoise = LocalTXTMetadataExtractor.extract(filenameTitle: "《庆余年》by 猫腻 精校版", sampleText: "")
+        #expect(byWithNoise.title == "庆余年")
+        #expect(byWithNoise.author == "猫腻")
+        let compactColon = LocalTXTMetadataExtractor.extract(filenameTitle: "斗破苍穹作者：天蚕土豆", sampleText: "")
+        #expect(compactColon.title == "斗破苍穹")
+        #expect(compactColon.author == "天蚕土豆")
+        let noiseBeforeAuthor = LocalTXTMetadataExtractor.extract(filenameTitle: "剑来 全本精校版 作者：烽火戏诸侯", sampleText: "")
+        #expect(noiseBeforeAuthor.title == "剑来")
+        #expect(noiseBeforeAuthor.author == "烽火戏诸侯")
+
+        // 保守策略：不应误截正常书名中的数字、英文 by 或包含「著」「作者」的普通词。
+        #expect(LocalTXTMetadataExtractor.extract(filenameTitle: "三体 2", sampleText: "").title == "三体 2")
+        #expect(LocalTXTMetadataExtractor.extract(filenameTitle: "《三体》 2", sampleText: "").title == "《三体》 2")
+        let englishBy = LocalTXTMetadataExtractor.extract(filenameTitle: "Stand by Me", sampleText: "")
+        #expect(englishBy.title == "Stand by Me")
+        #expect(englishBy.author == "")
+        for unchanged in ["名著选读", "世界名著", "著作权法", "《小作者日记》", "世界 经典名著"] {
+            let parsed = LocalTXTMetadataExtractor.extract(filenameTitle: unchanged, sampleText: "")
+            #expect(parsed.author == "", "unexpected author for \(unchanged)")
+        }
+    }
+
     @Test func txtRebuildSpecUnifiesRestoreReplacementAndEncodingRules() {
         let base = LocalBook(
             id: String(repeating: "c", count: 64),
