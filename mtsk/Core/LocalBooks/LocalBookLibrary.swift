@@ -154,7 +154,8 @@ actor LocalBookLibraryWorker {
                 let catalog = try LocalTXTChapterCatalog.build(
                     from: original,
                     writingTo: staging,
-                    pattern: LocalTXTChapterCatalog.legacyDefaultPattern
+                    pattern: LocalTXTChapterCatalog.legacyDefaultPattern,
+                    legacyCompatibility: true
                 )
                 book = LocalBook(id: id, title: title, author: "", format: .txt,
                                  chapters: catalog.chapters, navigation: [],
@@ -524,7 +525,8 @@ actor LocalBookLibraryWorker {
         pattern: String,
         replacement: String = "",
         encodingName: String? = nil,
-        allowUnmatchedFallback: Bool = false
+        allowUnmatchedFallback: Bool = false,
+        legacyCompatibility: Bool = false
     ) async throws -> [LocalBook] {
         guard let book = try load().first(where: { $0.id == id }), book.format == .txt else {
             throw LocalBookImportError.invalid("只有 TXT 书籍支持重新识别章节标题。")
@@ -547,7 +549,8 @@ actor LocalBookLibraryWorker {
             let catalog = try LocalTXTChapterCatalog.build(from: root.appendingPathComponent("original.txt"), writingTo: root,
                                                           subdirectory: revision, pattern: pattern, replacement: replacement,
                                                           forcedEncodingName: normalizedEncoding,
-                                                          requireMatches: !allowUnmatchedFallback, readingAnchor: anchor)
+                                                          requireMatches: !allowUnmatchedFallback, readingAnchor: anchor,
+                                                          legacyCompatibility: legacyCompatibility)
             let chapters = catalog.chapters
             let fraction = (Double(oldIndex) + book.progression) / Double(book.chapters.count)
             let absolute = catalog.restoredAnchorOffset ?? previousOffset ?? Int(Double(catalog.sourceUTF16Length) * fraction)
@@ -843,14 +846,16 @@ final class LocalBookLibrary: ObservableObject {
         pattern: String,
         replacement: String = "",
         encodingName: String? = nil,
-        allowUnmatchedFallback: Bool = false
+        allowUnmatchedFallback: Bool = false,
+        legacyCompatibility: Bool = false
     ) async throws {
         books = try await worker.rebuildTXTChapters(
             id: id,
             pattern: pattern,
             replacement: replacement,
             encodingName: encodingName,
-            allowUnmatchedFallback: allowUnmatchedFallback
+            allowUnmatchedFallback: allowUnmatchedFallback,
+            legacyCompatibility: legacyCompatibility
         )
     }
     @discardableResult func remove(_ book: LocalBook) async -> Bool {

@@ -217,7 +217,8 @@ enum LocalTXTChapterRuleDetector {
         in line: String,
         using regex: NSRegularExpression,
         replacement: String,
-        timeout: TimeInterval = 0.1
+        timeout: TimeInterval = 0.1,
+        normalizeTitle: Bool = true
     ) throws -> String? {
         let deadline = Date().addingTimeInterval(timeout)
         var found: NSTextCheckingResult?
@@ -236,6 +237,14 @@ enum LocalTXTChapterRuleDetector {
             throw LocalBookImportError.invalid("章节规则匹配超时，请简化正则表达式。")
         }
         guard let found else { return nil }
+        if !normalizeTitle {
+            let originalTitle = line.trimmingCharacters(in: .whitespaces)
+            guard !replacement.isEmpty else { return originalTitle }
+            let value = regex.replacementString(for: found, in: line, offset: 0, template: replacement)
+            let replaced = (line as NSString).replacingCharacters(in: found.range, with: value)
+                .trimmingCharacters(in: .whitespacesAndNewlines).nonEmptySingleLine
+            return replaced ?? originalTitle
+        }
         let originalTitle = normalizeHeadingTitle(line)
         guard !replacement.isEmpty else { return originalTitle }
         let value = regex.replacementString(for: found, in: line, offset: 0, template: replacement)

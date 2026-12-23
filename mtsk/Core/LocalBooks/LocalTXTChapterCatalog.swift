@@ -133,19 +133,22 @@ struct LocalTXTChapterCatalog {
     static func build(from original: URL, writingTo directory: URL? = nil, subdirectory: String = "",
                       pattern: String = defaultPattern, replacement: String = "",
                       forcedEncodingName: String? = nil,
-                      requireMatches: Bool = false, readingAnchor: ReadingAnchor? = nil) throws -> Self {
+                      requireMatches: Bool = false, readingAnchor: ReadingAnchor? = nil,
+                      legacyCompatibility: Bool = false) throws -> Self {
         try buildCatalog(from: original, writingTo: directory, subdirectory: subdirectory,
                          pattern: pattern, replacement: replacement,
                          forcedEncodingName: forcedEncodingName,
                          requireMatches: requireMatches, readingAnchor: readingAnchor,
-                         matchedRuleID: LocalTXTChapterRuleSet.matchingPreset(pattern: pattern, replacement: replacement)?.id)
+                         matchedRuleID: legacyCompatibility ? nil : LocalTXTChapterRuleSet.matchingPreset(pattern: pattern, replacement: replacement)?.id,
+                         legacyCompatibility: legacyCompatibility)
     }
 
     private static func buildCatalog(from original: URL, writingTo directory: URL? = nil, subdirectory: String = "",
                                      pattern: String, replacement: String,
                                      forcedEncodingName: String?,
                                      requireMatches: Bool, readingAnchor: ReadingAnchor?,
-                                     matchedRuleID: String?) throws -> Self {
+                                     matchedRuleID: String?,
+                                     legacyCompatibility: Bool = false) throws -> Self {
         guard !pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, pattern.utf16.count <= 1024 else {
             throw LocalBookImportError.invalid("请输入不超过 1024 字符的章节标题正则表达式。")
         }
@@ -180,7 +183,8 @@ struct LocalTXTChapterCatalog {
             defer { try? output?.close() }
             var writer = ChapterWriter(heading: heading, originalPattern: pattern, replacement: replacement,
                                        matchedRuleID: matchedRuleID, subdirectory: subdirectory,
-                                       output: output, readingAnchor: readingAnchor)
+                                       output: output, readingAnchor: readingAnchor,
+                                       legacyCompatibility: legacyCompatibility)
             if let encoding {
                 try encoding.read(source) { text in try writer.append(text) }
             } else {
@@ -303,6 +307,7 @@ struct LocalTXTChapterCatalog {
         let subdirectory: String
         let output: FileHandle?
         let readingAnchor: ReadingAnchor?
+        let legacyCompatibility: Bool
         private(set) var chapters: [LocalBook.Chapter] = []
         private var packedOffset: UInt64 = 0
         private var packedBuffer = Data()
@@ -327,7 +332,8 @@ struct LocalTXTChapterCatalog {
 
         init(heading: NSRegularExpression, originalPattern: String, replacement: String,
              matchedRuleID: String?, subdirectory: String,
-             output: FileHandle?, readingAnchor: ReadingAnchor?) {
+             output: FileHandle?, readingAnchor: ReadingAnchor?,
+             legacyCompatibility: Bool = false) {
             self.heading = heading
             self.originalPattern = originalPattern
             self.replacement = replacement
@@ -335,6 +341,7 @@ struct LocalTXTChapterCatalog {
             self.subdirectory = subdirectory
             self.output = output
             self.readingAnchor = readingAnchor
+            self.legacyCompatibility = legacyCompatibility
         }
 
         mutating func append(_ text: String) throws {
@@ -386,52 +393,68 @@ struct LocalTXTChapterCatalog {
             let lineStart = position
             position += raw.length + (endsWithSeparator ? 1 : 0)
             recordAnchor(in: line, startingAt: lineStart)
-            let hasNonWhitespace = line.unicodeScalars.contains(where: {
-                !CharacterSet.whitespaces.contains($0) && $0 != "\u{FEFF}" && $0 != "\u{200B}"
-            })
-            guard hasNonWhitespace else {
+            if legacyCompatibility {
+                let mayBeHeading = !ongoingLongLine && !incomplete && raw.length <= 256
                 ongoingLongLine = incomplete
-                return
-            }
-            let mayBeHeading = !ongoingLongLine && !incomplete && raw.length <= 256
-            ongoingLongLine = incomplete
-            let candidateLine = LocalTXTChapterRuleDetector.normalizeHeadingCandidateLine(line)
-            if mayBeHeading,
-               let value = try LocalTXTChapterRuleDetector.matchHeading(in: candidateLine, using: heading, replacement: replacement) {
-                matched = true
-                if firstHeadingOffset == nil {
-                    firstHeadingOffset = lineStart
-                }
-                if paragraphs.isEmpty {
-                    if hasMatchedHeading {
-                        consecutiveEmptyHeadings += 1
-                        if consecutiveEmptyHeadings == 1, LocalTXTChapterRuleDetector.isVolumeOnlyHeading(title) {
-                            pendingVolumeTitle = title
-                        } else if consecutiveEmptyHeadings >= 2 {
-                            pendingVolumeTitle = nil
-                        }
+                if mayBeHeading, let value = try legacyHeadingTitle(for: line) {
+                    matched = true
+                    if firstHeadingOffset == nil {
+                        firstHeadingOffset = lineStart
                     }
-                } else {
                     try flush()
-                    consecutiveEmptyHeadings = 0
-                }
-                hasMatchedHeading = true
-                chapterStart = lineStart
-                continuationPart = 0
-                if let volume = pendingVolumeTitle,
-                   !LocalTXTChapterRuleDetector.isVolumeOnlyHeading(value),
-                   !value.hasPrefix(volume) {
-                    baseChapterTitle = "\(volume) · \(value)"
-                    title = baseChapterTitle
-                    pendingVolumeTitle = nil
-                } else {
-                    baseChapterTitle = value
+                    chapterStart = lineStart
                     title = value
+                    return
                 }
-                return
+                guard line.unicodeScalars.contains(where: { !CharacterSet.whitespaces.contains($0) }) else { return }
+            } else {
+                let hasNonWhitespace = line.unicodeScalars.contains(where: {
+                    !CharacterSet.whitespaces.contains($0) && $0 != "\u{FEFF}" && $0 != "\u{200B}"
+                })
+                guard hasNonWhitespace else {
+                    ongoingLongLine = incomplete
+                    return
+                }
+                let mayBeHeading = !ongoingLongLine && !incomplete && raw.length <= 256
+                ongoingLongLine = incomplete
+                let candidateLine = LocalTXTChapterRuleDetector.normalizeHeadingCandidateLine(line)
+                if mayBeHeading,
+                   let value = try LocalTXTChapterRuleDetector.matchHeading(in: candidateLine, using: heading, replacement: replacement) {
+                    matched = true
+                    if firstHeadingOffset == nil {
+                        firstHeadingOffset = lineStart
+                    }
+                    if paragraphs.isEmpty {
+                        if hasMatchedHeading {
+                            consecutiveEmptyHeadings += 1
+                            if consecutiveEmptyHeadings == 1, LocalTXTChapterRuleDetector.isVolumeOnlyHeading(title) {
+                                pendingVolumeTitle = title
+                            } else if consecutiveEmptyHeadings >= 2 {
+                                pendingVolumeTitle = nil
+                            }
+                        }
+                    } else {
+                        try flush()
+                        consecutiveEmptyHeadings = 0
+                    }
+                    hasMatchedHeading = true
+                    chapterStart = lineStart
+                    continuationPart = 0
+                    if let volume = pendingVolumeTitle,
+                       !LocalTXTChapterRuleDetector.isVolumeOnlyHeading(value),
+                       !value.hasPrefix(volume) {
+                        baseChapterTitle = "\(volume) · \(value)"
+                        title = baseChapterTitle
+                        pendingVolumeTitle = nil
+                    } else {
+                        baseChapterTitle = value
+                        title = value
+                    }
+                    return
+                }
+                consecutiveEmptyHeadings = 0
+                pendingVolumeTitle = nil
             }
-            consecutiveEmptyHeadings = 0
-            pendingVolumeTitle = nil
             if bodyUnits > LocalTXTChapterCatalog.chapterUnits { try startContinuation(at: lineStart) }
 
             var start = 0
@@ -461,10 +484,23 @@ struct LocalTXTChapterCatalog {
             bestAnchor = (offset, confident)
         }
 
+        private func legacyHeadingTitle(for line: String) throws -> String? {
+            if originalPattern == LocalTXTChapterCatalog.legacyDefaultPattern {
+                let trimmed = line.drop(while: { $0 == "\t" || $0 == " " || $0 == "　" })
+                guard let first = trimmed.first, first == "第" || first == "c" || first == "C" else { return nil }
+            }
+            return try LocalTXTChapterRuleDetector.matchHeading(
+                in: line,
+                using: heading,
+                replacement: replacement,
+                normalizeTitle: false
+            )
+        }
+
         private mutating func startContinuation(at offset: Int) throws {
             try flush()
             chapterStart = offset
-            if !hasMatchedHeading || baseChapterTitle == "正文" {
+            if legacyCompatibility || !hasMatchedHeading || baseChapterTitle == "正文" {
                 title = "正文 · \(chapters.count + 1)"
             } else {
                 continuationPart += 1
