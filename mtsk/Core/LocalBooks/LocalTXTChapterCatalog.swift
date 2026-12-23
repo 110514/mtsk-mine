@@ -3,6 +3,7 @@ import Foundation
 /// A TXT catalogue is derived from the original in bounded blocks. Chapters
 /// keep their own identity and refer to UTF-8 ranges in one file per revision.
 struct LocalTXTChapterCatalog {
+    static let legacyDefaultPattern = "^[\\t 　]*(第.{1,16}[章节回卷部]|Chapter[\\t ]+\\d+).{0,50}$"
     static let defaultPattern = LocalTXTChapterRuleSet.defaultRule.pattern
     static let maximumChapterBytes = 512 * 1_024
     private static let chapterUnits = 16_000

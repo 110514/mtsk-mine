@@ -128,4 +128,104 @@ struct LocalBookArchiveTests {
         let again = try await LocalBookArchive.restore(from: zip, into: restoredLibrary)
         #expect(again.skippedExisting == 1, "已在书库里的书保留本地")
     }
+
+    @MainActor
+    @Test func legacyTXTBackupRestoresExactParagraphOffsetWithoutAutoResplit() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("localbooks-legacy-txt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+
+        let body1 = String(repeating: "第一段常规叙述内容用于凑足有效章节字数。", count: 5)
+        let marker = "第二段专属锚点句子用于核对恢复位置"
+        let body2 = marker + String(repeating: "第二段后续内容。", count: 5)
+        let body3 = String(repeating: "第三段收尾叙述内容用于凑足有效章节字数。", count: 5)
+        let text = """
+        【第1章 标题1】
+        \(body1)
+
+        【第2章 标题2】
+        \(body2)
+
+        【第3章 标题3】
+        \(body3)
+        """
+        let source = base.appendingPathComponent("括号章节.txt")
+        try Data(text.utf8).write(to: source)
+
+        // 1. 模拟旧版普通导入（默认旧正则不识别【第1章】，全书单章，txtChapterPattern == nil）
+        let legacyRoot = base.appendingPathComponent("Legacy", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyRoot, withIntermediateDirectories: true)
+        let legacyLib = LocalBookLibrary(rootURL: legacyRoot)
+        await legacyLib.load()
+        try await legacyLib.importFile(source, forBackupRestore: true)
+        let id = try #require(legacyLib.books.first?.id)
+        let legacyBook = try #require(legacyLib.books.first)
+        #expect(legacyBook.chapters.count == 1)
+        #expect(legacyBook.txtChapterPattern == nil)
+
+        let legacyDir = legacyRoot.appendingPathComponent(id, isDirectory: true)
+        let legacyReader = LocalBookPublicationReader(book: legacyBook, directoryURL: legacyDir)
+        let singleChapter = try await legacyReader.chapter(at: 0)
+        let markerRange = (singleChapter.text as NSString).range(of: marker)
+        #expect(markerRange.location != NSNotFound)
+        let legacyProgression = Double(markerRange.location) / Double(max((singleChapter.text as NSString).length, 1))
+        await legacyLib.saveProgress(
+            id: id,
+            chapter: 0,
+            progression: legacyProgression,
+            resourcePath: singleChapter.path,
+            textOffset: markerRange.location,
+            refreshShelf: true
+        )
+        let legacyZip = try LocalBookArchive.export(books: legacyLib.books, root: legacyRoot, to: base)
+
+        let restoredLegacyLib = LocalBookLibrary(rootURL: base.appendingPathComponent("RestoredLegacy", isDirectory: true))
+        let legacyResult = try await LocalBookArchive.restore(from: legacyZip, into: restoredLegacyLib)
+        #expect(legacyResult == LocalBookArchiveRestoreResult(restored: 1, skippedExisting: 0, failed: []))
+        let restoredLegacy = try #require(restoredLegacyLib.books.first { $0.id == id })
+        #expect(restoredLegacy.chapters.count == 1)
+        #expect(restoredLegacy.txtChapterPattern == nil)
+        #expect(restoredLegacy.chapterIndex == 0)
+        #expect(restoredLegacy.textOffset == markerRange.location)
+        let restoredLegacyReader = LocalBookPublicationReader(
+            book: restoredLegacy,
+            directoryURL: restoredLegacyLib.rootURL.appendingPathComponent(id, isDirectory: true)
+        )
+        let restoredLegacyText = try await restoredLegacyReader.chapter(at: 0).text as NSString
+        #expect(restoredLegacyText.substring(from: try #require(restoredLegacy.textOffset)).hasPrefix(marker))
+
+        // 2. 新版自动分章导出（3 章，txtChapterPattern != nil）应恢复为 3 章并回到第 2 章原段落。
+        let modernLib = LocalBookLibrary(rootURL: base.appendingPathComponent("Modern", isDirectory: true))
+        await modernLib.load()
+        try await modernLib.importFile(source)
+        let modernBook = try #require(modernLib.books.first)
+        #expect(modernBook.chapters.count == 3)
+        #expect(modernBook.txtChapterPattern != nil)
+        let modernDir = modernLib.rootURL.appendingPathComponent(id, isDirectory: true)
+        let modernChapter = try await LocalBookPublicationReader(book: modernBook, directoryURL: modernDir).chapter(at: 1)
+        let modernMarkerRange = (modernChapter.text as NSString).range(of: marker)
+        #expect(modernMarkerRange.location != NSNotFound)
+        await modernLib.saveProgress(
+            id: id,
+            chapter: 1,
+            progression: Double(modernMarkerRange.location) / Double(max((modernChapter.text as NSString).length, 1)),
+            resourcePath: modernChapter.path,
+            textOffset: modernMarkerRange.location,
+            refreshShelf: true
+        )
+        let modernZip = try LocalBookArchive.export(books: modernLib.books, root: modernLib.rootURL, to: base)
+
+        let restoredModernLib = LocalBookLibrary(rootURL: base.appendingPathComponent("RestoredModern", isDirectory: true))
+        let modernResult = try await LocalBookArchive.restore(from: modernZip, into: restoredModernLib)
+        #expect(modernResult == LocalBookArchiveRestoreResult(restored: 1, skippedExisting: 0, failed: []))
+        let restoredModern = try #require(restoredModernLib.books.first { $0.id == id })
+        #expect(restoredModern.chapters.count == 3)
+        #expect(restoredModern.chapterIndex == 1)
+        #expect(restoredModern.textOffset == modernMarkerRange.location)
+        let restoredModernText = try await LocalBookPublicationReader(
+            book: restoredModern,
+            directoryURL: restoredModernLib.rootURL.appendingPathComponent(id, isDirectory: true)
+        ).chapter(at: 1).text as NSString
+        #expect(restoredModernText.substring(from: try #require(restoredModern.textOffset)).hasPrefix(marker))
+    }
 }

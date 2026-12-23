@@ -150,18 +150,28 @@ actor LocalBookLibraryWorker {
             book = LocalBook(id: id, title: publication.title, author: publication.author, format: .epub,
                              chapters: publication.chapters, navigation: publication.navigation, coverPath: publication.cover.map { "contents/" + $0 }, importedAt: Date())
         case .txt:
-            let (catalog, sample) = try LocalTXTChapterCatalog.buildAutoWithSample(from: original, writingTo: staging)
-            let extracted = forBackupRestore
-                ? nil
-                : LocalTXTMetadataExtractor.extract(
+            if forBackupRestore {
+                let catalog = try LocalTXTChapterCatalog.build(
+                    from: original,
+                    writingTo: staging,
+                    pattern: LocalTXTChapterCatalog.legacyDefaultPattern
+                )
+                book = LocalBook(id: id, title: title, author: "", format: .txt,
+                                 chapters: catalog.chapters, navigation: [],
+                                 txtChapterPattern: nil, txtChapterTitleReplacement: nil,
+                                 coverPath: nil, importedAt: Date())
+            } else {
+                let (catalog, sample) = try LocalTXTChapterCatalog.buildAutoWithSample(from: original, writingTo: staging)
+                let extracted = LocalTXTMetadataExtractor.extract(
                     filenameTitle: title,
                     sampleText: sample,
                     firstChapterUTF16Offset: catalog.firstHeadingUTF16Offset
                 )
-            book = LocalBook(id: id, title: extracted?.title ?? title, author: extracted?.author ?? "", format: .txt,
-                             chapters: catalog.chapters, navigation: [],
-                             txtChapterPattern: catalog.appliedPattern, txtChapterTitleReplacement: catalog.appliedReplacement,
-                             coverPath: nil, introduction: extracted?.introduction, importedAt: Date())
+                book = LocalBook(id: id, title: extracted.title, author: extracted.author, format: .txt,
+                                 chapters: catalog.chapters, navigation: [],
+                                 txtChapterPattern: catalog.appliedPattern, txtChapterTitleReplacement: catalog.appliedReplacement,
+                                 coverPath: nil, introduction: extracted.introduction, importedAt: Date())
+            }
         }
         try Task.checkCancellation()
         let destination = directory(id)
@@ -502,7 +512,7 @@ actor LocalBookLibraryWorker {
         let needsEncodingRebuild = restoredEncodingName != current.txtEncodingName
         guard needsPatternRebuild || needsEncodingRebuild else { return nil }
         return TXTRebuildSpec(
-            pattern: targetPattern ?? current.txtChapterPattern ?? defaultTXTChapterPattern,
+            pattern: targetPattern ?? current.txtChapterPattern ?? LocalTXTChapterCatalog.legacyDefaultPattern,
             replacement: targetReplacement,
             encodingName: restoredEncodingName,
             allowUnmatchedFallback: targetPattern == nil
