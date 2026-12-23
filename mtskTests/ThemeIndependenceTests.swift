@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 import XCTest
 @testable import mtsk
 
@@ -540,4 +543,36 @@ final class ThemeIndependenceTests: XCTestCase {
         XCTAssertEqual(overriddenResolution.source, .localPreference)
         XCTAssertEqual(overriddenResolution.legacyConflict?.effectiveDirection, .left)
     }
+
+    #if canImport(UIKit)
+    func testShelfResumeCardArrowForegroundUsesOpaqueHighContrastForYelanPalette() {
+        for style in [UIUserInterfaceStyle.dark, .light] {
+            let traits = UITraitCollection(userInterfaceStyle: style)
+            let foreground = ShelfResumeCard.arrowForegroundUI(in: AppTheme.yelan.palette, traitCollection: traits)
+                .resolvedColor(with: traits)
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            XCTAssertTrue(foreground.getRed(&r, green: &g, blue: &b, alpha: &a))
+            XCTAssertEqual(a, 1.0, accuracy: 0.001)
+            XCTAssertEqual(r, 1.0, accuracy: 0.001)
+            XCTAssertEqual(g, 1.0, accuracy: 0.001)
+            XCTAssertEqual(b, 1.0, accuracy: 0.001)
+        }
+    }
+
+    func testShelfResumeCardArrowForegroundSwitchesToOpaqueDarkOnLightAccentCustomTheme() throws {
+        let dark = UITraitCollection(userInterfaceStyle: .dark)
+        let lightAccentData = Data(
+            ##"{"schemaVersion":2,"id":"test.light-accent","name":"浅强调暗色","version":"1.0.0","base":"refined","colors":{"inkCanvas":"#121212","inkSurface":"#202020","inkAccent":"#F5E4B0"}}"##.utf8
+        )
+        let parsed = try ThemeManifest.parse(lightAccentData)
+        let foreground = ShelfResumeCard.arrowForegroundUI(in: parsed.theme.palette, traitCollection: dark)
+            .resolvedColor(with: dark)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        XCTAssertTrue(foreground.getRed(&r, green: &g, blue: &b, alpha: &a))
+        XCTAssertEqual(a, 1.0, accuracy: 0.001)
+        XCTAssertLessThan(r, 0.2)
+        XCTAssertLessThan(g, 0.2)
+        XCTAssertLessThan(b, 0.2)
+    }
+    #endif
 }

@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 enum ShelfResumeBook: Identifiable {
     enum ID: Hashable {
@@ -137,7 +140,7 @@ struct ShelfResumeCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: "arrow.right")
                 .appFont(size: 14, weight: .semibold)
-                .foregroundStyle(InkPaper.surface)
+                .foregroundStyle(Self.arrowForeground(in: AppSkinPalette.active))
                 .frame(width: 36, height: 36)
                 .background(RoundedRectangle(cornerRadius: 8).fill(InkPaper.accent))
                 .accessibilityHidden(true)
@@ -166,5 +169,29 @@ struct ShelfResumeCard: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
         }
     }
+
+    // MARK: - 箭头前景高对比解析
+
+    #if canImport(UIKit)
+    nonisolated static func arrowForeground(in palette: AppSkinPalette = AppSkinPalette.active) -> Color {
+        Color(uiColor: UIColor { traits in
+            arrowForegroundUI(in: palette, traitCollection: traits)
+        })
+    }
+
+    nonisolated static func arrowForegroundUI(in palette: AppSkinPalette, traitCollection: UITraitCollection) -> UIColor {
+        let luminance = MTSKLightWipeTransitionSpec.relativeLuminance(
+            of: palette.ui(.inkAccent),
+            traitCollection: traitCollection
+        ) ?? 0
+        return luminance >= 0.5
+            ? InkPaperRaw.ink.resolvedColor(with: UITraitCollection(userInterfaceStyle: .light))
+            : .white
+    }
+    #else
+    nonisolated static func arrowForeground(in palette: AppSkinPalette = AppSkinPalette.active) -> Color {
+        .white
+    }
+    #endif
 
 }
