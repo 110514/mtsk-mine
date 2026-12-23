@@ -607,6 +607,7 @@ struct LocalBackupModuleWriter {
                         introduction: meta.introduction,
                         txtChapterPattern: meta.txtChapterPattern,
                         txtChapterTitleReplacement: meta.txtChapterTitleReplacement,
+                        txtEncodingName: meta.txtEncodingName,
                         fanjianMode: meta.fanjianMode,
                         coverData: coverData
                     )

@@ -308,6 +308,8 @@ struct LocalBookReaderView: View {
     @State private var wallpaperPaywallFeature: PremiumFeature?
     @State private var wallpaperActionTask: Task<Void, Never>?
     @State private var showsChapterEditor = false
+    @State private var showsBookSearch = false
+    @State private var bookSearchInitialQuery = ""
     @State private var catalogWasRebuilt = false
     @State private var appearanceMessage: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -899,6 +901,52 @@ struct LocalBookReaderView: View {
                 catalogWasRebuilt = true
                 dismiss()
             }
+            .preferredColorScheme(theme.isDark ? .dark : .light)
+        }
+        .sheet(isPresented: $showsBookSearch, onDismiss: { bookSearchInitialQuery = "" }) {
+            let searchReader = LocalBookPublicationReader(
+                book: book,
+                directoryURL: library.rootURL.appendingPathComponent(book.id, isDirectory: true)
+            )
+            let transform = ReadAloudTextTransform(rawValue: effectiveFanjianMode) ?? .original
+            let bookFilter = ReaderContentFilterSnapshot.shared.snapshot.filter.forBook(localFilterBookScope)
+            let chapters = book.chapters
+            ReaderBookSearchSheet(
+                requests: {
+                    chapters.enumerated().map { index, chapter in
+                        let item = ChapterItem(
+                            sourceID: "local",
+                            title: chapter.title,
+                            url: chapter.path,
+                            bookUrl: book.id,
+                            index: index
+                        )
+                        return BookExportChapterRequest(chapter: item, nextChapterURL: nil, bookContext: [:])
+                    }
+                },
+                searchChapter: { request, term in
+                    let rawText = try await searchReader.chapter(at: request.chapter.index, transform: transform).text
+                    let resolved = filteredLocalContent(
+                        text: rawText,
+                        anchors: [:],
+                        chapterIndex: request.chapter.index,
+                        filter: bookFilter
+                    )
+                    return ReaderBookSearchMatch.make(
+                        chapter: request.chapter,
+                        in: resolved.text,
+                        for: term,
+                        mapOffset: { resolved.sourceOffset(forDisplayOffset: $0) }
+                    )
+                },
+                onSelect: { match in
+                    showsBookSearch = false
+                    enterSpeechBrowsing()
+                    goToChapter(match.chapter.index, offset: match.utf16Offset ?? 0)
+                },
+                initialQuery: bookSearchInitialQuery
+            )
+            .id("\(book.id)|\(bookSearchInitialQuery)")
             .preferredColorScheme(theme.isDark ? .dark : .light)
         }
         .sheet(isPresented: $originalPresented, onDismiss: { originalResourcePath = nil; originalPDFPageIndex = nil; webError = nil }) {
@@ -1641,6 +1689,7 @@ struct LocalBookReaderView: View {
             || annotationController.activeSharePayload != nil
             || isAnnotationExporterPresented
             || showsChapterEditor
+            || showsBookSearch
             || originalPresented
             || showsFanjianDialog
             || selectionFilterDraft != nil
@@ -1989,6 +2038,13 @@ struct LocalBookReaderView: View {
                     let trimmed = context.selection.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty, book.format != .pdf else { return }
                     selectionFilterDraft = LocalSelectionFilterDraft(pattern: trimmed)
+                    return
+                }
+                if context.action == .searchInBook {
+                    let trimmed = context.selection.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, book.format == .txt else { return }
+                    bookSearchInitialQuery = trimmed
+                    showsBookSearch = true
                     return
                 }
                 let annotationInput = self.annotationInput(context, chapterText: chapterText, displayedChapter: index, filtered: filtered)
@@ -2555,6 +2611,13 @@ struct LocalBookReaderView: View {
                 .accessibilityIdentifier("local.reader.more.refresh")
                 ReaderToolbarActionButton(title: usesOriginalEPUB ? "简洁阅读" : "原书", systemImage: "doc.text", action: openOriginal)
                     .accessibilityIdentifier("local.reader.original")
+                if book.format == .txt {
+                    ReaderToolbarActionButton(title: "全文搜索", systemImage: "text.magnifyingglass") {
+                        closePanel()
+                        showsBookSearch = true
+                    }
+                    .accessibilityIdentifier("local.reader.search")
+                }
                 ReaderToolbarActionButton(title: "繁简", systemImage: "character.book.closed") {
                     showsFanjianDialog = true
                 }
@@ -3613,12 +3676,13 @@ struct LocalBookReaderView: View {
     private func filteredLocalContent(
         text: String,
         anchors: [String: Int],
-        chapterIndex: Int
+        chapterIndex: Int,
+        filter: ReaderContentFilter? = nil
     ) -> ReaderContentFilter.FilteredTextResult {
         LocalBookFilteredContentResolver.resolve(
             text: text,
             anchors: anchors,
-            filter: ReaderContentFilterSnapshot.shared.snapshot.filter.forBook(localFilterBookScope),
+            filter: filter ?? ReaderContentFilterSnapshot.shared.snapshot.filter.forBook(localFilterBookScope),
             allowsFilter: book.format != .pdf,
             deduplicatingLeadingTitle: deduplicatingLeadingTitle(for: chapterIndex)
         )
@@ -3636,7 +3700,9 @@ struct LocalBookReaderView: View {
 
     private var supportedLocalSelectionMenuItems: Set<ReaderSelectionMenuItem> {
         var items = Set(ReaderSelectionMenuItem.allCases)
-        items.remove(.searchInBook)
+        if book.format != .txt {
+            items.remove(.searchInBook)
+        }
         if book.format == .pdf {
             items.remove(.filterContent)
         }

@@ -3,7 +3,7 @@ import Foundation
 /// A TXT catalogue is derived from the original in bounded blocks. Chapters
 /// keep their own identity and refer to UTF-8 ranges in one file per revision.
 struct LocalTXTChapterCatalog {
-    static let defaultPattern = "^[\\t 　]*(第.{1,16}[章节回卷部]|Chapter[\\t ]+\\d+).{0,50}$"
+    static let defaultPattern = LocalTXTChapterRuleSet.defaultRule.pattern
     static let maximumChapterBytes = 512 * 1_024
     private static let chapterUnits = 16_000
     private static let maximumChapters = 100_000
@@ -14,19 +14,145 @@ struct LocalTXTChapterCatalog {
         let expectedOffset: Int
     }
 
+    struct PreviewSummary: Equatable, Sendable {
+        let chapters: [LocalBook.Chapter]
+        let averageChapterChars: Int
+    }
+
     let chapters: [LocalBook.Chapter]
     let sourceUTF16Length: Int
     let restoredAnchorOffset: Int?
+    let firstHeadingUTF16Offset: Int?
+    let appliedPattern: String?
+    let appliedReplacement: String?
+    let matchedRuleID: String?
+
+    var previewSummary: PreviewSummary {
+        guard !chapters.isEmpty else {
+            return PreviewSummary(chapters: [], averageChapterChars: 0)
+        }
+        let start = chapters.first?.sourceUTF16Offset ?? 0
+        let totalChars = max(0, sourceUTF16Length - start)
+        return PreviewSummary(chapters: chapters, averageChapterChars: totalChars / chapters.count)
+    }
+
+    static func readSampleText(
+        from original: URL,
+        maxBytes: Int = 512 * 1_024,
+        forcedEncodingName: String? = nil
+    ) throws -> String {
+        let forced = forcedEncodingName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedForced = (forced?.isEmpty == false) ? forced : nil
+        let source = try FileHandle(forReadingFrom: original)
+        defer { try? source.close() }
+        let fileSize = try source.seekToEnd()
+        try source.seek(toOffset: 0)
+        let sample = try source.read(upToCount: min(64 * 1_024, maxBytes)) ?? Data()
+        if fileSize <= 64 * 1_024 {
+            return try LocalTextEncodingDecoder.decodeText(sample, forcedEncodingName: normalizedForced)
+        }
+        func collect(using encoding: TextInput) throws -> String {
+            var collected = ""
+            try encoding.read(source, maxBytes: maxBytes) { chunk in
+                collected += chunk
+            }
+            return collected.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        }
+        if let normalizedForced {
+            let input = try TextInput.forced(named: normalizedForced, sample: sample)
+            do {
+                let text = try collect(using: input)
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw LocalBookImportError.invalid("使用 \(normalizedForced) 解码失败，请尝试切换其他文件编码。")
+                }
+                return text
+            } catch is TextInput.DecodingFailure {
+                throw LocalBookImportError.invalid("使用 \(normalizedForced) 解码失败，请尝试切换其他文件编码。")
+            }
+        }
+        let input = try TextInput.detect(sample)
+        do {
+            let text = try collect(using: input)
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw LocalTextEncodingDecoder.invalidTextError
+            }
+            return text
+        } catch let failure as TextInput.DecodingFailure {
+            guard input.bomBytes == 0, input.encoding == .utf8,
+                  let encoding = LocalTextEncodingDecoder.guessLegacyStreamEncoding(failure.sample) else {
+                throw LocalTextEncodingDecoder.invalidTextError
+            }
+            do {
+                let text = try collect(using: TextInput(encoding: encoding, bomBytes: 0))
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw LocalTextEncodingDecoder.invalidTextError
+                }
+                return text
+            } catch is TextInput.DecodingFailure {
+                throw LocalTextEncodingDecoder.invalidTextError
+            }
+        }
+    }
+
+    static func detectRules(
+        from original: URL,
+        forcedEncodingName: String? = nil,
+        rules: [LocalTXTChapterRule] = LocalTXTCustomRuleStore.effectiveRuleCatalog()
+    ) throws -> [LocalTXTChapterRuleEvaluation] {
+        let sample = try readSampleText(from: original, forcedEncodingName: forcedEncodingName)
+        return LocalTXTChapterRuleDetector.evaluateAll(in: sample, rules: rules)
+    }
+
+    static func buildAutoWithSample(
+        from original: URL,
+        writingTo directory: URL? = nil,
+        subdirectory: String = "",
+        forcedEncodingName: String? = nil,
+        rules: [LocalTXTChapterRule] = LocalTXTCustomRuleStore.effectiveRuleCatalog(),
+        readingAnchor: ReadingAnchor? = nil
+    ) throws -> (catalog: Self, sample: String) {
+        let sample = try readSampleText(from: original, forcedEncodingName: forcedEncodingName)
+        let catalog: Self
+        if let best = LocalTXTChapterRuleDetector.detectBest(in: sample, rules: rules) {
+            catalog = try buildCatalog(from: original, writingTo: directory, subdirectory: subdirectory,
+                                       pattern: best.rule.pattern, replacement: best.rule.replacement,
+                                       forcedEncodingName: forcedEncodingName,
+                                       requireMatches: false, readingAnchor: readingAnchor,
+                                       matchedRuleID: best.rule.id)
+        } else {
+            catalog = try buildCatalog(from: original, writingTo: directory, subdirectory: subdirectory,
+                                       pattern: defaultPattern, replacement: "",
+                                       forcedEncodingName: forcedEncodingName,
+                                       requireMatches: false, readingAnchor: readingAnchor,
+                                       matchedRuleID: nil)
+        }
+        return (catalog, sample)
+    }
 
     static func build(from original: URL, writingTo directory: URL? = nil, subdirectory: String = "",
                       pattern: String = defaultPattern, replacement: String = "",
+                      forcedEncodingName: String? = nil,
                       requireMatches: Bool = false, readingAnchor: ReadingAnchor? = nil) throws -> Self {
+        try buildCatalog(from: original, writingTo: directory, subdirectory: subdirectory,
+                         pattern: pattern, replacement: replacement,
+                         forcedEncodingName: forcedEncodingName,
+                         requireMatches: requireMatches, readingAnchor: readingAnchor,
+                         matchedRuleID: LocalTXTChapterRuleSet.matchingPreset(pattern: pattern, replacement: replacement)?.id)
+    }
+
+    private static func buildCatalog(from original: URL, writingTo directory: URL? = nil, subdirectory: String = "",
+                                     pattern: String, replacement: String,
+                                     forcedEncodingName: String?,
+                                     requireMatches: Bool, readingAnchor: ReadingAnchor?,
+                                     matchedRuleID: String?) throws -> Self {
         guard !pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, pattern.utf16.count <= 1024 else {
             throw LocalBookImportError.invalid("请输入不超过 1024 字符的章节标题正则表达式。")
         }
         guard replacement.utf16.count <= 1024 else {
             throw LocalBookImportError.invalid("章节标题替换需不超过 1024 字符。")
         }
+        let forced = forcedEncodingName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedForced = (forced?.isEmpty == false) ? forced : nil
         let heading: NSRegularExpression
         do { heading = try NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) }
         catch { throw LocalBookImportError.invalid("章节规则无效：\(error.localizedDescription)") }
@@ -51,12 +177,13 @@ struct LocalTXTChapterCatalog {
                 output = try FileHandle(forWritingTo: url)
             }
             defer { try? output?.close() }
-            var writer = ChapterWriter(heading: heading, replacement: replacement, subdirectory: subdirectory,
-                                       isDefaultPattern: pattern == defaultPattern, output: output, readingAnchor: readingAnchor)
+            var writer = ChapterWriter(heading: heading, originalPattern: pattern, replacement: replacement,
+                                       matchedRuleID: matchedRuleID, subdirectory: subdirectory,
+                                       output: output, readingAnchor: readingAnchor)
             if let encoding {
                 try encoding.read(source) { text in try writer.append(text) }
             } else {
-                try writer.append(LocalTextEncodingDecoder.decodeText(sample))
+                try writer.append(LocalTextEncodingDecoder.decodeText(sample, forcedEncodingName: normalizedForced))
             }
             let catalog = try writer.finish(requireMatches: requireMatches)
             try output?.close()
@@ -65,6 +192,14 @@ struct LocalTXTChapterCatalog {
         }
 
         if isSmallFile { return try read(using: nil) }
+        if let normalizedForced {
+            let input = try TextInput.forced(named: normalizedForced, sample: sample)
+            do {
+                return try read(using: input)
+            } catch is TextInput.DecodingFailure {
+                throw LocalBookImportError.invalid("使用 \(normalizedForced) 解码失败，请尝试切换其他文件编码。")
+            }
+        }
         let input = try TextInput.detect(sample)
         do {
             return try read(using: input)
@@ -87,6 +222,13 @@ struct LocalTXTChapterCatalog {
 
         let encoding: String.Encoding
         let bomBytes: Int
+
+        static func forced(named name: String, sample: Data) throws -> Self {
+            guard let encoding = LocalTextEncodingDecoder.encodingForStream(named: name) else {
+                throw LocalBookImportError.invalid("不支持的文件编码：\(name)。")
+            }
+            return .init(encoding: encoding, bomBytes: LocalTextEncodingDecoder.bomLength(for: sample, encodingName: name))
+        }
 
         static func detect(_ data: Data) throws -> Self {
             if data.starts(with: [0xFF, 0xFE, 0, 0]) { return .init(encoding: .utf32LittleEndian, bomBytes: 4) }
@@ -120,12 +262,22 @@ struct LocalTXTChapterCatalog {
             return nil
         }
 
-        func read(_ source: FileHandle, append: (String) throws -> Void) throws {
+        func read(_ source: FileHandle, maxBytes: Int? = nil, append: (String) throws -> Void) throws {
             try source.seek(toOffset: UInt64(bomBytes))
             var remainder = Data()
+            var totalRead = 0
             while try autoreleasepool(invoking: {
                 try Task.checkCancellation()
-                guard let block = try source.read(upToCount: 128 * 1_024), !block.isEmpty else { return false }
+                let chunkLimit: Int
+                if let maxBytes {
+                    let remaining = maxBytes - totalRead
+                    guard remaining > 0 else { return false }
+                    chunkLimit = min(128 * 1_024, remaining)
+                } else {
+                    chunkLimit = 128 * 1_024
+                }
+                guard let block = try source.read(upToCount: chunkLimit), !block.isEmpty else { return false }
+                totalRead += block.count
                 remainder.append(block)
                 guard let (text, tailBytes) = Self.decodeBlock(remainder, as: encoding), !text.utf8.contains(0) else {
                     throw DecodingFailure(sample: remainder)
@@ -136,15 +288,18 @@ struct LocalTXTChapterCatalog {
             }) {
                 // One pool per read bounds temporary NSString and NSData objects.
             }
-            guard remainder.isEmpty else { throw DecodingFailure(sample: remainder) }
+            if maxBytes == nil {
+                guard remainder.isEmpty else { throw DecodingFailure(sample: remainder) }
+            }
         }
     }
 
     private struct ChapterWriter {
         let heading: NSRegularExpression
+        let originalPattern: String
         let replacement: String
+        let matchedRuleID: String?
         let subdirectory: String
-        let isDefaultPattern: Bool
         let output: FileHandle?
         let readingAnchor: ReadingAnchor?
         private(set) var chapters: [LocalBook.Chapter] = []
@@ -156,6 +311,12 @@ struct LocalTXTChapterCatalog {
         private var ongoingLongLine = false
         private var skipLineFeed = false
         private var matched = false
+        private var firstHeadingOffset: Int?
+        private var hasMatchedHeading = false
+        private var consecutiveEmptyHeadings = 0
+        private var pendingVolumeTitle: String?
+        private var baseChapterTitle = "正文"
+        private var continuationPart = 0
         private var title = "正文"
         private var paragraphs: [String] = []
         private var bodyUnits = 0
@@ -163,12 +324,14 @@ struct LocalTXTChapterCatalog {
 
         private static let lineSeparators = CharacterSet(charactersIn: "\r\n")
 
-        init(heading: NSRegularExpression, replacement: String, subdirectory: String, isDefaultPattern: Bool,
+        init(heading: NSRegularExpression, originalPattern: String, replacement: String,
+             matchedRuleID: String?, subdirectory: String,
              output: FileHandle?, readingAnchor: ReadingAnchor?) {
             self.heading = heading
+            self.originalPattern = originalPattern
             self.replacement = replacement
+            self.matchedRuleID = matchedRuleID
             self.subdirectory = subdirectory
-            self.isDefaultPattern = isDefaultPattern
             self.output = output
             self.readingAnchor = readingAnchor
         }
@@ -204,7 +367,15 @@ struct LocalTXTChapterCatalog {
             guard !requireMatches || matched else { throw LocalBookImportError.invalid("未匹配到章节标题，请调整规则后预览。") }
             guard !chapters.isEmpty else { throw LocalBookImportError.invalid("TXT 没有可阅读的正文。") }
             try flushPackedBuffer()
-            return .init(chapters: chapters, sourceUTF16Length: position, restoredAnchorOffset: bestAnchor?.offset)
+            return .init(
+                chapters: chapters,
+                sourceUTF16Length: position,
+                restoredAnchorOffset: bestAnchor?.offset,
+                firstHeadingUTF16Offset: firstHeadingOffset,
+                appliedPattern: matched ? originalPattern : nil,
+                appliedReplacement: (matched && !replacement.isEmpty) ? replacement : nil,
+                matchedRuleID: matched ? matchedRuleID : nil
+            )
         }
 
         private mutating func appendPendingLine(endsWithSeparator: Bool, incomplete: Bool) throws {
@@ -214,16 +385,52 @@ struct LocalTXTChapterCatalog {
             let lineStart = position
             position += raw.length + (endsWithSeparator ? 1 : 0)
             recordAnchor(in: line, startingAt: lineStart)
-            let mayBeHeading = !ongoingLongLine && !incomplete && raw.length <= 256
-            ongoingLongLine = incomplete
-            if mayBeHeading, let value = try headingTitle(for: line) {
-                matched = true
-                try flush()
-                chapterStart = lineStart
-                title = value
+            let hasNonWhitespace = line.unicodeScalars.contains(where: {
+                !CharacterSet.whitespaces.contains($0) && $0 != "\u{FEFF}" && $0 != "\u{200B}"
+            })
+            guard hasNonWhitespace else {
+                ongoingLongLine = incomplete
                 return
             }
-            guard line.unicodeScalars.contains(where: { !CharacterSet.whitespaces.contains($0) }) else { return }
+            let mayBeHeading = !ongoingLongLine && !incomplete && raw.length <= 256
+            ongoingLongLine = incomplete
+            let candidateLine = LocalTXTChapterRuleDetector.normalizeHeadingCandidateLine(line)
+            if mayBeHeading,
+               let value = try LocalTXTChapterRuleDetector.matchHeading(in: candidateLine, using: heading, replacement: replacement) {
+                matched = true
+                if firstHeadingOffset == nil {
+                    firstHeadingOffset = lineStart
+                }
+                if paragraphs.isEmpty {
+                    if hasMatchedHeading {
+                        consecutiveEmptyHeadings += 1
+                        if consecutiveEmptyHeadings == 1, LocalTXTChapterRuleDetector.isVolumeOnlyHeading(title) {
+                            pendingVolumeTitle = title
+                        } else if consecutiveEmptyHeadings >= 2 {
+                            pendingVolumeTitle = nil
+                        }
+                    }
+                } else {
+                    try flush()
+                    consecutiveEmptyHeadings = 0
+                }
+                hasMatchedHeading = true
+                chapterStart = lineStart
+                continuationPart = 0
+                if let volume = pendingVolumeTitle,
+                   !LocalTXTChapterRuleDetector.isVolumeOnlyHeading(value),
+                   !value.hasPrefix(volume) {
+                    baseChapterTitle = "\(volume) · \(value)"
+                    title = baseChapterTitle
+                    pendingVolumeTitle = nil
+                } else {
+                    baseChapterTitle = value
+                    title = value
+                }
+                return
+            }
+            consecutiveEmptyHeadings = 0
+            pendingVolumeTitle = nil
             if bodyUnits > LocalTXTChapterCatalog.chapterUnits { try startContinuation(at: lineStart) }
 
             var start = 0
@@ -253,38 +460,15 @@ struct LocalTXTChapterCatalog {
             bestAnchor = (offset, confident)
         }
 
-        private func headingTitle(for line: String) throws -> String? {
-            if isDefaultPattern {
-                let trimmed = line.drop(while: { $0 == "\t" || $0 == " " || $0 == "　" })
-                guard let first = trimmed.first, first == "第" || first == "c" || first == "C" else { return nil }
-            }
-            let deadline = Date().addingTimeInterval(0.1)
-            var found: NSTextCheckingResult?
-            var timedOut = false
-            heading.enumerateMatches(in: line, options: [.reportProgress], range: NSRange(line.startIndex..., in: line)) { match, _, stop in
-                if Task.isCancelled || Date() >= deadline {
-                    timedOut = true
-                    stop.pointee = true
-                } else if let match, match.range.length > 0 {
-                    found = match
-                    stop.pointee = true
-                }
-            }
-            try Task.checkCancellation()
-            guard !timedOut else { throw LocalBookImportError.invalid("章节规则匹配超时，请简化正则表达式。") }
-            guard let found else { return nil }
-            let originalTitle = line.trimmingCharacters(in: .whitespaces)
-            guard !replacement.isEmpty else { return originalTitle }
-            let value = heading.replacementString(for: found, in: line, offset: 0, template: replacement)
-            let replaced = (line as NSString).replacingCharacters(in: found.range, with: value)
-                .trimmingCharacters(in: .whitespacesAndNewlines).nonEmptySingleLine
-            return replaced ?? originalTitle
-        }
-
         private mutating func startContinuation(at offset: Int) throws {
             try flush()
             chapterStart = offset
-            title = "正文 · \(chapters.count + 1)"
+            if !hasMatchedHeading || baseChapterTitle == "正文" {
+                title = "正文 · \(chapters.count + 1)"
+            } else {
+                continuationPart += 1
+                title = "\(baseChapterTitle)（续 \(continuationPart + 1)）"
+            }
         }
 
         private mutating func flush() throws {

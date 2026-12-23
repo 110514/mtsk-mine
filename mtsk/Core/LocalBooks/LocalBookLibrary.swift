@@ -150,8 +150,18 @@ actor LocalBookLibraryWorker {
             book = LocalBook(id: id, title: publication.title, author: publication.author, format: .epub,
                              chapters: publication.chapters, navigation: publication.navigation, coverPath: publication.cover.map { "contents/" + $0 }, importedAt: Date())
         case .txt:
-            let catalog = try LocalTXTChapterCatalog.build(from: original, writingTo: staging)
-            book = LocalBook(id: id, title: title, author: "", format: .txt, chapters: catalog.chapters, navigation: [], coverPath: nil, importedAt: Date())
+            let (catalog, sample) = try LocalTXTChapterCatalog.buildAutoWithSample(from: original, writingTo: staging)
+            let extracted = forBackupRestore
+                ? nil
+                : LocalTXTMetadataExtractor.extract(
+                    filenameTitle: title,
+                    sampleText: sample,
+                    firstChapterUTF16Offset: catalog.firstHeadingUTF16Offset
+                )
+            book = LocalBook(id: id, title: extracted?.title ?? title, author: extracted?.author ?? "", format: .txt,
+                             chapters: catalog.chapters, navigation: [],
+                             txtChapterPattern: catalog.appliedPattern, txtChapterTitleReplacement: catalog.appliedReplacement,
+                             coverPath: nil, introduction: extracted?.introduction, importedAt: Date())
         }
         try Task.checkCancellation()
         let destination = directory(id)
@@ -445,20 +455,72 @@ actor LocalBookLibraryWorker {
         LocalTextEncodingDecoder.commonChineseStats(text)
     }
 
-    func previewTXTChapters(id: String, pattern: String, replacement: String = "") throws -> [LocalBook.Chapter] {
+    func detectTXTChapterRules(id: String, encodingName: String? = nil) throws -> [LocalTXTChapterRuleEvaluation] {
+        let books = try load()
+        guard let book = books.first(where: { $0.id == id }), book.format == .txt else {
+            throw LocalBookImportError.invalid("只有 TXT 书籍支持重新识别章节标题。")
+        }
+        let original = directory(id).appendingPathComponent("original.txt")
+        return try LocalTXTChapterCatalog.detectRules(from: original, forcedEncodingName: encodingName)
+    }
+
+    func previewTXTChapterSummary(
+        id: String,
+        pattern: String,
+        replacement: String = "",
+        encodingName: String? = nil,
+        allowUnmatchedFallback: Bool = false
+    ) throws -> LocalTXTChapterCatalog.PreviewSummary {
         let books = try load()
         guard let book = books.first(where: { $0.id == id }), book.format == .txt else {
             throw LocalBookImportError.invalid("只有 TXT 书籍支持重新识别章节标题。")
         }
         let original = directory(id).appendingPathComponent("original.txt")
         return try LocalTXTChapterCatalog.build(from: original, pattern: pattern, replacement: replacement,
-                                                requireMatches: true).chapters
+                                                forcedEncodingName: encodingName,
+                                                requireMatches: !allowUnmatchedFallback).previewSummary
     }
 
-    func rebuildTXTChapters(id: String, pattern: String, replacement: String = "") async throws -> [LocalBook] {
+    struct TXTRebuildSpec: Equatable, Sendable {
+        let pattern: String
+        let replacement: String
+        let encodingName: String?
+        let allowUnmatchedFallback: Bool
+    }
+
+    static func txtRebuildSpec(
+        current: LocalBook,
+        restoredPattern: String?,
+        restoredReplacement: String?,
+        restoredEncodingName: String?
+    ) -> TXTRebuildSpec? {
+        guard current.format == .txt else { return nil }
+        let targetPattern = restoredPattern?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? restoredPattern : nil
+        let targetReplacement = targetPattern != nil ? (restoredReplacement ?? "") : (current.txtChapterTitleReplacement ?? "")
+        let needsPatternRebuild = targetPattern != nil
+            && (targetPattern != current.txtChapterPattern || targetReplacement != (current.txtChapterTitleReplacement ?? ""))
+        let needsEncodingRebuild = restoredEncodingName != current.txtEncodingName
+        guard needsPatternRebuild || needsEncodingRebuild else { return nil }
+        return TXTRebuildSpec(
+            pattern: targetPattern ?? current.txtChapterPattern ?? defaultTXTChapterPattern,
+            replacement: targetReplacement,
+            encodingName: restoredEncodingName,
+            allowUnmatchedFallback: targetPattern == nil
+        )
+    }
+
+    func rebuildTXTChapters(
+        id: String,
+        pattern: String,
+        replacement: String = "",
+        encodingName: String? = nil,
+        allowUnmatchedFallback: Bool = false
+    ) async throws -> [LocalBook] {
         guard let book = try load().first(where: { $0.id == id }), book.format == .txt else {
             throw LocalBookImportError.invalid("只有 TXT 书籍支持重新识别章节标题。")
         }
+        let trimmedEncoding = encodingName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedEncoding = (trimmedEncoding?.isEmpty == false) ? trimmedEncoding : nil
         let root = directory(id)
         let revision = "catalog-" + UUID().uuidString
         let generated = root.appendingPathComponent("contents/" + revision, isDirectory: true)
@@ -474,13 +536,14 @@ actor LocalBookLibraryWorker {
                                                              prefix: prefix, expectedOffset: previousOffset ?? 0)
             let catalog = try LocalTXTChapterCatalog.build(from: root.appendingPathComponent("original.txt"), writingTo: root,
                                                           subdirectory: revision, pattern: pattern, replacement: replacement,
-                                                          requireMatches: true, readingAnchor: anchor)
+                                                          forcedEncodingName: normalizedEncoding,
+                                                          requireMatches: !allowUnmatchedFallback, readingAnchor: anchor)
             let chapters = catalog.chapters
             let fraction = (Double(oldIndex) + book.progression) / Double(book.chapters.count)
             let absolute = catalog.restoredAnchorOffset ?? previousOffset ?? Int(Double(catalog.sourceUTF16Length) * fraction)
             var target = chapters.lastIndex(where: { ($0.sourceUTF16Offset ?? 0) <= absolute }) ?? 0
             var updated = book
-            updated.chapters = chapters; updated.navigation = []; updated.txtChapterPattern = pattern
+            updated.chapters = chapters; updated.navigation = []; updated.txtChapterPattern = catalog.appliedPattern
             let reader = LocalBookPublicationReader(book: updated, directoryURL: root)
             var targetText = try await reader.chapter(at: target).text as NSString
             var offset = min(max(absolute - (chapters[target].sourceUTF16Offset ?? 0), 0), targetText.length)
@@ -505,8 +568,10 @@ actor LocalBookLibraryWorker {
             // Retain metadata edits and use new resource paths only after all
             // generation/parsing succeeded. Old readers can finish safely.
             updated = latest[index]
-            updated.chapters = chapters; updated.navigation = []; updated.txtChapterPattern = pattern
-            updated.txtChapterTitleReplacement = replacement.isEmpty ? nil : replacement
+            updated.chapters = chapters; updated.navigation = []
+            updated.txtChapterPattern = catalog.appliedPattern
+            updated.txtChapterTitleReplacement = catalog.appliedReplacement
+            updated.txtEncodingName = normalizedEncoding
             updated.chapterIndex = target; updated.textOffset = offset
             updated.progression = Double(offset) / Double(max(targetText.length, 1))
             updated.lastResourcePath = chapters[target].path
@@ -659,6 +724,7 @@ final class LocalBookLibrary: ObservableObject {
         introduction: String?,
         txtChapterPattern: String?,
         txtChapterTitleReplacement: String?,
+        txtEncodingName: String? = nil,
         fanjianMode: Int?,
         coverData: Data?
     ) async throws -> Bool {
@@ -677,11 +743,19 @@ final class LocalBookLibrary: ObservableObject {
         if let fanjianMode {
             try await setFanjianMode(id: id, mode: fanjianMode)
         }
-        if refreshed.format == .txt,
-           let pattern = txtChapterPattern,
-           !pattern.isEmpty,
-           pattern != refreshed.txtChapterPattern || txtChapterTitleReplacement != refreshed.txtChapterTitleReplacement {
-            try await rebuildTXTChapters(id: id, pattern: pattern, replacement: txtChapterTitleReplacement ?? "")
+        if let spec = LocalBookLibraryWorker.txtRebuildSpec(
+            current: refreshed,
+            restoredPattern: txtChapterPattern,
+            restoredReplacement: txtChapterTitleReplacement,
+            restoredEncodingName: txtEncodingName
+        ) {
+            try await rebuildTXTChapters(
+                id: id,
+                pattern: spec.pattern,
+                replacement: spec.replacement,
+                encodingName: spec.encodingName,
+                allowUnmatchedFallback: spec.allowUnmatchedFallback
+            )
         }
         return true
     }
@@ -736,11 +810,38 @@ final class LocalBookLibrary: ObservableObject {
     func setFanjianMode(id: String, mode: Int?) async throws {
         books = try await worker.setFanjianMode(id: id, mode: mode)
     }
-    func previewTXTChapters(id: String, pattern: String, replacement: String = "") async throws -> [LocalBook.Chapter] {
-        try await worker.previewTXTChapters(id: id, pattern: pattern, replacement: replacement)
+    func detectTXTChapterRules(id: String, encodingName: String? = nil) async throws -> [LocalTXTChapterRuleEvaluation] {
+        try await worker.detectTXTChapterRules(id: id, encodingName: encodingName)
     }
-    func rebuildTXTChapters(id: String, pattern: String, replacement: String = "") async throws {
-        books = try await worker.rebuildTXTChapters(id: id, pattern: pattern, replacement: replacement)
+    func previewTXTChapterSummary(
+        id: String,
+        pattern: String,
+        replacement: String = "",
+        encodingName: String? = nil,
+        allowUnmatchedFallback: Bool = false
+    ) async throws -> LocalTXTChapterCatalog.PreviewSummary {
+        try await worker.previewTXTChapterSummary(
+            id: id,
+            pattern: pattern,
+            replacement: replacement,
+            encodingName: encodingName,
+            allowUnmatchedFallback: allowUnmatchedFallback
+        )
+    }
+    func rebuildTXTChapters(
+        id: String,
+        pattern: String,
+        replacement: String = "",
+        encodingName: String? = nil,
+        allowUnmatchedFallback: Bool = false
+    ) async throws {
+        books = try await worker.rebuildTXTChapters(
+            id: id,
+            pattern: pattern,
+            replacement: replacement,
+            encodingName: encodingName,
+            allowUnmatchedFallback: allowUnmatchedFallback
+        )
     }
     @discardableResult func remove(_ book: LocalBook) async -> Bool {
         do {
