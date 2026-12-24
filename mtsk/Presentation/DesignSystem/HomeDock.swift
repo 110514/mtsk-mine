@@ -158,6 +158,114 @@ struct HomeDockConfiguration: Equatable {
     }
 }
 
+// MARK: - 旧自绘导航栏偏好迁移
+
+/// 旧版自绘悬浮导航栏（`HomeDockLayout` 已由系统原生标签栏替代）的偏好键。
+/// 升级安装与导入旧 `.mtskconfig` 时保留仍能表达的偏好：
+/// - 按键顺序与开关 → `HomeDockConfiguration`（旧顺序里没有的按键视为关闭）；
+/// - 仅图标显示方式 → `HomeDockSettings.showsTextKey`；
+/// - 停靠位置（居左/居中/居右）与「滚动时自动收缩」开关依赖自绘底栏，系统 `TabView`
+///   标签栏固定停在底部并由系统管理滚动最小化，不再有对应设置，迁移时清理。
+enum HomeDockLegacyPreferences {
+    static let orderKey = "ui.homeDock.items.order.v1"
+    static let displayModeKey = "ui.homeDock.displayMode.v1"
+    static let positionKey = "ui.homeDock.position.v1"
+    static let autoShrinkKey = "ui.homeDock.autoShrink.v1"
+
+    static let allKeys: [String] = [orderKey, displayModeKey, positionKey, autoShrinkKey]
+
+    /// 旧 `HomeDockDisplayMode.iconOnly` 的原始值；其余值按「图标 + 文字」处理。
+    private static let iconOnlyDisplayModeRaw = 1
+    private static let defaultOrder: [HomeDockItemID] = [.shelf, .discover, .stats, .search, .importBooks]
+
+    /// 旧 `HomeDockLayout.decode` 的等价实现：按旧存储顺序解码按键，去重、忽略未知值并补齐必需项。
+    static func items(fromLegacyOrder raw: String) -> [HomeDockItemID] {
+        var result: [HomeDockItemID] = []
+        for part in raw.split(separator: ",") {
+            guard let id = HomeDockItemID(rawValue: String(part)), !result.contains(id) else { continue }
+            result.append(id)
+        }
+        for required in HomeDockItemID.allCases where required.isAlwaysShown && !result.contains(required) {
+            result.insert(required, at: 0)
+        }
+        if result.isEmpty { return defaultOrder }
+        return result
+    }
+
+    static func legacyOrderString(from items: [HomeDockItemID]) -> String {
+        items.map(\.rawValue).joined(separator: ",")
+    }
+
+    /// 旧配置白名单只接受 `HomeDockLayout.encode(HomeDockLayout.decode(raw)) == raw` 的规范顺序串。
+    static func isValidLegacyOrder(_ raw: String) -> Bool {
+        legacyOrderString(from: items(fromLegacyOrder: raw)) == raw
+    }
+
+    /// 旧顺序 → 新按键配置：出现的按键按旧顺序启用，未出现的视为关闭（旧版移除即隐藏）。
+    static func configuration(fromLegacyOrder raw: String) -> HomeDockConfiguration {
+        let order = items(fromLegacyOrder: raw)
+        let shown = Set(order)
+        let entries = order.map { HomeDockConfiguration.Entry(id: $0, isEnabled: true) }
+            + HomeDockItemID.allCases
+                .filter { !shown.contains($0) }
+                .map { HomeDockConfiguration.Entry(id: $0, isEnabled: false) }
+        return HomeDockConfiguration(entries: entries)
+    }
+
+    /// 旧 `HomeDockDisplayMode`：仅图标 → 不显示文字；其余（图标 + 文字或未知值）按显示文字。
+    static func showsText(fromLegacyDisplayMode raw: Int) -> Bool {
+        raw != iconOnlyDisplayModeRaw
+    }
+
+    /// 配置导入可识别的旧键与目标新键。
+    static func canonicalKey(forLegacyTransferKey key: String) -> String? {
+        switch key {
+        case orderKey: return HomeDockConfiguration.dockConfigStorageKey
+        case displayModeKey: return HomeDockSettings.showsTextKey
+        default: return nil
+        }
+    }
+
+    static func legacyTransferKey(forCanonicalKey key: String) -> String? {
+        switch key {
+        case HomeDockConfiguration.dockConfigStorageKey: return orderKey
+        case HomeDockSettings.showsTextKey: return displayModeKey
+        default: return nil
+        }
+    }
+
+    /// 启动时把旧自绘导航栏偏好迁移到新键；新键已有值时以新键为准，并清理旧键。
+    /// - Returns: 是否写入了至少一个新键。
+    @discardableResult
+    static func migrateIfNeeded(in defaults: UserDefaults = .standard) -> Bool {
+        var didMigrate = false
+
+        if let orderObject = defaults.object(forKey: orderKey) {
+            if defaults.object(forKey: HomeDockConfiguration.dockConfigStorageKey) == nil,
+               let raw = orderObject as? String,
+               let encoded = configuration(fromLegacyOrder: raw).encodedJSONString() {
+                defaults.set(encoded, forKey: HomeDockConfiguration.dockConfigStorageKey)
+                didMigrate = true
+            }
+            defaults.removeObject(forKey: orderKey)
+        }
+
+        if let displayObject = defaults.object(forKey: displayModeKey) {
+            if defaults.object(forKey: HomeDockSettings.showsTextKey) == nil,
+               let raw = displayObject as? Int {
+                defaults.set(showsText(fromLegacyDisplayMode: raw), forKey: HomeDockSettings.showsTextKey)
+                didMigrate = true
+            }
+            defaults.removeObject(forKey: displayModeKey)
+        }
+
+        // 系统原生标签栏没有停靠位置与自动收缩开关，旧值直接清理。
+        defaults.removeObject(forKey: positionKey)
+        defaults.removeObject(forKey: autoShrinkKey)
+        return didMigrate
+    }
+}
+
 // MARK: - 系统标签栏
 
 /// 每个页面都是 TabView 的真实内容；滚动最小化、拖动透镜、松手选中和搜索圆钮由系统协调。

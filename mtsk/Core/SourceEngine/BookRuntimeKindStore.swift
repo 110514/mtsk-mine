@@ -89,16 +89,17 @@ final class BookRuntimeKindStore {
     /// 记录脚本声明类型。文字不落表（书源默认文字时按文字兜底，也避免文字书挤占有限记录）。
     func record(sourceType: String, sourceID: String, urls: [String?]) {
         let kind = Self.normalizedRecordKind(sourceType)
-        writeKind(kind, sourceID: sourceID, urls: urls, dropText: kind == "text")
+        writeKind(kind, sourceID: sourceID, urls: urls, dropsDeclaration: kind == "text")
     }
 
     /// 书源脚本按书声明类型时用：`sourceDefaultType` 为书源声明的默认类型。
-    /// 书源默认不是文字时，按书声明的文字也必须落表，否则会被书源默认类型覆盖（如默认漫画的源里文字书被当成漫画）；
-    /// 书源默认是文字时沿用「文字不落表」的旧规则。
+    /// 声明值回到书源默认类型时同样清除旧声明（解析自然回落到书源默认）；
+    /// 书源默认不是文字时，按书声明的文字仍必须落表，否则会被书源默认类型覆盖
+    /// （如默认漫画的源里文字书被当成漫画）。
     func record(sourceType: String, sourceID: String, urls: [String?], sourceDefaultType: String) {
         let kind = Self.normalizedRecordKind(sourceType)
         let defaultKind = Self.normalizedRecordKind(sourceDefaultType)
-        writeKind(kind, sourceID: sourceID, urls: urls, dropText: kind == "text" && defaultKind == "text")
+        writeKind(kind, sourceID: sourceID, urls: urls, dropsDeclaration: kind == defaultKind)
     }
 
     private static func normalizedRecordKind(_ raw: String) -> String {
@@ -106,13 +107,13 @@ final class BookRuntimeKindStore {
         return trimmed.isEmpty ? "text" : trimmed
     }
 
-    private func writeKind(_ sourceType: String, sourceID: String, urls: [String?], dropText: Bool) {
+    private func writeKind(_ sourceType: String, sourceID: String, urls: [String?], dropsDeclaration: Bool) {
         let keys = urls.compactMap { Self.key(sourceID: sourceID, url: $0) }
         guard !keys.isEmpty else { return }
         var map = defaults.dictionary(forKey: storageKey) as? [String: String] ?? [:]
         var order = defaults.stringArray(forKey: storageKey + ".order") ?? []
         for key in keys {
-            if dropText {
+            if dropsDeclaration {
                 map.removeValue(forKey: key)
                 order.removeAll { $0 == key }
                 continue
@@ -184,8 +185,8 @@ final class BookRuntimeKindStore {
     @discardableResult
     func aliasScriptDeclaredType(sourceID: String, urls: [String?]) -> String? {
         guard let declared = scriptDeclaredSourceType(sourceID: sourceID, urls: urls) else { return nil }
-        // 补挂是复制已落表的脚本声明（含书源默认非文字时按书声明的文字），不能按“文字不落表”删掉。
-        writeKind(declared, sourceID: sourceID, urls: urls, dropText: false)
+        // 补挂是复制已落表的脚本声明（含书源默认非文字时按书声明的文字），不能按“回到默认就删”的规则删掉。
+        writeKind(declared, sourceID: sourceID, urls: urls, dropsDeclaration: false)
         return declared
     }
 

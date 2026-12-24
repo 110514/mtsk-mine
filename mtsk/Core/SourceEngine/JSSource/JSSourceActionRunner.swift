@@ -56,9 +56,9 @@ struct JSSourceActionRunner: SourceActionRunning, SearchKeywordPrefilterConfigur
             source: legado
         )
         let json = try JSSourceMarshaller.requiredText(result, function: "search")
-        let items = try JSSourceMarshaller.parseSearchBooks(json, source: legado, sourceID: source.alias)
-        await recordDeclaredItemKinds(items, source: legado, alias: source.alias)
-        return (items, report(source, actionID: "searchBook", message: "legado.js.search items=\(items.count)", started: started))
+        let parsed = try JSSourceMarshaller.parseSearchBooks(json, source: legado, sourceID: source.alias)
+        await recordDeclaredItemKinds(parsed.declaredTypes, source: legado, alias: source.alias)
+        return (parsed.items, report(source, actionID: "searchBook", message: "legado.js.search items=\(parsed.items.count)", started: started))
     }
 
     func runBookWorld(
@@ -94,15 +94,15 @@ struct JSSourceActionRunner: SourceActionRunning, SearchKeywordPrefilterConfigur
             source: legado
         )
         let json = try JSSourceMarshaller.requiredText(result, function: "explore")
-        let items = try JSSourceMarshaller.parseSearchBooks(json, source: legado, sourceID: source.alias)
-        await recordDeclaredItemKinds(items, source: legado, alias: source.alias)
+        let parsed = try JSSourceMarshaller.parseSearchBooks(json, source: legado, sourceID: source.alias)
+        await recordDeclaredItemKinds(parsed.declaredTypes, source: legado, alias: source.alias)
         return (
-            items,
+            parsed.items,
             report(
                 source,
                 actionID: "bookWorld",
                 requestURL: url,
-                message: "legado.js.explore category=\(category), items=\(items.count)",
+                message: "legado.js.explore category=\(category), items=\(parsed.items.count)",
                 started: started
             )
         )
@@ -429,16 +429,23 @@ struct JSSourceActionRunner: SourceActionRunning, SearchKeywordPrefilterConfigur
         )
     }
 
-    /// 搜索 / 发现结果里单本书声明的类型（`type` 位标志：8 文字 / 32 音频 / 64 漫画 / 4 视频）。
-    /// 与声明式路径一致按详情地址记下：与书源默认类型不同的每本书都落表（书源默认不是文字时也包括文字书），
-    /// 书架 / 详情 / 历史才能按书识别出漫画、听书、视频与文字书。
-    private func recordDeclaredItemKinds(_ items: [SearchBookItem], source: LegadoBookSource, alias: String) async {
+    /// 搜索 / 发现结果里脚本**显式**声明的类型（`type` 位：8 文字 / 32 音频 / 64 漫画 / 4 视频）。
+    /// 必须按「脚本是否写了 type」而不是「类型是否与书源默认不同」落表：
+    /// 脚本显式把书声明回书源默认类型时，也要更新/清除之前的脚本声明缓存
+    /// （书源默认文字时 `record` 会移除旧记录），否则旧漫画/音频声明会继续压过书源默认类型。
+    /// 只改脚本声明表，不触碰用户手动覆盖与正文确认缓存。
+    private func recordDeclaredItemKinds(
+        _ declaredTypes: [JSSourceSearchResult.DeclaredType],
+        source: LegadoBookSource,
+        alias: String
+    ) async {
         let defaultKind = source.sourceTypeString
-        for kind in ["audio", "comic", "video", "text"] where kind != defaultKind {
-            let urls = items.filter { $0.sourceType == kind }.map { Optional($0.detailUrl) }
-            guard !urls.isEmpty else { continue }
+        for declared in declaredTypes {
             await BookRuntimeKindStore.shared.record(
-                sourceType: kind, sourceID: alias, urls: urls, sourceDefaultType: defaultKind
+                sourceType: declared.sourceType,
+                sourceID: alias,
+                urls: [declared.detailURL],
+                sourceDefaultType: defaultKind
             )
         }
     }
