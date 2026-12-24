@@ -1780,9 +1780,10 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
             }
             var payload = jsonContentPayloadIfNeeded(content)
             #if canImport(UIKit)
-            if NativeCommentSourceProfile.preservesNativeComments(for: legado) {
-                payload = ReaderInlineMedia.preservingNativeComments(in: payload)
-            }
+            payload = ReaderInlineMedia.preservingNativeComments(
+                in: payload,
+                includeInteractiveImages: NativeCommentSourceProfile.preservesNativeComments(for: legado)
+            )
             #endif
             let formattedContent = LegadoHtmlFormatter.formatKeepImg(payload, redirectURLString: response.finalURL)
             let unescapedContent = LegadoContentPostProcessor.html4UnescapedIfNeeded(formattedContent)
@@ -2780,9 +2781,10 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                     }
                     var payload = self.jsonContentPayloadIfNeeded(content)
                     #if canImport(UIKit)
-                    if NativeCommentSourceProfile.preservesNativeComments(for: source) {
-                        payload = ReaderInlineMedia.preservingNativeComments(in: payload)
-                    }
+                    payload = ReaderInlineMedia.preservingNativeComments(
+                        in: payload,
+                        includeInteractiveImages: NativeCommentSourceProfile.preservesNativeComments(for: source)
+                    )
                     #endif
                     let formattedContent = LegadoHtmlFormatter.formatKeepImg(payload, redirectURLString: response.finalURL)
                     let unescapedContent = LegadoContentPostProcessor.html4UnescapedIfNeeded(formattedContent)

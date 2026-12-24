@@ -14,6 +14,40 @@ import CoreSpotlight
 import UIKit
 #endif
 
+/// 听书全屏播放页与发现详情 sheet 的呈现协调。
+///
+/// 两者都挂在根视图上：详情以 `.sheet(item:)` 呈现、播放页以
+/// `.fullScreenCover(isPresented:)` 呈现。SwiftUI 同一视图同时只能呈现一个
+/// sheet/cover，详情 sheet 在场时把播放页绑定置 true，cover 会被延后到
+/// sheet 手动关闭才出现（表现为点「开始收听」没反应、关详情才进播放页）。
+/// 因此播放页请求到达时先关闭发现详情 sheet，且 sheet 关闭前 cover 绑定
+/// 保持 false，关闭后再呈现——与本地阅读器覆盖期间根视图让出 cover 的
+/// 既有处理（`audioBookFullPlayerBinding` 的 localReader 门控）同一思路。
+enum AudioPlayerPresentationPolicy {
+    /// 播放页已请求呈现且发现详情 sheet 在场时，需要先关闭详情 sheet。
+    static func shouldDismissDiscoverDetail(
+        isFullPlayerPresented: Bool,
+        hasDiscoverDetail: Bool
+    ) -> Bool {
+        isFullPlayerPresented && hasDiscoverDetail
+    }
+
+    /// 根视图此刻是否应真正呈现播放页 cover。
+    static func shouldPresentFullPlayer(
+        isFullPlayerPresented: Bool,
+        hasDiscoverDetail: Bool,
+        isLocalReaderActive: Bool,
+        hasHistoryLocalReader: Bool,
+        isHistoryLocalOpening: Bool
+    ) -> Bool {
+        isFullPlayerPresented
+            && !hasDiscoverDetail
+            && !isLocalReaderActive
+            && !hasHistoryLocalReader
+            && !isHistoryLocalOpening
+    }
+}
+
 /// iOS 15/16+ navigation compatibility boundary.
 ///
 /// Keep call sites on this wrapper instead of scattering NavigationView/
@@ -856,6 +890,17 @@ struct RootView: View {
         }
         .environmentObject(container)
         .environmentObject(container.sourceAuthCoordinator)
+    }
+    // 详情里点「开始收听」（或目录点章节）只置会话的 isFullPlayerPresented，
+    // 播放页 cover 挂在根视图、会被在场的详情 sheet 挡住。请求到达时先关
+    // 详情 sheet，cover 绑定在 sheet 关闭后才变 true（见策略注释）。
+    .onChangeCompat(of: audioBookSession.isFullPlayerPresented) { presented in
+        if AudioPlayerPresentationPolicy.shouldDismissDiscoverDetail(
+            isFullPlayerPresented: presented,
+            hasDiscoverDetail: discoverDetailBook != nil
+        ) {
+            discoverDetailBook = nil
+        }
     }
     // 本地阅读器以全屏模态覆盖根视图时，播放页由本地阅读器自己按会话状态呈现；
     // 这里在本地阅读器打开期间让出 cover，避免两个 fullScreenCover 冲突（深链/实时活动“回到播放页”）。
@@ -3101,7 +3146,8 @@ struct RootView: View {
     }
 
     /// 根视图层面的听书 / 有声书全屏播放页绑定：本地阅读器覆盖期间让出 cover，
-    /// 让覆盖在最上层的本地阅读器自己按全局会话状态呈现（避免两个 fullScreenCover 冲突）。
+    /// 让覆盖在最上层的本地阅读器自己按全局会话状态呈现（避免两个 fullScreenCover 冲突）；
+    /// 有声书播放页另在发现详情 sheet 关闭前不呈现（见 AudioPlayerPresentationPolicy）。
     private var readAloudFullPlayerBinding: Binding<Bool> {
         Binding(
             get: { readAloudSession.isFullPlayerPresented && !localReaderPresentation.isActive
@@ -3114,8 +3160,15 @@ struct RootView: View {
 
     private var audioBookFullPlayerBinding: Binding<Bool> {
         Binding(
-            get: { audioBookSession.isFullPlayerPresented && !localReaderPresentation.isActive
-                && historyLocalReader == nil && historyLocalOpeningBookID == nil },
+            get: {
+                AudioPlayerPresentationPolicy.shouldPresentFullPlayer(
+                    isFullPlayerPresented: audioBookSession.isFullPlayerPresented,
+                    hasDiscoverDetail: discoverDetailBook != nil,
+                    isLocalReaderActive: localReaderPresentation.isActive,
+                    hasHistoryLocalReader: historyLocalReader != nil,
+                    isHistoryLocalOpening: historyLocalOpeningBookID != nil
+                )
+            },
             set: { presented in
                 if !presented { audioBookSession.isFullPlayerPresented = false }
             }
