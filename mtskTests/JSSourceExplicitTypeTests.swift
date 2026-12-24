@@ -83,4 +83,62 @@ final class JSSourceExplicitTypeTests: XCTestCase {
             "comic"
         )
     }
+
+    @MainActor
+    func testExplicitDefaultDeclarationClearsAliasedDetailAndCatalogAddresses() throws {
+        let suiteName = "js-explicit-type-alias-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let overrideStore = BookReadingModeOverrideStore(defaults: defaults)
+        let confirmedStore = ConfirmedBookContentKindStore(defaults: defaults)
+        let store = BookRuntimeKindStore(
+            defaults: defaults,
+            overrideStore: overrideStore,
+            confirmedStore: confirmedStore
+        )
+        let sourceID = "text-default-alias"
+        let detailURL = "https://example.com/book/detail"
+        let catalogURL = "https://example.com/book/catalog"
+
+        // 详情记漫画，再按已有别名方法补挂到目录地址。
+        store.record(sourceType: "comic", sourceID: sourceID, urls: [detailURL], sourceDefaultType: "text")
+        XCTAssertEqual(store.aliasScriptDeclaredType(sourceID: sourceID, urls: [detailURL, catalogURL]), "comic")
+        XCTAssertEqual(store.scriptDeclaredSourceType(sourceID: sourceID, urls: [catalogURL]), "comic")
+        XCTAssertEqual(
+            store.resolvedSourceType(sourceID: sourceID, urls: [detailURL, catalogURL], fallbackSourceType: "text"),
+            "comic"
+        )
+
+        // 下一轮搜索显式把详情声明回默认文字：详情与已补挂的目录别名一起失效。
+        store.record(sourceType: "text", sourceID: sourceID, urls: [detailURL], sourceDefaultType: "text")
+        XCTAssertNil(store.scriptDeclaredSourceType(sourceID: sourceID, urls: [detailURL]))
+        XCTAssertNil(store.scriptDeclaredSourceType(sourceID: sourceID, urls: [catalogURL]))
+        XCTAssertEqual(
+            store.resolvedSourceType(sourceID: sourceID, urls: [detailURL, catalogURL], fallbackSourceType: "text"),
+            "text"
+        )
+        // 随后的补挂不能把旧漫画从目录地址写回详情地址。
+        XCTAssertNil(store.aliasScriptDeclaredType(sourceID: sourceID, urls: [detailURL, catalogURL]))
+        XCTAssertEqual(
+            store.resolvedSourceType(sourceID: sourceID, urls: [catalogURL, detailURL], fallbackSourceType: "text"),
+            "text"
+        )
+
+        // 手动覆盖与正文确认不受整组清除影响，仍保持更高优先级。
+        overrideStore.set(.audio, sourceID: sourceID)
+        XCTAssertEqual(store.sourceType(sourceID: sourceID, urls: [catalogURL, detailURL]), "audio")
+        overrideStore.set(.auto, sourceID: sourceID)
+        confirmedStore.record(.comic, sourceID: sourceID, bookID: detailURL)
+        XCTAssertEqual(store.sourceType(sourceID: sourceID, urls: [catalogURL, detailURL]), "comic")
+
+        // 新的显式声明同样作用于整组别名地址。
+        let otherSource = "text-default-alias-update"
+        let otherDetail = "https://example.com/book/other-detail"
+        let otherCatalog = "https://example.com/book/other-catalog"
+        store.record(sourceType: "comic", sourceID: otherSource, urls: [otherDetail], sourceDefaultType: "text")
+        XCTAssertEqual(store.aliasScriptDeclaredType(sourceID: otherSource, urls: [otherDetail, otherCatalog]), "comic")
+        store.record(sourceType: "audio", sourceID: otherSource, urls: [otherDetail], sourceDefaultType: "text")
+        XCTAssertEqual(store.scriptDeclaredSourceType(sourceID: otherSource, urls: [otherDetail]), "audio")
+        XCTAssertEqual(store.scriptDeclaredSourceType(sourceID: otherSource, urls: [otherCatalog]), "audio")
+    }
 }
