@@ -610,9 +610,9 @@ final class LANReadingService: ObservableObject {
                 guard content.revision == contentRevision else { throw LANReadingError.conflict }
                 guard permit.active else { throw LANReadingError.expired }
                 let nativeOffset = try content.nativeOffset(forDisplayOffset: offset)
-                let revision = try await online.save(opened: opened, index: index, nativeOffset: nativeOffset,
+                let saved = try await online.save(opened: opened, index: index, nativeOffset: nativeOffset,
                     chapterProgress: content.progressFraction(forDisplayOffset: offset), expectedRevision: baseRevision)
-                return LANProgressResult(revision: revision, updatedAt: Date())
+                return LANProgressResult(revision: saved.revision, updatedAt: saved.updatedAt)
             }
         }
         lastSaved = Date()

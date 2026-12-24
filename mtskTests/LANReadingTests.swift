@@ -77,4 +77,176 @@ struct LANReadingTests {
         #expect(LANWebPage.script.text.contains("side-rail") && LANWebPage.script.text.contains("settings-card"))
         #expect(LANWebPage.page.text.contains(".reader-paper") && LANWebPage.page.text.contains(".pref-row"))
     }
+
+    /// 网页基于章节 3 打开后，手机在网页提交前保存了章节 5。
+    /// 事务内重新读取当前版本必须拒绝网页的旧版本提交（服务层映射为 409），并完整保留手机进度；
+    /// 无论网页拟生成的 updatedAt 比手机更晚（旧实现会覆盖）还是更早（旧实现按时间忽略写入）。
+    @Test func onlineConditionalSaveConflictsWhenPhoneWritesAnotherChapterBeforeCommit() async throws {
+        let database = Database(filename: "lan-progress-\(UUID().uuidString).sqlite")
+        let progress = SQLiteProgressRepository(database: database)
+        let bookID = "https://example.com/book/1"
+        let seededAt = Date(timeIntervalSince1970: 1_000)
+        try await progress.saveReplacingNewer(makeOnlineProgress(
+            bookID: bookID, chapterIndex: 2, chapterURL: "https://example.com/ch3",
+            chapterTitle: "第三章", textOffset: 120, updatedAt: seededAt
+        ))
+        let openedEntry = try await progress.fetch(bookID: bookID)
+        let opened = try #require(openedEntry)
+        let baseRevision = LANOnlineReading.revision(opened)
+
+        try await progress.save(makeOnlineProgress(
+            bookID: bookID, chapterIndex: 4, chapterURL: "https://example.com/ch5",
+            chapterTitle: "第五章", textOffset: 640, updatedAt: seededAt.addingTimeInterval(60)
+        ))
+        let phoneEntry = try await progress.fetch(bookID: bookID)
+        let phoneStored = try #require(phoneEntry)
+        let phoneRevision = LANOnlineReading.revision(phoneStored)
+
+        for proposedUpdatedAt in [seededAt.addingTimeInterval(120), seededAt.addingTimeInterval(30)] {
+            let outcome = try await progress.save(
+                bookID: bookID,
+                ifRevisionMatches: baseRevision,
+                revision: { LANOnlineReading.revision($0) },
+                replacingWith: { current in
+                    makeOnlineProgress(
+                        bookID: current.bookID, chapterIndex: 2, chapterURL: "https://example.com/ch3",
+                        chapterTitle: "第三章", textOffset: 200, updatedAt: proposedUpdatedAt, from: current
+                    )
+                }
+            )
+            #expect(outcome == .conflict)
+            let storedEntry = try await progress.fetch(bookID: bookID)
+            let stored = try #require(storedEntry)
+            #expect(LANOnlineReading.revision(stored) == phoneRevision)
+            #expect(stored.chapterURL == "https://example.com/ch5")
+            #expect(stored.chapterTitle == "第五章")
+            #expect(stored.locator?.chapterIndex == 4)
+            #expect(stored.locator?.textOffset == 640)
+        }
+
+        // 网页层同样必须收到冲突错误（LANReadingService 会映射为 409），而不是成功版本。
+        do {
+            _ = try await LANOnlineReading.saveProgress(
+                using: progress, bookID: bookID, sourceID: "src",
+                chapterURL: "https://example.com/ch3", chapterTitle: "第三章",
+                index: 2, nativeOffset: 200, chapterProgress: 0.5, expectedRevision: baseRevision
+            )
+            Issue.record("网页用旧版本提交应收到冲突")
+        } catch let error as LANReadingError {
+            #expect(error == .conflict)
+        } catch {
+            Issue.record("应抛出 LANReadingError.conflict，实际为 \(error)")
+        }
+        let storedAfterWeb = try await progress.fetch(bookID: bookID)
+        #expect(storedAfterWeb == phoneStored)
+    }
+
+    @Test func onlineConditionalSaveReturnsStoredEntryAndRejectsReusedRevision() async throws {
+        let database = Database(filename: "lan-progress-\(UUID().uuidString).sqlite")
+        let progress = SQLiteProgressRepository(database: database)
+        let bookID = "https://example.com/book/2"
+        let seededAt = Date(timeIntervalSince1970: 2_000)
+        try await progress.saveReplacingNewer(makeOnlineProgress(
+            bookID: bookID, chapterIndex: 2, chapterURL: "https://example.com/ch3",
+            chapterTitle: "第三章", textOffset: 120, updatedAt: seededAt
+        ))
+        let openedEntry = try await progress.fetch(bookID: bookID)
+        let opened = try #require(openedEntry)
+        let baseRevision = LANOnlineReading.revision(opened)
+        let proposedUpdatedAt = seededAt.addingTimeInterval(1)
+
+        let outcome = try await progress.save(
+            bookID: bookID,
+            ifRevisionMatches: baseRevision,
+            revision: { LANOnlineReading.revision($0) },
+            replacingWith: { current in
+                makeOnlineProgress(
+                    bookID: current.bookID, chapterIndex: 3, chapterURL: "https://example.com/ch4",
+                    chapterTitle: "第四章", textOffset: 320, updatedAt: proposedUpdatedAt, from: current
+                )
+            }
+        )
+        guard case .saved(let saved) = outcome else {
+            Issue.record("版本匹配时应成功保存")
+            return
+        }
+        let storedEntry = try await progress.fetch(bookID: bookID)
+        let stored = try #require(storedEntry)
+        #expect(saved == stored)
+        #expect(stored.chapterURL == "https://example.com/ch4")
+        #expect(stored.chapterTitle == "第四章")
+        #expect(stored.locator?.chapterIndex == 3)
+        #expect(stored.locator?.textOffset == 320)
+        #expect(LANOnlineReading.revision(saved) == LANOnlineReading.revision(stored))
+        #expect(LANOnlineReading.revision(saved) != baseRevision)
+        #expect(abs(saved.updatedAt.timeIntervalSince(proposedUpdatedAt)) < 0.0005)
+
+        let reused = try await progress.save(
+            bookID: bookID,
+            ifRevisionMatches: baseRevision,
+            revision: { LANOnlineReading.revision($0) },
+            replacingWith: { current in
+                makeOnlineProgress(
+                    bookID: current.bookID, chapterIndex: 2, chapterURL: "https://example.com/ch3",
+                    chapterTitle: "第三章", textOffset: 200,
+                    updatedAt: proposedUpdatedAt.addingTimeInterval(10), from: current
+                )
+            }
+        )
+        #expect(reused == .conflict)
+        let afterReused = try await progress.fetch(bookID: bookID)
+        #expect(afterReused == stored)
+
+        let missing = try await progress.save(
+            bookID: "https://example.com/missing",
+            ifRevisionMatches: baseRevision,
+            revision: { LANOnlineReading.revision($0) },
+            replacingWith: { $0 }
+        )
+        #expect(missing == .missing)
+    }
+}
+
+private func makeOnlineProgress(
+    bookID: String,
+    chapterIndex: Int,
+    chapterURL: String,
+    chapterTitle: String,
+    textOffset: Int,
+    updatedAt: Date,
+    from base: ReadingProgressEntry? = nil
+) -> ReadingProgressEntry {
+    let locator = ReaderLocator(
+        bookID: bookID,
+        sourceID: "src",
+        chapterID: chapterURL,
+        chapterURL: chapterURL,
+        chapterTitle: chapterTitle,
+        chapterIndex: chapterIndex,
+        paragraphIndex: 0,
+        textOffset: textOffset,
+        scrollOffset: 0,
+        pageIndex: 0,
+        totalPages: 1,
+        progressPercent: 0.5,
+        fontSize: 0,
+        lineHeight: 0,
+        screenSize: .zero,
+        readingMode: .verticalScroll,
+        updatedAt: updatedAt
+    )
+    return ReadingProgressEntry(
+        bookID: bookID,
+        bookTitle: base?.bookTitle ?? "在线测试书",
+        author: base?.author ?? "作者",
+        coverURL: base?.coverURL ?? "",
+        coverLocalPath: base?.coverLocalPath ?? "",
+        chapterURL: chapterURL,
+        chapterTitle: chapterTitle,
+        offset: 0,
+        createdAt: base?.createdAt ?? updatedAt,
+        updatedAt: updatedAt,
+        locator: locator,
+        isInBookshelf: true
+    )
 }

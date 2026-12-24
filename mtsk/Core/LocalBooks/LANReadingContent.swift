@@ -1,7 +1,7 @@
 import Foundation
 import CryptoKit
 
-enum LANReadingError: Error {
+enum LANReadingError: Error, Equatable {
     case conflict, expired, missing, invalid, unavailable, uncached
 }
 
