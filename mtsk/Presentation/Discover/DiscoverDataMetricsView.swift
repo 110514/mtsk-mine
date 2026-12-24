@@ -131,12 +131,7 @@ struct DiscoverDataMetricsView: View {
         let rawItems = collectionStore.items(entry)
         if let rawItems, !rawItems.isEmpty {
             if entry.localSort == true {
-                let candidates: [SearchBookItem]
-                if let limit = entry.candidateLimit, limit > 0, rawItems.count > limit {
-                    candidates = Array(rawItems.prefix(limit))
-                } else {
-                    candidates = rawItems
-                }
+                let candidates = Self.localSortCandidates(rawItems, limit: entry.candidateLimit)
                 let statesFinished = candidates.allSatisfy { item in
                     switch metricStore.state(for: item.id) {
                     case .loaded, .failed: return true
@@ -177,6 +172,12 @@ struct DiscoverDataMetricsView: View {
         } else {
             ProgressView().frame(maxWidth: .infinity).padding(.top, 60)
         }
+    }
+
+    /// 本地排序只统计前 `limit` 个候选（candidateLimit ≤ 0 或未设为全部）。
+    private static func localSortCandidates(_ items: [SearchBookItem], limit: Int?) -> [SearchBookItem] {
+        guard let limit, limit > 0, items.count > limit else { return items }
+        return Array(items.prefix(limit))
     }
 
     private func statisticsByItemID(_ items: [SearchBookItem]) -> [String: [String: String]] {

@@ -379,6 +379,7 @@ struct LocalComicReaderView: View {
         )
     }
 
+    @ViewBuilder
     private var topOverlay: some View {
         let isInk = AppSkinLayout.active.readerBars.isInk
         let bar = ReaderTopBar(
