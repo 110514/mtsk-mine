@@ -33,7 +33,7 @@ struct HomeImportMenuItems: View {
             Label("导入书籍或书源", systemImage: "square.and.arrow.down")
         }
         Button(action: actions.onLANReading) {
-            Label("局域网阅读", systemImage: "desktopcomputer")
+            Label("局域网阅读", systemImage: "antenna.radiowaves.left.and.right")
         }
         .accessibilityIdentifier("lanReading.open")
     }

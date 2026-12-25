@@ -236,7 +236,6 @@ private struct ReaderScreen: View {
     @State private var isShowingTTSConfigSheet = false
     @State private var listeningRequest: SpeechListeningRequest?
     @State private var didRequestReaderExit = false
-    @State private var bookshelfSaveError: String?
     @State private var currentPage = 0
     @State private var totalPages = 1
     @State private var currentPageLocation: ReaderPageLocation = .initial
@@ -270,6 +269,8 @@ private struct ReaderScreen: View {
     @State private var isHandlingChapterTurn = false
     @State private var slideLoad = ReaderPageTurnPolicy.SlideChapterLoad()
     @AppStorage(SourceSwitchPreferences.relaxAuthorMatchKey) private var relaxSourceAuthorMatch = false
+    @AppStorage(ReaderTimedKeepScreenOn.storageKey) private var keepScreenOnMinutes = 0
+    @AppStorage(ReaderBottomMenuConfiguration.storageKey) private var bottomMenuConfiguration = ""
     @State private var sourceSwitchTask: Task<Void, Never>?
     @State private var sourceSearchLaunchTask: Task<Void, Never>?
     @State private var isPreparingSourceSwitchSearch = false
@@ -418,11 +419,6 @@ private struct ReaderScreen: View {
         nonmutating set { uiStore.didOfferTutorialHint = newValue }
     }
 
-    private var themeIndex: Int {
-        get { readerPreferences.themeIndex }
-        nonmutating set { readerPreferences.themeIndex = newValue }
-    }
-
     private var fontName: String {
         get { readerPreferences.fontName }
         nonmutating set { readerPreferences.fontName = newValue }
@@ -492,8 +488,7 @@ private struct ReaderScreen: View {
     }
 
     private var autoDarkMode: Bool {
-        get { readerPreferences.autoDarkMode }
-        nonmutating set { readerPreferences.autoDarkMode = newValue }
+        readerPreferences.autoDarkMode
     }
 
     private var autoHideHomeIndicator: Bool {
@@ -898,8 +893,8 @@ private struct ReaderScreen: View {
             }
         }
         .sheet(item: $appearanceManagerMode) { mode in
-            ReaderAppearanceManager(fontName: preferenceBinding(\.fontName), themeIndex: preferenceBinding(\.themeIndex),
-                                    mode: mode)
+            ReaderAppearanceManager(fontName: preferenceBinding(\.fontName), preferences: readerPreferences,
+                                    isDark: readerTheme.isDark, mode: mode)
                 .preferredColorScheme(readerPreferredColorScheme)
         }
         .sheet(isPresented: $showsReviewSources) {
@@ -985,12 +980,6 @@ private struct ReaderScreen: View {
             .preferredColorScheme(readerPreferredColorScheme)
         }
         .hidesNavigationBarCompat(allowsBackGesture: false)
-        .alert("加入书架失败", isPresented: Binding(
-            get: { bookshelfSaveError != nil },
-            set: { if !$0 { bookshelfSaveError = nil } }
-        )) {
-            Button("知道了", role: .cancel) { bookshelfSaveError = nil }
-        } message: { Text(bookshelfSaveError ?? "请稍后重试。") }
         .readerScopedColorScheme(readerPreferredColorScheme)
         .readerSystemStatusBar(isExiting: didRequestReaderExit, followsSystemAppearance: autoDarkMode,
                                menuVisible: isReaderChromeVisible, backgroundColor: readerBackgroundColor)
@@ -1059,6 +1048,7 @@ private struct ReaderScreen: View {
         .readerAutoReadLifecycle(
             session: autoReadSession,
             keepScreenOn: keepScreenOn,
+            keepScreenOnMinutes: keepScreenOnMinutes,
             turnPageType: readerPreferences.turnPageType,
             isSuspended: typographyEditorSession != nil
         )
@@ -1641,26 +1631,8 @@ private struct ReaderScreen: View {
         }
     }
 
-    private func saveToBookshelf() {
-        guard !viewModel.isAddingToBookshelf else { return }
-        Task { @MainActor in
-            guard !viewModel.isPersistedBookshelfEntry else { return }
-            let source = legadoContentSource
-            let book = viewModel.readerBookReviewMetadata
-            do {
-                try await viewModel.addToBookshelf()
-                if let source {
-                    container.legadoAccessActionService.enqueueBookshelfEvent(.addBookShelf, source: source, book: book)
-                }
-                await showToast("已加入书架")
-            } catch {
-                bookshelfSaveError = error.localizedDescription
-            }
-        }
-    }
-
     private func exitReader(reason: String, emitHaptic: Bool = true) {
-        guard !didRequestReaderExit, !viewModel.isAddingToBookshelf else { return }
+        guard !didRequestReaderExit else { return }
         autoReadSession.end()
         if emitHaptic {
             AppHaptics.light()
@@ -1682,7 +1654,6 @@ private struct ReaderScreen: View {
 
     private var canHandleReaderSwipe: Bool {
         activePanel == nil
-            && !viewModel.isAddingToBookshelf
             && renderedPanel == nil
             && blockingIssue == nil
             && !viewModel.isLoading
@@ -1693,7 +1664,6 @@ private struct ReaderScreen: View {
 
     private var canHandleChromeExitSwipe: Bool {
         activePanel == nil
-            && !viewModel.isAddingToBookshelf
             && renderedPanel == nil
             && blockingIssue == nil
             && !viewModel.isSwitchingSource
@@ -1798,29 +1768,50 @@ private struct ReaderScreen: View {
     private var capabilities: ReaderCapabilities { .online }
 
     private var bottomBarItems: [ReaderBottomBar.Item] {
-        ReaderBottomBar.makeItems(
-            capabilities: capabilities,
-            isSelected: { id in
-                switch id {
-                case "catalog": return activePanel == .catalog
-                case "cache": return activePanel == .cache
-                case "settings":
-                    return activePanel == .settings || activePanel == .theme
-                        || activePanel == .paging || activePanel == .fonts || activePanel == .interaction
-                case "sourceSwitch": return activePanel == .sourceSwitch
-                default: return false
-                }
-            },
-            action: { id in
-                switch id {
-                case "catalog": togglePanel(.catalog)
-                case "cache": togglePanel(.cache)
-                case "settings": togglePanel(.settings)
-                case "sourceSwitch": togglePanel(.sourceSwitch)
-                default: break
-                }
-            }
-        )
+        let configuration = ReaderBottomMenuConfiguration.decoded(from: bottomMenuConfiguration)
+        return configuration.enabledItems.map { item in
+            ReaderBottomBar.Item.onlineReader(
+                item,
+                isSelected: isBottomMenuItemSelected(item, configuration: configuration),
+                action: { performBottomMenuItem(item) }
+            )
+        }
+    }
+
+    private func isBottomMenuItemSelected(_ item: ReaderBottomMenuItem, configuration: ReaderBottomMenuConfiguration) -> Bool {
+        switch item {
+        case .catalog: return activePanel == .catalog
+        case .cache: return activePanel == .cache
+        case .settings:
+            if activePanel == .paging { return !configuration.isEnabled(.pageTurn) }
+            return activePanel == .settings || activePanel == .theme
+                || activePanel == .fonts || activePanel == .interaction
+        case .sourceSwitch: return activePanel == .sourceSwitch
+        case .pageTurn: return activePanel == .paging
+        case .more: return activePanel == .tools
+        case .refresh: return false
+        case .autoRead: return autoReadSession.phase.isAdvancing || autoReadSession.phase == .paused
+        case .search: return false
+        }
+    }
+
+    private func performBottomMenuItem(_ item: ReaderBottomMenuItem) {
+        switch item {
+        case .catalog: togglePanel(.catalog)
+        case .cache: togglePanel(.cache)
+        case .settings: togglePanel(.settings)
+        case .sourceSwitch: togglePanel(.sourceSwitch)
+        case .pageTurn: togglePanel(.paging)
+        case .more: togglePanel(.tools)
+        case .refresh:
+            closeActivePanel()
+            Task { _ = await viewModel.reload() }
+        case .autoRead:
+            startAutoRead()
+        case .search:
+            closeActivePanel()
+            showsBookSearch = true
+        }
     }
 
     private var readerChapterStepper: ReaderBottomChapterStepper {
@@ -2041,7 +2032,6 @@ private struct ReaderScreen: View {
             || pendingPaymentPayload != nil
             || recapState != nil
             || viewModel.sourceSwitchConflict != nil
-            || bookshelfSaveError != nil
             || typographyEditorSession != nil
             || appearanceManagerMode != nil
             || wallpaperPaywallFeature != nil
@@ -2179,7 +2169,7 @@ private struct ReaderScreen: View {
                 ? AnyView(ReaderInteractionHelpMenu(chromeStyle: .readerChrome) { openTutorialPanel() })
                 : nil,
             idealContentHeight: toolbarExtensionIdealHeight(for: panel),
-            fitsContentHeight: panel == .settings,
+            fitsContentHeight: panel == .settings || panel == .tools,
             isVisible: isRenderedPanelVisible,
             reduceMotion: reduceMotion,
             horizontalInsets: viewportSafeAreaInsets,
@@ -2235,17 +2225,19 @@ private struct ReaderScreen: View {
             readerFontDrawer
         case .theme:
             ReaderThemePanel(
-                selectedTheme: readerTheme,
-                themeOptions: appearance.themeOptions,
+                appearance: appearance,
+                preferences: readerPreferences,
+                isDark: readerTheme.isDark,
                 scopeNotice: readerPreferences.activeEditingScopeNotice,
-                onSelectTheme: selectReaderTheme,
-                onOpenBackgroundManager: { appearanceManagerMode = .backgrounds },
+                onSelectColorTheme: selectReaderColorTheme,
+                onSelectWallpaper: selectReaderWallpaper,
+                onSelectMode: { mode in
+                    wallpaperActionTask?.cancel()
+                    readerPreferences.setAppearanceMode(mode)
+                },
                 onError: { message in
                     Task { await showToast(message) }
-                },
-                onToggleDayNight: toggleReaderNightTheme,
-                onOpenTypography: { openTypographyEditor() },
-                onOpenMore: { openPanel(.tools) }
+                }
             )
         case .interaction:
             readerInteractionToolbarPanel
@@ -2280,7 +2272,7 @@ private struct ReaderScreen: View {
         case .interaction:
             return 372
         case .tools:
-            return 264
+            return 268
         case .speech:
             return 214
         case .cache:
@@ -2334,24 +2326,10 @@ private struct ReaderScreen: View {
 
     private var pagingPanel: some View {
         ReaderPagingPanel(
-            progress: currentToolbarProgress,
-            totalPages: totalPages,
-            currentPage: currentPage,
             turnPageType: preferenceBinding(\.turnPageType),
             pageTurnAnimationEnabled: preferenceBinding(\.pageTurnAnimationEnabled),
             followsSystemReduceMotion: preferenceBinding(\.followsSystemReduceMotion),
-            onBack: nil,
-            onProgressChange: { value in
-                guard let page = ReaderPaginationController.pageIndex(forProgress: value, totalPages: totalPages) else { return }
-                currentPage = page
-            },
-            onPreviousChapter: {
-                Task { await switchChapter(previous: true, jumpToLastInTarget: false) }
-            },
-            onNextChapter: {
-                Task { await switchChapter(previous: false, jumpToLastInTarget: false) }
-            },
-            onShowTutorial: openTutorialPanel
+            onBack: nil
         )
     }
 
@@ -2363,75 +2341,28 @@ private struct ReaderScreen: View {
 
 
     private var readerToolsToolbarPanel: some View {
-        // Outer overlay owns the only scroller; this content lays out flat.
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                Button { saveToBookshelf() } label: {
-                    Label(viewModel.isPersistedBookshelfEntry ? "已加入书架" : (viewModel.isAddingToBookshelf ? "正在加入…" : "加入书架"),
-                          systemImage: viewModel.isPersistedBookshelfEntry ? "checkmark" : "plus")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                }
-                .disabled(viewModel.isPersistedBookshelfEntry || viewModel.isAddingToBookshelf || viewModel.isSwitchingSource)
-                .accessibilityIdentifier("reader.addToBookshelf")
-                Button {
-                    openPanel(.catalog)
-                    catalogSegmentSelection = 1
-                } label: {
-                    Label("书签", systemImage: "bookmark")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                }
-                .accessibilityIdentifier("reader.bookmarks.open")
-            }
-            ReaderSettingsDivider()
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 4), spacing: 0) {
-                ReaderToolbarActionButton(title: String(localized: "自动阅读"), systemImage: "play.circle", action: startAutoRead)
-                    .accessibilityIdentifier("reader.autoRead.start")
-                    .disabled(!canStartAutoRead)
-                ReaderToolbarActionButton(title: "刷新", systemImage: "arrow.clockwise") {
-                    closeActivePanel()
-                    Task { _ = await viewModel.reload() }
-                }
-                ReaderToolbarActionButton(title: "全文搜索", systemImage: "text.magnifyingglass") {
-                    closeActivePanel()
-                    showsBookSearch = true
-                }
-                ReaderToolbarActionButton(title: "过滤", systemImage: "line.3.horizontal.decrease") {
-                    closeActivePanel()
-                    contentFilterRevisionAtOpen = ReaderContentFilterSnapshot.shared.currentRevision
-                    showsContentFilter = true
-                }
-                ReaderToolbarActionButton(title: "繁简", systemImage: "character.book.closed") {
-                    showsBookFanjianDialog = true
-                }
-                ReaderToolbarActionButton(title: "TXT", systemImage: "doc.text") {
-                    exportBook(format: .txt)
-                }
-                ReaderToolbarActionButton(title: "EPUB", systemImage: "book") {
-                    exportBook(format: .epub)
-                }
-                ReaderToolbarActionButton(title: "诊断", systemImage: "doc.on.clipboard") {
-                    copyDiagnosticsToPasteboard()
-                }
-            }
-            .padding(.top, AppSpacing.small)
-
-            ReaderSettingsDivider()
-
-            ReaderMoreQuickToggleRow(
-                preferences: readerPreferences,
-                trailingTitle: viewModel.catalogNotice != nil ? "重试目录" : nil,
-                onTrailingAction: { Task { _ = await viewModel.reloadCatalog() } }
-            )
-        }
-        .frame(maxWidth: .infinity)
-        .background(ReaderSettingsStyle.panelBackground)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(ReadingChromeStyle.wellFill)
-                .frame(height: 1)
-        }
+        ReaderToolsToolbarPanel(
+            canStartAutoRead: canStartAutoRead,
+            onAutoRead: startAutoRead,
+            onRefresh: {
+                closeActivePanel()
+                Task { _ = await viewModel.reload() }
+            },
+            onSearch: {
+                closeActivePanel()
+                showsBookSearch = true
+            },
+            onFilter: {
+                closeActivePanel()
+                contentFilterRevisionAtOpen = ReaderContentFilterSnapshot.shared.currentRevision
+                showsContentFilter = true
+            },
+            onFanjian: { showsBookFanjianDialog = true },
+            onExportTXT: { exportBook(format: .txt) },
+            onExportEPUB: { exportBook(format: .epub) },
+            onDiagnostics: { copyDiagnosticsToPasteboard() },
+            onRetryCatalog: { Task { _ = await viewModel.reloadCatalog() } }
+        )
     }
 
     private var readerInteractionToolbarPanel: some View {
@@ -3779,9 +3710,23 @@ private struct ReaderScreen: View {
     }
 
     private func selectReaderTheme(_ theme: ReaderThemeOption) {
+        // 兼容入口：按索引归类到「纯色配色主题」或「壁纸」，两者都不改明暗模式。
+        if let palette = appearance.colorTheme(forAnyBrightness: theme.storageIndex), palette.isDark == theme.isDark {
+            selectReaderColorTheme(palette)
+        } else if let wallpaper = appearance.wallpapers.first(where: { $0.storageIndex == theme.storageIndex }) {
+            selectReaderWallpaper(wallpaper)
+        }
+    }
+
+    private func selectReaderColorTheme(_ theme: ReaderColorTheme) {
         performWallpaperAction {
-            try await appearance.selectReadingTheme(theme, for: readerPreferences, systemScheme: readerSystemColorScheme)
-            readerPreferences.clearSessionAppearanceOverride()
+            _ = try await appearance.selectColorTheme(theme, for: readerPreferences, systemScheme: effectiveReaderColorScheme)
+        }
+    }
+
+    private func selectReaderWallpaper(_ wallpaper: ReaderWallpaper) {
+        performWallpaperAction {
+            _ = try await appearance.selectWallpaper(wallpaper, for: readerPreferences)
         }
     }
 
@@ -3801,7 +3746,10 @@ private struct ReaderScreen: View {
     }
 
     private var readerQuickThemeChoices: [ReaderQuickThemeChoice] {
-        ReaderQuickThemeChoice.shortcuts(current: readerTheme)
+        ReaderQuickThemeChoice.shortcuts(
+            current: readerTheme,
+            available: appearance.paletteOptions(for: readerTheme.isDark)
+        )
     }
 
     private var readerFontName: String {
@@ -6319,40 +6267,16 @@ private struct ReaderScreen: View {
 
 
 struct ReaderPagingPanel: View {
-    let progress: Double
-    let totalPages: Int
-    let currentPage: Int
     @Binding var turnPageType: Int
     @Binding var pageTurnAnimationEnabled: Bool
     @Binding var followsSystemReduceMotion: Bool
     var onBack: (() -> Void)? = nil
-    let onProgressChange: (Double) -> Void
-    let onPreviousChapter: () -> Void
-    let onNextChapter: () -> Void
-    let onShowTutorial: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
             if let onBack {
                 ReaderDrawerHeader(title: "翻页方式", onBack: onBack)
             }
-
-            HStack(spacing: AppSpacing.compact) {
-                pagingStepButton("上一章", action: onPreviousChapter)
-
-                ReaderSettingsValueSlider(
-                    value: progress,
-                    onChange: onProgressChange,
-                    accessibilityLabelText: "阅读进度",
-                    accessibilityValueText: pageText
-                )
-                    .frame(height: 42)
-
-                pagingStepButton("下一章", action: onNextChapter)
-            }
-            .padding(.horizontal, AppSpacing.large)
-            .padding(.top, 14)
-            .padding(.bottom, AppSpacing.compact)
 
             ReaderSettingsDivider()
 
@@ -6462,13 +6386,6 @@ struct ReaderPagingPanel: View {
             }
             .padding(.horizontal, AppSpacing.large)
             .padding(.vertical, 10)
-
-            Text(pageText)
-                .appChromeFont(size: 13, weight: .regular)
-                .foregroundStyle(ReadingChromeStyle.onChrome(0.46))
-                .monospacedDigit()
-                .frame(maxWidth: .infinity)
-                .padding(.top, 10)
         }
         .frame(maxWidth: .infinity)
         .background(ReaderSettingsStyle.panelBackground)
@@ -6477,21 +6394,6 @@ struct ReaderPagingPanel: View {
                 .fill(ReadingChromeStyle.wellFill)
                 .frame(height: 1)
         }
-    }
-
-    private var pageText: String {
-        guard totalPages > 0 else { return "正在分页" }
-        return "第 \(min(currentPage + 1, totalPages)) / \(totalPages) 页"
-    }
-
-    private func pagingStepButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .appChromeFont(size: 16, weight: .regular)
-                .foregroundStyle(ReadingChromeStyle.iconTint)
-                .frame(width: 62, height: 42)
-        }
-        .buttonStyle(ReaderToolbarButtonStyle())
     }
 
     private func pagingModeButton(

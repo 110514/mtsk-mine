@@ -103,6 +103,8 @@ final class SearchViewModel: ObservableObject {
     }
     /// 对标安卓 bookshelf: MutableSet<String> — 存储书架匹配键（name-author / name / detailUrl）
     @Published private(set) var bookshelfKeys: Set<String> = []
+    /// 与 bookshelfKeys 的书名键对应的繁简归一集合（不含 URL），仅在比较时使用，不混进 bookshelfKeys。
+    private var canonicalBookshelfKeys: Set<String> = []
     /// 对标安卓空结果自动扩范围建议
     @Published private(set) var emptySuggestion: SearchEmptySuggestion?
     /// Latest session diagnostic line (mirrored to the log): session, scope,
@@ -746,11 +748,12 @@ final class SearchViewModel: ObservableObject {
 
     /// 获取多来源书籍的原始候选条目列表
     func originCandidates(for item: SearchBookItem) -> [SearchBookItem] {
-        let targetName = item.bookName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let targetAuthor = (item.author ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // 书名/作者按繁简归一后比较：合并后的条目可能来自简体源和繁体源。
+        let targetName = TextMatchNormalizer.canonical(item.bookName)
+        let targetAuthor = TextMatchNormalizer.canonical(item.author ?? "")
         let candidates = rawItems.filter {
-            $0.bookName.trimmingCharacters(in: .whitespacesAndNewlines) == targetName
-                && ($0.author ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == targetAuthor
+            TextMatchNormalizer.canonical($0.bookName) == targetName
+                && TextMatchNormalizer.canonical($0.author ?? "") == targetAuthor
         }
         if candidates.isEmpty {
             return [item]
@@ -781,18 +784,25 @@ final class SearchViewModel: ObservableObject {
     /// 从书架数据更新匹配键集合（对标安卓 init 块：bookDao.flowAll → bookshelf keys）
     func updateBookshelfKeys(from books: [BookshelfItemViewData]) {
         var keys = Set<String>()
+        var canonicalKeys = Set<String>()
         for book in books {
             let author = book.author.trimmingCharacters(in: .whitespacesAndNewlines)
+            let canonicalAuthor = TextMatchNormalizer.canonical(author)
             // 用户改过书名后，搜索结果里的原书名仍要能识别为“已在书架”。
             for title in Set([book.title, book.originalTitle ?? book.title]) {
                 keys.insert(author.isEmpty || author == "未知作者" ? title : "\(title)-\(author)")
                 keys.insert(title)
+                // 繁简归一后的派生键：搜索结果是繁体书名时也能识别为已在书架。
+                let canonicalTitle = TextMatchNormalizer.canonical(title)
+                canonicalKeys.insert(canonicalAuthor.isEmpty || author == "未知作者" ? canonicalTitle : "\(canonicalTitle)-\(canonicalAuthor)")
+                canonicalKeys.insert(canonicalTitle)
             }
             if let url = book.detailURL, !url.isEmpty {
                 keys.insert(url)
             }
         }
         bookshelfKeys = keys
+        canonicalBookshelfKeys = canonicalKeys
     }
 
     /// 对标安卓 SearchViewModel.isInBookShelf(book):
@@ -803,9 +813,17 @@ final class SearchViewModel: ObservableObject {
     func isInBookshelf(_ item: SearchBookItem) -> Bool {
         let author = (item.author ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let nameAuthor = author.isEmpty ? item.bookName : "\(item.bookName)-\(author)"
-        return bookshelfKeys.contains(nameAuthor)
+        if bookshelfKeys.contains(nameAuthor)
             || bookshelfKeys.contains(item.bookName)
-            || bookshelfKeys.contains(item.detailUrl)
+            || bookshelfKeys.contains(item.detailUrl) {
+            return true
+        }
+        // 书架里存的是简体书名、搜索结果是繁体书名（或反过来）时，再用归一键比一次。
+        let canonicalName = TextMatchNormalizer.canonical(item.bookName)
+        let canonicalAuthor = TextMatchNormalizer.canonical(author)
+        let canonicalNameAuthor = canonicalAuthor.isEmpty ? canonicalName : "\(canonicalName)-\(canonicalAuthor)"
+        return canonicalBookshelfKeys.contains(canonicalNameAuthor)
+            || canonicalBookshelfKeys.contains(canonicalName)
     }
 
     // MARK: - Empty Result Auto-Expansion（对标安卓 SearchActivity.onSearchFinish alert）
