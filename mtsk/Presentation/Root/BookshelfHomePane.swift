@@ -37,7 +37,7 @@ struct HomeImportMenuItems: View {
         Button(action: actions.onLANReading) {
             Label(
                 actions.showsLANProBadge ? String(localized: "局域网阅读 · Pro") : String(localized: "局域网阅读"),
-                systemImage: "desktopcomputer"
+                systemImage: "antenna.radiowaves.left.and.right"
             )
         }
         .accessibilityIdentifier("lanReading.open")

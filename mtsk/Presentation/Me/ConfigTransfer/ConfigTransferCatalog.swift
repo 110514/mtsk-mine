@@ -266,6 +266,14 @@ enum ConfigTransferCatalog {
     private static let readerSwitches: [ConfigTransferSwitch] = [
         ConfigTransferSwitch("reader.theme.index", .int, "阅读背景", .reader,
                              validator: intIn(Bounds.themeIndex), isDeviceLocal: true),
+        ConfigTransferSwitch("reader.appearance.mode", .string, "阅读明暗模式", .reader,
+                             validator: stringIn(["system", "day", "night"])),
+        ConfigTransferSwitch("reader.appearance.dayTheme", .int, "日间配色主题", .reader,
+                             validator: intIn(Bounds.themeIndex), isDeviceLocal: true),
+        ConfigTransferSwitch("reader.appearance.nightTheme", .int, "夜间配色主题", .reader,
+                             validator: intIn(Bounds.themeIndex), isDeviceLocal: true),
+        ConfigTransferSwitch("reader.wallpaper.index", .int, "阅读壁纸", .reader,
+                             validator: intIn(Bounds.themeIndex), isDeviceLocal: true),
         ConfigTransferSwitch("tr_fontName", .string, "阅读字体", .reader),
         ConfigTransferSwitch("tr_fontSize", .double, "正文字号", .reader,
                              validator: doubleIn(Bounds.fontSize)),
@@ -401,13 +409,17 @@ enum ConfigTransferCatalog {
         ConfigTransferSwitch("search_showFilterTip", .bool, "显示筛选提示", .search),
         ConfigTransferSwitch("search_filterSourceT", .string, "书源类型过滤", .search),
         ConfigTransferSwitch("search_filterResultT", .string, "搜索结果过滤", .search),
-        ConfigTransferSwitch("search.prioritizeUsedSources", .bool, "优先使用常用书源", .search)
+        ConfigTransferSwitch("search.prioritizeUsedSources", .bool, "优先使用常用书源", .search),
+        ConfigTransferSwitch("search.autoVariantFallback", .bool, "简繁自动补搜", .search)
     ]
 
     // MARK: 漫画
 
     private static let comicSwitches: [ConfigTransferSwitch] = [
         ConfigTransferSwitch(ComicReaderSettings.Key.pageTurn, .string, "漫画翻页方式", .comic),
+        ConfigTransferSwitch(ComicReaderSettings.Key.reversePageTurnDirection, .bool, "漫画反转翻页方向", .comic),
+        ConfigTransferSwitch(ComicReaderSettings.Key.comicBackground, .string, "漫画背景", .comic,
+                             validator: stringIn(Set(ComicBackgroundColor.allCases.map(\.rawValue)))),
         ConfigTransferSwitch(ComicReaderSettings.Key.prefetchingEnabled, .bool, "漫画预加载", .comic),
         ConfigTransferSwitch(ComicReaderSettings.Key.chapterFontSize, .double, "漫画章节名字号", .comic,
                              validator: doubleIn(Bounds.fontSize)),

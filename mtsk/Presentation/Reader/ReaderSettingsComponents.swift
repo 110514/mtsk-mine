@@ -46,10 +46,33 @@ struct ReaderQuickThemeChoice: Identifiable, Equatable {
     let theme: ReaderThemeOption
     var opensThemePanel = false
 
-    static func shortcuts(current: ReaderThemeOption) -> [Self] {
-        [3, 0, 1, 9, 8].map { index in
-            let option = ReaderThemeOption.option(forStorageIndex: index)
-            return Self(title: option.title, theme: option)
+    /// 夜间模式没有日间默认五张纯色主题，补一组夜间默认候选（夜间、深色、深夜）。
+    static let nightDefaultShortcutIndexes = [
+        ReaderColorTheme.nightFallbackIndex, 2, ReaderThemeOption.deepNightIndex
+    ]
+
+    static func shortcuts(
+        current: ReaderThemeOption,
+        available: [ReaderThemeOption] = ReaderThemeOption.presets,
+        defaults: UserDefaults = .standard
+    ) -> [Self] {
+        let optionsByIndex = Dictionary(
+            available.map { ($0.storageIndex, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let hasDayCandidates = available.contains { option in
+            ReaderQuickThemeHistory.defaultShortcutIndexes.contains(option.storageIndex)
+        }
+        let candidates = hasDayCandidates
+            ? ReaderQuickThemeHistory.defaultShortcutIndexes
+            : nightDefaultShortcutIndexes.filter { optionsByIndex[$0] != nil }
+        let indexes = ReaderQuickThemeHistory.orderedShortcutIndexes(
+            from: defaults,
+            availableIndexes: Set(optionsByIndex.keys),
+            candidates: candidates
+        )
+        return indexes.compactMap { index in
+            optionsByIndex[index].map { Self(title: $0.title, theme: $0) }
         } + [Self(title: "更多", theme: current, opensThemePanel: true)]
     }
 
@@ -655,39 +678,125 @@ struct ReaderSettingsFontWeightStepper: View {
     }
 }
 
+/// 快捷设置主题条的排版策略：一屏显示多少枚主题圆点 / 色块，以及单项宽度。
+/// 旧版固定一屏 3 枚；现在按滑动区宽度取 3～5 枚（常规手机 5 枚），宽屏封顶 5 枚；
+/// 主题项数少于一屏时等分铺满滑动区，不留下空位。
+enum ReaderSettingsThemeStripLayout {
+    static let maximumVisibleItems = 5
+    static let minimumVisibleItems = 3
+
+    /// 单项最小宽度：墨色圆点 42pt + 选中环外扩 4pt 共 50pt；经典色块 54pt + 选中勾外扩 7pt。
+    static func minimumItemWidth(isInk: Bool) -> CGFloat {
+        isInk ? 54 : 60
+    }
+
+    /// 一屏可见项数（3…5）。
+    static func visibleItemCount(availableWidth: CGFloat, isInk: Bool) -> Int {
+        let minimum = minimumItemWidth(isInk: isInk)
+        guard availableWidth > 0, minimum > 0 else { return minimumVisibleItems }
+        let fit = Int((availableWidth / minimum).rounded(.down))
+        return min(maximumVisibleItems, max(minimumVisibleItems, fit))
+    }
+
+    /// 单项宽度：项数少于一屏可见数时等分铺满滑动区；超出时按一屏可见数等分，整行超出部分横向滚动。
+    static func itemWidth(availableWidth: CGFloat, itemCount: Int, isInk: Bool) -> CGFloat {
+        guard availableWidth > 0, itemCount > 0 else { return 1 }
+        let visible = visibleItemCount(availableWidth: availableWidth, isInk: isInk)
+        let slots = min(itemCount, visible)
+        return max(availableWidth / CGFloat(slots), 1)
+    }
+
+    /// 初次展示时选中项已在首屏内就保持贴左，避免一打开就莫名滚动；超出首屏时才需要定位。
+    static func needsScrollToSelected(selectedIndex: Int, visibleItemCount: Int) -> Bool {
+        selectedIndex >= max(visibleItemCount, 1)
+    }
+}
+
+/// 快捷设置里的壁纸主题条：左侧为可左右滑动的壁纸主题列表（最多 8 个，进入面板时按最近使用排序并固定顺序），
+/// 一屏显示 3～5 项，右侧「更多」按钮固定在滑动区域之外。
+/// 点按圆点即切换为该壁纸；滑动只滚动列表、不改选中项，因此选完靠右的主题后仍可滑回左侧查看其它主题。
 struct ReaderSettingsThemeStrip: View {
     let choices: [ReaderQuickThemeChoice]
     let selectedTheme: ReaderThemeOption
     let onSelect: (ReaderQuickThemeChoice) -> Void
 
-    @ViewBuilder
+    @State private var displayedThemes: [ReaderQuickThemeChoice] = []
+
+    private var isInk: Bool { AppSkinLayout.active.readerSettings.isInk }
+    private var moreChoice: ReaderQuickThemeChoice? {
+        choices.first(where: { $0.opensThemePanel })
+    }
+    private var themes: [ReaderQuickThemeChoice] {
+        displayedThemes.isEmpty ? choices.filter { !$0.opensThemePanel } : displayedThemes
+    }
+    private var stripHeight: CGFloat { isInk ? 74 : 80 }
+    private var moreWidth: CGFloat { isInk ? 54 : 58 }
+
     var body: some View {
-        if AppSkinLayout.active.readerSettings.isInk {
+        GeometryReader { proxy in
+            let carouselWidth = max(proxy.size.width - moreWidth, 0)
+            let items = themes
+            let itemWidth = ReaderSettingsThemeStripLayout.itemWidth(
+                availableWidth: carouselWidth,
+                itemCount: items.count,
+                isInk: isInk
+            )
             HStack(alignment: .top, spacing: 0) {
-                ForEach(choices) { choice in
+                carousel(items: items, width: carouselWidth, itemWidth: itemWidth)
+                if let moreChoice {
                     ReaderSettingsThemeSwatch(
-                        choice: choice,
-                        isSelected: selectedTheme.id == choice.theme.id && !choice.opensThemePanel,
+                        choice: moreChoice,
+                        isSelected: false,
                         onSelect: onSelect
                     )
+                    .frame(width: moreWidth)
                 }
             }
-        } else {
-            classicBody
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+        }
+        .frame(height: stripHeight)
+        .padding(.horizontal, isInk ? 0 : AppSpacing.compact)
+        .onAppear {
+            // 一次面板展示期间锁定顺序：点选主题会写入最近使用记录，但不在手指下重排。
+            if displayedThemes.isEmpty {
+                displayedThemes = choices.filter { !$0.opensThemePanel }
+            }
         }
     }
 
-    private var classicBody: some View {
-        HStack(alignment: .top, spacing: 0) {
-            ForEach(choices) { choice in
-                ReaderSettingsThemeSwatch(
-                    choice: choice,
-                    isSelected: selectedTheme.id == choice.theme.id && !choice.opensThemePanel,
-                    onSelect: onSelect
-                )
+    private func carousel(items: [ReaderQuickThemeChoice], width: CGFloat, itemWidth: CGFloat) -> some View {
+        ScrollViewReader { reader in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(items) { choice in
+                        ReaderSettingsThemeSwatch(
+                            choice: choice,
+                            isSelected: choice.theme.storageIndex == selectedTheme.storageIndex,
+                            onSelect: onSelect
+                        )
+                        .frame(width: itemWidth)
+                        .id(choice.id)
+                    }
+                }
+            }
+            .frame(width: width, alignment: .leading)
+            .onAppear {
+                scrollToSelectedIfNeeded(reader: reader, items: items, width: width)
             }
         }
-        .padding(.horizontal, AppSpacing.compact)
+        .frame(width: width, alignment: .leading)
+    }
+
+    /// 首屏已能看到选中项时保持贴左；选中项排在首屏之外时，打开面板后把它滚到滑动区中间。
+    private func scrollToSelectedIfNeeded(reader: ScrollViewProxy, items: [ReaderQuickThemeChoice], width: CGFloat) {
+        guard let position = items.firstIndex(where: { $0.theme.storageIndex == selectedTheme.storageIndex }) else { return }
+        let visible = ReaderSettingsThemeStripLayout.visibleItemCount(availableWidth: width, isInk: isInk)
+        guard ReaderSettingsThemeStripLayout.needsScrollToSelected(selectedIndex: position, visibleItemCount: visible) else { return }
+        let targetID = items[position].id
+        // 等 ScrollView 完成首次布局后再定位，否则 scrollTo 会被忽略。
+        DispatchQueue.main.async {
+            reader.scrollTo(targetID, anchor: .center)
+        }
     }
 }
 
@@ -2220,40 +2329,6 @@ struct ReaderToolbarTextButton: View {
                 .background(ReaderSettingsStyle.accent.opacity(isSelected ? 0.08 : 0))
         }.buttonStyle(ReaderToolbarButtonStyle())
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-}
-
-/// 在线与本地阅读器「更多」面板共用的快捷开关行（常亮 / 可选自动深色 / 隐藏小横条 + 可选尾随动作）。
-struct ReaderMoreQuickToggleRow: View {
-    @ObservedObject var preferences: ReaderPreferencesStore
-    var showsAutoDarkMode: Bool = true
-    var autoDarkAccessibilityIdentifier: String? = nil
-    var trailingTitle: String? = nil
-    var onTrailingAction: (() -> Void)? = nil
-
-    var body: some View {
-        HStack(spacing: 0) {
-            ReaderToolbarTextButton(title: "常亮", isSelected: preferences.keepScreenOn) {
-                preferences.keepScreenOn.toggle()
-            }
-            ReaderSettingsVerticalDivider()
-            if showsAutoDarkMode {
-                ReaderToolbarTextButton(title: "自动深色", isSelected: preferences.autoDarkMode) {
-                    preferences.autoDarkMode.toggle()
-                }
-                .optionalAccessibilityIdentifier(autoDarkAccessibilityIdentifier)
-                ReaderSettingsVerticalDivider()
-            }
-            ReaderToolbarTextButton(title: "隐藏小横条", isSelected: preferences.autoHideHomeIndicator) {
-                preferences.autoHideHomeIndicator.toggle()
-            }
-            if let trailingTitle, let onTrailingAction {
-                ReaderSettingsVerticalDivider()
-                ReaderToolbarTextButton(title: trailingTitle, isSelected: false, action: onTrailingAction)
-            }
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 10)
     }
 }
 

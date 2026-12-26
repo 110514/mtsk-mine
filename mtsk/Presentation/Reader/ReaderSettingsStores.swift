@@ -356,12 +356,6 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
     var titleFontSizeOffset: Double
     var titleAlignmentRaw: Int
     var typesetStyleRaw: Int
-    var showChapterTitle: Bool
-    var showChapterProgress: Bool
-    var showBookProgress: Bool
-    var showTime: Bool
-    var showBatteryView: Bool
-    var showBatteryLabel: Bool
     var headerFontSize: Double
     var headerFontWeight: Double
     var footerFontSize: Double
@@ -371,8 +365,35 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
     /// 页眉 / 页脚上下边距是否跟随正文的上/下边距。
     var headerVerticalFollowsBody: Bool
     var footerVerticalFollowsBody: Bool
-    /// 页眉 / 页脚四槽位模块配置（新）；6 个旧布尔值始终由它推导以兼容旧渲染与配置键。
+    /// 页眉 / 页脚四槽位模块配置：页眉 / 页脚内容的唯一状态来源。
     var pageInfoBars: ReaderPageInfoBars
+
+    /// 旧版 6 个兼容开关均为由 `pageInfoBars` 推导的计算属性：读直接取槽位状态，写直接改槽位
+    /// （映射规则见 `ReaderPageInfoBars.setLegacyModuleEnabled`）。
+    var showChapterTitle: Bool {
+        get { pageInfoBars.legacyFlags.showChapterTitle }
+        set { setPageInfoModuleEnabled(.chapterTitle, newValue) }
+    }
+    var showChapterProgress: Bool {
+        get { pageInfoBars.legacyFlags.showChapterProgress }
+        set { setPageInfoModuleEnabled(.chapterPage, newValue) }
+    }
+    var showBookProgress: Bool {
+        get { pageInfoBars.legacyFlags.showBookProgress }
+        set { setPageInfoModuleEnabled(.bookProgress, newValue) }
+    }
+    var showTime: Bool {
+        get { pageInfoBars.legacyFlags.showTime }
+        set { setPageInfoModuleEnabled(.time, newValue) }
+    }
+    var showBatteryView: Bool {
+        get { pageInfoBars.legacyFlags.showBattery }
+        set { setPageInfoModuleEnabled(.batteryIcon, newValue) }
+    }
+    var showBatteryLabel: Bool {
+        get { pageInfoBars.legacyFlags.showBatteryLevel }
+        set { setPageInfoModuleEnabled(.batteryLevel, newValue) }
+    }
 
     init(
         fontName: String,
@@ -449,12 +470,6 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
         self.titleFontSizeOffset = titleFontSizeOffset
         self.titleAlignmentRaw = titleAlignmentRaw
         self.typesetStyleRaw = typesetStyleRaw
-        self.showChapterTitle = showChapterTitle
-        self.showChapterProgress = showChapterProgress
-        self.showBookProgress = showBookProgress
-        self.showTime = showTime
-        self.showBatteryView = showBatteryView
-        self.showBatteryLabel = showBatteryLabel
         self.headerFontSize = headerFontSize
         self.headerFontWeight = headerFontWeight
         self.footerFontSize = footerFontSize
@@ -463,7 +478,7 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
         self.footerHorizontalFollowsBody = footerHorizontalFollowsBody
         self.headerVerticalFollowsBody = headerVerticalFollowsBody
         self.footerVerticalFollowsBody = footerVerticalFollowsBody
-        let resolvedBars = (pageInfoBars ?? ReaderPageInfoBars(
+        self.pageInfoBars = (pageInfoBars ?? ReaderPageInfoBars(
             legacyShowingChapterTitle: showChapterTitle,
             showTime: showTime,
             showBatteryView: showBatteryView,
@@ -471,16 +486,6 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
             showChapterProgress: showChapterProgress,
             showBookProgress: showBookProgress
         )).normalized()
-        self.pageInfoBars = resolvedBars
-        if pageInfoBars != nil {
-            let flags = resolvedBars.legacyFlags
-            self.showChapterTitle = flags.showChapterTitle
-            self.showTime = flags.showTime
-            self.showBatteryView = flags.showBattery
-            self.showBatteryLabel = flags.showBatteryLevel
-            self.showChapterProgress = flags.showChapterProgress
-            self.showBookProgress = flags.showBookProgress
-        }
     }
 
     init(
@@ -536,44 +541,14 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
         )
     }
 
-    /// 兼容旧版「显示章节标题」开关：同步写回页眉槽位与兼容布尔值。
+    /// 兼容旧版「显示章节标题」开关：按模块归属写入页眉槽位。
     mutating func setShowChapterTitle(_ isOn: Bool) {
-        var next = pageInfoBars
-        next.headerLeading.removeAll { $0 == .chapterTitle }
-        next.headerTrailing.removeAll { $0 == .chapterTitle }
-        if isOn { next.headerLeading.append(.chapterTitle) }
-        pageInfoBars = next.normalized()
-        syncLegacyPageInfoFlagsFromBars()
+        setPageInfoModuleEnabled(.chapterTitle, isOn)
     }
 
     /// 兼容旧版页眉/页脚开关：按模块归属写入对应槽位（章节标题/书名 → 页眉左；时间/电池/电量 → 页脚左；页码/进度 → 页脚右）。
     mutating func setPageInfoModuleEnabled(_ kind: ReaderPageInfoModuleKind, _ isOn: Bool) {
-        var next = pageInfoBars
-        switch kind {
-        case .bookTitle, .chapterTitle:
-            next.headerLeading.removeAll { $0 == kind }
-            next.headerTrailing.removeAll { $0 == kind }
-            if isOn { next.headerLeading.append(kind) }
-        case .time, .batteryIcon, .batteryLevel:
-            next.footerLeading.removeAll { $0 == kind }
-            if isOn { next.footerLeading.append(kind) }
-        case .chapterPage, .chapterProgress, .bookPage, .bookProgress:
-            next.footerTrailing.removeAll { $0 == kind }
-            if isOn { next.footerTrailing.append(kind) }
-        }
-        pageInfoBars = next.normalized()
-        syncLegacyPageInfoFlagsFromBars()
-    }
-
-    /// 由槽位配置回推 6 个兼容布尔值。
-    mutating func syncLegacyPageInfoFlagsFromBars() {
-        let flags = pageInfoBars.legacyFlags
-        showChapterTitle = flags.showChapterTitle
-        showTime = flags.showTime
-        showBatteryView = flags.showBattery
-        showBatteryLabel = flags.showBatteryLevel
-        showChapterProgress = flags.showChapterProgress
-        showBookProgress = flags.showBookProgress
+        pageInfoBars.setLegacyModuleEnabled(kind, isOn)
     }
 
     /// 向槽位追加模块；同一侧同种模块只保留一个。
@@ -582,7 +557,6 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
         var bars = pageInfoBars
         bars[slot].append(kind)
         pageInfoBars = bars.normalized()
-        syncLegacyPageInfoFlagsFromBars()
     }
 
     /// 从槽位移除模块。
@@ -591,7 +565,6 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
         var bars = pageInfoBars
         bars[slot].removeAll { $0 == kind }
         pageInfoBars = bars.normalized()
-        syncLegacyPageInfoFlagsFromBars()
     }
 
     /// 槽位间移动（同栏拖拽或菜单跨页眉/页脚）；目标槽位已有同种模块时忽略。
@@ -605,7 +578,6 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
         bars[source].removeAll { $0 == kind }
         bars[target].append(kind)
         pageInfoBars = bars.normalized()
-        syncLegacyPageInfoFlagsFromBars()
     }
 
     /// 同槽位拖拽排序：把模块移到末尾（拖到槽位空白处时使用）。
@@ -615,7 +587,6 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
         bars[slot].remove(at: index)
         bars[slot].append(kind)
         pageInfoBars = bars.normalized()
-        syncLegacyPageInfoFlagsFromBars()
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -678,21 +649,23 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
             migrationTracker?.didBackfillLegacyFields = true
             return fallback()
         }
-        fontName = try container.decodeIfPresent(String.self, forKey: .fontName) ?? ""
-        fontSize = try container.decodeIfPresent(Double.self, forKey: .fontSize) ?? 20
-        layoutPresetID = try container.decodeIfPresent(String.self, forKey: .layoutPresetID) ?? "default1"
-        alignmentRaw = try container.decodeIfPresent(Int.self, forKey: .alignmentRaw) ?? ReaderLayoutPreset.defaultAlignmentRaw
-        lineSpacing = try container.decodeIfPresent(Double.self, forKey: .lineSpacing) ?? 10
-        horizontalPadding = try container.decodeIfPresent(Double.self, forKey: .horizontalPadding) ?? 20
-        verticalPadding = try container.decodeIfPresent(Double.self, forKey: .verticalPadding) ?? 0
-        topMargin = try container.decodeIfPresent(Double.self, forKey: .topMargin) ?? 0
-        bottomMargin = try container.decodeIfPresent(Double.self, forKey: .bottomMargin) ?? 0
-        widgetLeft = try container.decodeIfPresent(Double.self, forKey: .widgetLeft) ?? horizontalPadding
-        widgetRight = try container.decodeIfPresent(Double.self, forKey: .widgetRight) ?? horizontalPadding
-        widgetTitleLeft = try container.decodeIfPresent(Double.self, forKey: .widgetTitleLeft) ?? horizontalPadding
+        let fontName = try container.decodeIfPresent(String.self, forKey: .fontName) ?? ""
+        let fontSize = try container.decodeIfPresent(Double.self, forKey: .fontSize) ?? 20
+        let layoutPresetID = try container.decodeIfPresent(String.self, forKey: .layoutPresetID) ?? "default1"
+        let alignmentRaw = try container.decodeIfPresent(Int.self, forKey: .alignmentRaw) ?? ReaderLayoutPreset.defaultAlignmentRaw
+        let lineSpacing = try container.decodeIfPresent(Double.self, forKey: .lineSpacing) ?? 10
+        let horizontalPadding = try container.decodeIfPresent(Double.self, forKey: .horizontalPadding) ?? 20
+        let verticalPadding = try container.decodeIfPresent(Double.self, forKey: .verticalPadding) ?? 0
+        let topMargin = try container.decodeIfPresent(Double.self, forKey: .topMargin) ?? 0
+        let bottomMargin = try container.decodeIfPresent(Double.self, forKey: .bottomMargin) ?? 0
+        let widgetLeft = try container.decodeIfPresent(Double.self, forKey: .widgetLeft) ?? horizontalPadding
+        let widgetRight = try container.decodeIfPresent(Double.self, forKey: .widgetRight) ?? horizontalPadding
+        let widgetTitleLeft = try container.decodeIfPresent(Double.self, forKey: .widgetTitleLeft) ?? horizontalPadding
         let verticalMarginsVersion = try container.decodeIfPresent(Int.self, forKey: .widgetVerticalMarginsVersion) ?? 1
         let rawWidgetBottom = try container.decodeIfPresent(Double.self, forKey: .widgetBottom)
         let rawWidgetTitleTop = try container.decodeIfPresent(Double.self, forKey: .widgetTitleTop)
+        let widgetBottom: Double
+        let widgetTitleTop: Double
         if verticalMarginsVersion < Self.currentWidgetVerticalMarginsVersion {
             if rawWidgetBottom == nil && rawWidgetTitleTop == nil {
                 widgetBottom = 0
@@ -728,52 +701,53 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
                 to: ReaderTypographyLimits.widgetTitleTop
             )
         }
-        headIndentCharacters = try container.decodeIfPresent(Double.self, forKey: .headIndentCharacters) ?? 2
-        fontWeight = try container.decodeIfPresent(Double.self, forKey: .fontWeight) ?? 0
-        wordSpacing = try container.decodeIfPresent(Double.self, forKey: .wordSpacing) ?? 0
-        paragraphSpacing = try container.decodeIfPresent(Double.self, forKey: .paragraphSpacing) ?? 14
-        titleWordSpacing = try container.decodeIfPresent(Double.self, forKey: .titleWordSpacing) ?? 0
-        titleLineSpacing = try container.decodeIfPresent(Double.self, forKey: .titleLineSpacing) ?? 10
+        let headIndentCharacters = try container.decodeIfPresent(Double.self, forKey: .headIndentCharacters) ?? 2
+        let fontWeight = try container.decodeIfPresent(Double.self, forKey: .fontWeight) ?? 0
+        let wordSpacing = try container.decodeIfPresent(Double.self, forKey: .wordSpacing) ?? 0
+        let paragraphSpacing = try container.decodeIfPresent(Double.self, forKey: .paragraphSpacing) ?? 14
+        let titleWordSpacing = try container.decodeIfPresent(Double.self, forKey: .titleWordSpacing) ?? 0
+        let titleLineSpacing = try container.decodeIfPresent(Double.self, forKey: .titleLineSpacing) ?? 10
         let rawTitleTopSpacing = try container.decodeIfPresent(Double.self, forKey: .titleTopSpacing)
         let rawTitleBottomSpacing = try container.decodeIfPresent(Double.self, forKey: .titleBottomSpacing)
         let legacyTitleParagraphSpacing = try container.decodeIfPresent(Double.self, forKey: .titleParagraphSpacing)
         if rawTitleTopSpacing == nil || rawTitleBottomSpacing == nil {
             migrationTracker?.didBackfillLegacyFields = true
         }
-        titleTopSpacing = ReaderTypographyLimits.clampedWidgetOffset(
+        let titleTopSpacing = ReaderTypographyLimits.clampedWidgetOffset(
             rawTitleTopSpacing ?? ReaderTypographyLimits.defaultTitleTopSpacing,
             to: ReaderTypographyLimits.titleTopSpacingInput
         )
-        titleBottomSpacing = ReaderTypographyLimits.clamped(
+        let titleBottomSpacing = ReaderTypographyLimits.clamped(
             rawTitleBottomSpacing ?? legacyTitleParagraphSpacing ?? ReaderTypographyLimits.defaultTitleBottomSpacing,
             to: ReaderTypographyLimits.titleSpacingInput
         )
-        titleFontWeight = try container.decodeIfPresent(Double.self, forKey: .titleFontWeight) ?? 3
-        titleFontSizeOffset = try container.decodeIfPresent(Double.self, forKey: .titleFontSizeOffset) ?? 1
+        let titleFontWeight = try container.decodeIfPresent(Double.self, forKey: .titleFontWeight) ?? 3
+        let titleFontSizeOffset = try container.decodeIfPresent(Double.self, forKey: .titleFontSizeOffset) ?? 1
         let rawTitleAlignment = try decodeLegacyField(Int.self, forKey: .titleAlignmentRaw) {
             legacy?.titleAlignmentRaw ?? 0
         }
-        titleAlignmentRaw = min(max(rawTitleAlignment, 0), 2)
+        let titleAlignmentRaw = min(max(rawTitleAlignment, 0), 2)
         let rawTypesetStyle = try decodeLegacyField(Int.self, forKey: .typesetStyleRaw) {
             legacy?.typesetStyleRaw ?? ReaderTypesetStyle.classic.rawValue
         }
-        typesetStyleRaw = (ReaderTypesetStyle(rawValue: rawTypesetStyle) ?? .classic).rawValue
-        showChapterTitle = try decodeLegacyField(Bool.self, forKey: .showChapterTitle) {
+        let typesetStyleRaw = (ReaderTypesetStyle(rawValue: rawTypesetStyle) ?? .classic).rawValue
+        // 旧版 6 个开关：仅在快照没有 pageInfoBars 时作为迁移来源；存在槽位配置时以槽位为准。
+        let legacyShowChapterTitle = try decodeLegacyField(Bool.self, forKey: .showChapterTitle) {
             legacy?.showChapterTitle ?? true
         }
-        showChapterProgress = try decodeLegacyField(Bool.self, forKey: .showChapterProgress) {
+        let legacyShowChapterProgress = try decodeLegacyField(Bool.self, forKey: .showChapterProgress) {
             legacy?.showChapterProgress ?? true
         }
-        showBookProgress = try decodeLegacyField(Bool.self, forKey: .showBookProgress) {
+        let legacyShowBookProgress = try decodeLegacyField(Bool.self, forKey: .showBookProgress) {
             legacy?.showBookProgress ?? false
         }
-        showTime = try decodeLegacyField(Bool.self, forKey: .showTime) {
+        let legacyShowTime = try decodeLegacyField(Bool.self, forKey: .showTime) {
             legacy?.showTime ?? false
         }
-        showBatteryView = try decodeLegacyField(Bool.self, forKey: .showBatteryView) {
+        let legacyShowBatteryView = try decodeLegacyField(Bool.self, forKey: .showBatteryView) {
             legacy?.showBatteryView ?? false
         }
-        showBatteryLabel = try decodeLegacyField(Bool.self, forKey: .showBatteryLabel) {
+        let legacyShowBatteryLabel = try decodeLegacyField(Bool.self, forKey: .showBatteryLabel) {
             legacy?.showBatteryLabel ?? false
         }
         let rawHeaderFontSize = try decodeLegacyField(Double.self, forKey: .headerFontSize) {
@@ -786,8 +760,6 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
             fontSize: rawHeaderFontSize,
             fontWeight: rawHeaderFontWeight
         )
-        headerFontSize = decodedHeader.fontSize
-        headerFontWeight = decodedHeader.fontWeight
         let rawFooterFontSize = try decodeLegacyField(Double.self, forKey: .footerFontSize) {
             legacy?.footerFontSize ?? ReaderPageFooterStyle.defaultFontSize
         }
@@ -798,40 +770,80 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
             fontSize: rawFooterFontSize,
             fontWeight: rawFooterFontWeight
         )
-        footerFontSize = decodedFooter.fontSize
-        footerFontWeight = decodedFooter.fontWeight
-        let decodedHorizontalPadding = horizontalPadding
-        let decodedWidgetTitleLeft = widgetTitleLeft
-        let decodedWidgetLeft = widgetLeft
-        let decodedWidgetRight = widgetRight
-        headerHorizontalFollowsBody = try decodeLegacyField(Bool.self, forKey: .headerHorizontalFollowsBody) {
-            abs(decodedWidgetTitleLeft - decodedHorizontalPadding) < 0.01
+        let headerHorizontalFollowsBody = try decodeLegacyField(Bool.self, forKey: .headerHorizontalFollowsBody) {
+            abs(widgetTitleLeft - horizontalPadding) < 0.01
         }
-        footerHorizontalFollowsBody = try decodeLegacyField(Bool.self, forKey: .footerHorizontalFollowsBody) {
-            abs(decodedWidgetLeft - decodedHorizontalPadding) < 0.01 && abs(decodedWidgetRight - decodedHorizontalPadding) < 0.01
+        let footerHorizontalFollowsBody = try decodeLegacyField(Bool.self, forKey: .footerHorizontalFollowsBody) {
+            abs(widgetLeft - horizontalPadding) < 0.01 && abs(widgetRight - horizontalPadding) < 0.01
         }
-        headerVerticalFollowsBody = (((try? container.decodeIfPresent(Bool.self, forKey: .headerVerticalFollowsBody)) ?? nil) ?? false)
-        footerVerticalFollowsBody = (((try? container.decodeIfPresent(Bool.self, forKey: .footerVerticalFollowsBody)) ?? nil) ?? false)
+        let headerVerticalFollowsBody = (((try? container.decodeIfPresent(Bool.self, forKey: .headerVerticalFollowsBody)) ?? nil) ?? false)
+        let footerVerticalFollowsBody = (((try? container.decodeIfPresent(Bool.self, forKey: .footerVerticalFollowsBody)) ?? nil) ?? false)
         let rawDecodedTitleRight: Double? = (try? container.decodeIfPresent(Double.self, forKey: .widgetTitleRight)) ?? nil
-        widgetTitleRight = ReaderTypographyLimits.clamped(rawDecodedTitleRight ?? widgetTitleLeft, to: ReaderTypographyLimits.widgetHorizontal)
+        let widgetTitleRight = ReaderTypographyLimits.clamped(rawDecodedTitleRight ?? widgetTitleLeft, to: ReaderTypographyLimits.widgetHorizontal)
         let rawDecodedTitleBottom: Double? = (try? container.decodeIfPresent(Double.self, forKey: .widgetTitleBottom)) ?? nil
-        widgetTitleBottom = ReaderTypographyLimits.clamped(rawDecodedTitleBottom ?? 0, to: ReaderTypographyLimits.widgetVerticalSpacing)
+        let widgetTitleBottom = ReaderTypographyLimits.clamped(rawDecodedTitleBottom ?? 0, to: ReaderTypographyLimits.widgetVerticalSpacing)
         let rawDecodedWidgetTop: Double? = (try? container.decodeIfPresent(Double.self, forKey: .widgetTop)) ?? nil
-        widgetTop = ReaderTypographyLimits.clamped(rawDecodedWidgetTop ?? 0, to: ReaderTypographyLimits.widgetVerticalSpacing)
+        let widgetTop = ReaderTypographyLimits.clamped(rawDecodedWidgetTop ?? 0, to: ReaderTypographyLimits.widgetVerticalSpacing)
+        let pageInfoBars: ReaderPageInfoBars
         if let decodedBars = try? container.decodeIfPresent(ReaderPageInfoBars.self, forKey: .pageInfoBars) {
             pageInfoBars = decodedBars.normalized()
         } else {
             // 旧数据没有槽位字段：由 6 个旧开关迁移，默认外观与旧版一致
             pageInfoBars = ReaderPageInfoBars(
-                legacyShowingChapterTitle: showChapterTitle,
-                showTime: showTime,
-                showBatteryView: showBatteryView,
-                showBatteryLabel: showBatteryLabel,
-                showChapterProgress: showChapterProgress,
-                showBookProgress: showBookProgress
+                legacyShowingChapterTitle: legacyShowChapterTitle,
+                showTime: legacyShowTime,
+                showBatteryView: legacyShowBatteryView,
+                showBatteryLabel: legacyShowBatteryLabel,
+                showChapterProgress: legacyShowChapterProgress,
+                showBookProgress: legacyShowBookProgress
             )
         }
-        syncLegacyPageInfoFlagsFromBars()
+        self.init(
+            fontName: fontName,
+            fontSize: fontSize,
+            layoutPresetID: layoutPresetID,
+            alignmentRaw: alignmentRaw,
+            lineSpacing: lineSpacing,
+            horizontalPadding: horizontalPadding,
+            verticalPadding: verticalPadding,
+            topMargin: topMargin,
+            bottomMargin: bottomMargin,
+            widgetLeft: widgetLeft,
+            widgetRight: widgetRight,
+            widgetBottom: widgetBottom,
+            widgetTitleLeft: widgetTitleLeft,
+            widgetTitleTop: widgetTitleTop,
+            widgetTitleRight: widgetTitleRight,
+            widgetTitleBottom: widgetTitleBottom,
+            widgetTop: widgetTop,
+            headIndentCharacters: headIndentCharacters,
+            fontWeight: fontWeight,
+            wordSpacing: wordSpacing,
+            paragraphSpacing: paragraphSpacing,
+            titleWordSpacing: titleWordSpacing,
+            titleLineSpacing: titleLineSpacing,
+            titleTopSpacing: titleTopSpacing,
+            titleBottomSpacing: titleBottomSpacing,
+            titleFontWeight: titleFontWeight,
+            titleFontSizeOffset: titleFontSizeOffset,
+            titleAlignmentRaw: titleAlignmentRaw,
+            typesetStyleRaw: typesetStyleRaw,
+            showChapterTitle: legacyShowChapterTitle,
+            showChapterProgress: legacyShowChapterProgress,
+            showBookProgress: legacyShowBookProgress,
+            showTime: legacyShowTime,
+            showBatteryView: legacyShowBatteryView,
+            showBatteryLabel: legacyShowBatteryLabel,
+            headerFontSize: decodedHeader.fontSize,
+            headerFontWeight: decodedHeader.fontWeight,
+            footerFontSize: decodedFooter.fontSize,
+            footerFontWeight: decodedFooter.fontWeight,
+            headerHorizontalFollowsBody: headerHorizontalFollowsBody,
+            footerHorizontalFollowsBody: footerHorizontalFollowsBody,
+            headerVerticalFollowsBody: headerVerticalFollowsBody,
+            footerVerticalFollowsBody: footerVerticalFollowsBody,
+            pageInfoBars: pageInfoBars
+        )
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1013,6 +1025,16 @@ final class ReaderPreferencesStore: ObservableObject {
     nonisolated static let themeIndexStorageKey = "reader.theme.index"
     nonisolated static let previousThemeIndexStorageKey = "reader.theme.previousIndex"
     nonisolated static let preferredNightThemeStorageKey = "reader.theme.preferredNightIndex"
+    nonisolated static let appearanceModeStorageKey = "reader.appearance.mode"
+    nonisolated static let dayThemeIndexStorageKey = "reader.appearance.dayTheme"
+    nonisolated static let nightThemeIndexStorageKey = "reader.appearance.nightTheme"
+    nonisolated static let dayThemeCustomIDStorageKey = "reader.appearance.dayThemeCustomID"
+    nonisolated static let nightThemeCustomIDStorageKey = "reader.appearance.nightThemeCustomID"
+    nonisolated static let wallpaperIndexStorageKey = "reader.wallpaper.index"
+    nonisolated static let wallpaperCustomIDStorageKey = "reader.wallpaper.customID"
+    /// 新版默认壁纸槽的显式版本标记（1）：存在即表示壁纸槽已明确落盘，缺少 `reader.wallpaper.index` 表示无壁纸。
+    nonisolated static let wallpaperVersionStorageKey = "reader.wallpaper.version"
+    nonisolated static let legacyAutoDarkModeStorageKey = "tr_autoDarkModel"
     nonisolated static let globalAppearanceStorageKey = "reader.globalAppearance"
     nonisolated static let bookAppearanceStoragePrefix = "reader.bookAppearance."
     nonisolated static let widgetVerticalMarginsAreRelativeKey = "reader.layout.widgetVerticalMarginsAreRelative.v1"
@@ -1025,6 +1047,14 @@ final class ReaderPreferencesStore: ObservableObject {
         static let themeIndex = "reader.theme.index"
         static let previousThemeIndex = "reader.theme.previousIndex"
         static let preferredNightTheme = "reader.theme.preferredNightIndex"
+        static let appearanceMode = "reader.appearance.mode"
+        static let dayThemeIndex = "reader.appearance.dayTheme"
+        static let nightThemeIndex = "reader.appearance.nightTheme"
+        static let dayThemeCustomID = "reader.appearance.dayThemeCustomID"
+        static let nightThemeCustomID = "reader.appearance.nightThemeCustomID"
+        static let wallpaperIndex = "reader.wallpaper.index"
+        static let wallpaperCustomID = "reader.wallpaper.customID"
+        static let wallpaperVersion = "reader.wallpaper.version"
         static let fontName = "tr_fontName"
         static let fontSize = "tr_fontSize"
         static let lineSpacing = "reader.line.spacing"
@@ -1272,21 +1302,88 @@ final class ReaderPreferencesStore: ObservableObject {
         return String(localized: "正在编辑「全局方案」，日夜共用同一排版，修改将应用到所有未单独设置的书籍。")
     }
 
-    @Published private var standardThemeIndex: Int { didSet { defaults.set(standardThemeIndex, forKey: Key.themeIndex) } }
-    var themeIndex: Int {
-        get { bookAppearanceVariant?.themeIndex ?? standardThemeIndex }
-        set {
-            if bookAppearanceIsDark != nil {
-                applyBookAppearanceTheme(ReaderAppearanceLibrary.shared.theme(for: newValue))
-            } else {
-                standardThemeIndex = newValue
-            }
+    @Published private(set) var standardAppearanceMode: ReaderDayNightMode {
+        didSet {
+            guard !isSyncingStandardPreferences else { return }
+            persistStandardAppearance()
         }
     }
-    @Published var preferredNightThemeIndex: Int? {
-        didSet { defaults.set(preferredNightThemeIndex, forKey: Key.preferredNightTheme) }
+    @Published private(set) var standardDayThemeIndex: Int {
+        didSet {
+            guard !isSyncingStandardPreferences else { return }
+            persistStandardAppearance()
+        }
     }
-    @Published var previousThemeIndex: Int { didSet { defaults.set(previousThemeIndex, forKey: Key.previousThemeIndex) } }
+    @Published private(set) var standardNightThemeIndex: Int {
+        didSet {
+            guard !isSyncingStandardPreferences else { return }
+            persistStandardAppearance()
+        }
+    }
+    @Published private(set) var standardWallpaperIndex: Int? {
+        didSet {
+            guard !isSyncingStandardPreferences else { return }
+            persistStandardAppearance()
+        }
+    }
+    private var standardDayThemeCustomID: String?
+    private var standardNightThemeCustomID: String?
+    private var standardWallpaperCustomID: String?
+
+    /// 旧版标准主题索引：读取时返回当前生效的配色主题索引；
+    /// 写入时按主题明暗更新对应模式的主题槽并清空壁纸（纯色外观），不改明暗模式。
+    var themeIndex: Int {
+        get {
+            if let variant = bookAppearanceVariant {
+                return variant.themeIndex
+            }
+            return standardAppearanceMode == .night ? standardNightThemeIndex : standardDayThemeIndex
+        }
+        set {
+            let library = ReaderAppearanceLibrary.shared
+            let isDark: Bool
+            if let theme = library.colorTheme(forAnyBrightness: newValue) {
+                isDark = theme.isDark
+            } else {
+                isDark = ReaderThemeOption.option(forStorageIndex: newValue).isDark
+            }
+            _ = applyColorThemeSelection(
+                index: newValue,
+                isDark: isDark,
+                customID: library.customThemeID(for: newValue)
+            )
+        }
+    }
+
+    private func persistStandardAppearance() {
+        Self.writeStandardAppearanceSlots(
+            mode: standardAppearanceMode,
+            dayThemeIndex: standardDayThemeIndex,
+            nightThemeIndex: standardNightThemeIndex,
+            dayCustomID: standardDayThemeCustomID,
+            nightCustomID: standardNightThemeCustomID,
+            wallpaperIndex: standardWallpaperIndex,
+            wallpaperCustomID: standardWallpaperCustomID,
+            in: defaults
+        )
+    }
+
+    /// 壁纸槽单独变更（选择/清除壁纸）只重写壁纸键与版本标记，不触碰配色槽与旧版镜像键；
+    /// 但旧版单主题键设备尚未落盘完整新槽时，先物化完整外观槽，避免只写版本标记导致半迁移。
+    private func persistStandardAppearanceWallpaper() {
+        guard Self.hasMaterializedStandardAppearanceSlots(in: defaults) else {
+            persistStandardAppearance()
+            return
+        }
+        Self.writeStandardWallpaperSlot(index: standardWallpaperIndex, customID: standardWallpaperCustomID, in: defaults)
+    }
+
+    /// 是否已落盘完整的新版外观槽（模式 + 日间 / 夜间配色主题），版本标记单独存在不算。
+    private static func hasMaterializedStandardAppearanceSlots(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: appearanceModeStorageKey) != nil
+            && defaults.object(forKey: dayThemeIndexStorageKey) != nil
+            && defaults.object(forKey: nightThemeIndexStorageKey) != nil
+    }
     var fontName: String {
         get { layout.fontName }
         set { updateLayout(\.fontName, value: newValue, key: Key.fontName) }
@@ -1441,27 +1538,66 @@ final class ReaderPreferencesStore: ObservableObject {
     @Published var fanjianMode: Int { didSet { defaults.set(fanjianMode, forKey: Key.fanjianMode) } }
     @Published var iPadDoubleCol: Bool { didSet { defaults.set(iPadDoubleCol, forKey: Key.iPadDoubleCol) } }
     @Published var keepScreenOn: Bool { didSet { defaults.set(keepScreenOn, forKey: Key.keepScreenOn) } }
-    @Published private var standardAutoDarkMode: Bool { didSet { defaults.set(standardAutoDarkMode, forKey: Key.autoDarkMode) } }
     @Published private(set) var sessionAppearanceOverride: ColorScheme?
-    var autoDarkMode: Bool {
-        get { activeBookAppearance.map { $0.mode == .system } ?? standardAutoDarkMode }
-        set {
-            let currentIsDark = bookAppearanceIsDark
-            clearSessionAppearanceOverride()
-            if let isDark = currentIsDark {
-                updateBookAppearance { $0.mode = newValue ? .system : (isDark ? .night : .day) }
-            } else {
-                standardAutoDarkMode = newValue
-            }
+    /// 只读快捷判断：当前生效作用域是否处于「跟随系统」。
+    var autoDarkMode: Bool { activeAppearanceMode == .system }
+
+    /// 显式切换当前生效作用域的「自动深色（跟随系统）」。关闭时按当前生效明暗锁定为固定 `.night` / `.day`，
+    /// 配色主题槽与壁纸保持不变（画面不跳变）：单书 / 全局方案层用已解析的 `bookAppearanceIsDark`，
+    /// 默认层用调用方传入的真实系统明暗 `systemIsDark`。
+    func setAutoDarkMode(_ enabled: Bool, systemIsDark: Bool) {
+        clearSessionAppearanceOverride()
+        if let isDark = bookAppearanceIsDark {
+            updateBookAppearance { $0.mode = enabled ? .system : (isDark ? .night : .day) }
+        } else {
+            setStandardAppearanceMode(enabled ? .system : (systemIsDark ? .night : .day))
         }
     }
 
-    /// 供「设置 → 文本阅读」页面使用（无具体书籍绑定）：启用全局方案时同步全局方案的 `.system`，否则读写默认自动深色，互不覆盖。
+    /// 当前生效作用域（单书 / 全局方案优先，否则默认设置）的明暗模式。
+    var activeAppearanceMode: ReaderDayNightMode {
+        activeBookAppearance?.mode.readerDayNightMode ?? standardAppearanceMode
+    }
+
+    /// 当前生效作用域完整的独立外观选择，供 `ReaderAppearanceLibrary` 的唯一解析入口消费。
+    var activeAppearanceSelection: ReaderAppearanceSelection {
+        if let target = activeAppearanceTarget {
+            let profile = target.profile
+            if profile.wallpaperVersion != nil {
+                return ReaderAppearanceSelection(
+                    mode: profile.mode.readerDayNightMode,
+                    dayThemeIndex: profile.day.themeIndex,
+                    nightThemeIndex: profile.night.themeIndex,
+                    wallpaperIndex: profile.wallpaperIndex,
+                    wallpaperCustomID: profile.wallpaperCustomID,
+                    hasExplicitWallpaper: true
+                )
+            }
+            return ReaderAppearanceSelection(
+                mode: profile.mode.readerDayNightMode,
+                dayThemeIndex: profile.day.themeIndex,
+                nightThemeIndex: profile.night.themeIndex,
+                wallpaperIndex: nil,
+                wallpaperCustomID: nil,
+                hasExplicitWallpaper: false
+            )
+        }
+        return ReaderAppearanceSelection(
+            mode: standardAppearanceMode,
+            dayThemeIndex: standardDayThemeIndex,
+            nightThemeIndex: standardNightThemeIndex,
+            wallpaperIndex: standardWallpaperIndex,
+            wallpaperCustomID: standardWallpaperCustomID,
+            hasExplicitWallpaper: true
+        )
+    }
+
+    /// 供「设置 → 文本阅读」页面使用（无具体书籍绑定）：启用全局方案时同步全局方案的 `.system`，否则读写默认设置，互不覆盖。
     var globalOrStandardAutoDarkMode: Bool {
         if hasEnabledGlobalAppearance, let global = globalAppearance {
             return global.mode == .system
         }
-        return standardAutoDarkMode
+        return standardAppearanceMode == .system
     }
 
     func setGlobalOrStandardAutoDarkMode(_ enabled: Bool, systemIsDark: Bool) {
@@ -1472,8 +1608,117 @@ final class ReaderPreferencesStore: ObservableObject {
             global.mode = nextMode
             try? storeGlobalAppearance(global)
         } else {
-            standardAutoDarkMode = enabled
+            setStandardAppearanceMode(enabled ? .system : (systemIsDark ? .night : .day))
         }
+    }
+
+    /// 切换日 / 夜：只改明暗模式，配色主题按模式各自记忆，壁纸与排版保持不变。
+    /// 跟随系统时仅写入会话覆盖，不修改持久偏好。
+    func toggleStandardDayNight() {
+        switch standardAppearanceMode {
+        case .day: setStandardAppearanceMode(.night)
+        case .night: setStandardAppearanceMode(.day)
+        // 走到这里的 `.system` 只可能是非跟随路径（PDF 原版图片版面，systemScheme 为 nil），
+        // 该场景按日间解析；首次切换应进入夜间，而不是原地写回 `.day` 造成第一次点击无变化。
+        case .system: setStandardAppearanceMode(.night)
+        }
+    }
+
+    /// 在阅读器面板里显式选择 日间 / 夜间 / 跟随系统。
+    func setAppearanceMode(_ mode: ReaderDayNightMode) {
+        clearSessionAppearanceOverride()
+        if activeAppearanceTarget != nil {
+            updateBookAppearance { profile in
+                self.migratingLegacyProfileIfNeeded(&profile)
+                profile.mode = mode.profileMode
+            }
+        } else {
+            setStandardAppearanceMode(mode)
+        }
+    }
+
+    /// 更新某个明暗模式对应的配色主题槽；默认同时清空壁纸（选择纯色主题 = 纯色外观）。
+    @discardableResult
+    func applyColorThemeSelection(
+        index: Int,
+        isDark: Bool,
+        customID: String?,
+        clearsWallpaper: Bool = true
+    ) -> Bool {
+        if activeAppearanceTarget != nil {
+            guard let currentIsDark = bookAppearanceIsDark, currentIsDark == isDark else { return false }
+            updateBookAppearance { profile in
+                self.migratingLegacyProfileIfNeeded(&profile)
+                profile[isDark].themeIndex = index
+                profile[isDark].customThemeID = customID
+                if clearsWallpaper {
+                    profile.wallpaperIndex = nil
+                    profile.wallpaperCustomID = nil
+                }
+            }
+            return true
+        }
+        if isDark {
+            standardNightThemeCustomID = index < 0 ? customID : nil
+            if standardNightThemeIndex != index { standardNightThemeIndex = index } else { persistStandardAppearance() }
+        } else {
+            standardDayThemeCustomID = index < 0 ? customID : nil
+            if standardDayThemeIndex != index { standardDayThemeIndex = index } else { persistStandardAppearance() }
+        }
+        if clearsWallpaper { clearStandardWallpaper() }
+        return true
+    }
+
+    /// 只改壁纸槽：不改明暗模式、不改日间 / 夜间配色主题。
+    @discardableResult
+    func applyWallpaperSelection(index: Int?, customID: String?) -> Bool {
+        if activeAppearanceTarget != nil {
+            updateBookAppearance { profile in
+                self.migratingLegacyProfileIfNeeded(&profile)
+                profile.wallpaperIndex = index
+                profile.wallpaperCustomID = index == nil ? nil : customID
+            }
+            return true
+        }
+        standardWallpaperCustomID = index == nil ? nil : customID
+        if standardWallpaperIndex != index {
+            standardWallpaperIndex = index
+        } else {
+            persistStandardAppearanceWallpaper()
+        }
+        return true
+    }
+
+    /// 外部（如分享导入的 XMS 主题）写入前，把当前默认外观完整落到新键，避免半迁移状态。
+    func materializeStandardAppearanceForExternalWrite() {
+        persistStandardAppearance()
+    }
+
+    func recordQuickThemeUse(_ storageIndex: Int) {
+        ReaderQuickThemeHistory.recordUse(ofStorageIndex: storageIndex, in: defaults)
+    }
+
+    private func clearStandardWallpaper() {
+        standardWallpaperCustomID = nil
+        if standardWallpaperIndex != nil {
+            standardWallpaperIndex = nil
+        } else {
+            persistStandardAppearanceWallpaper()
+        }
+    }
+
+    private func setStandardAppearanceMode(_ mode: ReaderDayNightMode) {
+        if standardAppearanceMode != mode {
+            standardAppearanceMode = mode
+        } else {
+            persistStandardAppearance()
+        }
+    }
+
+    /// 旧版单书 / 全局方案（没有独立壁纸槽）在首次被新逻辑修改时转成新结构。
+    private func migratingLegacyProfileIfNeeded(_ profile: inout ReaderBookAppearanceProfile) {
+        guard profile.wallpaperVersion == nil else { return }
+        profile = ReaderAppearanceLibrary.shared.migratedProfileForStorage(profile)
     }
 
     func toggleSessionAppearanceIfFollowingSystem(isDark: Bool) -> Bool {
@@ -1558,9 +1803,14 @@ final class ReaderPreferencesStore: ObservableObject {
         let bookAppearanceGate = premiumGate ?? PremiumGate.current
         self.bookAppearanceGate = bookAppearanceGate
         allowsBookAppearance = bookAppearanceGate?.allows(.readerBookAppearance) ?? true
-        standardThemeIndex = defaults.integer(forKey: Key.themeIndex)
-        preferredNightThemeIndex = defaults.object(forKey: Key.preferredNightTheme) as? Int
-        previousThemeIndex = defaults.integer(forKey: Key.previousThemeIndex)
+        let initialAppearance = Self.resolvedStandardAppearance(from: defaults)
+        standardAppearanceMode = initialAppearance.mode
+        standardDayThemeIndex = initialAppearance.dayThemeIndex
+        standardNightThemeIndex = initialAppearance.nightThemeIndex
+        standardDayThemeCustomID = initialAppearance.dayThemeCustomID
+        standardNightThemeCustomID = initialAppearance.nightThemeCustomID
+        standardWallpaperIndex = initialAppearance.wallpaperIndex
+        standardWallpaperCustomID = initialAppearance.wallpaperCustomID
         standardLayout = Self.loadStandardLayout(
             from: defaults,
             deviceClass: Self.defaultDeviceClass,
@@ -1569,7 +1819,6 @@ final class ReaderPreferencesStore: ObservableObject {
         fanjianMode = defaults.integer(forKey: Key.fanjianMode)
         iPadDoubleCol = defaults.bool(forKey: Key.iPadDoubleCol)
         keepScreenOn = defaults.bool(forKey: Key.keepScreenOn)
-        standardAutoDarkMode = Self.storedAutoDarkMode(in: defaults)
         autoHideHomeIndicator = defaults.object(forKey: Key.autoHideHomeIndicator) as? Bool ?? true
         statusBarStatus = defaults.integer(forKey: Key.statusBarStatus)
         turnPageType = defaults.object(forKey: Key.turnPageType) as? Int ?? 0
@@ -1648,21 +1897,81 @@ final class ReaderPreferencesStore: ObservableObject {
         }
         themeRemovedUpdatesObservation = Self.themeRemovedUpdates.sink { [weak self] update in
             guard let self, self.defaults === update.defaults else { return }
-            if self.standardThemeIndex == update.removedIndex {
-                self.standardThemeIndex = update.fallbackIndex
+            if self.standardDayThemeIndex == update.removedIndex {
+                self.standardDayThemeCustomID = nil
+                self.standardDayThemeIndex = ReaderColorTheme.dayFallbackIndex
             }
-            if self.previousThemeIndex == update.removedIndex {
-                self.previousThemeIndex = 0
+            if self.standardNightThemeIndex == update.removedIndex {
+                self.standardNightThemeCustomID = nil
+                self.standardNightThemeIndex = ReaderColorTheme.nightFallbackIndex
             }
-            if self.preferredNightThemeIndex == update.removedIndex {
-                self.preferredNightThemeIndex = nil
+            if self.standardWallpaperIndex == update.removedIndex {
+                self.standardWallpaperCustomID = nil
+                self.standardWallpaperIndex = nil
             }
         }
     }
 
-    /// 阅读页右上角「自动深色」默认开启：从未修改过时按 true 处理，用户显式关闭后以落盘值为准。
-    private static func storedAutoDarkMode(in defaults: UserDefaults) -> Bool {
-        defaults.object(forKey: Key.autoDarkMode) as? Bool ?? true
+    /// 读取默认作用域的新版外观键；新键尚未写入时，按旧版单主题索引一次性迁移到新结构（不落盘，不覆盖旧键）。
+    private static func resolvedStandardAppearance(
+        from defaults: UserDefaults
+    ) -> (mode: ReaderDayNightMode, dayThemeIndex: Int, nightThemeIndex: Int,
+          wallpaperIndex: Int?, wallpaperCustomID: String?,
+          dayThemeCustomID: String?, nightThemeCustomID: String?) {
+        let storedWallpaper = defaults.object(forKey: Key.wallpaperIndex) as? Int
+        let storedWallpaperCustomID = defaults.string(forKey: Key.wallpaperCustomID)
+        let hasStoredAppearance = defaults.object(forKey: Key.appearanceMode) != nil
+            || defaults.object(forKey: Key.dayThemeIndex) != nil
+            || defaults.object(forKey: Key.nightThemeIndex) != nil
+        if hasStoredAppearance {
+            let mode = defaults.string(forKey: Key.appearanceMode)
+                .flatMap(ReaderDayNightMode.init(rawValue:)) ?? .system
+            let day = defaults.object(forKey: Key.dayThemeIndex) as? Int
+                ?? defaults.object(forKey: Key.themeIndex) as? Int ?? 0
+            let night = defaults.object(forKey: Key.nightThemeIndex) as? Int ?? ReaderColorTheme.nightFallbackIndex
+            let dayCustomID = day < 0 ? defaults.string(forKey: Key.dayThemeCustomID) : nil
+            let nightCustomID = night < 0 ? defaults.string(forKey: Key.nightThemeCustomID) : nil
+            return (mode, day, night, storedWallpaper, storedWallpaper == nil ? nil : storedWallpaperCustomID,
+                    dayCustomID, nightCustomID)
+        }
+
+        // 旧版单一 `reader.theme.index` 迁移：纯色主题归配色槽、整页纸张 / 自定义图片归壁纸槽。
+        let legacyIndex = defaults.object(forKey: Key.themeIndex) as? Int ?? 0
+        let legacyPrevious = defaults.object(forKey: Key.previousThemeIndex) as? Int
+        let legacyPreferredNight = defaults.object(forKey: Key.preferredNightTheme) as? Int
+        let autoDark = defaults.object(forKey: Key.autoDarkMode) as? Bool ?? true
+        let library = ReaderAppearanceLibrary.shared
+        let current = library.legacyClassification(of: legacyIndex)
+        let previous = legacyPrevious.map { library.legacyClassification(of: $0) }
+        let preferred = legacyPreferredNight.map { library.legacyClassification(of: $0) }
+
+        let mode: ReaderDayNightMode = autoDark ? .system : (current.isDark ? .night : .day)
+        let dayTheme: Int
+        if let palette = current.paletteIndex, !current.isDark {
+            dayTheme = palette
+        } else if let previous, !previous.isDark, let palette = previous.paletteIndex {
+            dayTheme = palette
+        } else {
+            dayTheme = ReaderColorTheme.dayFallbackIndex
+        }
+        let nightTheme: Int
+        if let palette = current.paletteIndex, current.isDark {
+            nightTheme = palette
+        } else if let preferred, preferred.isDark, let palette = preferred.paletteIndex {
+            nightTheme = palette
+        } else {
+            nightTheme = ReaderColorTheme.nightFallbackIndex
+        }
+        let wallpaperIndex = current.wallpaperIndex ?? storedWallpaper
+        let wallpaperCustomID: String?
+        if current.wallpaperIndex != nil {
+            wallpaperCustomID = current.wallpaperIndex.flatMap { $0 < 0 ? library.customThemeID(for: $0) : nil }
+        } else {
+            wallpaperCustomID = wallpaperIndex == nil ? nil : storedWallpaperCustomID
+        }
+        let dayCustomID = dayTheme < 0 ? library.customThemeID(for: dayTheme) : nil
+        let nightCustomID = nightTheme < 0 ? library.customThemeID(for: nightTheme) : nil
+        return (mode, dayTheme, nightTheme, wallpaperIndex, wallpaperCustomID, dayCustomID, nightCustomID)
     }
 
     /// 从本机 `UserDefaults` 读取当前有效标准排版并序列化为 JSON，供仅恢复阅读配色时补全缺失的本地 `reader.globalAppearance`。
@@ -1903,21 +2212,21 @@ final class ReaderPreferencesStore: ObservableObject {
         if standardLayout != latestLayout {
             standardLayout = latestLayout
         }
-        let latestThemeIndex = defaults.integer(forKey: Key.themeIndex)
-        if standardThemeIndex != latestThemeIndex {
-            standardThemeIndex = latestThemeIndex
+        let latest = Self.resolvedStandardAppearance(from: defaults)
+        if standardAppearanceMode != latest.mode {
+            standardAppearanceMode = latest.mode
         }
-        let latestPreviousThemeIndex = defaults.integer(forKey: Key.previousThemeIndex)
-        if previousThemeIndex != latestPreviousThemeIndex {
-            previousThemeIndex = latestPreviousThemeIndex
+        if standardDayThemeIndex != latest.dayThemeIndex {
+            standardDayThemeIndex = latest.dayThemeIndex
         }
-        let latestPreferredNight = defaults.object(forKey: Key.preferredNightTheme) as? Int
-        if preferredNightThemeIndex != latestPreferredNight {
-            preferredNightThemeIndex = latestPreferredNight
+        if standardNightThemeIndex != latest.nightThemeIndex {
+            standardNightThemeIndex = latest.nightThemeIndex
         }
-        let latestAutoDarkMode = Self.storedAutoDarkMode(in: defaults)
-        if standardAutoDarkMode != latestAutoDarkMode {
-            standardAutoDarkMode = latestAutoDarkMode
+        standardDayThemeCustomID = latest.dayThemeCustomID
+        standardNightThemeCustomID = latest.nightThemeCustomID
+        standardWallpaperCustomID = latest.wallpaperCustomID
+        if standardWallpaperIndex != latest.wallpaperIndex {
+            standardWallpaperIndex = latest.wallpaperIndex
         }
         syncPageTurnPreferencesFromDefaults()
         let latestGlobal = loadGlobalAppearance()
@@ -2002,28 +2311,25 @@ final class ReaderPreferencesStore: ObservableObject {
     ) -> ReaderBookAppearanceDraft {
         syncStandardPreferencesFromDefaults()
         let latestLayout = Self.loadStandardLayout(from: defaults, deviceClass: Self.defaultDeviceClass)
-        let currentThemeIndex = defaults.object(forKey: Key.themeIndex) as? Int ?? standardThemeIndex
-        let selected = appearance.theme(for: currentThemeIndex)
-        let previous = appearance.theme(for: previousThemeIndex)
-        let day = selected.isDark ? appearance.bookAppearanceTheme(for: previous.storageIndex, isDark: false) : selected
-        let night = selected.isDark ? selected : (appearance.preferredNightPaper(for: self) ?? appearance.bookAppearanceTheme(for: 11, isDark: true))
-        let defaultMode: ReaderBookAppearanceProfile.Mode = standardAutoDarkMode
-            ? .system
-            : (selected.isDark ? .night : .day)
+        let day = appearance.normalizedThemeIndex(standardDayThemeIndex, isDark: false)
+        let night = appearance.normalizedThemeIndex(standardNightThemeIndex, isDark: true)
 
         let freshDefaultProfile = ReaderBookAppearanceProfile(
             enabled: false,
-            mode: defaultMode,
+            mode: standardAppearanceMode.profileMode,
             day: .init(
-                themeIndex: day.storageIndex,
-                customThemeID: appearance.customThemeID(for: day.storageIndex),
+                themeIndex: day,
+                customThemeID: appearance.customThemeID(for: day),
                 layout: latestLayout
             ),
             night: .init(
-                themeIndex: night.storageIndex,
-                customThemeID: appearance.customThemeID(for: night.storageIndex),
+                themeIndex: night,
+                customThemeID: appearance.customThemeID(for: night),
                 layout: latestLayout
-            )
+            ),
+            wallpaperIndex: standardWallpaperIndex,
+            wallpaperCustomID: standardWallpaperCustomID,
+            wallpaperVersion: 1
         )
 
         let storedGlobal = loadGlobalAppearance()
@@ -2035,7 +2341,10 @@ final class ReaderPreferencesStore: ObservableObject {
             enabled: false,
             mode: bookSeed.mode,
             day: bookSeed.day,
-            night: bookSeed.night
+            night: bookSeed.night,
+            wallpaperIndex: bookSeed.wallpaperIndex,
+            wallpaperCustomID: bookSeed.wallpaperCustomID,
+            wallpaperVersion: bookSeed.wallpaperVersion
         )
 
         let initialTab: ReaderBookAppearanceDraft.ScopeTab = (bookID != nil && storedBook?.enabled == true) ? .book : .global
@@ -2070,7 +2379,7 @@ final class ReaderPreferencesStore: ObservableObject {
         var didMutate = false
         if draft.globalProfile != draft.globalProfileAtOpen,
            (draft.globalProfileAtOpen != nil || draft.globalProfile.enabled) {
-            let stampedGlobal = Self.stampingCustomThemeIDs(on: draft.globalProfile, using: resolvedAppearance)
+            let stampedGlobal = Self.preparingProfileForStorage(draft.globalProfile, using: resolvedAppearance)
             try storeGlobalAppearance(stampedGlobal)
             didMutate = true
         }
@@ -2078,7 +2387,7 @@ final class ReaderPreferencesStore: ObservableObject {
         if let bookID = draft.bookID,
            draft.bookProfile != draft.bookProfileAtOpen,
            (draft.bookProfileAtOpen != nil || draft.bookProfile.enabled) {
-            let stampedBook = Self.stampingCustomThemeIDs(on: draft.bookProfile, using: resolvedAppearance)
+            let stampedBook = Self.preparingProfileForStorage(draft.bookProfile, using: resolvedAppearance)
             try storeBookAppearance(stampedBook, for: bookID)
             didMutate = true
         }
@@ -2088,15 +2397,14 @@ final class ReaderPreferencesStore: ObservableObject {
         }
     }
 
-    @discardableResult
-    func applyBookAppearanceTheme(_ selected: ReaderThemeOption) -> Bool {
-        guard let isDark = bookAppearanceIsDark else { return false }
-        updateBookAppearance {
-            $0[selected.isDark].themeIndex = selected.storageIndex
-            $0[selected.isDark].customThemeID = selected.isCustom ? selected.id : nil
-            if selected.isDark != isDark { $0.mode = selected.isDark ? .night : .day }
-        }
-        return true
+    /// 保存单书 / 全局方案前：把旧方案（无独立壁纸槽）迁移成新结构并补全自定义主题 ID。
+    static func preparingProfileForStorage(
+        _ profile: ReaderBookAppearanceProfile,
+        using appearance: ReaderAppearanceLibrary?
+    ) -> ReaderBookAppearanceProfile {
+        let library = appearance ?? .shared
+        let migrated = library.migratedProfileForStorage(profile)
+        return stampingCustomThemeIDs(on: migrated, using: appearance)
     }
 
     static func stampingCustomThemeIDs(
@@ -2113,6 +2421,13 @@ final class ReaderPreferencesStore: ObservableObject {
         }
         stamp(&resolved.day)
         stamp(&resolved.night)
+        if resolved.wallpaperVersion != nil, let wallpaperIndex = resolved.wallpaperIndex {
+            if wallpaperIndex >= 0 {
+                resolved.wallpaperCustomID = nil
+            } else if let matchedID = appearance?.customThemeID(for: wallpaperIndex) {
+                resolved.wallpaperCustomID = matchedID
+            }
+        }
         return resolved
     }
 
@@ -2144,7 +2459,233 @@ final class ReaderPreferencesStore: ObservableObject {
 
         fallback.dayFellBack = reconcile(&resolved.day, isDark: false)
         fallback.nightFellBack = reconcile(&resolved.night, isDark: true)
+
+        // 独立壁纸槽：内置壁纸索引跨设备不变；自定义壁纸（图片或纯色配色主题）按 UUID 重新匹配本机索引，找不到则回退为无壁纸。
+        if let wallpaperIndex = resolved.wallpaperIndex {
+            if wallpaperIndex >= 0 {
+                resolved.wallpaperCustomID = nil
+            } else if let customID = resolved.wallpaperCustomID,
+                      let matched = appearance?.importedTheme(matchingCustomThemeID: customID) {
+                resolved.wallpaperIndex = matched.storageIndex
+                resolved.wallpaperCustomID = matched.id.uuidString
+            } else {
+                resolved.wallpaperIndex = nil
+                resolved.wallpaperCustomID = nil
+                fallback.wallpaperFellBack = true
+            }
+        }
         return (resolved, fallback)
+    }
+
+    /// 默认作用域（未启用单书 / 全局方案时）的日 / 夜配色主题槽与壁纸槽跨设备恢复对账：
+    /// - 新格式包（含任一外观槽键）：内置索引各设备一致；自定义负索引按 UUID 重新匹配本机导入主题的索引，
+    ///   找不到时回退默认值并上报。新版备份中 `reader.wallpaper.version`（或配色槽键）表示壁纸槽已明确
+    ///   包含在本次恢复里：此时缺少 `reader.wallpaper.index` 记录即源设备「明确无壁纸」，需要清掉目标旧壁纸；
+    ///   完全不含外观槽键的恢复（如仅恢复排版）不触碰外观与壁纸。
+    /// - 旧格式包（只含 `reader.theme.index` / `tr_autoDarkModel`，不含任何新槽键）：即使目标设备已升级并
+    ///   落盘新槽，也按与首次升级相同的 `ReaderAppearanceLibrary.legacyClassification` 规则迁入新槽，
+    ///   并显式写入 `reader.wallpaper.version`，避免旧包恢复静默不生效。
+    static func reconcileStandardAppearanceForRestore(
+        in defaults: UserDefaults,
+        using appearance: ReaderAppearanceLibrary?,
+        incomingKeys: Set<String>
+    ) -> (dayFellBack: Bool, nightFellBack: Bool, wallpaperFellBack: Bool) {
+        let newAppearanceKeys: Set<String> = [
+            appearanceModeStorageKey, dayThemeIndexStorageKey, nightThemeIndexStorageKey,
+            dayThemeCustomIDStorageKey, nightThemeCustomIDStorageKey,
+            wallpaperIndexStorageKey, wallpaperCustomIDStorageKey, wallpaperVersionStorageKey
+        ]
+        let legacyAppearanceKeys: Set<String> = [themeIndexStorageKey, legacyAutoDarkModeStorageKey]
+        let incomingHasNewAppearance = !incomingKeys.isDisjoint(with: newAppearanceKeys)
+        let incomingHasLegacyAppearance = !incomingKeys.isDisjoint(with: legacyAppearanceKeys)
+
+        if !incomingHasNewAppearance {
+            guard incomingHasLegacyAppearance else { return (false, false, false) }
+            migrateLegacyAppearanceRestore(in: defaults, using: appearance ?? .shared)
+            return (false, false, false)
+        }
+
+        func reconcileTheme(indexKey: String, customIDKey: String, isDark: Bool, fallbackIndex: Int) -> Bool {
+            guard incomingKeys.contains(indexKey) || incomingKeys.contains(customIDKey) else { return false }
+            let incomingIndex = incomingKeys.contains(indexKey)
+                ? defaults.object(forKey: indexKey) as? Int : nil
+            guard let index = incomingIndex, index < 0 else {
+                if defaults.object(forKey: customIDKey) != nil { defaults.removeObject(forKey: customIDKey) }
+                return false
+            }
+            let customID = incomingKeys.contains(customIDKey)
+                ? defaults.string(forKey: customIDKey) : nil
+            if let customID,
+               let matched = appearance?.importedTheme(matchingCustomThemeID: customID),
+               matched.option.isDark == isDark,
+               matched.imageFileName == nil, matched.bundledImageName == nil {
+                defaults.set(matched.storageIndex, forKey: indexKey)
+                defaults.set(matched.id.uuidString, forKey: customIDKey)
+                return false
+            }
+            defaults.set(fallbackIndex, forKey: indexKey)
+            defaults.removeObject(forKey: customIDKey)
+            return true
+        }
+
+        let dayFellBack = reconcileTheme(
+            indexKey: dayThemeIndexStorageKey, customIDKey: dayThemeCustomIDStorageKey,
+            isDark: false, fallbackIndex: ReaderColorTheme.dayFallbackIndex
+        )
+        let nightFellBack = reconcileTheme(
+            indexKey: nightThemeIndexStorageKey, customIDKey: nightThemeCustomIDStorageKey,
+            isDark: true, fallbackIndex: ReaderColorTheme.nightFallbackIndex
+        )
+
+        // 新版外观备份自带明确的壁纸槽语义：版本键或任一配色槽键进入本次恢复即视为包含壁纸槽。
+        let wallpaperFellBack: Bool
+        defaults.set(1, forKey: wallpaperVersionStorageKey)
+        if incomingKeys.contains(wallpaperIndexStorageKey),
+           let index = defaults.object(forKey: wallpaperIndexStorageKey) as? Int {
+            if index >= 0 {
+                defaults.removeObject(forKey: wallpaperCustomIDStorageKey)
+                wallpaperFellBack = false
+            } else {
+                let customID = incomingKeys.contains(wallpaperCustomIDStorageKey)
+                    ? defaults.string(forKey: wallpaperCustomIDStorageKey) : nil
+                if let customID,
+                   let matched = appearance?.importedTheme(matchingCustomThemeID: customID) {
+                    defaults.set(matched.storageIndex, forKey: wallpaperIndexStorageKey)
+                    defaults.set(matched.id.uuidString, forKey: wallpaperCustomIDStorageKey)
+                    wallpaperFellBack = false
+                } else {
+                    defaults.removeObject(forKey: wallpaperIndexStorageKey)
+                    defaults.removeObject(forKey: wallpaperCustomIDStorageKey)
+                    wallpaperFellBack = true
+                }
+            }
+        } else {
+            // 包含壁纸槽的新版恢复却没有 index 记录：源设备明确无壁纸，清掉目标旧壁纸。
+            defaults.removeObject(forKey: wallpaperIndexStorageKey)
+            defaults.removeObject(forKey: wallpaperCustomIDStorageKey)
+            wallpaperFellBack = false
+        }
+        let incomingHasAppearanceSlots = incomingKeys.contains(appearanceModeStorageKey)
+            || incomingKeys.contains(dayThemeIndexStorageKey)
+            || incomingKeys.contains(nightThemeIndexStorageKey)
+            || incomingKeys.contains(dayThemeCustomIDStorageKey)
+            || incomingKeys.contains(nightThemeCustomIDStorageKey)
+        if incomingHasAppearanceSlots {
+            refreshLegacyMirrorKeys(in: defaults)
+        }
+        return (dayFellBack, nightFellBack, wallpaperFellBack)
+    }
+
+    /// 旧格式恢复包（仅旧键）迁入新版外观槽：纯色主题归配色槽、整页纸张 / 自定义图片归壁纸槽，
+    /// 与首次升级读取路径使用同一套 `legacyClassification` 规则；旧包未携带的值按旧版默认（主题 0、自动深色开启）。
+    private static func migrateLegacyAppearanceRestore(
+        in defaults: UserDefaults,
+        using library: ReaderAppearanceLibrary
+    ) {
+        let legacyIndex = defaults.object(forKey: themeIndexStorageKey) as? Int ?? 0
+        let autoDark = defaults.object(forKey: legacyAutoDarkModeStorageKey) as? Bool ?? true
+        let current = library.legacyClassification(of: legacyIndex)
+        let mode: ReaderDayNightMode = autoDark ? .system : (current.isDark ? .night : .day)
+        let dayThemeIndex: Int
+        if let palette = current.paletteIndex, !current.isDark {
+            dayThemeIndex = palette
+        } else {
+            dayThemeIndex = ReaderColorTheme.dayFallbackIndex
+        }
+        let nightThemeIndex: Int
+        if let palette = current.paletteIndex, current.isDark {
+            nightThemeIndex = palette
+        } else {
+            nightThemeIndex = ReaderColorTheme.nightFallbackIndex
+        }
+        let wallpaperIndex = current.wallpaperIndex
+        writeStandardAppearanceSlots(
+            mode: mode,
+            dayThemeIndex: dayThemeIndex,
+            nightThemeIndex: nightThemeIndex,
+            dayCustomID: dayThemeIndex < 0 ? library.customThemeID(for: dayThemeIndex) : nil,
+            nightCustomID: nightThemeIndex < 0 ? library.customThemeID(for: nightThemeIndex) : nil,
+            wallpaperIndex: wallpaperIndex,
+            wallpaperCustomID: wallpaperIndex.flatMap { $0 < 0 ? library.customThemeID(for: $0) : nil },
+            in: defaults
+        )
+    }
+
+    /// 落盘默认作用域完整的外观槽：新槽键 + 显式壁纸版本标记 + 旧版镜像键（兼容旧版本读取）。
+    private static func writeStandardAppearanceSlots(
+        mode: ReaderDayNightMode,
+        dayThemeIndex: Int,
+        nightThemeIndex: Int,
+        dayCustomID: String?,
+        nightCustomID: String?,
+        wallpaperIndex: Int?,
+        wallpaperCustomID: String?,
+        in defaults: UserDefaults
+    ) {
+        defaults.set(mode.rawValue, forKey: appearanceModeStorageKey)
+        defaults.set(dayThemeIndex, forKey: dayThemeIndexStorageKey)
+        defaults.set(nightThemeIndex, forKey: nightThemeIndexStorageKey)
+        writeStandardThemeCustomID(dayCustomID, index: dayThemeIndex, key: dayThemeCustomIDStorageKey, in: defaults)
+        writeStandardThemeCustomID(nightCustomID, index: nightThemeIndex, key: nightThemeCustomIDStorageKey, in: defaults)
+        writeStandardWallpaperSlot(index: wallpaperIndex, customID: wallpaperCustomID, in: defaults)
+        refreshLegacyMirrorKeys(
+            mode: mode, dayThemeIndex: dayThemeIndex, nightThemeIndex: nightThemeIndex, in: defaults
+        )
+    }
+
+    private static func writeStandardThemeCustomID(
+        _ customID: String?,
+        index: Int,
+        key: String,
+        in defaults: UserDefaults
+    ) {
+        if index < 0, let customID, !customID.isEmpty {
+            defaults.set(customID, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    private static func writeStandardWallpaperSlot(
+        index: Int?,
+        customID: String?,
+        in defaults: UserDefaults
+    ) {
+        // 版本标记让备份能区分「新版明确无壁纸」与「未包含该设置」。
+        defaults.set(1, forKey: wallpaperVersionStorageKey)
+        if let index {
+            defaults.set(index, forKey: wallpaperIndexStorageKey)
+            if index < 0, let customID, !customID.isEmpty {
+                defaults.set(customID, forKey: wallpaperCustomIDStorageKey)
+            } else {
+                defaults.removeObject(forKey: wallpaperCustomIDStorageKey)
+            }
+        } else {
+            defaults.removeObject(forKey: wallpaperIndexStorageKey)
+            defaults.removeObject(forKey: wallpaperCustomIDStorageKey)
+        }
+    }
+
+    private static func refreshLegacyMirrorKeys(
+        mode: ReaderDayNightMode,
+        dayThemeIndex: Int,
+        nightThemeIndex: Int,
+        in defaults: UserDefaults
+    ) {
+        defaults.set(mode == .night ? nightThemeIndex : dayThemeIndex, forKey: themeIndexStorageKey)
+        defaults.set(mode == .system, forKey: legacyAutoDarkModeStorageKey)
+    }
+
+    private static func refreshLegacyMirrorKeys(in defaults: UserDefaults) {
+        let mode = defaults.string(forKey: appearanceModeStorageKey)
+            .flatMap(ReaderDayNightMode.init(rawValue:)) ?? .system
+        let dayThemeIndex = defaults.object(forKey: dayThemeIndexStorageKey) as? Int
+            ?? defaults.object(forKey: themeIndexStorageKey) as? Int ?? 0
+        let nightThemeIndex = defaults.object(forKey: nightThemeIndexStorageKey) as? Int
+            ?? ReaderColorTheme.nightFallbackIndex
+        refreshLegacyMirrorKeys(
+            mode: mode, dayThemeIndex: dayThemeIndex, nightThemeIndex: nightThemeIndex, in: defaults
+        )
     }
 
     func toggleBookAppearance() -> Bool {

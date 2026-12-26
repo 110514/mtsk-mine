@@ -1,73 +1,123 @@
 import SwiftUI
 
-/// 所有皮肤共享背景列表和操作，选用背景由阅读器交给外观库校验。
+/// 所有皮肤共享的「主题与背景」面板：顶部切换 日间 / 夜间 / 跟随系统；
+/// 下方「纯色」列出全部配色主题（当前生效明暗的一组在前，另一明暗的一组随后，另有「纸张 / 我的图片」独立壁纸）。
+/// 日 / 夜两组壁纸互通：另一明暗的纯色主题作为纯色壁纸落入日夜共用壁纸槽，按当前模式浓度适配后预览与生效。
 struct ReaderThemePanel: View {
-    let selectedTheme: ReaderThemeOption
-    let themeOptions: [ReaderThemeOption]
+    @ObservedObject var appearance: ReaderAppearanceLibrary
+    @ObservedObject var preferences: ReaderPreferencesStore
+    /// 当前生效明暗（已含跟随系统与会话覆盖）。
+    let isDark: Bool
     var scopeNotice: String? = nil
-    let onSelectTheme: (ReaderThemeOption) -> Void
-    let onOpenBackgroundManager: () -> Void
+    /// 是否提供「跟随系统」模式选项；PDF 原版图片版面不跟随系统，隐藏该选项避免误解。
+    var allowsFollowSystem: Bool = true
+    let onSelectColorTheme: (ReaderColorTheme) -> Void
+    let onSelectWallpaper: (ReaderWallpaper) -> Void
+    var onSelectMode: ((ReaderDayNightMode) -> Void)? = nil
     var onError: ((String) -> Void)? = nil
-    let onToggleDayNight: () -> Void
-    let onOpenTypography: () -> Void
-    let onOpenMore: () -> Void
 
     var body: some View {
-        let paperIDs = Set(ReaderThemeOption.dengxiaPaperIDs + ReaderThemeOption.yelanPaperIDs)
+        let selection = preferences.activeAppearanceSelection
+        let rawPaletteIndex = isDark ? selection.nightThemeIndex : selection.dayThemeIndex
+        let activePaletteIndex = appearance.normalizedThemeIndex(rawPaletteIndex, isDark: isDark)
+        let selectedWallpaperIndex = resolvedSelectedWallpaperIndex(selection)
+        let modeOptions: [(value: ReaderDayNightMode, title: String)] = (allowsFollowSystem
+            ? ReaderDayNightMode.allCases
+            : ReaderDayNightMode.allCases.filter { $0 != .system })
+            .map { ($0, $0.title) }
+        let currentMode = preferences.activeAppearanceMode
+        // 不提供「跟随系统」时，模式停留在 `.system` 的画面按日间解析，选中态显示为「日间」。
+        let displayedMode: ReaderDayNightMode = (!allowsFollowSystem && currentMode == .system) ? .day : currentMode
         VStack(spacing: 0) {
-            backgroundManagementButton
+            if let onSelectMode {
+                AppSegmentedControl(
+                    options: modeOptions,
+                    selection: Binding(
+                        get: { displayedMode },
+                        set: { onSelectMode($0) }
+                    ),
+                    style: .readerChrome,
+                    height: 34,
+                    accessibilityIdentifier: "reader.appearance.mode"
+                )
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+            }
             ReaderBackgroundGrid(
-                selected: selectedTheme,
-                papers: themeOptions.filter { paperIDs.contains($0.id) },
-                plain: themeOptions.filter { !$0.isCustom && !paperIDs.contains($0.id) },
-                imported: themeOptions.filter { $0.isCustom },
-                onSelect: onSelectTheme,
+                selectedColorThemeIndex: selectedWallpaperIndex == nil ? activePaletteIndex : nil,
+                selectedWallpaperIndex: selectedWallpaperIndex,
+                colorThemes: colorThemeItems(paletteIndex: rawPaletteIndex, isDark: isDark),
+                papers: wallpaperItems(paletteIndex: rawPaletteIndex, isDark: isDark, custom: false),
+                imported: wallpaperItems(paletteIndex: rawPaletteIndex, isDark: isDark, custom: true),
+                onSelectColorTheme: onSelectColorTheme,
+                onSelectWallpaper: onSelectWallpaper,
                 scopeNotice: scopeNotice,
                 onError: onError
             )
-            toolbarBody
         }
         .background(ReaderSettingsStyle.panelBackground)
     }
 
-    private var backgroundManagementButton: some View {
-        Button("导入与管理自定义背景", systemImage: "square.and.arrow.down", action: onOpenBackgroundManager)
-            .appChromeFont(size: 14)
-            .foregroundStyle(ReaderSettingsStyle.accent)
-            .padding(AppSpacing.compact)
-            .frame(maxWidth: .infinity)
-            .accessibilityIdentifier("reader.appearance.manageBackgrounds")
+    private func resolvedSelectedWallpaperIndex(_ selection: ReaderAppearanceSelection) -> Int? {
+        if selection.hasExplicitWallpaper { return selection.wallpaperIndex }
+        return appearance.legacyProfileWallpaper(
+            dayThemeIndex: selection.dayThemeIndex,
+            nightThemeIndex: selection.nightThemeIndex,
+            mode: selection.mode
+        )
     }
 
-    private var toolbarBody: some View {
-        VStack(spacing: 0) {
-            ReaderSettingsDivider()
-
-            HStack(spacing: 0) {
-                ReaderToolbarTextButton(title: "白天", isSelected: !selectedTheme.isDark) {
-                    if selectedTheme.isDark { onToggleDayNight() }
-                }
-                ReaderSettingsVerticalDivider()
-                ReaderToolbarTextButton(title: "夜间", isSelected: selectedTheme.isDark) {
-                    if !selectedTheme.isDark { onToggleDayNight() }
-                }
-                ReaderSettingsVerticalDivider()
-                ReaderToolbarTextButton(title: "排版", isSelected: false, action: onOpenTypography)
-                ReaderSettingsVerticalDivider()
-                ReaderToolbarTextButton(title: "更多", isSelected: false, action: onOpenMore)
+    /// 纯色页列出全部配色主题：当前生效明暗在前（选中即写入该模式主题槽，原样预览），
+    /// 另一明暗随后（选中即成为日夜共用的纯色壁纸，预览按当前模式浓度叠在配色底色上）。
+    private func colorThemeItems(paletteIndex: Int, isDark: Bool) -> [ReaderBackgroundGrid.Item] {
+        let ordered = appearance.colorThemes(for: isDark) + appearance.colorThemes(for: !isDark)
+        return ordered.map { theme in
+            let option: ReaderThemeOption
+            if theme.isDark == isDark {
+                option = theme.option
+            } else {
+                option = appearance.previewAppearance(
+                    paletteIndex: paletteIndex,
+                    wallpaper: ReaderWallpaper(solidColorTheme: theme),
+                    isDark: isDark
+                ).option
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-        }
-        .frame(maxWidth: .infinity)
-        .background(ReaderSettingsStyle.panelBackground)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(ReadingChromeStyle.wellFill)
-                .frame(height: 1)
+            let imported = theme.isCustom
+                ? appearance.themes.first(where: { $0.storageIndex == theme.storageIndex })
+                : nil
+            return ReaderBackgroundGrid.Item(
+                id: "color-\(theme.storageIndex)",
+                storageIndex: theme.storageIndex,
+                option: option,
+                title: theme.title,
+                requiresPro: theme.requiresPro,
+                kind: .colorTheme(theme),
+                importedTheme: imported
+            )
         }
     }
 
+    private func wallpaperItems(paletteIndex: Int, isDark: Bool, custom: Bool) -> [ReaderBackgroundGrid.Item] {
+        appearance.imageWallpapers(custom: custom).map { wallpaper in
+            let preview = appearance.previewAppearance(
+                paletteIndex: paletteIndex,
+                wallpaper: wallpaper,
+                isDark: isDark
+            )
+            let imported = wallpaper.isCustom
+                ? appearance.themes.first(where: { $0.storageIndex == wallpaper.storageIndex })
+                : nil
+            return ReaderBackgroundGrid.Item(
+                id: "wallpaper-\(wallpaper.storageIndex)",
+                storageIndex: wallpaper.storageIndex,
+                option: preview.option,
+                title: wallpaper.title,
+                requiresPro: wallpaper.requiresPro,
+                kind: .wallpaper(wallpaper),
+                importedTheme: imported
+            )
+        }
+    }
 }
 
 /// 字体面板：新版为带样张的字体卡片，经典为列表行。原在线 `readerFontDrawer` 抽出，

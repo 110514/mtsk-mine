@@ -88,19 +88,71 @@ struct MeTabView: View {
         showsDockHeader && HomeHeaderAppearanceKind.active.hasTransparentPageBackground
     }
 
+    /// 嵌入设置页的表层底色：灯下透明透出首页底图，其余主题沿用列表画布色（顶栏区域与 List 同底色）。
+    private var settingsSurfaceBackground: Color {
+        if settingsSurfaceTransparent { return .clear }
+        return AppSkinLayout.active.listSurface.isInk ? InkPaper.canvas : InkPaper.groupedCanvas
+    }
+
     var body: some View {
-        List {
+        Group {
             if showsDockHeader {
-                Section {
-                    // 具名顶栏避免手势每帧重建 AnyView；insetGrouped 首节默认自带约 16pt 顶部留白，相减对齐其余三页顶栏高度。
-                    HomeDockHeader(title: String(localized: "设置"), horizontalPadding: 4)
-                        .padding(.top, max(0, topContentInset - 16))
-                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
+                VStack(spacing: 0) {
+                    // 与书架 / 发现 / 统计页同一个 HomeDockHeader：左边距 24pt、安全区顶部 + 8pt，保证大字对齐。
+                    HomeDockHeader(title: String(localized: "设置"), horizontalPadding: 24)
+                        .padding(.bottom, 6)
+                    settingsListContent
+                }
+            } else {
+                settingsListContent
+            }
+        }
+        .background(settingsSurfaceBackground)
+        .compatibleNestedNavigationDestination(item: $selectedDestination) { destination in
+            destinationView(for: destination)
+        }
+        .sheet(isPresented: $showsDictionaryRules) { ReaderDictionaryRulesView() }
+        .task {
+            await viewModel.loadSummary()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .appConfigurationDidImport)) { _ in
+            // 导入配置只改了 UserDefaults，后台任务不会自己重排——这里补一次。
+            rescheduleBackgroundTasksAfterConfigurationChange()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .appConfigurationDidReset)) { _ in
+            // 恢复默认配置后，后台任务同样需要按新的设置重新安排。
+            rescheduleBackgroundTasksAfterConfigurationChange()
+        }
+        .onAppear {
+            guard let initialDestination = initialDestination else { return }
+            if usesRootRouteNavigation { openRoute(.meDestination(initialDestination)) }
+            else if selectedDestination == nil { selectedDestination = initialDestination }
+        }
+        .alert("提示", isPresented: Binding(
+            get: {
+                selectedDestination != .cloudBackup
+                    && selectedDestination != .cacheManagement
+                    && viewModel.actionMessage != nil
+            },
+            set: { newValue in
+                if !newValue {
+                    viewModel.dismissMessage()
                 }
             }
+        )) {
+            Button("知道了", role: .cancel) {
+                viewModel.dismissMessage()
+            }
+        } message: {
+            Text(viewModel.actionMessage ?? "")
+        }
+        .pageLifecycleLog("MeTabView") {
+            "destination=\(selectedDestination?.rawValue ?? "root")"
+        }
+    }
 
+    private var settingsListContent: some View {
+        List {
             if PremiumAvailability.isEntryVisible() {
                 PremiumEntrySection(store: container.entitlementStore)
             }
@@ -223,47 +275,6 @@ struct MeTabView: View {
             bottomSafeAreaInset: bottomSafeAreaInset,
             transparentSurface: settingsSurfaceTransparent
         ))
-        .compatibleNestedNavigationDestination(item: $selectedDestination) { destination in
-            destinationView(for: destination)
-        }
-        .sheet(isPresented: $showsDictionaryRules) { ReaderDictionaryRulesView() }
-        .task {
-            await viewModel.loadSummary()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .appConfigurationDidImport)) { _ in
-            // 导入配置只改了 UserDefaults，后台任务不会自己重排——这里补一次。
-            rescheduleBackgroundTasksAfterConfigurationChange()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .appConfigurationDidReset)) { _ in
-            // 恢复默认配置后，后台任务同样需要按新的设置重新安排。
-            rescheduleBackgroundTasksAfterConfigurationChange()
-        }
-        .onAppear {
-            guard let initialDestination = initialDestination else { return }
-            if usesRootRouteNavigation { openRoute(.meDestination(initialDestination)) }
-            else if selectedDestination == nil { selectedDestination = initialDestination }
-        }
-        .alert("提示", isPresented: Binding(
-            get: {
-                selectedDestination != .cloudBackup
-                    && selectedDestination != .cacheManagement
-                    && viewModel.actionMessage != nil
-            },
-            set: { newValue in
-                if !newValue {
-                    viewModel.dismissMessage()
-                }
-            }
-        )) {
-            Button("知道了", role: .cancel) {
-                viewModel.dismissMessage()
-            }
-        } message: {
-            Text(viewModel.actionMessage ?? "")
-        }
-        .pageLifecycleLog("MeTabView") {
-            "destination=\(selectedDestination?.rawValue ?? "root")"
-        }
     }
 
     private func rescheduleBackgroundTasksAfterConfigurationChange() {
@@ -313,6 +324,7 @@ private struct MeTabChromeModifier: ViewModifier {
     let topContentInset: CGFloat
     let bottomSafeAreaInset: CGFloat
     let transparentSurface: Bool
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     func body(content: Content) -> some View {
         applyNav(applySurface(applyEmbed(content)))
@@ -321,9 +333,9 @@ private struct MeTabChromeModifier: ViewModifier {
     @ViewBuilder
     private func applyEmbed<V: View>(_ view: V) -> some View {
         if hasScrollHeader {
+            // 沿用合并前设置页的 List 布局：让 List 遵循系统安全区，不再叠 ignoresSafeArea / 顶部 contentMargins；
+            // 否则嵌入 TabView 的 List 在抽屉推挤（offset / scaleEffect）时会反复重排内容，而不是整页一起移动。
             applyScrollMargins(view)
-                .ignoresSafeArea(.container, edges: Edge.Set([.top, .bottom]))
-                .hideTopScrollEdgeWhenImmersive(topContentInset > 0)
         } else {
             view
         }
@@ -333,7 +345,6 @@ private struct MeTabChromeModifier: ViewModifier {
     private func applyScrollMargins<V: View>(_ view: V) -> some View {
         if #available(iOS 17.0, *) {
             view
-                .contentMargins(.top, 0, for: .scrollContent)
                 .contentMargins(.bottom, bottomSafeAreaInset, for: .scrollContent)
         } else {
             view
@@ -343,10 +354,38 @@ private struct MeTabChromeModifier: ViewModifier {
     @ViewBuilder
     private func applySurface<V: View>(_ view: V) -> some View {
         if transparentSurface {
-            let sized = view.appReadableWidth(AppWideLayout.listWidth)
-            if #available(iOS 16.0, *) { sized.scrollContentBackground(.hidden) } else { sized }
+            // 隐藏滚动背景直接作用在 List 上，再交给宽度约束与裁剪，避免嵌入 TabView 页面后行卡片向右侧溢出。
+            widthCapped(hidingScrollBackground(view))
+        } else if AppSkinLayout.active.listSurface.isInk {
+            widthCapped(hidingScrollBackground(view))
+                .appCanvasBackgroundCompat(InkPaper.canvas, legacyOnIOS15: false)
         } else {
-            view.appSettingsSurface()
+            widthCapped(view)
+                .appCanvasBackgroundCompat(InkPaper.groupedCanvas, legacyOnIOS15: false)
+        }
+    }
+
+    /// 嵌入首页的主题列表隐藏系统滚动背景（iOS 16+）；低版本保持系统默认背景。
+    @ViewBuilder
+    private func hidingScrollBackground<V: View>(_ view: V) -> some View {
+        if #available(iOS 16.0, *) {
+            view.scrollContentBackground(.hidden)
+        } else {
+            view
+        }
+    }
+
+    /// 宽屏（iPad）用共享的可读宽度约束并居中，再裁剪防止嵌入 TabView 时行卡片向右溢出；手机等紧凑宽度直接填满。
+    @ViewBuilder
+    private func widthCapped<V: View>(_ view: V) -> some View {
+        if horizontalSizeClass == .regular {
+            view
+                .appReadableWidth(AppWideLayout.listWidth)
+                .clipped()
+        } else {
+            view
+                .frame(maxWidth: .infinity)
+                .clipped()
         }
     }
 
@@ -446,20 +485,27 @@ private struct ReaderSettingsPage: View {
     @ObservedObject private var presetStore = ReaderLayoutPresetStore.shared
     @StateObject private var appearancePreferences = ReaderPreferencesStore()
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
     @Environment(\.windowMetrics) private var windowMetrics
     @State private var appearanceManagerMode: ReaderAppearanceManagerMode?
     @State private var globalAppearanceDraft: ReaderBookAppearanceDraft?
     @State private var typographyEditorPresentation: TypographyEditorPresentation?
     @State private var paywallFeature: PremiumFeature?
     @State private var themeSelectionTask: Task<Void, Never>?
-    @AppStorage("reader.theme.index") private var themeIndex = 0
     @AppStorage("fanjianZi") private var fanjianMode = 0
     @AppStorage("tr_iPadDoubleCol") private var iPadDoubleCol = false
     @AppStorage("changLiang") private var keepScreenOn = false
+    @AppStorage(ReaderTimedKeepScreenOn.storageKey) private var keepScreenOnMinutes = 0
     @AppStorage("tr_autoHomeIndicator") private var autoHideHomeIndicator = true
     @AppStorage("reader.page.turn.animation") private var pageTurnAnimationEnabled = true
     @AppStorage(ReaderPreferencesStore.followsSystemReduceMotionKey) private var followsSystemReduceMotion = true
     @AppStorage(ReaderPrefetchPolicy.forwardCountKey) private var prefetchForwardCount = ReaderPrefetchPolicy.normalForwardCount
+
+    /// 阅读外观的系统明暗以真实显示外观为准（外壳外观模式被固定为日间/夜间时，
+    /// `colorScheme` 是外壳明暗而非系统明暗）；无探针值时回退当前环境明暗。
+    private var readingSystemColorScheme: ColorScheme {
+        readerSystemColorScheme ?? colorScheme
+    }
 
     private var readerInteractionRowLabel: some View {
         HStack {
@@ -467,6 +513,52 @@ private struct ReaderSettingsPage: View {
             Spacer()
             Text("滑动、点击与选字").font(.subheadline).foregroundStyle(.secondary)
         }
+    }
+
+    /// 「阅读时屏幕常亮」下方的限时常亮选项：与常亮开关互斥，开关开启时置灰不可交互。
+    private var keepScreenOnDurationRow: some View {
+        let isDisabled = keepScreenOn
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                ForEach(ReaderTimedKeepScreenOn.minuteChoices, id: \.self) { minutes in
+                    let isSelected = !isDisabled && keepScreenOnMinutes == minutes
+                    Button {
+                        AppHaptics.light()
+                        if keepScreenOnMinutes == minutes {
+                            keepScreenOnMinutes = 0
+                        } else {
+                            keepScreenOn = false
+                            keepScreenOnMinutes = minutes
+                        }
+                    } label: {
+                        Text("\(minutes) 分钟")
+                            .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(isSelected ? Color.accentColor.opacity(0.14) : Color(.secondarySystemFill))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isDisabled)
+                    .accessibilityIdentifier("reader.settings.keepScreenOn.minutes.\(minutes)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .opacity(isDisabled ? 0.38 : 1)
+            Text(isDisabled
+                 ? "已开启「阅读时屏幕常亮」，限时选项暂不生效。"
+                 : "限时保持屏幕常亮，到时间后恢复自动锁屏；再点一次可取消。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
     }
 
     private var activePresetSummary: String {
@@ -491,11 +583,50 @@ private struct ReaderSettingsPage: View {
         let context = ReaderLivePreviewContextFactory.sample(
             viewportSize: windowMetrics.size,
             safeAreaInsets: ReaderViewportLayout.currentWindowSafeAreaInsets(),
-            theme: appearance.theme(for: appearancePreferences.themeIndex),
+            theme: appearance.readingTheme(for: appearancePreferences, systemScheme: readingSystemColorScheme),
             allowsDoubleColumn: iPadDoubleCol,
             turnPageType: appearancePreferences.turnPageType
         )
         typographyEditorPresentation = TypographyEditorPresentation(context: context)
+    }
+
+    /// 设置页「默认日间 / 夜间主题」：只改默认作用域的对应模式主题槽，不改明暗模式、不清空默认壁纸。
+    private func selectDefaultColorTheme(_ index: Int, isDark: Bool) {
+        guard let theme = appearance.colorThemes(for: isDark).first(where: { $0.storageIndex == index }) else { return }
+        themeSelectionTask?.cancel()
+        themeSelectionTask = Task {
+            do {
+                if theme.requiresPro { try await appearance.requireWallpaperAccess() }
+                _ = appearancePreferences.applyColorThemeSelection(
+                    index: theme.storageIndex,
+                    isDark: isDark,
+                    customID: theme.isCustom ? theme.customThemeID : nil,
+                    clearsWallpaper: false
+                )
+                appearancePreferences.recordQuickThemeUse(theme.storageIndex)
+            } catch is CancellationError {
+            } catch let required as PremiumRequiredError {
+                paywallFeature = required.feature
+            } catch {}
+        }
+    }
+
+    private static let noWallpaperTag = -9_999
+
+    private func selectDefaultWallpaper(_ index: Int) {
+        themeSelectionTask?.cancel()
+        themeSelectionTask = Task {
+            do {
+                if index == Self.noWallpaperTag {
+                    _ = appearancePreferences.applyWallpaperSelection(index: nil, customID: nil)
+                } else if let wallpaper = appearance.wallpapers.first(where: { $0.storageIndex == index }) {
+                    _ = try await appearance.selectWallpaper(wallpaper, for: appearancePreferences)
+                }
+            } catch is CancellationError {
+            } catch let required as PremiumRequiredError {
+                paywallFeature = required.feature
+            } catch {}
+        }
     }
 
     private var fontNameBinding: Binding<String> {
@@ -518,7 +649,7 @@ private struct ReaderSettingsPage: View {
                         do {
                             globalAppearanceDraft = try await appearancePreferences.editGlobalAppearance(
                                 using: appearance,
-                                systemIsDark: colorScheme == .dark
+                                systemIsDark: readingSystemColorScheme == .dark
                             )
                         } catch is CancellationError {
                         } catch let required as PremiumRequiredError {
@@ -534,31 +665,46 @@ private struct ReaderSettingsPage: View {
                     }
                 }
                 .accessibilityIdentifier("reader.settings.globalAppearance")
-                Picker("默认背景", selection: Binding(
-                    get: { appearance.theme(for: themeIndex).storageIndex },
+                Picker("日间主题", selection: Binding(
+                    get: { appearancePreferences.standardDayThemeIndex },
                     set: { nextIndex in
-                        let option = appearance.theme(for: nextIndex)
-                        guard option.storageIndex != themeIndex else { return }
-                        themeSelectionTask?.cancel()
-                        themeSelectionTask = Task {
-                            do {
-                                try await appearance.requireThemeSelection(option)
-                                themeIndex = option.storageIndex
-                            } catch is CancellationError {
-                            } catch let required as PremiumRequiredError {
-                                paywallFeature = required.feature
-                            } catch {}
-                        }
+                        guard nextIndex != appearancePreferences.standardDayThemeIndex else { return }
+                        selectDefaultColorTheme(nextIndex, isDark: false)
                     }
                 )) {
-                    ForEach(appearance.themeOptions) { option in
-                        Text(option.title).tag(option.storageIndex)
+                    ForEach(appearance.colorThemes(for: false)) { theme in
+                        Text(theme.title).tag(theme.storageIndex)
                     }
                 }
                 .pickerStyle(.menu)
                 .accessibilityIdentifier("reader.settings.defaultBackground")
-                Button("自定义背景与 XMS 主题") { appearanceManagerMode = .backgrounds }
-                    .accessibilityIdentifier("reader.settings.manageBackgrounds")
+                Picker("夜间主题", selection: Binding(
+                    get: { appearancePreferences.standardNightThemeIndex },
+                    set: { nextIndex in
+                        guard nextIndex != appearancePreferences.standardNightThemeIndex else { return }
+                        selectDefaultColorTheme(nextIndex, isDark: true)
+                    }
+                )) {
+                    ForEach(appearance.colorThemes(for: true)) { theme in
+                        Text(theme.title).tag(theme.storageIndex)
+                    }
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("reader.settings.defaultNightTheme")
+                Picker("默认壁纸（日夜共用）", selection: Binding(
+                    get: { appearancePreferences.standardWallpaperIndex ?? Self.noWallpaperTag },
+                    set: { nextIndex in
+                        guard nextIndex != (appearancePreferences.standardWallpaperIndex ?? Self.noWallpaperTag) else { return }
+                        selectDefaultWallpaper(nextIndex)
+                    }
+                )) {
+                    Text("无壁纸").tag(Self.noWallpaperTag)
+                    ForEach(appearance.wallpapers) { wallpaper in
+                        Text(wallpaper.title).tag(wallpaper.storageIndex)
+                    }
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("reader.settings.defaultWallpaper")
                 Picker("字体", selection: fontNameBinding) {
                     ForEach(appearance.fontOptions.filter { $0.fontName.isEmpty || UIFont(name: $0.fontName, size: 20) != nil }) { option in
                         Text(option.title).tag(option.fontName)
@@ -609,9 +755,10 @@ private struct ReaderSettingsPage: View {
 
             Section("设备行为") {
                 Toggle("阅读时屏幕常亮", isOn: $keepScreenOn)
+                keepScreenOnDurationRow
                 Toggle("阅读时自动深色模式", isOn: Binding(
                     get: { appearancePreferences.globalOrStandardAutoDarkMode },
-                    set: { appearancePreferences.setGlobalOrStandardAutoDarkMode($0, systemIsDark: colorScheme == .dark) }
+                    set: { appearancePreferences.setGlobalOrStandardAutoDarkMode($0, systemIsDark: readingSystemColorScheme == .dark) }
                 ))
                 if appearancePreferences.hasEnabledGlobalAppearance {
                     Text("当前已启用全局昼夜方案，此开关同步控制全局方案是否跟随系统切换。")
@@ -648,7 +795,12 @@ private struct ReaderSettingsPage: View {
         }
         .appSettingsSurface()
         .sheet(item: $appearanceManagerMode) { mode in
-            ReaderAppearanceManager(fontName: fontNameBinding, themeIndex: $themeIndex, mode: mode)
+            ReaderAppearanceManager(
+                fontName: fontNameBinding,
+                preferences: appearancePreferences,
+                isDark: appearance.readingTheme(for: appearancePreferences, systemScheme: readingSystemColorScheme).isDark,
+                mode: mode
+            )
         }
         .sheet(item: $globalAppearanceDraft) { draft in
             ReaderBookAppearanceEditor(draft: draft, preferences: appearancePreferences, appearance: appearance)
@@ -688,6 +840,7 @@ private struct SearchSettingsPage: View {
     @AppStorage("search_filterResultT") private var resultFilterRaw = SearchResultFilterMode.noFilter.rawValue
     @AppStorage("search_filterSourceT") private var sourceTypeFilterRaw = SearchSourceTypeFilter.all.rawValue
     @AppStorage("search.prioritizeUsedSources") private var prioritizeUsedSources = true
+    @AppStorage("search.autoVariantFallback") private var autoVariantFallback = true
 
     var body: some View {
         Form {
@@ -721,6 +874,14 @@ private struct SearchSettingsPage: View {
                 Text("搜索顺序")
             } footer: {
                 Text("先按书源权重，同权重时优先本机阅读过书籍较多的书源；不缩减搜索范围。此排序不使用其他用户的数据。")
+            }
+
+            Section {
+                Toggle("简繁自动补搜", isOn: $autoVariantFallback)
+            } header: {
+                Text("简繁匹配")
+            } footer: {
+                Text("书源没有搜到结果时，自动用繁体或简体异体字再搜一次（如「绝望教室」→「絕望教室」）。关闭后只按输入的原词搜索。")
             }
         }
         .appSettingsSurface()
@@ -791,6 +952,7 @@ private struct ComicReaderSettingsPage: View {
     @AppStorage(ComicReaderSettings.Key.fastScroll) private var fastScroll = false
     @AppStorage(ComicReaderSettings.Key.showDividers) private var showDivider = false
     @AppStorage(ComicReaderSettings.Key.showScrollIndicator) private var showScrollIndicator = false
+    @AppStorage(ComicReaderSettings.Key.comicBackground) private var comicBackground = ComicBackgroundColor.system
 
     var body: some View {
         Form {
@@ -810,7 +972,13 @@ private struct ComicReaderSettingsPage: View {
                 Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.showFullProgress), isOn: $showBookProgress)
             }
 
-            Section("滚动模式") {
+            Section(ComicReaderSettings.title(for: ComicReaderSettings.Key.comicBackground)) {
+                ComicBackgroundOptionsPicker(selection: $comicBackground)
+                Text(ComicReaderSettings.comicBackgroundDescription)
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+
+            Section("滚动") {
                 Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.fastScroll), isOn: $fastScroll)
                 Text("开启后，松手滑行距离更长，适合快速浏览长条漫画。")
                     .font(.footnote).foregroundStyle(.secondary)

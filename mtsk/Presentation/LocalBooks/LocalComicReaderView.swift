@@ -137,6 +137,8 @@ struct LocalComicReaderView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var inheritedColorScheme
+    @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
+    @Environment(\.appRootColorScheme) private var appRootColorScheme
 
     @State private var pages: [LocalComicPages.Page] = []
     @State private var isLoading = true
@@ -162,10 +164,11 @@ struct LocalComicReaderView: View {
     @State private var isReaderVisible = false
     @State private var viewportSafeAreaInsets = EdgeInsets()
     @StateObject private var readerPreferences = ReaderPreferencesStore()
+    @AppStorage(ReaderTimedKeepScreenOn.storageKey) private var keepScreenOnMinutes = 0
     @State private var panelState = ReaderPanelTransitionState<LocalComicPanel>()
     @State private var panelNavigation = ReaderPanelNavigation<LocalComicPanel>()
 
-    /// 本地漫画底部面板：章节目录、阅读设置（常亮 / 隐藏小横条）。
+    /// 本地漫画底部面板：章节目录、阅读设置（常亮）。
     private enum LocalComicPanel: String, Identifiable, Equatable {
         case catalog
         case settings
@@ -196,9 +199,10 @@ struct LocalComicReaderView: View {
     private var readerChromeAnimation: Animation { ReaderChromePolicy.animation(reduceMotion: reduceMotion) }
     private var capabilities: ReaderCapabilities { .localComic }
 
-    /// 经典皮肤下保持深色 chrome；纸墨皮肤跟随系统 / App 明暗。
+    /// 经典皮肤下保持深色 chrome；其余主题随 App 外观，App 跟随系统时按真实设备明暗切换。
     private var panelColorScheme: ColorScheme {
-        AppSkinBehavior.active.comicForcesDarkScheme ? .dark : inheritedColorScheme
+        if AppSkinBehavior.active.comicForcesDarkScheme { return .dark }
+        return appRootColorScheme ?? readerSystemColorScheme ?? inheritedColorScheme
     }
 
     var body: some View {
@@ -226,9 +230,15 @@ struct LocalComicReaderView: View {
             }
         }
         .modifier(ReaderSafeAreaObserver(insets: $viewportSafeAreaInsets, hasMeasured: .constant(true)))
-        .readerSystemStatusBar(menuVisible: chromeVisible || activePanel != nil, backgroundColor: .black)
+        .readerSystemStatusBar(
+            followsSystemAppearance: appRootColorScheme == nil,
+            menuVisible: chromeVisible || activePanel != nil,
+            backgroundColor: .black,
+            resolvedColorScheme: panelColorScheme
+        )
+        .environment(\.colorScheme, panelColorScheme)
         .readerPersistentOverlaysHidden(readerPreferences.autoHideHomeIndicator && !chromeVisible && activePanel == nil)
-        .readerKeepScreenOn(readerPreferences.keepScreenOn)
+        .readerKeepScreenOn(readerPreferences.keepScreenOn, minutes: keepScreenOnMinutes)
         .onAppear {
             isReaderVisible = true
             actualReadingGate.reset(active: true)
@@ -568,7 +578,11 @@ struct LocalComicReaderView: View {
             catalogPanelContent
         case .settings:
             VStack(spacing: 0) {
-                ReaderMoreQuickToggleRow(preferences: readerPreferences, showsAutoDarkMode: false)
+                ReaderToolbarTextButton(title: "常亮", isSelected: readerPreferences.keepScreenOn) {
+                    readerPreferences.keepScreenOn.toggle()
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
             }
             .frame(maxWidth: .infinity)
             .background(ReaderSettingsStyle.panelBackground)

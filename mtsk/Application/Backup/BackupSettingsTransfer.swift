@@ -255,9 +255,32 @@ enum BackupSettingsTransfer {
                 hasGlobalAppearanceSetting = true
             }
         }
+        // 漫画翻页方式与方向联合恢复：旧版备份只有 cr_pageType（四种旧模式）而没有反转方向键。
+        // 按 incomingKeys 区分：本次带 cr_pageType 时由旧值同时物化规范模式与方向（旧包不会继承目标设备遗留方向）；
+        // 仅恢复其它漫画设置时不触碰方向；只带反转方向键的新格式局部恢复仍由上面的循环照常写入该键。
+        if incomingKeys.contains(ComicReaderSettings.Key.pageTurn) {
+            let rawMode = ordinarySettings.last(where: { $0.key == ComicReaderSettings.Key.pageTurn })?.value
+            let explicitReversed: Bool? = incomingKeys.contains(ComicReaderSettings.Key.reversePageTurnDirection)
+                ? ordinarySettings.last(where: { $0.key == ComicReaderSettings.Key.reversePageTurnDirection }).map { $0.value == "true" }
+                : nil
+            let preference = ComicPageTurnPreference(storedMode: rawMode, storedReversed: explicitReversed)
+            userDefaults.set(preference.mode.rawValue, forKey: ComicReaderSettings.Key.pageTurn)
+            userDefaults.set(preference.reversesDirection, forKey: ComicReaderSettings.Key.reversePageTurnDirection)
+        }
         if backupHasVerticalWidgetKeys {
             userDefaults.set(true, forKey: ReaderPreferencesStore.widgetVerticalMarginsAreRelativeKey)
         }
+
+        // 默认作用域的配色主题槽 / 壁纸槽：自定义负索引按 UUID 重新匹配本机导入主题的索引，
+        // 找不到时回退默认值；避免把其他设备的负索引误用成本机另一款自定义主题。
+        let standardFallback = ReaderPreferencesStore.reconcileStandardAppearanceForRestore(
+            in: userDefaults,
+            using: resolvedAppearanceLibrary,
+            incomingKeys: incomingKeys
+        )
+        globalAppearanceFallback.standardDayFellBack = standardFallback.dayFellBack
+        globalAppearanceFallback.standardNightFellBack = standardFallback.nightFellBack
+        globalAppearanceFallback.standardWallpaperFellBack = standardFallback.wallpaperFellBack
 
         if let resolvedRestoreSafeArea {
             if hasGlobalAppearanceSetting {
@@ -270,7 +293,11 @@ enum BackupSettingsTransfer {
                         result.profile,
                         using: resolvedAppearanceLibrary
                     )
-                    globalAppearanceFallback = reconciled.fallback
+                    var reconciledFallback = reconciled.fallback
+                    reconciledFallback.standardDayFellBack = globalAppearanceFallback.standardDayFellBack
+                    reconciledFallback.standardNightFellBack = globalAppearanceFallback.standardNightFellBack
+                    reconciledFallback.standardWallpaperFellBack = globalAppearanceFallback.standardWallpaperFellBack
+                    globalAppearanceFallback = reconciledFallback
                     let shouldPersist = reconciled.profile != result.profile
                         || (result.didBackfillLegacyFields && !result.hasDeferredVerticalWidgetMigration)
                     if shouldPersist,

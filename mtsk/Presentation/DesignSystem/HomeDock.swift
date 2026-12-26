@@ -549,17 +549,55 @@ private final class HomeDockTabBarFadeView: UIView {
 private let homeDockHeaderRowHeight: CGFloat = 38
 private let homeDockHeaderTitleSize: CGFloat = 32
 
-/// 按本地当前小时生成书架问候副标题，替代原先固定写死的「晚上好，接着读吧」。
-enum HomeDockGreeting {
-    static func subtitle(for date: Date = Date(), calendar: Calendar = .current) -> String {
-        let hour = calendar.component(.hour, from: date)
+/// 首页书架顶栏的时段问候。
+///
+/// 一天分七段，深夜跨零点。文案统一由共享层决定，四个内置主题和导入主题显示同一句问候。
+enum HomeShelfGreeting: CaseIterable, Equatable {
+    /// 23:00–04:59
+    case lateNight
+    /// 05:00–08:59
+    case morning
+    /// 09:00–11:59
+    case forenoon
+    /// 12:00–13:59
+    case noon
+    /// 14:00–16:59
+    case afternoon
+    /// 17:00–17:59
+    case dusk
+    /// 18:00–22:59
+    case evening
+
+    /// 按一天中的小时（0–23）取时段；深夜跨零点。
+    static func period(forHour hour: Int) -> HomeShelfGreeting {
         switch hour {
-        case 5..<9: return String(localized: "早上好，接着读吧")
-        case 9..<12: return String(localized: "上午好，接着读吧")
-        case 12..<14: return String(localized: "中午好，接着读吧")
-        case 14..<18: return String(localized: "下午好，接着读吧")
-        case 18..<23: return String(localized: "晚上好，接着读吧")
-        default: return String(localized: "夜深了，接着读吧")
+        case 5...8: return .morning
+        case 9...11: return .forenoon
+        case 12...13: return .noon
+        case 14...16: return .afternoon
+        case 17: return .dusk
+        case 18...22: return .evening
+        default: return .lateNight
+        }
+    }
+
+    static func period(at date: Date, calendar: Calendar = .autoupdatingCurrent) -> HomeShelfGreeting {
+        period(forHour: calendar.component(.hour, from: date))
+    }
+
+    static func subtitle(at date: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> String {
+        period(at: date, calendar: calendar).subtitle
+    }
+
+    var subtitle: String {
+        switch self {
+        case .lateNight: return String(localized: "夜深了，读完这章就休息吧")
+        case .morning: return String(localized: "早上好，读几页吧")
+        case .forenoon: return String(localized: "上午好，接着读吧")
+        case .noon: return String(localized: "中午好，午休前读几页吧")
+        case .afternoon: return String(localized: "下午好，接着读吧")
+        case .dusk: return String(localized: "傍晚好，暮色里读几页吧")
+        case .evening: return String(localized: "晚上好，接着读吧")
         }
     }
 }
@@ -602,7 +640,7 @@ struct HomeDockHeader<Trailing: View>: View {
 
             if showsDynamicGreeting {
                 TimelineView(.everyMinute) { context in
-                    subtitleText(HomeDockGreeting.subtitle(for: context.date))
+                    subtitleText(HomeShelfGreeting.subtitle(at: context.date))
                 }
             } else if let subtitle, !subtitle.isEmpty {
                 subtitleText(subtitle)

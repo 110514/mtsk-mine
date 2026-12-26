@@ -20,19 +20,25 @@ private final class NativeComicChapterFooter: UIControl {
     override init(frame: CGRect) {
         super.init(frame: frame)
         label.font = .systemFont(ofSize: 14, weight: .semibold)
-        label.textColor = UIColor(white: 90.0 / 255.0, alpha: 1)
         label.textAlignment = .center
         label.isAccessibilityElement = false
         addSubview(label)
-        spinner.color = label.textColor
         spinner.hidesWhenStopped = true
         addSubview(spinner)
+        setTextColor(ComicBackgroundColor.system.secondaryTextColor(
+            systemIsDark: UITraitCollection.current.userInterfaceStyle == .dark
+        ))
         isAccessibilityElement = true
         accessibilityIdentifier = "comic.nativeChapterFooter"
         setPhase(.idle)
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func setTextColor(_ color: UIColor) {
+        label.textColor = color
+        spinner.color = color
+    }
 
     func setPhase(_ next: State) {
         phase = next
@@ -538,6 +544,20 @@ final class ComicReaderScrollEngine: UIViewController {
 
     /// 工具栏可见时点按正文收起（与小说容器同一交互）。
     var isChromeVisible = false
+    /// 漫画背景：图片以外的上下留白；表格和章节间隔都透出同一底色。
+    var comicBackground: ComicBackgroundColor = .system {
+        didSet {
+            guard oldValue != comicBackground, isViewLoaded else { return }
+            applyComicBackground()
+        }
+    }
+    /// 真实设备是否处于深色模式；仅「跟随系统」背景使用，独立于外框/状态栏的强制明暗。
+    var comicBackgroundSystemIsDark = false {
+        didSet {
+            guard oldValue != comicBackgroundSystemIsDark, isViewLoaded else { return }
+            applyComicBackground()
+        }
+    }
     var showsDividers = false
     var prefetchingEnabled = true {
         didSet { if !prefetchingEnabled { cancelPrefetches() } }
@@ -594,8 +614,7 @@ final class ComicReaderScrollEngine: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         MemoryPressureCoordinator.shared.register(self)
-        view.backgroundColor = .systemBackground
-        tableView.backgroundColor = .systemBackground
+        applyComicBackground()
         tableView.dataSource = self
         tableView.delegate = self
         tableView.prefetchDataSource = self
@@ -1313,6 +1332,12 @@ extension ComicReaderScrollEngine: UITableViewDataSourcePrefetching {
 }
 
 private extension ComicReaderScrollEngine {
+    func applyComicBackground() {
+        comicBackground.apply(to: view, systemIsDark: comicBackgroundSystemIsDark)
+        comicBackground.apply(to: tableView, systemIsDark: comicBackgroundSystemIsDark)
+        nativeFooter.setTextColor(comicBackground.secondaryTextColor(systemIsDark: comicBackgroundSystemIsDark))
+    }
+
     func isCurrentImage(_ key: NSString, chapterIndex: Int, page: ComicPage, session: ComicReaderViewModel) -> Bool {
         self.session === session && key == imageKey(chapterIndex: chapterIndex, page: page)
             && rows.contains(.page(chapterIndex: chapterIndex, page: page))
