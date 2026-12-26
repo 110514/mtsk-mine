@@ -228,7 +228,14 @@ private enum ReaderIssueCategory {
     }
 }
 
+private struct ReaderWindowRequest: Equatable {
+    let sourceChapterID: String
+    let targetID: String
+    let previous: Bool
+}
+
 private enum ReaderRetryOperation {
+    case loadAdjacentWindowChapter(ReaderWindowRequest)
     case loadCurrentChapter(context: ReaderIssueContext)
     case loadSpecificChapter(ChapterItem, offset: Double, context: ReaderIssueContext)
     case reloadCatalog
@@ -458,6 +465,12 @@ final class ReaderStore: ObservableObject {
         return snapshot
     }
     private var lastFailedRecord: FailedOperationRecord?
+    private var activeWindowRequestID: UUID?
+    private var windowRetryInFlight = false
+    private var hasPendingWindowRetry: Bool {
+        if case .loadAdjacentWindowChapter = lastFailedRecord?.operation { return true }
+        return false
+    }
     /// 导航代次：每次非重试的章节切换与书籍切换递增。失败记录快照当时的
     /// 代次；自动恢复（登录后）要求代次仍一致，显式用户重试可 bypass。
     private var navigationGeneration: UInt64 = 0
@@ -1457,47 +1470,56 @@ final class ReaderStore: ObservableObject {
     /// 连续滚动模式下将相邻章节加载进页面窗口（不触发整章切换与跳转至末页），
     /// 以便滚动容器无缝前插/追加并保持当前阅读偏移不变。
     @discardableResult
-    func loadAdjacentChapterIntoWindow(previous: Bool, from sourceChapterIndex: Int) async -> Bool {
+    func loadAdjacentChapterIntoWindow(previous: Bool, from sourceChapterIndex: Int, retry: Bool = false) async -> Bool {
+        guard !Task.isCancelled, chapters.indices.contains(sourceChapterIndex) else { return false }
         let targetIndex = previous
             ? readableChapterIndex(before: sourceChapterIndex)
             : readableChapterIndex(after: sourceChapterIndex)
         guard let targetIndex, chapters.indices.contains(targetIndex) else { return false }
         let targetChapter = chapters[targetIndex]
         guard isReadableChapterCandidate(targetChapter) else { return false }
+        let request = ReaderWindowRequest(sourceChapterID: chapters[sourceChapterIndex].id, targetID: targetChapter.id, previous: previous)
+        let requestID = UUID()
+        activeWindowRequestID = requestID
+        defer { if activeWindowRequestID == requestID { activeWindowRequestID = nil } }
         let expectedBookID = bookID
         let expectedNavGen = navigationGeneration
         let expectedLoadGen = chapterLoadGeneration
-        let clampedCenter = min(max(sourceChapterIndex, 0), chapters.count - 1)
+        pageWindowCenterChapterIndex = sourceChapterIndex
+        func stillCurrent() -> Bool {
+            guard !Task.isCancelled, activeWindowRequestID == requestID, bookID == expectedBookID,
+                  navigationGeneration == expectedNavGen, chapterLoadGeneration == expectedLoadGen,
+                  chapters.indices.contains(pageWindowCenterChapterIndex),
+                  chapters[pageWindowCenterChapterIndex].id == request.sourceChapterID else { return false }
+            return readableAdjacentChapter(direction: previous ? .previous : .next, from: pageWindowCenterChapterIndex).index == targetIndex
+                && chapters.indices.contains(targetIndex) && chapters[targetIndex].id == request.targetID
+        }
+        func clearMatchingFailure() {
+            guard let record = lastFailedRecord, record.bookID == expectedBookID,
+                  record.generation == expectedNavGen,
+                  case .loadAdjacentWindowChapter(let failed) = record.operation, failed == request else { return }
+            lastFailedRecord = nil
+            if lastChapterLoadFailure?.chapterID == request.targetID { lastChapterLoadFailure = nil }
+            dismissIssue()
+        }
         if let existing = pageWindowContent(for: targetChapter, at: targetIndex) {
-            if chapterWindow(around: pageWindowCenterChapterIndex).contains(clampedCenter) {
-                pageWindowCenterChapterIndex = clampedCenter
-            }
             syncAdjacentSlotIfNeeded(existing, for: targetChapter, at: targetIndex)
             refreshPageWindowCandidates()
+            clearMatchingFailure()
             return true
         }
         do {
-            let output = try await fetchContent(for: targetChapter, mode: .foreground)
-            guard !Task.isCancelled,
-                  bookID == expectedBookID,
-                  navigationGeneration == expectedNavGen,
-                  chapterLoadGeneration == expectedLoadGen,
-                  chapters.indices.contains(targetIndex),
-                  chapters[targetIndex].id == targetChapter.id,
-                  chapters[targetIndex].sourceID == targetChapter.sourceID else { return false }
-            if chapterWindow(around: pageWindowCenterChapterIndex).contains(clampedCenter) {
-                pageWindowCenterChapterIndex = clampedCenter
-            }
+            let output = try await fetchContent(for: targetChapter, retry: retry, mode: .foreground)
+            guard stillCurrent() else { return false }
             storePageWindowSlot(output, for: targetChapter)
             syncAdjacentSlotIfNeeded(output, for: targetChapter, at: targetIndex)
             refreshPageWindowCandidates()
+            clearMatchingFailure()
             return true
         } catch is CancellationError {
             return false
         } catch {
-            guard bookID == expectedBookID,
-                  navigationGeneration == expectedNavGen,
-                  chapterLoadGeneration == expectedLoadGen else { return false }
+            guard stillCurrent() else { return false }
             let context: ReaderIssueContext = previous ? .previousChapter : .nextChapter
             presentIssue(
                 error,
@@ -1505,7 +1527,7 @@ final class ReaderStore: ObservableObject {
                 failedChapter: targetChapter,
                 hasFallbackContent: content != nil
             )
-            recordFailedOperation(.loadSpecificChapter(targetChapter, offset: 0, context: context))
+            recordFailedOperation(.loadAdjacentWindowChapter(request))
             return false
         }
     }
@@ -1779,6 +1801,21 @@ final class ReaderStore: ObservableObject {
 
         let retryGeneration = navigationGeneration
         switch record.operation {
+        case .loadAdjacentWindowChapter(let request):
+            guard !windowRetryInFlight else { return false }
+            let source = pageWindowCenterChapterIndex
+            guard record.generation == navigationGeneration, chapters.indices.contains(source),
+                  chapters[source].id == request.sourceChapterID,
+                  case let .chapter(_, target) = readableAdjacentChapter(
+                    direction: request.previous ? .previous : .next, from: source
+                  ), target.id == request.targetID else {
+                lastFailedRecord = nil
+                dismissIssue()
+                return false
+            }
+            windowRetryInFlight = true
+            defer { windowRetryInFlight = false }
+            return await loadAdjacentChapterIntoWindow(previous: request.previous, from: source, retry: true)
         case .loadCurrentChapter(let context):
             let retryChapter = await refreshCatalogBeforeRetryIfNeeded(for: currentChapter)
             guard !Task.isCancelled, bookID == record.bookID, navigationGeneration == retryGeneration else { return false }
@@ -1811,7 +1848,7 @@ final class ReaderStore: ObservableObject {
                 targetsChapter = chaptersRepresentSameChapter(failedChapter, chapter)
             case .loadCurrentChapter:
                 targetsChapter = chaptersRepresentSameChapter(currentChapter, chapter)
-            case .reloadCatalog:
+            case .loadAdjacentWindowChapter, .reloadCatalog:
                 targetsChapter = false
             }
             if targetsChapter {
@@ -1832,7 +1869,8 @@ final class ReaderStore: ObservableObject {
     }
 
     @discardableResult
-    func reloadCatalog() async -> Bool {
+    func reloadCatalog(preservingFailedOperation: Bool = false) async -> Bool {
+        let original = preservingFailedOperation ? lastFailedRecord : nil
         guard !isRefreshingCatalog else { return false }
         isRefreshingCatalog = true
         defer { isRefreshingCatalog = false }
@@ -1852,6 +1890,8 @@ final class ReaderStore: ObservableObject {
         )
         guard isCurrentChapterLoad(loadGeneration) else { return false }
         if success {
+            if let original, original.bookID == bookID, original.generation == navigationGeneration,
+               lastFailedRecord == nil { lastFailedRecord = original }
             if issue?.context == .catalogLoad {
                 dismissIssue()
             }
@@ -2652,6 +2692,11 @@ final class ReaderStore: ObservableObject {
            !isCurrentChapterLoad(expectedLoadGeneration) {
             return false
         }
+        // 目录提示有独立的刷新入口，后台失败不能抢走正文问题卡片的重试目标。
+        func recordCatalogFailure() {
+            if (reason == .readerBackground || reason == .readerOpening), hasPendingWindowRetry { return }
+            recordFailedOperation(.reloadCatalog)
+        }
         let expectedBookID = bookID
         let expectedSourceID = currentChapter.sourceID
         guard let chapterListLoader else { return hasUsableCatalog }
@@ -2700,12 +2745,12 @@ final class ReaderStore: ObservableObject {
             lastCatalogRefreshAt = Date()
             guard !loaded.isEmpty else {
                 catalogNotice = "目录为空，先继续阅读当前章节，稍后可重试目录。"
-                recordFailedOperation(.reloadCatalog)
+                recordCatalogFailure()
                 return false
             }
             if ChapterListPlausibility.collapsesToSingleChapter(existing: chapters, incoming: loaded) {
                 catalogNotice = "刷新只返回了一章，已保留原目录，可稍后重试。"
-                recordFailedOperation(.reloadCatalog)
+                recordCatalogFailure()
                 return false
             }
 
@@ -2717,7 +2762,7 @@ final class ReaderStore: ObservableObject {
                 .flatMap { isReadableChapterCandidate($0) ? $0 : nil }
             if isReadableChapterCandidate(currentChapter), matched == nil {
                 catalogNotice = "新目录未找到当前章节，已保留阅读位置，可手动重试目录。"
-                recordFailedOperation(.reloadCatalog)
+                recordCatalogFailure()
                 return false
             }
             let resolved = loadedCatalog.resolvedChapterListURL(requestedURL: chapterListURL ?? "")
@@ -2743,7 +2788,8 @@ final class ReaderStore: ObservableObject {
             catalogNotice = initialCatalogNeedsRefresh ? "当前章节已就绪，目录尚未完整加载。" :
                 (hasUsableCatalog ? nil : "目录暂未完整加载，可先继续阅读当前章节。")
             if hasUsableCatalog {
-                lastFailedRecord = nil
+                // 后台目录刷新不能把窗口补载重试变成重新打开当前章。
+                if !hasPendingWindowRetry { lastFailedRecord = nil }
                 schedulePrefetchIfNeeded(around: chapterIndex)
             }
             return hasUsableCatalog
@@ -2758,7 +2804,7 @@ final class ReaderStore: ObservableObject {
             }
             lastCatalogRefreshAt = Date()
             catalogNotice = "目录加载失败：\(error.localizedDescription)"
-            recordFailedOperation(.reloadCatalog)
+            recordCatalogFailure()
             return false
         }
     }

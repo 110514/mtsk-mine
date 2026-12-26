@@ -304,7 +304,7 @@ private struct ReaderScreen: View {
     /// 新版：底栏「进度」是否展开章节进度行。
     @State private var cachedChapterIDs: Set<String> = []
     @State private var isHandlingChapterTurn = false
-    @State private var scrollEdgeLoad: (id: UUID, targetIndex: Int, task: Task<Void, Never>)?
+    @State private var scrollEdgeLoad: (id: UUID, sourceID: String, targetID: String, task: Task<Void, Never>)?
     @State private var slideLoad = ReaderPageTurnPolicy.SlideChapterLoad()
     @AppStorage(SourceSwitchPreferences.relaxAuthorMatchKey) private var relaxSourceAuthorMatch = false
     @AppStorage(ReaderTimedKeepScreenOn.storageKey) private var keepScreenOnMinutes = 0
@@ -4511,6 +4511,11 @@ private struct ReaderScreen: View {
 
     private func handleVisiblePageSelection(_ selection: ReaderVisiblePageSelection) {
         guard selection.bookID == viewModel.bookID else { return }
+        if let edge = scrollEdgeLoad, edge.sourceID != selection.chapterID, !selection.isRestoringClampedPosition {
+            edge.task.cancel()
+            scrollEdgeLoad = nil
+            viewportReader.host?.cancelEdgeTap()
+        }
         lastVisiblePageSelection = selection
         if currentPage != selection.pageIndex {
             currentPage = selection.pageIndex
@@ -5472,7 +5477,7 @@ private struct ReaderScreen: View {
         guard await shouldRefreshAfterPayment(payload) else { return }
         await showToast("购买成功，正在刷新章节...")
         // 先刷新目录（对标 Android loadChapterList）
-        _ = await viewModel.reloadCatalog()
+        guard await viewModel.reloadCatalog(preservingFailedOperation: true) else { return }
         // 然后重试当前章节（对标 Android delContent 后自动加载）
         // 上下文已在入口校验；此处是同一支付回调内的显式刷新。
         let success = await viewModel.retryLastFailedOperation(requireCurrentGeneration: false)
@@ -6250,34 +6255,36 @@ private struct ReaderScreen: View {
         // 连点跨越预排章节时 SwiftUI 的可见章节可能还没收到中间报告，
         // 以分页容器创建请求时的章号为准。
         let source = request?.source ?? visibleChapterIndex
+        let direction: ReaderChapterDirection = previous ? .previous : .next
         let window = viewModel.chapterWindow(around: source)
         let neighbor = previous ? window.previous : window.next
-        guard let target = neighbor.index else {
+        guard let target = neighbor.index, viewModel.chapters.indices.contains(target) else {
+            viewportReader.host?.cancelEdgeTap()
             slideLoad.pending = nil
             Task { await showToast(previous ? "已经是第一章" : "已经是最后一章") }
             return
         }
         if readerPreferences.turnPageType == 3, request == nil {
-            if case .ready = neighbor {
-                Task {
-                    _ = await viewModel.loadAdjacentChapterIntoWindow(previous: previous, from: source)
-                }
-                return
-            }
-            if scrollEdgeLoad?.targetIndex == target {
-                return
-            }
+            guard viewModel.chapters.indices.contains(source) else { return }
+            let sourceID = viewModel.chapters[source].id
+            let targetID = viewModel.chapters[target].id
+            if scrollEdgeLoad?.sourceID == sourceID, scrollEdgeLoad?.targetID == targetID { return }
             scrollEdgeLoad?.task.cancel()
             let loadID = UUID()
             let task = Task { @MainActor in
-                defer {
-                    if scrollEdgeLoad?.id == loadID {
-                        scrollEdgeLoad = nil
-                    }
+                guard !Task.isCancelled, scrollEdgeLoad?.id == loadID else { return }
+                defer { if scrollEdgeLoad?.id == loadID { scrollEdgeLoad = nil } }
+                guard viewModel.chapters.indices.contains(source), viewModel.chapters[source].id == sourceID,
+                      visibleChapterID == sourceID,
+                      case let .chapter(_, candidate) = viewModel.readableAdjacentChapter(direction: direction, from: source),
+                      candidate.id == targetID else {
+                    viewportReader.host?.cancelEdgeTap()
+                    return
                 }
-                _ = await viewModel.loadAdjacentChapterIntoWindow(previous: previous, from: source)
+                let loaded = await viewModel.loadAdjacentChapterIntoWindow(previous: previous, from: source)
+                if !loaded, scrollEdgeLoad?.id == loadID { viewportReader.host?.cancelEdgeTap() }
             }
-            scrollEdgeLoad = (id: loadID, targetIndex: target, task: task)
+            scrollEdgeLoad = (loadID, sourceID, targetID, task)
             return
         }
         request?.target = target
