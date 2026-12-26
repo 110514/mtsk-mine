@@ -163,8 +163,9 @@ final class AudioBookPlayerViewModel: ObservableObject {
             ?? (playerFactory == nil ? .shared : PlaybackOwnership(notificationCenter: NotificationCenter()))
         self.bookID = bookID
         self.defaults = defaults
-        self.skipIntroSeconds = AudioChapterSkipPolicy.seconds(defaults.double(forKey: "audio.skipIntro." + bookID))
-        self.skipOutroSeconds = AudioChapterSkipPolicy.seconds(defaults.double(forKey: "audio.skipOutro." + bookID))
+        let skipSettings = AudioChapterSkipPolicy.load(bookID: bookID, defaults: defaults)
+        self.skipIntroSeconds = skipSettings.intro
+        self.skipOutroSeconds = skipSettings.outro
         self.bookTitle = bookTitle
         self.bookAuthor = bookAuthor
         self.bookCoverURL = bookCoverURL
@@ -415,7 +416,7 @@ final class AudioBookPlayerViewModel: ObservableObject {
         if #available(iOS 16.1, *), playbackOwnership === PlaybackOwnership.shared {
             ListeningActivityController.shared.update(owner: playbackClaim, bookID: bookID, title: bookTitle,
                 state: .init(chapter: currentChapter.title, playing: isPlaying, elapsed: currentTime,
-                             duration: duration, rate: Double(playbackRate)))
+                             duration: nowPlayingDuration, rate: Double(playbackRate)))
         }
         loadNowPlayingArtworkIfNeeded()
         var info: [String: Any] = [
@@ -423,11 +424,21 @@ final class AudioBookPlayerViewModel: ObservableObject {
             MPMediaItemPropertyAlbumTitle: bookTitle,
             MPMediaItemPropertyArtist: bookAuthor ?? bookTitle,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
-            MPMediaItemPropertyPlaybackDuration: duration,
+            MPMediaItemPropertyPlaybackDuration: nowPlayingDuration,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? playbackRate : 0
         ]
         info[MPMediaItemPropertyArtwork] = nowPlayingArtwork
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    /// 锁屏与后台控制把「片尾开始」当作本章终点，剩余时间才不会把即将跳过的片尾算进去。
+    /// 用户手动进入片尾后恢复完整时长；播放页内进度条始终保留完整章节，便于继续拖进片尾。
+    private var nowPlayingDuration: TimeInterval {
+        guard !didSkipTail,
+              let interval = AudioChapterSkipPolicy.interval(
+                duration: duration, intro: skipIntroSeconds, outro: skipOutroSeconds),
+              interval.upperBound < duration, currentTime < interval.upperBound else { return duration }
+        return interval.upperBound
     }
 
     private func loadNowPlayingArtworkIfNeeded() {
@@ -703,10 +714,47 @@ final class AudioBookPlayerViewModel: ObservableObject {
     }
 
     func setSkipTimes(intro: Double, outro: Double) {
-        skipIntroSeconds = AudioChapterSkipPolicy.seconds(intro)
-        skipOutroSeconds = AudioChapterSkipPolicy.seconds(outro)
-        defaults.set(skipIntroSeconds, forKey: "audio.skipIntro." + bookID)
-        defaults.set(skipOutroSeconds, forKey: "audio.skipOutro." + bookID)
+        let settings = AudioChapterSkipPolicy.Settings(
+            intro: AudioChapterSkipPolicy.seconds(intro),
+            outro: AudioChapterSkipPolicy.seconds(outro)
+        )
+        skipIntroSeconds = settings.intro
+        skipOutroSeconds = settings.outro
+        AudioChapterSkipPolicy.save(settings, bookID: bookID, defaults: defaults)
+
+        // 设置只影响之后新开始的章节，不把正在听的这一章 seek 走。
+        // 若当前位置落入新的片尾，则视为用户主动留在片尾，播到自然结束再换章。
+        if let position = currentPlaybackPosition {
+            didSkipTail = AudioChapterSkipPolicy.tailHandledAfterSeek(
+                to: position, duration: duration,
+                intro: skipIntroSeconds, outro: skipOutroSeconds)
+        }
+        updateNowPlayingInfo()
+    }
+
+    /// 播放器实际位置（不是进度条拖动手势的临时值）。播放器尚未就绪或时间无效时返回 `nil`。
+    var currentPlaybackPosition: TimeInterval? {
+        guard let player else { return nil }
+        let seconds = player.currentTime().seconds
+        guard seconds.isFinite else { return nil }
+        return max(0, seconds)
+    }
+
+    /// 「从当前位置」需要播放器与章节时长都有效；播放中和暂停中都可读取。
+    var canSetSkipFromCurrentPosition: Bool {
+        duration.isFinite && duration > 0 && currentPlaybackPosition != nil
+    }
+
+    func setIntroFromCurrentPosition() {
+        guard duration.isFinite, duration > 0, let position = currentPlaybackPosition,
+              let intro = AudioChapterSkipPolicy.introSeconds(at: position) else { return }
+        setSkipTimes(intro: intro, outro: skipOutroSeconds)
+    }
+
+    func setOutroFromCurrentPosition() {
+        guard duration.isFinite, duration > 0, let position = currentPlaybackPosition,
+              let outro = AudioChapterSkipPolicy.outroSeconds(at: position, duration: duration) else { return }
+        setSkipTimes(intro: skipIntroSeconds, outro: outro)
     }
 
     func setRate(_ rate: Float) {
