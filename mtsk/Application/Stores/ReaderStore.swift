@@ -2529,6 +2529,13 @@ final class ReaderStore: ObservableObject {
         sourceSwitchConflict = nil
     }
 
+    #if DEBUG
+    func isScrollProbeSaved(chapterID: String, page: Int, offset: Int) -> Bool {
+        guard let saved = ReaderPageProgressStore.load(bookID: bookID) else { return false }
+        return saved.chapterID == chapterID && saved.pageIndex == page && saved.textOffset == offset
+    }
+    #endif
+
     func startAutoSave(intervalSeconds: TimeInterval = 30) {
         saveTimerTask?.cancel()
         saveTimerTask = Task { [weak self] in
