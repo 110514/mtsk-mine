@@ -611,7 +611,6 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
             let bounds = host.view.bounds
             let sample = host.scrollViewportSample
             let displayedRevision = sample?.contentRevision ?? host.currentContentRevision
-            let identity = sample.map { ReaderViewportReader.identity(for: host, bookID: reportedBookID, sample: $0) }
             if let sample {
                 guard sample.chapterIndex == chapterIndex, sample.pageIndex == pageIndex, sample.totalPages == totalPages,
                       sample.chapterID.isEmpty || chapterID.isEmpty || sample.chapterID == chapterID else { return }
@@ -657,6 +656,8 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
                 let resolvedChapterTitle = !chapterTitle.isEmpty ? chapterTitle : self.parent.chapterTitle
                 let resolvedSourceID = !sourceID.isEmpty ? sourceID : self.parent.chapterSourceID
 
+                // ReaderViewportReader.identity 是 @MainActor 静态方法，须在主线程闭包内计算。
+                let identity = sample.map { ReaderViewportReader.identity(for: host, bookID: reportedBookID, sample: $0) }
                 let selection = ReaderVisiblePageSelection(
                     id: ReaderPageID(chapterID: resolvedChapterID, pageIndex: pageIndex),
                     bookID: self.parent.bookID,
