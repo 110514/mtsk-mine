@@ -1476,6 +1476,7 @@ private struct ReaderScreen: View {
                         text: displayedContent(from: content),
                         contentRevision: displayRevision,
                         attributedText: displayedAttributedContent(from: content),
+                        chapterWindow: viewModel.chapterWindow(around:),
                         adjacentPageCandidates: displayedPageWindowCandidates(),
                         initialPage: rendererInitialPage,
                         initialTextOffset: renderedOffset,
@@ -6274,14 +6275,15 @@ private struct ReaderScreen: View {
         // 连点跨越预排章节时 SwiftUI 的可见章节可能还没收到中间报告，
         // 以分页容器创建请求时的章号为准。
         let source = request?.source ?? visibleChapterIndex
-        let direction: ReaderChapterDirection = previous ? .previous : .next
-        guard case let .chapter(target, _) = viewModel.readableAdjacentChapter(direction: direction, from: source) else {
+        let window = viewModel.chapterWindow(around: source)
+        let neighbor = previous ? window.previous : window.next
+        guard let target = neighbor.index else {
             slideLoad.pending = nil
             Task { await showToast(previous ? "已经是第一章" : "已经是最后一章") }
             return
         }
-        if readerPreferences.turnPageType == 3, request == nil, abs(target - source) == 1 {
-            if viewModel.hasWindowContent(at: target) {
+        if readerPreferences.turnPageType == 3, request == nil {
+            if case .ready = neighbor {
                 Task {
                     _ = await viewModel.loadAdjacentChapterIntoWindow(previous: previous, from: source)
                 }

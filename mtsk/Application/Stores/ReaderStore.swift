@@ -741,11 +741,11 @@ final class ReaderStore: ObservableObject {
         let targetIndex = chapterCacheIndex(for: targetChapter)
         let targetSlot = makeContentSlot(for: targetChapter, content: targetContent)
         let previousSlot = previousContent.map { makeContentSlot(for: previousChapter, content: $0) } ?? currentChapterSlot
-        if targetIndex == previousIndex + 1 {
+        if targetIndex == readableChapterIndex(after: previousIndex) {
             previousChapterSlot = previousSlot
             currentChapterSlot = targetSlot
             nextChapterSlot = nil
-        } else if targetIndex == previousIndex - 1 {
+        } else if targetIndex == readableChapterIndex(before: previousIndex) {
             nextChapterSlot = previousSlot
             currentChapterSlot = targetSlot
             previousChapterSlot = nil
@@ -771,25 +771,25 @@ final class ReaderStore: ObservableObject {
         guard chapters.contains(where: { $0.id == chapter.id && $0.sourceID == chapter.sourceID && $0.url == chapter.url }) else { return }
         let candidateIndex = chapterCacheIndex(for: chapter)
         let slot = makeContentSlot(for: chapter, content: output)
-        if candidateIndex == chapterIndex - 1 {
+        if candidateIndex == readableChapterIndex(before: chapterIndex) {
             previousChapterSlot = slot
-        } else if candidateIndex == chapterIndex + 1 {
+        } else if candidateIndex == readableChapterIndex(after: chapterIndex) {
             nextChapterSlot = slot
         }
         pageWindowSlots[candidateIndex] = slot
         pruneChapterTextCaches()
         // Only the rendering neighborhood publishes candidates. Filling farther
         // text entries must not repeatedly fingerprint and lay out the page window.
-        if abs(candidateIndex - chapterIndex) == 1 { refreshAdjacentPageCandidates() }
-        if abs(candidateIndex - pageWindowCenterChapterIndex) <= 1 { refreshPageWindowCandidates() }
+        if chapterWindow(around: chapterIndex).matchesNeighbor(candidateIndex, id: chapter.id) { refreshAdjacentPageCandidates() }
+        if chapterWindow(around: pageWindowCenterChapterIndex).contains(candidateIndex) { refreshPageWindowCandidates() }
     }
 
     private func trimChapterSlots(around chapter: ChapterItem) {
         let index = chapterCacheIndex(for: chapter)
-        if let previousChapterSlot, previousChapterSlot.chapterIndex != index - 1 {
+        if let previousChapterSlot, previousChapterSlot.chapterIndex != readableChapterIndex(before: index) {
             self.previousChapterSlot = nil
         }
-        if let nextChapterSlot, nextChapterSlot.chapterIndex != index + 1 {
+        if let nextChapterSlot, nextChapterSlot.chapterIndex != readableChapterIndex(after: index) {
             self.nextChapterSlot = nil
         }
         refreshAdjacentPageCandidates()
@@ -807,8 +807,8 @@ final class ReaderStore: ObservableObject {
     private func refreshAdjacentPageCandidates() {
         let index = chapterIndex
         let candidates = [
-            adjacentPageCandidate(from: previousChapterSlot, expectedIndex: index - 1),
-            adjacentPageCandidate(from: nextChapterSlot, expectedIndex: index + 1)
+            adjacentPageCandidate(from: previousChapterSlot, expectedIndex: readableChapterIndex(before: index)),
+            adjacentPageCandidate(from: nextChapterSlot, expectedIndex: readableChapterIndex(after: index))
         ].compactMap { $0 }
         if candidates != adjacentPageCandidates {
             adjacentPageCandidates = candidates
@@ -831,7 +831,8 @@ final class ReaderStore: ObservableObject {
         if pageWindowCenterChapterIndex != center {
             pageWindowCenterChapterIndex = center
         }
-        let candidates = [center - 1, center, center + 1]
+        let window = chapterWindow(around: center)
+        let candidates = [window.previous.index, center, window.next.index].compactMap { $0 }
             .compactMap { pageWindowCandidate(at: $0) }
         if candidates != pageWindowCandidates {
             pageWindowCandidates = candidates
@@ -841,7 +842,7 @@ final class ReaderStore: ObservableObject {
     private func pageWindowCandidate(at index: Int) -> ReaderAdjacentChapterPageCandidate? {
         guard chapters.indices.contains(index) else { return nil }
         let chapter = chapters[index]
-        guard !chapter.isVolume else { return nil }
+        guard isReadableChapterCandidate(chapter) else { return nil }
         guard let content = pageWindowContent(for: chapter, at: index) else { return nil }
         return ReaderAdjacentChapterPageCandidate(
             id: "\(chapter.id)|\(content.sourceID)|\(content.finalURL ?? "nil")|\(ReaderContentFingerprint.make(for: content.cleanContent))",
@@ -968,7 +969,7 @@ final class ReaderStore: ObservableObject {
 
     private func adjacentPageCandidate(
         from slot: ReaderChapterContentSlot?,
-        expectedIndex: Int
+        expectedIndex: Int?
     ) -> ReaderAdjacentChapterPageCandidate? {
         guard let slot, slot.chapterIndex == expectedIndex else { return nil }
         guard chapters.indices.contains(slot.chapterIndex) else { return nil }
@@ -1361,6 +1362,15 @@ final class ReaderStore: ObservableObject {
         }
     }
 
+    func chapterWindow(around center: Int) -> ReaderChapterWindow {
+        func neighbor(_ direction: ReaderChapterDirection) -> ReaderChapterWindow.Neighbor {
+            guard case let .chapter(index, chapter) = readableAdjacentChapter(direction: direction, from: center)
+            else { return .boundary }
+            return hasWindowContent(at: index) ? .ready(index: index, id: chapter.id) : .pending(index: index, id: chapter.id)
+        }
+        return ReaderChapterWindow(center: center, previous: neighbor(.previous), next: neighbor(.next))
+    }
+
     func hasWindowContent(at index: Int) -> Bool {
         guard chapters.indices.contains(index) else { return false }
         return pageWindowContent(for: chapters[index], at: index) != nil
@@ -1382,7 +1392,7 @@ final class ReaderStore: ObservableObject {
         let clampedCenter = min(max(sourceChapterIndex, 0), chapters.count - 1)
         if let existing = pageWindowContent(for: chapters[targetIndex], at: targetIndex) {
             syncAdjacentSlotIfNeeded(existing, for: chapters[targetIndex], at: targetIndex)
-            if abs(clampedCenter - pageWindowCenterChapterIndex) <= 1,
+            if chapterWindow(around: pageWindowCenterChapterIndex).contains(clampedCenter),
                !pageWindowCandidates.contains(where: { $0.chapterIndex == targetIndex }) {
                 pageWindowCenterChapterIndex = clampedCenter
                 refreshPageWindowCandidates()
@@ -1435,10 +1445,10 @@ final class ReaderStore: ObservableObject {
     }
 
     private func syncAdjacentSlotIfNeeded(_ output: ChapterContentModel, for chapter: ChapterItem, at index: Int) {
-        if index == chapterIndex - 1 {
+        if index == readableChapterIndex(before: chapterIndex) {
             previousChapterSlot = makeContentSlot(for: chapter, content: output)
             refreshAdjacentPageCandidates()
-        } else if index == chapterIndex + 1 {
+        } else if index == readableChapterIndex(after: chapterIndex) {
             nextChapterSlot = makeContentSlot(for: chapter, content: output)
             refreshAdjacentPageCandidates()
         }
@@ -1459,7 +1469,7 @@ final class ReaderStore: ObservableObject {
         let expectedLoadGen = chapterLoadGeneration
         let clampedCenter = min(max(sourceChapterIndex, 0), chapters.count - 1)
         if let existing = pageWindowContent(for: targetChapter, at: targetIndex) {
-            if abs(clampedCenter - pageWindowCenterChapterIndex) <= 1 {
+            if chapterWindow(around: pageWindowCenterChapterIndex).contains(clampedCenter) {
                 pageWindowCenterChapterIndex = clampedCenter
             }
             syncAdjacentSlotIfNeeded(existing, for: targetChapter, at: targetIndex)
@@ -1475,7 +1485,7 @@ final class ReaderStore: ObservableObject {
                   chapters.indices.contains(targetIndex),
                   chapters[targetIndex].id == targetChapter.id,
                   chapters[targetIndex].sourceID == targetChapter.sourceID else { return false }
-            if abs(clampedCenter - pageWindowCenterChapterIndex) <= 1 {
+            if chapterWindow(around: pageWindowCenterChapterIndex).contains(clampedCenter) {
                 pageWindowCenterChapterIndex = clampedCenter
             }
             storePageWindowSlot(output, for: targetChapter)
@@ -1543,7 +1553,7 @@ final class ReaderStore: ObservableObject {
                   expectedLoadGeneration == nil || chapterLoadGeneration == expectedLoadGeneration,
                   chapters.indices.contains(index), chapters[index].id == chapter.id,
                   chapters[index].sourceID == chapter.sourceID else { return }
-            if let anchorCenter, abs(anchorCenter - pageWindowCenterChapterIndex) <= 1 {
+            if let anchorCenter, chapterWindow(around: pageWindowCenterChapterIndex).contains(anchorCenter) {
                 pageWindowCenterChapterIndex = anchorCenter
             }
             storePageWindowSlot(output, for: chapter)
@@ -2772,8 +2782,8 @@ final class ReaderStore: ObservableObject {
         pageWindowSlots = remapped
         if let content { currentChapterSlot = makeContentSlot(for: currentChapter, content: content) }
         pageWindowCenterChapterIndex = indices[visibleChapterID] ?? chapterIndex
-        previousChapterSlot = remapped[chapterIndex - 1]
-        nextChapterSlot = remapped[chapterIndex + 1]
+        previousChapterSlot = readableChapterIndex(before: chapterIndex).flatMap { remapped[$0] }
+        nextChapterSlot = readableChapterIndex(after: chapterIndex).flatMap { remapped[$0] }
         refreshAdjacentPageCandidates()
         refreshPageWindowCandidates()
         pruneChapterTextCaches()
@@ -3280,7 +3290,7 @@ final class ReaderStore: ObservableObject {
             forceRefresh: retry,
             requestID: UUID()
         )
-        let preparesVisibleWindow = mode == .foreground || abs(request.chapterIndex - pageWindowCenterChapterIndex) <= 1
+        let preparesVisibleWindow = mode == .foreground || chapterWindow(around: pageWindowCenterChapterIndex).contains(request.chapterIndex)
         let checkpointDate = Date()
         let checkpointContext = catalogBookContext ?? request.bookContext
         let checkpointNext = chapters.first { $0.url == request.nextChapterURL && !$0.isVolume }
