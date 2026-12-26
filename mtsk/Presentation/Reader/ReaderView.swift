@@ -1454,6 +1454,7 @@ private struct ReaderScreen: View {
                         text: displayedContent(from: content),
                         contentRevision: displayRevision,
                         attributedText: displayedAttributedContent(from: content),
+                        chapterWindow: viewModel.chapterWindow(around:),
                         adjacentPageCandidates: displayedPageWindowCandidates(),
                         initialPage: rendererInitialPage,
                         initialTextOffset: renderedOffset,
@@ -6255,7 +6256,9 @@ private struct ReaderScreen: View {
         // 以分页容器创建请求时的章号为准。
         let source = request?.source ?? visibleChapterIndex
         let direction: ReaderChapterDirection = previous ? .previous : .next
-        guard case let .chapter(target, targetChapter) = viewModel.readableAdjacentChapter(direction: direction, from: source) else {
+        let window = viewModel.chapterWindow(around: source)
+        let neighbor = previous ? window.previous : window.next
+        guard let target = neighbor.index, viewModel.chapters.indices.contains(target) else {
             viewportReader.host?.cancelEdgeTap()
             slideLoad.pending = nil
             Task { await showToast(previous ? "已经是第一章" : "已经是最后一章") }
@@ -6264,7 +6267,7 @@ private struct ReaderScreen: View {
         if readerPreferences.turnPageType == 3, request == nil {
             guard viewModel.chapters.indices.contains(source) else { return }
             let sourceID = viewModel.chapters[source].id
-            let targetID = targetChapter.id
+            let targetID = viewModel.chapters[target].id
             viewportReader.host?.bindEdgeTap(sourceID: sourceID, targetID: targetID)
             if scrollEdgeLoad?.sourceID == sourceID, scrollEdgeLoad?.targetID == targetID { return }
             scrollEdgeLoad?.task.cancel()
