@@ -2692,6 +2692,11 @@ final class ReaderStore: ObservableObject {
            !isCurrentChapterLoad(expectedLoadGeneration) {
             return false
         }
+        // 目录提示有独立的刷新入口，后台失败不能抢走正文问题卡片的重试目标。
+        func recordCatalogFailure() {
+            if (reason == .readerBackground || reason == .readerOpening), hasPendingWindowRetry { return }
+            recordFailedOperation(.reloadCatalog)
+        }
         let expectedBookID = bookID
         let expectedSourceID = currentChapter.sourceID
         guard let chapterListLoader else { return hasUsableCatalog }
@@ -2740,12 +2745,12 @@ final class ReaderStore: ObservableObject {
             lastCatalogRefreshAt = Date()
             guard !loaded.isEmpty else {
                 catalogNotice = "目录为空，先继续阅读当前章节，稍后可重试目录。"
-                recordFailedOperation(.reloadCatalog)
+                recordCatalogFailure()
                 return false
             }
             if ChapterListPlausibility.collapsesToSingleChapter(existing: chapters, incoming: loaded) {
                 catalogNotice = "刷新只返回了一章，已保留原目录，可稍后重试。"
-                recordFailedOperation(.reloadCatalog)
+                recordCatalogFailure()
                 return false
             }
 
@@ -2757,7 +2762,7 @@ final class ReaderStore: ObservableObject {
                 .flatMap { isReadableChapterCandidate($0) ? $0 : nil }
             if isReadableChapterCandidate(currentChapter), matched == nil {
                 catalogNotice = "新目录未找到当前章节，已保留阅读位置，可手动重试目录。"
-                recordFailedOperation(.reloadCatalog)
+                recordCatalogFailure()
                 return false
             }
             let resolved = loadedCatalog.resolvedChapterListURL(requestedURL: chapterListURL ?? "")
@@ -2799,7 +2804,7 @@ final class ReaderStore: ObservableObject {
             }
             lastCatalogRefreshAt = Date()
             catalogNotice = "目录加载失败：\(error.localizedDescription)"
-            recordFailedOperation(.reloadCatalog)
+            recordCatalogFailure()
             return false
         }
     }
