@@ -11,7 +11,7 @@ import CoreText
 import UIKit
 
 public protocol MTSKReaderEngineHostDelegate: AnyObject {
-    func readerHost(
+    @MainActor func readerHost(
         _ host: MTSKReaderEngineHostViewController,
         didChangePage pageIndex: Int,
         inChapter chapterIndex: Int,
@@ -1097,8 +1097,8 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         self.currentSourceID = sourceID
         self.currentPageIndex = max(0, initialPageIndex)
         self.pendingInitialTextOffset = initialTextOffset
-        self.pendingInitialLineOffsetFraction = ReaderScrollSublinePosition.sanitizeLineOffsetFraction(initialLineOffsetFraction).map(CGFloat.init)
-        self.pendingInitialHeaderOffset = ReaderScrollSublinePosition.sanitizeChapterHeaderOffset(initialHeaderOffset).map(CGFloat.init)
+        self.pendingInitialLineOffsetFraction = ReaderScrollSublinePosition.sanitizeLineOffsetFraction(initialLineOffsetFraction).map { CGFloat($0) }
+        self.pendingInitialHeaderOffset = ReaderScrollSublinePosition.sanitizeChapterHeaderOffset(initialHeaderOffset).map { CGFloat($0) }
         self.repaginationAnchorTextOffset = nil
         self.totalChapterCount = totalChapterCount
         self.adjacentCandidates = adjacentCandidates
