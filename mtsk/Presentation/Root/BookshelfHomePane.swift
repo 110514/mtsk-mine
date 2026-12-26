@@ -37,7 +37,7 @@ struct HomeImportMenuItems: View {
         Button(action: actions.onLANReading) {
             Label(
                 actions.showsLANProBadge ? String(localized: "局域网阅读 · Pro") : String(localized: "局域网阅读"),
-                systemImage: "antenna.radiowaves.left.and.right"
+                systemImage: "desktopcomputer"
             )
         }
         .accessibilityIdentifier("lanReading.open")
@@ -434,7 +434,6 @@ struct BookshelfHomePane<Detail: View, Reader: View>: View {
             readerSourceSwitchItem = nil
             readingItem = nil
             deferredAction = nil
-            requestedLocalBookID = nil
             isEditing = false
             showsShelfTopActions = false
         }

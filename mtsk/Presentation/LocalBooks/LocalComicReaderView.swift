@@ -137,8 +137,6 @@ struct LocalComicReaderView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var inheritedColorScheme
-    @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
-    @Environment(\.appRootColorScheme) private var appRootColorScheme
 
     @State private var pages: [LocalComicPages.Page] = []
     @State private var isLoading = true
@@ -199,10 +197,9 @@ struct LocalComicReaderView: View {
     private var readerChromeAnimation: Animation { ReaderChromePolicy.animation(reduceMotion: reduceMotion) }
     private var capabilities: ReaderCapabilities { .localComic }
 
-    /// 经典皮肤下保持深色 chrome；其余主题随 App 外观，App 跟随系统时按真实设备明暗切换。
+    /// 经典皮肤下保持深色 chrome；纸墨皮肤跟随系统 / App 明暗。
     private var panelColorScheme: ColorScheme {
-        if AppSkinBehavior.active.comicForcesDarkScheme { return .dark }
-        return appRootColorScheme ?? readerSystemColorScheme ?? inheritedColorScheme
+        AppSkinBehavior.active.comicForcesDarkScheme ? .dark : inheritedColorScheme
     }
 
     var body: some View {
@@ -230,13 +227,7 @@ struct LocalComicReaderView: View {
             }
         }
         .modifier(ReaderSafeAreaObserver(insets: $viewportSafeAreaInsets, hasMeasured: .constant(true)))
-        .readerSystemStatusBar(
-            followsSystemAppearance: appRootColorScheme == nil,
-            menuVisible: chromeVisible || activePanel != nil,
-            backgroundColor: .black,
-            resolvedColorScheme: panelColorScheme
-        )
-        .environment(\.colorScheme, panelColorScheme)
+        .readerSystemStatusBar(menuVisible: chromeVisible || activePanel != nil, backgroundColor: .black)
         .readerPersistentOverlaysHidden(readerPreferences.autoHideHomeIndicator && !chromeVisible && activePanel == nil)
         .readerKeepScreenOn(readerPreferences.keepScreenOn, minutes: keepScreenOnMinutes)
         .onAppear {

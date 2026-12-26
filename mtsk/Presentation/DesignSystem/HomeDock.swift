@@ -45,7 +45,7 @@ enum HomeDockItemCategory: String, CaseIterable {
 }
 
 enum HomeDockItemID: String, Codable, CaseIterable, Identifiable {
-    case shelf, discover, stats, settings, importBooks, search
+    case shelf, discover, recommend, stats, settings, importBooks, search
 
     var id: String { rawValue }
 
@@ -53,6 +53,7 @@ enum HomeDockItemID: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .shelf: return String(localized: "书架")
         case .discover: return String(localized: "发现")
+        case .recommend: return String(localized: "推荐")
         case .stats: return String(localized: "统计")
         case .settings: return String(localized: "设置")
         case .importBooks: return String(localized: "添加书籍")
@@ -65,6 +66,7 @@ enum HomeDockItemID: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .shelf: return "book"
         case .discover: return "safari"
+        case .recommend: return "sparkles"
         case .stats: return "chart.bar.xaxis"
         case .settings: return "gearshape.fill"
         case .importBooks: return "plus"
@@ -76,6 +78,7 @@ enum HomeDockItemID: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .shelf: return .bookshelf
         case .discover: return .discover
+        case .recommend: return .recommend
         case .stats: return .stats
         case .settings: return .settings
         case .search, .importBooks: return nil
@@ -147,6 +150,24 @@ struct HomeDockConfiguration: Equatable {
 
     func encodedJSONString() -> String? {
         (try? JSONEncoder().encode(entries)).flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    /// 一次性迁移：给老用户把「推荐」加入可见标签（超过上限时让位「设置」）；之后可在悬浮栏设置里自由移除 / 添加。
+    static let recommendMigrationKey = "ui.homeDock.migration.recommendDefault.v1"
+
+    @discardableResult
+    static func migrateRecommendIfNeeded(in defaults: UserDefaults = .standard) -> Bool {
+        guard !defaults.bool(forKey: recommendMigrationKey) else { return false }
+        defer { defaults.set(true, forKey: recommendMigrationKey) }
+        guard let raw = defaults.string(forKey: dockConfigStorageKey) else { return false }
+        var config = decoded(from: raw)
+        guard !config.isEnabled(.recommend) else { return false }
+        if config.visibleCount >= Self.maxVisible {
+            _ = config.setEnabled(false, for: .settings)
+        }
+        guard config.setEnabled(true, for: .recommend) else { return false }
+        if let json = config.encodedJSONString() { defaults.set(json, forKey: dockConfigStorageKey) }
+        return true
     }
 
     static func decoded(from raw: String?) -> HomeDockConfiguration {

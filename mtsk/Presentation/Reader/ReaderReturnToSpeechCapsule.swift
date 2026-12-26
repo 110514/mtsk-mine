@@ -8,6 +8,8 @@ struct ReaderReturnToSpeechCapsule: View {
 
     let widgetInsets: ReaderPageWidgetInsets
     let visibility: ReaderPageInfoVisibility
+    var snapshot: ReaderPageInfoSnapshot? = nil
+    var sampleProgressText: String? = nil
     let onReturn: () -> Void
     let onListenFromHere: () -> Void
     var returnAccessibilityIdentifier = "reader.speech.returnToSpeech"
@@ -17,7 +19,9 @@ struct ReaderReturnToSpeechCapsule: View {
         containerWidth: CGFloat,
         safeAreaBottom: CGFloat,
         widgetInsets: ReaderPageWidgetInsets,
-        visibility: ReaderPageInfoVisibility
+        visibility: ReaderPageInfoVisibility,
+        snapshot: ReaderPageInfoSnapshot? = nil,
+        sampleProgressText: String? = nil
     ) -> CGFloat {
         let footerBottom = ReaderViewportLayout.resolvedFooterBottom(
             widgetInsets.bottom,
@@ -29,7 +33,9 @@ struct ReaderReturnToSpeechCapsule: View {
         )
         let dynamicFooterHeight = ReaderViewportLayout.resolvedFooterHeight(
             for: visibility,
-            availableWidth: footerWidth
+            availableWidth: footerWidth,
+            snapshot: snapshot,
+            sampleProgressText: sampleProgressText
         )
         let effectiveFooterHeight = dynamicFooterHeight > 0
             ? dynamicFooterHeight
@@ -44,7 +50,9 @@ struct ReaderReturnToSpeechCapsule: View {
                 containerWidth: proxy.size.width,
                 safeAreaBottom: proxy.safeAreaInsets.bottom,
                 widgetInsets: widgetInsets,
-                visibility: visibility
+                visibility: visibility,
+                snapshot: snapshot,
+                sampleProgressText: sampleProgressText
             )
             VStack(spacing: 0) {
                 Spacer(minLength: 0)

@@ -273,7 +273,6 @@ private struct ReaderScreen: View {
     @State private var isShowingTTSConfigSheet = false
     @State private var listeningRequest: SpeechListeningRequest?
     @State private var didRequestReaderExit = false
-    @State private var bookshelfSaveError: String?
     @State private var currentPage = 0
     @State private var totalPages = 1
     @State private var currentPageLocation: ReaderPageLocation = .initial
@@ -1026,12 +1025,6 @@ private struct ReaderScreen: View {
             .preferredColorScheme(readerPreferredColorScheme)
         }
         .hidesNavigationBarCompat(allowsBackGesture: false)
-        .alert("加入书架失败", isPresented: Binding(
-            get: { bookshelfSaveError != nil },
-            set: { if !$0 { bookshelfSaveError = nil } }
-        )) {
-            Button("知道了", role: .cancel) { bookshelfSaveError = nil }
-        } message: { Text(bookshelfSaveError ?? "请稍后重试。") }
         .readerScopedColorScheme(readerPreferredColorScheme)
         .readerSystemStatusBar(isExiting: didRequestReaderExit, followsSystemAppearance: autoDarkMode,
                                menuVisible: isReaderChromeVisible, backgroundColor: readerBackgroundColor)
@@ -1729,26 +1722,8 @@ private struct ReaderScreen: View {
         }
     }
 
-    private func saveToBookshelf() {
-        guard !viewModel.isAddingToBookshelf else { return }
-        Task { @MainActor in
-            guard !viewModel.isPersistedBookshelfEntry else { return }
-            let source = legadoContentSource
-            let book = viewModel.readerBookReviewMetadata
-            do {
-                try await viewModel.addToBookshelf()
-                if let source {
-                    container.legadoAccessActionService.enqueueBookshelfEvent(.addBookShelf, source: source, book: book)
-                }
-                await showToast("已加入书架")
-            } catch {
-                bookshelfSaveError = error.localizedDescription
-            }
-        }
-    }
-
     private func exitReader(reason: String, emitHaptic: Bool = true) {
-        guard !didRequestReaderExit, !viewModel.isAddingToBookshelf else { return }
+        guard !didRequestReaderExit else { return }
         autoReadSession.end()
         if emitHaptic {
             AppHaptics.light()
@@ -1770,7 +1745,6 @@ private struct ReaderScreen: View {
 
     private var canHandleReaderSwipe: Bool {
         activePanel == nil
-            && !viewModel.isAddingToBookshelf
             && renderedPanel == nil
             && blockingIssue == nil
             && !viewModel.isLoading
@@ -1781,7 +1755,6 @@ private struct ReaderScreen: View {
 
     private var canHandleChromeExitSwipe: Bool {
         activePanel == nil
-            && !viewModel.isAddingToBookshelf
             && renderedPanel == nil
             && blockingIssue == nil
             && !viewModel.isSwitchingSource
@@ -1987,33 +1960,16 @@ private struct ReaderScreen: View {
     private var compactStatusOverlay: some View {
         ReaderScrollPageInfoOverlay(
             chapterTitle: ReaderInlineMedia.displayTitle(contentTitle: "", chapterTitle: visibleChapterTitle),
-            chapterPageText: chapterPageProgressText,
-            bookProgressText: bookProgressText,
+            progressText: progressDisplayText,
             visibility: pageInfoVisibility,
             widgetInsets: widgetInsets,
             snapshot: pageInfoSnapshot,
             safeAreaInsets: activeWindowSafeAreaInsets,
             fontSize: CGFloat(fontSize),
             textColor: readerSubTextColor.opacity(0.62),
-            chapterProgressText: ReaderPageInfoText.chapterProgress(
-                pageIndex: currentPage,
-                totalPages: max(totalPages, 1)
-            ),
-            bookTitle: ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode),
-            bookPageText: bookPageText,
-            isChapterFirstPage: currentPage == 0
+            bookTitle: ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode)
         )
         .transition(.opacity)
-    }
-
-    /// 全书页码文案：当前章用真实页数，未排版章节按平均页数估算（与分页内核同一口径）。
-    private var bookPageText: String? {
-        ReaderBookPageNumber.text(
-            chapterIndex: visibleChapterIndex,
-            pageIndex: currentPage,
-            knownChapterPageCounts: [visibleChapterIndex: max(totalPages, 1)],
-            totalChapterCount: max(viewModel.chapters.count, 1)
-        )
     }
 
     private var dynamicFooterClearance: CGFloat {
@@ -2025,7 +1981,9 @@ private struct ReaderScreen: View {
         )
         let footerHeight = ReaderViewportLayout.resolvedFooterHeight(
             for: pageInfoVisibility,
-            availableWidth: footerWidth
+            availableWidth: footerWidth,
+            snapshot: pageInfoSnapshot,
+            sampleProgressText: progressDisplayText
         )
         return max(safeBottom + 16, footerBottom + footerHeight + 12)
     }
@@ -2166,7 +2124,6 @@ private struct ReaderScreen: View {
             || pendingPaymentPayload != nil
             || recapState != nil
             || viewModel.sourceSwitchConflict != nil
-            || bookshelfSaveError != nil
             || typographyEditorSession != nil
             || appearanceManagerMode != nil
             || wallpaperPaywallFeature != nil
@@ -2496,11 +2453,7 @@ private struct ReaderScreen: View {
             onExportTXT: { exportBook(format: .txt) },
             onExportEPUB: { exportBook(format: .epub) },
             onDiagnostics: { copyDiagnosticsToPasteboard() },
-            onRetryCatalog: { Task { _ = await viewModel.reloadCatalog() } },
-            onAddToBookshelf: saveToBookshelf,
-            isPersistedBookshelfEntry: viewModel.isPersistedBookshelfEntry,
-            isAddingToBookshelf: viewModel.isAddingToBookshelf,
-            isSwitchingSource: viewModel.isSwitchingSource
+            onRetryCatalog: { Task { _ = await viewModel.reloadCatalog() } }
         )
     }
 
@@ -4531,6 +4484,16 @@ private struct ReaderScreen: View {
         }
     }
 
+    private var progressDisplayText: String {
+        // 与 UIKit 阅读页脚共用同一套合成规则：两个开关都关闭时返回空串，
+        // 不做任何兜底回退（旧版在这里强制回落成章节页数，是重复显示的根因之一）。
+        ReaderPageInfoText.progress(
+            chapterPageText: chapterPageProgressText,
+            bookProgressText: bookProgressText,
+            visibility: pageInfoVisibility
+        )
+    }
+
     private var chapterPageProgressText: String {
         "\(max(currentPage + 1, 1))/\(max(totalPages, 1))"
     }
@@ -5767,9 +5730,7 @@ private struct ReaderScreen: View {
             currentPageNumber: currentPage + 1,
             totalPageCount: max(totalPages, 1),
             bookProgress: currentToolbarProgress,
-            bookTitle: ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode),
-            chapterIndex: visibleChapterIndex,
-            chapterCount: max(viewModel.chapters.count, 1)
+            bookTitle: ChineseConverter.convert(viewModel.bookTitle, mode: effectiveFanjianMode)
         )
         typographyEditorSession = TypographyEditorSession(
             context: context,
@@ -6108,6 +6069,8 @@ private struct ReaderScreen: View {
         ReaderReturnToSpeechCapsule(
             widgetInsets: widgetInsets,
             visibility: pageInfoVisibility,
+            snapshot: pageInfoSnapshot,
+            sampleProgressText: progressDisplayText,
             onReturn: returnToReadAloudPosition,
             onListenFromHere: listenFromCurrentPage
         )

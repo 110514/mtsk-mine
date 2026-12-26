@@ -538,12 +538,7 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
             for: protectedPrefs, viewportSize: CGSize(width: 393, height: 852),
             safeAreaInsets: UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0), isScroll: false
         )
-        // 页眉可见时，章首大标题最多上移「页眉与正文基础留白 - 4pt」（至少保留 4pt 间距）。
-        XCTAssertEqual(
-            protectedRange.input.lowerBound,
-            -Double(ReaderPageLayout.titleToBodySpacing - 4),
-            accuracy: 0.001
-        )
+        XCTAssertEqual(protectedRange.input.lowerBound, -4)
 
         var decoupledPrefs = zeroSafePrefs
         decoupledPrefs.topMargin = 55
@@ -1203,10 +1198,8 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
         vc.pageInfoVisibility = showHeaderVisibility
         vc.pageModel = singlePage0
         vc.view.layoutIfNeeded()
-        XCTAssertTrue(vc.headerBarView.isHidden)
-        let headerTitleLabels = vc.headerBarView.subviews.compactMap { $0 as? UILabel }
-            .filter { $0.accessibilityIdentifier == "reader.page.title" }
-        XCTAssertTrue(headerTitleLabels.isEmpty)
+        XCTAssertTrue(vc.titleLabel.isHidden)
+        XCTAssertNil(vc.titleLabel.text)
     }
 
     func testNegativeTitleTopSpacingPaginationDrawOverlapAndCacheKey() throws {

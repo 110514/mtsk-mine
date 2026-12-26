@@ -356,6 +356,12 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
     var titleFontSizeOffset: Double
     var titleAlignmentRaw: Int
     var typesetStyleRaw: Int
+    var showChapterTitle: Bool
+    var showChapterProgress: Bool
+    var showBookProgress: Bool
+    var showTime: Bool
+    var showBatteryView: Bool
+    var showBatteryLabel: Bool
     var headerFontSize: Double
     var headerFontWeight: Double
     var footerFontSize: Double
@@ -365,35 +371,8 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
     /// 页眉 / 页脚上下边距是否跟随正文的上/下边距。
     var headerVerticalFollowsBody: Bool
     var footerVerticalFollowsBody: Bool
-    /// 页眉 / 页脚四槽位模块配置：页眉 / 页脚内容的唯一状态来源。
+    /// 页眉 / 页脚四槽位模块配置（新）；6 个旧布尔值始终由它推导以兼容旧渲染与配置键。
     var pageInfoBars: ReaderPageInfoBars
-
-    /// 旧版 6 个兼容开关均为由 `pageInfoBars` 推导的计算属性：读直接取槽位状态，写直接改槽位
-    /// （映射规则见 `ReaderPageInfoBars.setLegacyModuleEnabled`）。
-    var showChapterTitle: Bool {
-        get { pageInfoBars.legacyFlags.showChapterTitle }
-        set { setPageInfoModuleEnabled(.chapterTitle, newValue) }
-    }
-    var showChapterProgress: Bool {
-        get { pageInfoBars.legacyFlags.showChapterProgress }
-        set { setPageInfoModuleEnabled(.chapterPage, newValue) }
-    }
-    var showBookProgress: Bool {
-        get { pageInfoBars.legacyFlags.showBookProgress }
-        set { setPageInfoModuleEnabled(.bookProgress, newValue) }
-    }
-    var showTime: Bool {
-        get { pageInfoBars.legacyFlags.showTime }
-        set { setPageInfoModuleEnabled(.time, newValue) }
-    }
-    var showBatteryView: Bool {
-        get { pageInfoBars.legacyFlags.showBattery }
-        set { setPageInfoModuleEnabled(.batteryIcon, newValue) }
-    }
-    var showBatteryLabel: Bool {
-        get { pageInfoBars.legacyFlags.showBatteryLevel }
-        set { setPageInfoModuleEnabled(.batteryLevel, newValue) }
-    }
 
     init(
         fontName: String,
@@ -470,6 +449,12 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
         self.titleFontSizeOffset = titleFontSizeOffset
         self.titleAlignmentRaw = titleAlignmentRaw
         self.typesetStyleRaw = typesetStyleRaw
+        self.showChapterTitle = showChapterTitle
+        self.showChapterProgress = showChapterProgress
+        self.showBookProgress = showBookProgress
+        self.showTime = showTime
+        self.showBatteryView = showBatteryView
+        self.showBatteryLabel = showBatteryLabel
         self.headerFontSize = headerFontSize
         self.headerFontWeight = headerFontWeight
         self.footerFontSize = footerFontSize
@@ -478,7 +463,7 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
         self.footerHorizontalFollowsBody = footerHorizontalFollowsBody
         self.headerVerticalFollowsBody = headerVerticalFollowsBody
         self.footerVerticalFollowsBody = footerVerticalFollowsBody
-        self.pageInfoBars = (pageInfoBars ?? ReaderPageInfoBars(
+        let resolvedBars = (pageInfoBars ?? ReaderPageInfoBars(
             legacyShowingChapterTitle: showChapterTitle,
             showTime: showTime,
             showBatteryView: showBatteryView,
@@ -486,6 +471,16 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
             showChapterProgress: showChapterProgress,
             showBookProgress: showBookProgress
         )).normalized()
+        self.pageInfoBars = resolvedBars
+        if pageInfoBars != nil {
+            let flags = resolvedBars.legacyFlags
+            self.showChapterTitle = flags.showChapterTitle
+            self.showTime = flags.showTime
+            self.showBatteryView = flags.showBattery
+            self.showBatteryLabel = flags.showBatteryLevel
+            self.showChapterProgress = flags.showChapterProgress
+            self.showBookProgress = flags.showBookProgress
+        }
     }
 
     init(
@@ -541,14 +536,44 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
         )
     }
 
-    /// 兼容旧版「显示章节标题」开关：按模块归属写入页眉槽位。
+    /// 兼容旧版「显示章节标题」开关：同步写回页眉槽位与兼容布尔值。
     mutating func setShowChapterTitle(_ isOn: Bool) {
-        setPageInfoModuleEnabled(.chapterTitle, isOn)
+        var next = pageInfoBars
+        next.headerLeading.removeAll { $0 == .chapterTitle }
+        next.headerTrailing.removeAll { $0 == .chapterTitle }
+        if isOn { next.headerLeading.append(.chapterTitle) }
+        pageInfoBars = next.normalized()
+        syncLegacyPageInfoFlagsFromBars()
     }
 
     /// 兼容旧版页眉/页脚开关：按模块归属写入对应槽位（章节标题/书名 → 页眉左；时间/电池/电量 → 页脚左；页码/进度 → 页脚右）。
     mutating func setPageInfoModuleEnabled(_ kind: ReaderPageInfoModuleKind, _ isOn: Bool) {
-        pageInfoBars.setLegacyModuleEnabled(kind, isOn)
+        var next = pageInfoBars
+        switch kind {
+        case .bookTitle, .chapterTitle:
+            next.headerLeading.removeAll { $0 == kind }
+            next.headerTrailing.removeAll { $0 == kind }
+            if isOn { next.headerLeading.append(kind) }
+        case .time, .batteryIcon, .batteryLevel:
+            next.footerLeading.removeAll { $0 == kind }
+            if isOn { next.footerLeading.append(kind) }
+        case .chapterPage, .chapterProgress, .bookPage, .bookProgress:
+            next.footerTrailing.removeAll { $0 == kind }
+            if isOn { next.footerTrailing.append(kind) }
+        }
+        pageInfoBars = next.normalized()
+        syncLegacyPageInfoFlagsFromBars()
+    }
+
+    /// 由槽位配置回推 6 个兼容布尔值。
+    mutating func syncLegacyPageInfoFlagsFromBars() {
+        let flags = pageInfoBars.legacyFlags
+        showChapterTitle = flags.showChapterTitle
+        showTime = flags.showTime
+        showBatteryView = flags.showBattery
+        showBatteryLabel = flags.showBatteryLevel
+        showChapterProgress = flags.showChapterProgress
+        showBookProgress = flags.showBookProgress
     }
 
     /// 向槽位追加模块；同一侧同种模块只保留一个。
@@ -557,6 +582,7 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
         var bars = pageInfoBars
         bars[slot].append(kind)
         pageInfoBars = bars.normalized()
+        syncLegacyPageInfoFlagsFromBars()
     }
 
     /// 从槽位移除模块。
@@ -565,6 +591,7 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
         var bars = pageInfoBars
         bars[slot].removeAll { $0 == kind }
         pageInfoBars = bars.normalized()
+        syncLegacyPageInfoFlagsFromBars()
     }
 
     /// 槽位间移动（同栏拖拽或菜单跨页眉/页脚）；目标槽位已有同种模块时忽略。
@@ -578,6 +605,7 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
         bars[source].removeAll { $0 == kind }
         bars[target].append(kind)
         pageInfoBars = bars.normalized()
+        syncLegacyPageInfoFlagsFromBars()
     }
 
     /// 同槽位拖拽排序：把模块移到末尾（拖到槽位空白处时使用）。
@@ -587,6 +615,7 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
         bars[slot].remove(at: index)
         bars[slot].append(kind)
         pageInfoBars = bars.normalized()
+        syncLegacyPageInfoFlagsFromBars()
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -649,23 +678,21 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
             migrationTracker?.didBackfillLegacyFields = true
             return fallback()
         }
-        let fontName = try container.decodeIfPresent(String.self, forKey: .fontName) ?? ""
-        let fontSize = try container.decodeIfPresent(Double.self, forKey: .fontSize) ?? 20
-        let layoutPresetID = try container.decodeIfPresent(String.self, forKey: .layoutPresetID) ?? "default1"
-        let alignmentRaw = try container.decodeIfPresent(Int.self, forKey: .alignmentRaw) ?? ReaderLayoutPreset.defaultAlignmentRaw
-        let lineSpacing = try container.decodeIfPresent(Double.self, forKey: .lineSpacing) ?? 10
-        let horizontalPadding = try container.decodeIfPresent(Double.self, forKey: .horizontalPadding) ?? 20
-        let verticalPadding = try container.decodeIfPresent(Double.self, forKey: .verticalPadding) ?? 0
-        let topMargin = try container.decodeIfPresent(Double.self, forKey: .topMargin) ?? 0
-        let bottomMargin = try container.decodeIfPresent(Double.self, forKey: .bottomMargin) ?? 0
-        let widgetLeft = try container.decodeIfPresent(Double.self, forKey: .widgetLeft) ?? horizontalPadding
-        let widgetRight = try container.decodeIfPresent(Double.self, forKey: .widgetRight) ?? horizontalPadding
-        let widgetTitleLeft = try container.decodeIfPresent(Double.self, forKey: .widgetTitleLeft) ?? horizontalPadding
+        fontName = try container.decodeIfPresent(String.self, forKey: .fontName) ?? ""
+        fontSize = try container.decodeIfPresent(Double.self, forKey: .fontSize) ?? 20
+        layoutPresetID = try container.decodeIfPresent(String.self, forKey: .layoutPresetID) ?? "default1"
+        alignmentRaw = try container.decodeIfPresent(Int.self, forKey: .alignmentRaw) ?? ReaderLayoutPreset.defaultAlignmentRaw
+        lineSpacing = try container.decodeIfPresent(Double.self, forKey: .lineSpacing) ?? 10
+        horizontalPadding = try container.decodeIfPresent(Double.self, forKey: .horizontalPadding) ?? 20
+        verticalPadding = try container.decodeIfPresent(Double.self, forKey: .verticalPadding) ?? 0
+        topMargin = try container.decodeIfPresent(Double.self, forKey: .topMargin) ?? 0
+        bottomMargin = try container.decodeIfPresent(Double.self, forKey: .bottomMargin) ?? 0
+        widgetLeft = try container.decodeIfPresent(Double.self, forKey: .widgetLeft) ?? horizontalPadding
+        widgetRight = try container.decodeIfPresent(Double.self, forKey: .widgetRight) ?? horizontalPadding
+        widgetTitleLeft = try container.decodeIfPresent(Double.self, forKey: .widgetTitleLeft) ?? horizontalPadding
         let verticalMarginsVersion = try container.decodeIfPresent(Int.self, forKey: .widgetVerticalMarginsVersion) ?? 1
         let rawWidgetBottom = try container.decodeIfPresent(Double.self, forKey: .widgetBottom)
         let rawWidgetTitleTop = try container.decodeIfPresent(Double.self, forKey: .widgetTitleTop)
-        let widgetBottom: Double
-        let widgetTitleTop: Double
         if verticalMarginsVersion < Self.currentWidgetVerticalMarginsVersion {
             if rawWidgetBottom == nil && rawWidgetTitleTop == nil {
                 widgetBottom = 0
@@ -701,53 +728,52 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
                 to: ReaderTypographyLimits.widgetTitleTop
             )
         }
-        let headIndentCharacters = try container.decodeIfPresent(Double.self, forKey: .headIndentCharacters) ?? 2
-        let fontWeight = try container.decodeIfPresent(Double.self, forKey: .fontWeight) ?? 0
-        let wordSpacing = try container.decodeIfPresent(Double.self, forKey: .wordSpacing) ?? 0
-        let paragraphSpacing = try container.decodeIfPresent(Double.self, forKey: .paragraphSpacing) ?? 14
-        let titleWordSpacing = try container.decodeIfPresent(Double.self, forKey: .titleWordSpacing) ?? 0
-        let titleLineSpacing = try container.decodeIfPresent(Double.self, forKey: .titleLineSpacing) ?? 10
+        headIndentCharacters = try container.decodeIfPresent(Double.self, forKey: .headIndentCharacters) ?? 2
+        fontWeight = try container.decodeIfPresent(Double.self, forKey: .fontWeight) ?? 0
+        wordSpacing = try container.decodeIfPresent(Double.self, forKey: .wordSpacing) ?? 0
+        paragraphSpacing = try container.decodeIfPresent(Double.self, forKey: .paragraphSpacing) ?? 14
+        titleWordSpacing = try container.decodeIfPresent(Double.self, forKey: .titleWordSpacing) ?? 0
+        titleLineSpacing = try container.decodeIfPresent(Double.self, forKey: .titleLineSpacing) ?? 10
         let rawTitleTopSpacing = try container.decodeIfPresent(Double.self, forKey: .titleTopSpacing)
         let rawTitleBottomSpacing = try container.decodeIfPresent(Double.self, forKey: .titleBottomSpacing)
         let legacyTitleParagraphSpacing = try container.decodeIfPresent(Double.self, forKey: .titleParagraphSpacing)
         if rawTitleTopSpacing == nil || rawTitleBottomSpacing == nil {
             migrationTracker?.didBackfillLegacyFields = true
         }
-        let titleTopSpacing = ReaderTypographyLimits.clampedWidgetOffset(
+        titleTopSpacing = ReaderTypographyLimits.clampedWidgetOffset(
             rawTitleTopSpacing ?? ReaderTypographyLimits.defaultTitleTopSpacing,
             to: ReaderTypographyLimits.titleTopSpacingInput
         )
-        let titleBottomSpacing = ReaderTypographyLimits.clamped(
+        titleBottomSpacing = ReaderTypographyLimits.clamped(
             rawTitleBottomSpacing ?? legacyTitleParagraphSpacing ?? ReaderTypographyLimits.defaultTitleBottomSpacing,
             to: ReaderTypographyLimits.titleSpacingInput
         )
-        let titleFontWeight = try container.decodeIfPresent(Double.self, forKey: .titleFontWeight) ?? 3
-        let titleFontSizeOffset = try container.decodeIfPresent(Double.self, forKey: .titleFontSizeOffset) ?? 1
+        titleFontWeight = try container.decodeIfPresent(Double.self, forKey: .titleFontWeight) ?? 3
+        titleFontSizeOffset = try container.decodeIfPresent(Double.self, forKey: .titleFontSizeOffset) ?? 1
         let rawTitleAlignment = try decodeLegacyField(Int.self, forKey: .titleAlignmentRaw) {
             legacy?.titleAlignmentRaw ?? 0
         }
-        let titleAlignmentRaw = min(max(rawTitleAlignment, 0), 2)
+        titleAlignmentRaw = min(max(rawTitleAlignment, 0), 2)
         let rawTypesetStyle = try decodeLegacyField(Int.self, forKey: .typesetStyleRaw) {
             legacy?.typesetStyleRaw ?? ReaderTypesetStyle.classic.rawValue
         }
-        let typesetStyleRaw = (ReaderTypesetStyle(rawValue: rawTypesetStyle) ?? .classic).rawValue
-        // 旧版 6 个开关：仅在快照没有 pageInfoBars 时作为迁移来源；存在槽位配置时以槽位为准。
-        let legacyShowChapterTitle = try decodeLegacyField(Bool.self, forKey: .showChapterTitle) {
+        typesetStyleRaw = (ReaderTypesetStyle(rawValue: rawTypesetStyle) ?? .classic).rawValue
+        showChapterTitle = try decodeLegacyField(Bool.self, forKey: .showChapterTitle) {
             legacy?.showChapterTitle ?? true
         }
-        let legacyShowChapterProgress = try decodeLegacyField(Bool.self, forKey: .showChapterProgress) {
+        showChapterProgress = try decodeLegacyField(Bool.self, forKey: .showChapterProgress) {
             legacy?.showChapterProgress ?? true
         }
-        let legacyShowBookProgress = try decodeLegacyField(Bool.self, forKey: .showBookProgress) {
+        showBookProgress = try decodeLegacyField(Bool.self, forKey: .showBookProgress) {
             legacy?.showBookProgress ?? false
         }
-        let legacyShowTime = try decodeLegacyField(Bool.self, forKey: .showTime) {
+        showTime = try decodeLegacyField(Bool.self, forKey: .showTime) {
             legacy?.showTime ?? false
         }
-        let legacyShowBatteryView = try decodeLegacyField(Bool.self, forKey: .showBatteryView) {
+        showBatteryView = try decodeLegacyField(Bool.self, forKey: .showBatteryView) {
             legacy?.showBatteryView ?? false
         }
-        let legacyShowBatteryLabel = try decodeLegacyField(Bool.self, forKey: .showBatteryLabel) {
+        showBatteryLabel = try decodeLegacyField(Bool.self, forKey: .showBatteryLabel) {
             legacy?.showBatteryLabel ?? false
         }
         let rawHeaderFontSize = try decodeLegacyField(Double.self, forKey: .headerFontSize) {
@@ -760,6 +786,8 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
             fontSize: rawHeaderFontSize,
             fontWeight: rawHeaderFontWeight
         )
+        headerFontSize = decodedHeader.fontSize
+        headerFontWeight = decodedHeader.fontWeight
         let rawFooterFontSize = try decodeLegacyField(Double.self, forKey: .footerFontSize) {
             legacy?.footerFontSize ?? ReaderPageFooterStyle.defaultFontSize
         }
@@ -770,80 +798,40 @@ struct ReaderLayoutPreferences: Codable, Equatable, Sendable {
             fontSize: rawFooterFontSize,
             fontWeight: rawFooterFontWeight
         )
-        let headerHorizontalFollowsBody = try decodeLegacyField(Bool.self, forKey: .headerHorizontalFollowsBody) {
-            abs(widgetTitleLeft - horizontalPadding) < 0.01
+        footerFontSize = decodedFooter.fontSize
+        footerFontWeight = decodedFooter.fontWeight
+        let decodedHorizontalPadding = horizontalPadding
+        let decodedWidgetTitleLeft = widgetTitleLeft
+        let decodedWidgetLeft = widgetLeft
+        let decodedWidgetRight = widgetRight
+        headerHorizontalFollowsBody = try decodeLegacyField(Bool.self, forKey: .headerHorizontalFollowsBody) {
+            abs(decodedWidgetTitleLeft - decodedHorizontalPadding) < 0.01
         }
-        let footerHorizontalFollowsBody = try decodeLegacyField(Bool.self, forKey: .footerHorizontalFollowsBody) {
-            abs(widgetLeft - horizontalPadding) < 0.01 && abs(widgetRight - horizontalPadding) < 0.01
+        footerHorizontalFollowsBody = try decodeLegacyField(Bool.self, forKey: .footerHorizontalFollowsBody) {
+            abs(decodedWidgetLeft - decodedHorizontalPadding) < 0.01 && abs(decodedWidgetRight - decodedHorizontalPadding) < 0.01
         }
-        let headerVerticalFollowsBody = (((try? container.decodeIfPresent(Bool.self, forKey: .headerVerticalFollowsBody)) ?? nil) ?? false)
-        let footerVerticalFollowsBody = (((try? container.decodeIfPresent(Bool.self, forKey: .footerVerticalFollowsBody)) ?? nil) ?? false)
+        headerVerticalFollowsBody = (((try? container.decodeIfPresent(Bool.self, forKey: .headerVerticalFollowsBody)) ?? nil) ?? false)
+        footerVerticalFollowsBody = (((try? container.decodeIfPresent(Bool.self, forKey: .footerVerticalFollowsBody)) ?? nil) ?? false)
         let rawDecodedTitleRight: Double? = (try? container.decodeIfPresent(Double.self, forKey: .widgetTitleRight)) ?? nil
-        let widgetTitleRight = ReaderTypographyLimits.clamped(rawDecodedTitleRight ?? widgetTitleLeft, to: ReaderTypographyLimits.widgetHorizontal)
+        widgetTitleRight = ReaderTypographyLimits.clamped(rawDecodedTitleRight ?? widgetTitleLeft, to: ReaderTypographyLimits.widgetHorizontal)
         let rawDecodedTitleBottom: Double? = (try? container.decodeIfPresent(Double.self, forKey: .widgetTitleBottom)) ?? nil
-        let widgetTitleBottom = ReaderTypographyLimits.clamped(rawDecodedTitleBottom ?? 0, to: ReaderTypographyLimits.widgetVerticalSpacing)
+        widgetTitleBottom = ReaderTypographyLimits.clamped(rawDecodedTitleBottom ?? 0, to: ReaderTypographyLimits.widgetVerticalSpacing)
         let rawDecodedWidgetTop: Double? = (try? container.decodeIfPresent(Double.self, forKey: .widgetTop)) ?? nil
-        let widgetTop = ReaderTypographyLimits.clamped(rawDecodedWidgetTop ?? 0, to: ReaderTypographyLimits.widgetVerticalSpacing)
-        let pageInfoBars: ReaderPageInfoBars
+        widgetTop = ReaderTypographyLimits.clamped(rawDecodedWidgetTop ?? 0, to: ReaderTypographyLimits.widgetVerticalSpacing)
         if let decodedBars = try? container.decodeIfPresent(ReaderPageInfoBars.self, forKey: .pageInfoBars) {
             pageInfoBars = decodedBars.normalized()
         } else {
             // 旧数据没有槽位字段：由 6 个旧开关迁移，默认外观与旧版一致
             pageInfoBars = ReaderPageInfoBars(
-                legacyShowingChapterTitle: legacyShowChapterTitle,
-                showTime: legacyShowTime,
-                showBatteryView: legacyShowBatteryView,
-                showBatteryLabel: legacyShowBatteryLabel,
-                showChapterProgress: legacyShowChapterProgress,
-                showBookProgress: legacyShowBookProgress
+                legacyShowingChapterTitle: showChapterTitle,
+                showTime: showTime,
+                showBatteryView: showBatteryView,
+                showBatteryLabel: showBatteryLabel,
+                showChapterProgress: showChapterProgress,
+                showBookProgress: showBookProgress
             )
         }
-        self.init(
-            fontName: fontName,
-            fontSize: fontSize,
-            layoutPresetID: layoutPresetID,
-            alignmentRaw: alignmentRaw,
-            lineSpacing: lineSpacing,
-            horizontalPadding: horizontalPadding,
-            verticalPadding: verticalPadding,
-            topMargin: topMargin,
-            bottomMargin: bottomMargin,
-            widgetLeft: widgetLeft,
-            widgetRight: widgetRight,
-            widgetBottom: widgetBottom,
-            widgetTitleLeft: widgetTitleLeft,
-            widgetTitleTop: widgetTitleTop,
-            widgetTitleRight: widgetTitleRight,
-            widgetTitleBottom: widgetTitleBottom,
-            widgetTop: widgetTop,
-            headIndentCharacters: headIndentCharacters,
-            fontWeight: fontWeight,
-            wordSpacing: wordSpacing,
-            paragraphSpacing: paragraphSpacing,
-            titleWordSpacing: titleWordSpacing,
-            titleLineSpacing: titleLineSpacing,
-            titleTopSpacing: titleTopSpacing,
-            titleBottomSpacing: titleBottomSpacing,
-            titleFontWeight: titleFontWeight,
-            titleFontSizeOffset: titleFontSizeOffset,
-            titleAlignmentRaw: titleAlignmentRaw,
-            typesetStyleRaw: typesetStyleRaw,
-            showChapterTitle: legacyShowChapterTitle,
-            showChapterProgress: legacyShowChapterProgress,
-            showBookProgress: legacyShowBookProgress,
-            showTime: legacyShowTime,
-            showBatteryView: legacyShowBatteryView,
-            showBatteryLabel: legacyShowBatteryLabel,
-            headerFontSize: decodedHeader.fontSize,
-            headerFontWeight: decodedHeader.fontWeight,
-            footerFontSize: decodedFooter.fontSize,
-            footerFontWeight: decodedFooter.fontWeight,
-            headerHorizontalFollowsBody: headerHorizontalFollowsBody,
-            footerHorizontalFollowsBody: footerHorizontalFollowsBody,
-            headerVerticalFollowsBody: headerVerticalFollowsBody,
-            footerVerticalFollowsBody: footerVerticalFollowsBody,
-            pageInfoBars: pageInfoBars
-        )
+        syncLegacyPageInfoFlagsFromBars()
     }
 
     func encode(to encoder: Encoder) throws {
@@ -2460,12 +2448,13 @@ final class ReaderPreferencesStore: ObservableObject {
         fallback.dayFellBack = reconcile(&resolved.day, isDark: false)
         fallback.nightFellBack = reconcile(&resolved.night, isDark: true)
 
-        // 独立壁纸槽：内置壁纸索引跨设备不变；自定义壁纸（图片或纯色配色主题）按 UUID 重新匹配本机索引，找不到则回退为无壁纸。
+        // 独立壁纸槽：内置壁纸索引跨设备不变；自定义壁纸按 UUID 重新匹配本机索引，找不到则回退为无壁纸。
         if let wallpaperIndex = resolved.wallpaperIndex {
             if wallpaperIndex >= 0 {
                 resolved.wallpaperCustomID = nil
             } else if let customID = resolved.wallpaperCustomID,
-                      let matched = appearance?.importedTheme(matchingCustomThemeID: customID) {
+                      let matched = appearance?.importedTheme(matchingCustomThemeID: customID),
+                      matched.imageFileName != nil || matched.bundledImageName != nil {
                 resolved.wallpaperIndex = matched.storageIndex
                 resolved.wallpaperCustomID = matched.id.uuidString
             } else {
@@ -2549,7 +2538,8 @@ final class ReaderPreferencesStore: ObservableObject {
                 let customID = incomingKeys.contains(wallpaperCustomIDStorageKey)
                     ? defaults.string(forKey: wallpaperCustomIDStorageKey) : nil
                 if let customID,
-                   let matched = appearance?.importedTheme(matchingCustomThemeID: customID) {
+                   let matched = appearance?.importedTheme(matchingCustomThemeID: customID),
+                   matched.imageFileName != nil || matched.bundledImageName != nil {
                     defaults.set(matched.storageIndex, forKey: wallpaperIndexStorageKey)
                     defaults.set(matched.id.uuidString, forKey: wallpaperCustomIDStorageKey)
                     wallpaperFellBack = false
