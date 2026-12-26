@@ -2006,15 +2006,22 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
     }
 
     public func scrollContainerRequestPreviousChapter(_ container: MTSKReadScrollContainer) {
+        bindEdgeTap(window(around: currentChapterIndex).previous, in: container)
         delegate?.readerHostRequestPreviousChapter(self)
     }
 
     public func scrollContainerRequestNextChapter(_ container: MTSKReadScrollContainer) {
+        bindEdgeTap(window(around: currentChapterIndex).next, in: container)
         delegate?.readerHostRequestNextChapter(self)
     }
 
-    func bindEdgeTap(sourceID: String, targetID: String) {
-        scrollContainer?.bindEdgeTap(sourceID: sourceID, targetID: targetID)
+    private func bindEdgeTap(_ neighbor: ReaderChapterWindow.Neighbor, in container: MTSKReadScrollContainer) {
+        switch neighbor {
+        case .boundary:
+            container.cancelEdgeTap()
+        case .ready(_, let id), .pending(_, let id):
+            if !id.isEmpty { container.bindEdgeTap(sourceID: currentChapterID, targetID: id) }
+        }
     }
 
     func cancelEdgeTap() { scrollContainer?.cancelEdgeTap() }

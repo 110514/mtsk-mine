@@ -6268,7 +6268,6 @@ private struct ReaderScreen: View {
             guard viewModel.chapters.indices.contains(source) else { return }
             let sourceID = viewModel.chapters[source].id
             let targetID = viewModel.chapters[target].id
-            viewportReader.host?.bindEdgeTap(sourceID: sourceID, targetID: targetID)
             if scrollEdgeLoad?.sourceID == sourceID, scrollEdgeLoad?.targetID == targetID { return }
             scrollEdgeLoad?.task.cancel()
             let loadID = UUID()
