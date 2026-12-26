@@ -1435,6 +1435,17 @@ struct RootView: View {
                             bookshelfPageContent(screenSize: screenSize, topInset: 0, bottomInset: bottomInset, scrollHeader: nil)
                                 .allowsHitTesting(drawerOffset < 0.5 && !isDrawerHorizontalDrag)
                         case .discover: discoverPageContent(bottomInset: bottomInset, topInset: 0, scrollHeader: nil)
+                        case .recommend:
+                            RecommendedBooksPage(
+                                viewModel: recommendationViewModel,
+                                onSelectBook: { discoverDetailBook = $0 },
+                                onExit: recommendExitAction,
+                                bottomSafeAreaInset: bottomInset,
+                                topContentInset: 0
+                            )
+                            .pageLifecycleLog("RecommendedBooksPage") {
+                                "branch=legacyTab width=\(Int(screenSize.width)) topInset=0"
+                            }
                         case .stats: statsPageContent(bottomInset: bottomInset, topInset: 0, scrollHeader: nil)
                         case .settings: settingsPageContent(bottomInset: bottomInset, topInset: 0, showsDockHeader: false)
                         }
