@@ -2007,7 +2007,14 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         delegate?.readerHostRequestNextChapter(self)
     }
 
+    func bindEdgeTap(sourceID: String, targetID: String) {
+        scrollContainer?.bindEdgeTap(sourceID: sourceID, targetID: targetID)
+    }
+
+    func cancelEdgeTap() { scrollContainer?.cancelEdgeTap() }
+
     func detachAutoRead() {
+        cancelEdgeTap()
         cancelScrollAdjacentSlicing()
         scrollContainer?.stopAutoRead()
         let session = autoReadNavigation?.session

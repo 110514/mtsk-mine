@@ -110,6 +110,35 @@ final class DetailExplicitChapterSelectionTests: XCTestCase {
         XCTAssertEqual(accepted, 80)
     }
 
+    func testWindowRetryDoesNotJumpAndRejectsChangedWindowCenter() async {
+        for leaveWindow in [false, true] {
+            let chapters = makeChapters(count: 5)
+            let failure = WindowContentFailure(url: chapters[1].url)
+            let store = makeStore(
+                chapter: chapters[0], chapters: chapters, initialCatalogNeedsRefresh: false,
+                runner: ExplicitSelectionRunner(chapters: chapters, failure: failure),
+                progressRepo: CapturingProgressRepo(initial: makeSavedProgress(chapter: chapters[0], updatedAt: .distantPast)),
+                restoreSavedProgress: false, chapterListLoader: { _, _ in chapters }
+            )
+            await store.load()
+            let offset = store.initialTextOffset
+            let loaded = await store.loadAdjacentChapterIntoWindow(previous: false, from: 0)
+            XCTAssertFalse(loaded)
+            XCTAssertNotNil(store.issue)
+            if leaveWindow { await store.recenterPageWindow(around: 4) }
+            await failure.reconnect()
+            let retried = await store.retryLastFailedOperation(requireCurrentGeneration: false)
+            XCTAssertEqual(retried, !leaveWindow)
+            XCTAssertEqual(store.currentChapter.id, chapters[0].id)
+            XCTAssertEqual(store.initialTextOffset, offset)
+            if !leaveWindow {
+                XCTAssertTrue(store.hasWindowContent(at: 1))
+                XCTAssertNil(store.issue)
+                XCTAssertNil(store.errorMessage)
+            }
+        }
+    }
+
     func testDefaultResumeStillRestoresSavedChapterThree() async {
         let chapters = makeChapters(count: 25)
         let savedAt = Date(timeIntervalSince1970: 1_700_000_000)
@@ -321,8 +350,16 @@ private actor ExplicitSourceRepo: SourceRepositoryProtocol {
     func deleteSource(_ alias: String) async throws {}
 }
 
+private actor WindowContentFailure {
+    private var blockedURL: String?
+    init(url: String) { blockedURL = url }
+    func reconnect() { blockedURL = nil }
+    func blocks(_ url: String) -> Bool { blockedURL == url }
+}
+
 private struct ExplicitSelectionRunner: SourceActionRunning {
     let chapters: [ChapterItem]
+    var failure: WindowContentFailure? = nil
 
     func runSearch(source: NormalizedBookSource, keyword: String, page: Int) async throws -> ([SearchBookItem], SourceRunReport) {
         throw ReaderError.storageFailure("unused")
@@ -345,6 +382,7 @@ private struct ExplicitSelectionRunner: SourceActionRunning {
     }
 
     func runChapterContent(source: NormalizedBookSource, inputURL: String, maxPageCount: Int, nextChapterURL: String?, chapterTitle: String?, book: [String: String]) async throws -> (ChapterContentModel, SourceRunReport) {
+        if let failure, await failure.blocks(inputURL) { throw ReaderError.networkFailure("timeout") }
         let matched = chapters.first { $0.url == inputURL }
         let body = "\(matched?.title ?? "未知")正文内容，用于验证详情显式选章与默认续读路径。"
         let content = ChapterContentModel(
