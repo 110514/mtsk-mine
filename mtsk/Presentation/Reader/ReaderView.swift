@@ -1410,6 +1410,28 @@ private struct ReaderScreen: View {
         return position.relocated(in: viewModel.catalogSnapshot)
     }
 
+    #if DEBUG
+    @ViewBuilder private var scrollTestProbe: some View {
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("-ui-testing"), arguments.contains("-ui-test-reading-fixture"),
+           arguments.contains("-ui-test-scroll-stability-fixture"),
+           let position = progressCommitGate.confirmedSelection, !position.isActivelyScrolling,
+           !progressCommitGate.isRestoringClampedPosition {
+            let chapter = ReaderContentFingerprint.make(for: position.chapterID)
+            let offset = position.location.textOffset
+            TimelineView(.periodic(from: .now, by: 0.2)) { _ in
+                let saved = viewModel.isScrollProbeSaved(chapterID: position.chapterID, page: position.pageIndex, offset: offset)
+                Color.clear.frame(width: 2, height: 2)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityIdentifier("reader.scroll.position")
+                    .accessibilityLabel("阅读位置")
+                    .accessibilityValue("\(chapter)|\(position.pageIndex)|\(offset)|\(saved ? "saved" : "pending")")
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+    #endif
+
     private func resolvedInitialOnlineSublineRestore(contentRevision: String) -> (lineOffsetFraction: Double?, chapterHeaderOffset: Double?) {
         guard readerPreferences.turnPageType == 3,
               textNavigation.pending == nil,
@@ -1547,6 +1569,9 @@ private struct ReaderScreen: View {
                     )
                     .ignoresSafeArea()
                     .accessibilityIdentifier("reader.content")
+                    #if DEBUG
+                    .overlay(alignment: .topLeading) { scrollTestProbe }
+                    #endif
                 } else {
                     ProgressView("正在转换文本…")
                         .tint(readerTextColor)
