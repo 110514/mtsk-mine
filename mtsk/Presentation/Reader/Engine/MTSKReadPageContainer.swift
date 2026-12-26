@@ -784,16 +784,28 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         refreshAdjacentBoundaryIfPossible()
     }
 
+    private struct BoundarySnapshot: Equatable {
+        let neighbor: ReaderChapterWindow.Neighbor?
+        let page: MTSKPageViewModel?
+    }
+    private var publishedPrevious: BoundarySnapshot?
+    private var publishedNext: BoundarySnapshot?
+
     private func updateAdjacentPageSnapshot(_ pagesByChapter: [Int: [MTSKPageViewModel]]) {
-        let previous = adjacentChapterPageModels
-        self.adjacentChapterPageModels = pagesByChapter
-        let boundaryChanged = [-1, 1].contains { direction in
-            guard let index = neighborIndex(from: currentChapterIndex, direction: direction < 0 ? .previous : .next) else { return false }
-            let atBoundary = direction < 0 ? currentPageIndex == 0
-                : currentPageIndex == currentChapterPageModels.count - 1
-            return atBoundary && (previous[index]?.isEmpty != false) != (pagesByChapter[index]?.isEmpty != false)
+        let window = chapterWindow?(currentChapterIndex)
+        adjacentChapterPageModels = pagesByChapter
+        let previous = BoundarySnapshot(neighbor: window?.previous, page: neighborPages(.previous)?.last)
+        let next = BoundarySnapshot(neighbor: window?.next, page: neighborPages(.next)?.first)
+        if currentPageIndex == 0 && (publishedPrevious?.page != previous.page ||
+            (publishedPrevious != nil && publishedPrevious != previous)) {
+            needsAdjacentBoundaryRefresh = true
         }
-        if boundaryChanged { needsAdjacentBoundaryRefresh = true }
+        if currentPageIndex == currentChapterPageModels.count - 1 && (publishedNext?.page != next.page ||
+            (publishedNext != nil && publishedNext != next)) {
+            needsAdjacentBoundaryRefresh = true
+        }
+        publishedPrevious = previous
+        publishedNext = next
     }
 
     private(set) var needsAdjacentBoundaryRefresh = false
@@ -1146,8 +1158,9 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         // UIKit 可能已经换上了新页、只是没回调：以屏幕上实际那一页为准。
         if let model = currentVisiblePageVC?.pageModel,
            model.chapterIndex != currentChapterIndex || model.pageIndex != currentPageIndex {
-            promoteChapterIfNeeded(to: model.chapterIndex, pageIndex: model.pageIndex)
-            reportPositionUnlessSuperseded(reason: activeTransitionReason)
+            if commitVisiblePage(model) {
+                reportPositionUnlessSuperseded(reason: activeTransitionReason)
+            }
         }
         schedulePendingPresentation()
     }
@@ -1436,7 +1449,10 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
                 if let load { self.slideLoad.finish(load, success: false) }
                 return
             }
-            self.promoteChapterIfNeeded(to: model.chapterIndex, pageIndex: model.pageIndex)
+            guard self.commitVisiblePage(model) else {
+                if let load { self.slideLoad.finish(load, success: false) }
+                return
+            }
             if let load {
                 self.slideLoad.landed(load, chapter: model.chapterIndex, page: model.pageIndex,
                                       count: self.currentChapterPageModels.count) { [weak self] turns in
@@ -1586,22 +1602,35 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
         return adjacentChapterPageModels[chapterIndex]?.count ?? 0
     }
 
-    private func promoteChapterIfNeeded(to newChapterIndex: Int, pageIndex: Int) {
-        if newChapterIndex != currentChapterIndex {
-            let oldChapterIndex = currentChapterIndex
-            let oldPages = currentChapterPageModels
-            if let newPages = adjacentChapterPageModels.removeValue(forKey: newChapterIndex) {
-                adjacentChapterPageModels[oldChapterIndex] = oldPages
-                currentChapterPageModels = newPages
-            }
-            currentChapterIndex = newChapterIndex
-            currentPageIndex = pageIndex
-        } else {
-            currentPageIndex = pageIndex
+    /// 动画期间目录和排版都可能变化。以最新待发布的页面验证 UIKit 返回的控制器。
+    private func commitVisiblePage(_ model: MTSKPageViewModel) -> Bool {
+        if model.chapterIndex == currentChapterIndex {
+            currentPageIndex = model.pageIndex
+            return true
         }
+        var latest = pendingAdjacentPages ?? adjacentChapterPageModels
+        let validNeighbor = chapterWindow?(currentChapterIndex)
+            .matchesNeighbor(model.chapterIndex, id: model.chapterID) ?? true
+        guard validNeighbor, let pages = latest[model.chapterIndex], pages.indices.contains(model.pageIndex),
+              pages[model.pageIndex] == model else {
+            if pendingChapter == nil {
+                pendingChapter = ChapterPresentation(models: currentChapterPageModels,
+                    chapterIndex: currentChapterIndex, pageIndex: currentPageIndex,
+                    animated: false, reason: .chapterChange)
+            }
+            clearPendingRelativeDelta()
+            slideTarget = .init()
+            return false
+        }
+        pendingAdjacentPages = nil
+        latest.removeValue(forKey: model.chapterIndex)
+        latest[currentChapterIndex] = currentChapterPageModels
+        currentChapterPageModels = pages
+        currentChapterIndex = model.chapterIndex
+        currentPageIndex = model.pageIndex
+        updateAdjacentPageSnapshot(latest)
+        return true
     }
-
-    // MARK: - UIPageViewControllerDataSource (无状态跨章节页码推导，严格基于传入的 viewController)
 
     public func pageViewController(_ pageViewController: UIPageViewController, viewControllerBefore viewController: UIViewController) -> UIViewController? {
         guard let info = pageInfo(for: viewController) else { return nil }
@@ -1766,7 +1795,7 @@ public final class MTSKReadPageContainer: UIPageViewController, UIPageViewContro
             previous.stopInlineMedia()
         }
         guard let visibleVC = currentVisiblePageVC, let model = visibleVC.pageModel else { return }
-        promoteChapterIfNeeded(to: model.chapterIndex, pageIndex: model.pageIndex)
+        guard commitVisiblePage(model) else { return }
         reportPositionUnlessSuperseded(reason: .userNavigation)
         if pendingSpeakingPageIndex == self.currentPageIndex {
             visibleVC.updateSpeakingRanges(left: pendingSpeakingLeftRange, right: pendingSpeakingRightRange)
