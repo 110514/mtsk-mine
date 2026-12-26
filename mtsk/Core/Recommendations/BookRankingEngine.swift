@@ -81,10 +81,12 @@ enum BookRankingEngine {
             if used.contains(candidate.item.id) { continue }
             if let genre = candidate.genre {
                 let consecutive = recentGenres.reversed().prefix(while: { $0 == genre }).count
-                if consecutive >= 2 {
-                    guard let alternative = scored.first(where: {
-                        !used.contains($0.item.id) && $0.genre != genre
-                    }) else { continue }
+                // 有其他题材时打散；若全部候选同题材，回退当前候选而不是跳过，
+                // 避免单题材搜索即使有 20 本有效候选、limit=60 也只展示 2 本。
+                if consecutive >= 2,
+                   let alternative = scored.first(where: {
+                       !used.contains($0.item.id) && $0.genre != genre
+                   }) {
                     result.append(alternative)
                     used.insert(alternative.item.id)
                     recentGenres.append(alternative.genre ?? "")
