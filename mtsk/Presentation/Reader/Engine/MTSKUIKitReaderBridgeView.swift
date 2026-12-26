@@ -24,6 +24,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
     let onInlineAction: ((String, String, String, String) -> Void)?
     let paragraphLayer: ReaderParagraphLayer?
     let inlineMediaViewFactory: ReaderInlineMediaViewFactory?
+    let chapterWindow: ((Int) -> ReaderChapterWindow)?
     let adjacentCandidates: [ReaderAdjacentChapterPageCandidate]
     let initialPage: Int
     let initialTextOffset: Int?
@@ -99,6 +100,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         chapterTitle: String,
         text: String,
         contentRevision: String = "",
+        chapterWindow: ((Int) -> ReaderChapterWindow)? = nil,
         adjacentCandidates: [ReaderAdjacentChapterPageCandidate] = [],
         initialPage: Int = 0,
         initialTextOffset: Int? = nil,
@@ -183,6 +185,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         self.paragraphLayer = paragraphLayer
         self.inlineMediaViewFactory = inlineMediaViewFactory
         self.backgroundTheme = backgroundTheme
+        self.chapterWindow = chapterWindow
         self.adjacentCandidates = adjacentCandidates
         self.navigationRevision = navigationRevision
         self.initialTextOffset = initialTextOffset
@@ -492,6 +495,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
     }
 
     private func configureHost(_ host: MTSKReaderEngineHostViewController) {
+        host.chapterWindow = chapterWindow
         host.autoReadNavigation = autoReadNavigation
         autoReadNavigation?.session.attach(host)
         host.defersAdjacentPagination = defersAdjacentPagination
@@ -594,7 +598,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
             requestedChapter = RequestedChapter(bookID: parent.bookID, chapterID: parent.chapterID, index: parent.chapterIndex)
         }
 
-        func readerHost(
+        @MainActor func readerHost(
             _ host: MTSKReaderEngineHostViewController,
             didChangePage pageIndex: Int,
             inChapter chapterIndex: Int,
