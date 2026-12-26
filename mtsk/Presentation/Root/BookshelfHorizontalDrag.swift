@@ -2,67 +2,67 @@ import SwiftUI
 import UIKit
 
 struct BookshelfDragValue {
+    let startLocation: CGPoint
     let translation: CGSize
     let predictedEndTranslation: CGSize
+    let isCancelled: Bool
 }
 
 /// Reject vertical touches before recognition. Ignoring onChanged after a
 /// SwiftUI drag has begun is too late to give a ScrollView its pan back.
-///
-/// 调用方必须把它挂在不随抽屉位移、缩放的根容器上，且该容器位于页面、遮罩、抽屉三者的共同祖先
-/// （见 `RootView.body`）。识别器绑定在宿主视图上，平移量按宿主视图坐标计算：挂进会被
-/// `.offset` / `scaleEffect` 移动的页面里，手指位移会被页面自身的位移抵消而明显落后于手指；
-/// 挂进页面里还会漏掉抽屉打开后落在遮罩和抽屉上的触摸，导致无法反向拖动收回。
 struct BookshelfHorizontalDrag: ViewModifier {
     /// iOS 18 以下走 SwiftUI DragGesture：外层 ScrollView 接管时它会被取消且不调 onEnded，
     /// RootView 靠这个 GestureState 回落到 false 来兜底归位。
     let isActive: GestureState<Bool>
-    let canBegin: (CGSize) -> Bool
+    let shouldReceiveTouch: (CGPoint) -> Bool
+    let canBegin: (CGPoint, CGSize) -> Bool
     let onChanged: (BookshelfDragValue) -> Void
     let onEnded: (BookshelfDragValue) -> Void
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
-            content.gesture(DirectionalPan(canBegin: canBegin, onChanged: onChanged, onEnded: onEnded))
+            content.gesture(DirectionalPan(
+                shouldReceiveTouch: shouldReceiveTouch,
+                canBegin: canBegin,
+                onChanged: onChanged,
+                onEnded: onEnded
+            ))
         } else {
             content.simultaneousGesture(
                 DragGesture(minimumDistance: 20)
                     .updating(isActive) { _, active, _ in active = true }
-                    .onChanged { onChanged(.init(translation: $0.translation, predictedEndTranslation: $0.predictedEndTranslation)) }
-                    .onEnded { onEnded(.init(translation: $0.translation, predictedEndTranslation: $0.predictedEndTranslation)) }
+                    .onChanged {
+                        onChanged(.init(
+                            startLocation: $0.startLocation,
+                            translation: $0.translation,
+                            predictedEndTranslation: $0.predictedEndTranslation,
+                            isCancelled: false
+                        ))
+                    }
+                    .onEnded {
+                        onEnded(.init(
+                            startLocation: $0.startLocation,
+                            translation: $0.translation,
+                            predictedEndTranslation: $0.predictedEndTranslation,
+                            isCancelled: false
+                        ))
+                    }
             )
         }
-    }
-
-    /// 触摸起点是否落在会自行消费横滑的容器（发现页频道栏、筛选项、横向书单等）内：
-    /// 取最近的 `UIScrollView` 祖先（含自身）按 `BookshelfDrawerPolicy.isHorizontalScroller` 判定。
-    /// 最近的是纵向主滚动页或抽屉自身的纵向菜单时返回 `false`，抽屉手势照常；
-    /// 书籍行 `UITableView` 是纵向操作容器，不参与判定（避免单元格取整误差把整行误判成横向滚动区）。
-    /// 仅 iOS 18+ 的原生 pan 识别器拿得到触摸起点；iOS 18 以下的 SwiftUI `DragGesture` 不做过滤。
-    static func touchStartsInHorizontalScroller(_ view: UIView?) -> Bool {
-        var current = view
-        while let candidate = current {
-            if let scrollView = candidate as? UIScrollView {
-                guard !(scrollView is UITableView) else { return false }
-                return BookshelfDrawerPolicy.isHorizontalScroller(
-                    contentSize: scrollView.contentSize,
-                    boundsSize: scrollView.bounds.size
-                )
-            }
-            current = candidate.superview
-        }
-        return false
     }
 }
 
 @available(iOS 18.0, *)
 private struct DirectionalPan: UIGestureRecognizerRepresentable {
-    let canBegin: (CGSize) -> Bool
+    let shouldReceiveTouch: (CGPoint) -> Bool
+    let canBegin: (CGPoint, CGSize) -> Bool
     let onChanged: (BookshelfDragValue) -> Void
     let onEnded: (BookshelfDragValue) -> Void
 
-    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator(canBegin: canBegin) }
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator(shouldReceiveTouch: shouldReceiveTouch, canBegin: canBegin)
+    }
     func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
         let pan = UIPanGestureRecognizer()
         pan.maximumNumberOfTouches = 1
@@ -70,37 +70,77 @@ private struct DirectionalPan: UIGestureRecognizerRepresentable {
         return pan
     }
     func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        context.coordinator.shouldReceiveTouch = shouldReceiveTouch
         context.coordinator.canBegin = canBegin
     }
     func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
         let delta = pan.translation(in: pan.view)
         let velocity = pan.velocity(in: pan.view)
-        let value = BookshelfDragValue(translation: CGSize(width: delta.x, height: delta.y),
-            predictedEndTranslation: CGSize(width: delta.x + velocity.x * 0.2, height: delta.y + velocity.y * 0.2))
+        let startLocation = context.coordinator.resolvedStartLocation(for: pan)
+        let value = BookshelfDragValue(
+            startLocation: startLocation,
+            translation: CGSize(width: delta.x, height: delta.y),
+            predictedEndTranslation: CGSize(width: delta.x + velocity.x * 0.2, height: delta.y + velocity.y * 0.2),
+            isCancelled: false
+        )
         switch pan.state {
-        case .began, .changed: onChanged(value)
-        case .ended: onEnded(value)
+        case .began, .changed:
+            onChanged(value)
+        case .ended:
+            context.coordinator.resetTouchStart()
+            onEnded(value)
         case .cancelled, .failed:
-            onEnded(.init(translation: value.translation, predictedEndTranslation: value.translation))
+            context.coordinator.resetTouchStart()
+            onEnded(.init(
+                startLocation: startLocation,
+                translation: value.translation,
+                predictedEndTranslation: value.translation,
+                isCancelled: true
+            ))
         default: break
         }
     }
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var canBegin: (CGSize) -> Bool
-        /// 本次触摸的起点是否在横向滚动区内（发现页频道栏、筛选项、横向书单等）。
-        private var touchStartedInHorizontalScroller = false
-        init(canBegin: @escaping (CGSize) -> Bool) { self.canBegin = canBegin }
+        var shouldReceiveTouch: (CGPoint) -> Bool
+        var canBegin: (CGPoint, CGSize) -> Bool
+        private var touchStartLocation: CGPoint?
+
+        init(
+            shouldReceiveTouch: @escaping (CGPoint) -> Bool,
+            canBegin: @escaping (CGPoint, CGSize) -> Bool
+        ) {
+            self.shouldReceiveTouch = shouldReceiveTouch
+            self.canBegin = canBegin
+        }
+
+        func resolvedStartLocation(for pan: UIPanGestureRecognizer) -> CGPoint {
+            if let touchStartLocation { return touchStartLocation }
+            let current = pan.location(in: pan.view)
+            let translation = pan.translation(in: pan.view)
+            return CGPoint(x: current.x - translation.x, y: current.y - translation.y)
+        }
+
+        func resetTouchStart() {
+            touchStartLocation = nil
+        }
+
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            touchStartedInHorizontalScroller = BookshelfHorizontalDrag.touchStartsInHorizontalScroller(touch.view)
+            guard gestureRecognizer.numberOfTouches == 0,
+                  let view = gestureRecognizer.view else { return false }
+            let location = touch.location(in: view)
+            guard shouldReceiveTouch(location) else {
+                touchStartLocation = nil
+                return false
+            }
+            touchStartLocation = location
             return true
         }
+
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
             let velocity = pan.velocity(in: pan.view)
-            guard abs(velocity.x) > abs(velocity.y) * BookshelfDrawerPolicy.horizontalDominanceRatio else { return false }
-            // 横向滚动区自己消费横向滑动，不拉起抽屉（否则容器滚动和抽屉会同时响应）。
-            guard !touchStartedInHorizontalScroller else { return false }
-            return canBegin(CGSize(width: velocity.x, height: velocity.y))
+            let start = resolvedStartLocation(for: pan)
+            return canBegin(start, CGSize(width: velocity.x, height: velocity.y))
         }
     }
 }
