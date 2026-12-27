@@ -46,11 +46,14 @@ struct QueueUnexpectedPauseRecoveryPolicy: Equatable {
 /// 且不再发 `timeControlStatus` 通知，耗尽分支也就没有机会执行。
 /// 确认检查只认同一世代、同一 queue/item、仍有播放意图的实时状态：
 /// 正常等待缓冲（`.waitingToPlayAtSpecifiedRate`）和已经实际推进的都不清理；持续 paused
-/// 且无推进的才结算为暂停。期间用户暂停、seek、换章或停止会让旧
+/// 且无推进的才结算为暂停；播放器声称在播但时间还没动（`.observing`）继续观察，
+/// 不当作已经起播成功。期间用户暂停、seek、换章或停止会让旧
 /// 检查失效（世代变化或播放意图已取消），不重复通知。
 enum QueueRecoveryConfirmationOutcome: Equatable {
     case stale
     case waiting
+    /// 播放器既没暂停也没有等待理由，但时间还没推进：继续观察，不提前结束。
+    case observing
     case progressed
     case settlePaused
 }
@@ -63,12 +66,18 @@ enum QueueRecoveryConfirmationPolicy {
     /// 连续多少次「无等待理由 + paused + 无推进」才结算，避免单次采样抖动。
     static let idleChecksToSettle = 2
 
+    /// 观察节奏：生产用上面的默认值，测试可注入更短的间隔与预算。
+    struct Timing: Equatable {
+        var checkInterval: TimeInterval = QueueRecoveryConfirmationPolicy.checkInterval
+        var stallBudget: TimeInterval = QueueRecoveryConfirmationPolicy.stallBudget
+    }
+
     static func shouldSettle(idleChecks: Int) -> Bool {
         idleChecks >= idleChecksToSettle
     }
 
-    static func isBudgetExhausted(waited: TimeInterval) -> Bool {
-        waited >= stallBudget
+    static func isBudgetExhausted(waited: TimeInterval, budget: TimeInterval = stallBudget) -> Bool {
+        waited >= budget
     }
 
     static func outcome(
@@ -86,7 +95,9 @@ enum QueueRecoveryConfirmationPolicy {
         if currentPlaybackTime - startPlaybackTime >= 0.25 { return .progressed }
         // 还有等待理由（条目未就绪 / 缓冲空 / 系统自己在等）：慢起播不是假播放。
         if isWaiting || hasWaitReason { return .waiting }
-        return isPaused ? .settlePaused : .progressed
+        // 既没暂停也没有等待理由，但时间没动：播放器声称在播却没推进。
+        // 不能当成功提前退出（会丢掉后续的保护），继续观察直到真正推进或预算耗尽。
+        return isPaused ? .settlePaused : .observing
     }
 }
 
@@ -202,6 +213,8 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
     private var queueUnexpectedPauseRecovery = QueueUnexpectedPauseRecoveryPolicy()
     private var queueRecoveryConfirmationTask: Task<Void, Never>?
     private var queueRecoveryConfirmationGeneration = 0
+    /// 观察节奏：生产用策略默认值，测试可注入更短的间隔与预算。
+    var queueRecoveryTiming = QueueRecoveryConfirmationPolicy.Timing()
     private lazy var speechSynthesizer: AVSpeechSynthesizer = {
         let synth = AVSpeechSynthesizer()
         synth.delegate = self
@@ -655,11 +668,12 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
         scheduleQueueRecoveryConfirmation()
     }
 
-    /// 起播/续播后的确认：按 `QueueRecoveryConfirmationPolicy.checkInterval` 轮询，
+    /// 起播/续播后的确认：按 `queueRecoveryTiming.checkInterval` 轮询，
     /// 用「等待理由 + 推进证据」判定，不再靠固定 1.5 秒的一次性采样。
     /// - 有等待理由（条目未就绪 / 缓冲空 / 系统在等）→ 继续观察，不结算；
+    /// - 播放器声称在播但时间没动（`.observing`）→ 继续观察，不提前结束；
     /// - 无等待理由、持续 paused 且无推进，连续达到 `idleChecksToSettle` 次 → 结算为暂停；
-    /// - 等满 `stallBudget` 仍无推进 → 也结算，避免会话一直假装在播；
+    /// - 等满 `queueRecoveryTiming.stallBudget` 仍无推进 → 也结算，避免会话一直假装在播；
     /// - 有推进，或世代 / 条目已变 → 立即结束观察。
     private func scheduleQueueRecoveryConfirmation() {
         guard let queue = queuePlayer, let current = currentQueueItem else { return }
@@ -669,14 +683,18 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
         let queueID = ObjectIdentifier(queue)
         let itemID = ObjectIdentifier(current)
         let startPlaybackTime = currentTime
-        let interval = QueueRecoveryConfirmationPolicy.checkInterval
+        let timing = queueRecoveryTiming
         queueRecoveryConfirmationTask = Task { @MainActor [weak self] in
             var waited: TimeInterval = 0
             var idleChecks = 0
             var loggedWaiting = false
-            while !QueueRecoveryConfirmationPolicy.isBudgetExhausted(waited: waited) {
-                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
-                waited += interval
+            var loggedObserving = false
+            while !QueueRecoveryConfirmationPolicy.isBudgetExhausted(
+                waited: waited,
+                budget: timing.stallBudget
+            ) {
+                try? await Task.sleep(nanoseconds: UInt64(timing.checkInterval * 1_000_000_000))
+                waited += timing.checkInterval
                 guard !Task.isCancelled, let self else { return }
                 switch self.evaluateQueueRecovery(
                     generation: generation,
@@ -692,10 +710,22 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
                         loggedWaiting = true
                         self.onDiagnosticEvent?("queueRecoveryConfirmationWaiting", .warning)
                     }
+                case .observing:
+                    // 播放器声称在播但时间没动：既不当成功也不结算，继续观察。
+                    idleChecks = 0
+                    if !loggedObserving {
+                        loggedObserving = true
+                        self.onDiagnosticEvent?("queueRecoveryConfirmationObserving", .info)
+                    }
                 case .settlePaused:
                     idleChecks += 1
                     if QueueRecoveryConfirmationPolicy.shouldSettle(idleChecks: idleChecks) {
-                        self.settleQueueRecoveryPaused(reason: "idle")
+                        self.settleQueueRecoveryPaused(
+                            reason: "idle",
+                            generation: generation,
+                            queueID: queueID,
+                            itemID: itemID
+                        )
                         return
                     }
                 }
@@ -709,8 +739,13 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
             ) {
             case .stale, .progressed:
                 return
-            case .waiting, .settlePaused:
-                self.settleQueueRecoveryPaused(reason: "budget")
+            case .waiting, .observing, .settlePaused:
+                self.settleQueueRecoveryPaused(
+                    reason: "budget",
+                    generation: generation,
+                    queueID: queueID,
+                    itemID: itemID
+                )
             }
         }
     }
@@ -752,15 +787,38 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
         return false
     }
 
-    private func settleQueueRecoveryPaused(reason: String) {
-        guard let current = currentQueueItem else { return }
+    /// 把「假播放」结算成暂停：会话状态先置暂停，再真的停掉播放器。
+    ///
+    /// 结算可能发生在播放器还在 `.waitingToPlayAtSpecifiedRate` 或仍在播的时候（预算耗尽分支），
+    /// 这时播放器仍持有播放意图，缓冲完成后会自己出声；界面与锁屏却已经显示暂停。
+    /// 所以必须主动 `pause()`，并且**先**把 `isPlaying` 置 false：`timeControlStatus` 的观察
+    /// 回调要求 `isPlaying == true` 才走 `handleUnexpectedQueuePause`，这样主动 pause 不会
+    /// 触发第二轮「外部暂停」回调，状态也不会抖动。
+    private func settleQueueRecoveryPaused(
+        reason: String,
+        generation: Int,
+        queueID: ObjectIdentifier,
+        itemID: ObjectIdentifier
+    ) {
+        // 只对仍匹配本轮观察的播放器动手：世代或条目已变说明用户 / 队列已经接管，
+        // 这时再 pause 会停掉新一轮播放。
+        guard generation == queueRecoveryConfirmationGeneration,
+              let queue = queuePlayer,
+              ObjectIdentifier(queue) == queueID,
+              let current = currentQueueItem,
+              ObjectIdentifier(current) == itemID,
+              queue.currentItem === current else { return }
         // 先失效本检查再通知，保证只结算一次。
         cancelQueueRecoveryConfirmation()
+        let wasPlayerPaused = queue.timeControlStatus == .paused
+        isPlaying = false
+        if !wasPlayerPaused {
+            queue.pause()
+        }
         onDiagnosticEvent?(
-            "queueRecoveryConfirmationSettledPaused reason=\(reason) status=\(current.status.rawValue) time=\(String(format: "%.2f", currentTime)) dur=\(String(format: "%.2f", duration))",
+            "queueRecoveryConfirmationSettledPaused reason=\(reason) playerPaused=\(wasPlayerPaused) status=\(current.status.rawValue) time=\(String(format: "%.2f", currentTime)) dur=\(String(format: "%.2f", duration))",
             .warning
         )
-        isPlaying = false
         onPlaybackPausedExternally?()
     }
 
