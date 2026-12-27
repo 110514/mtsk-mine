@@ -607,7 +607,10 @@ struct SpeechRoleEditor: View {
 
     var body: some View {
         editorLayout
-            .onChange(of: role.voice) { _ in audition.reset() }
+            .onChange(of: role.voice) { _ in
+                audition.reset()
+                applyLoginUIVoiceSelectionIfNeeded()
+            }
             .onChange(of: role.profileID) { _ in
                 role.voice = ""
                 voices = []
@@ -808,6 +811,24 @@ struct SpeechRoleEditor: View {
                 voiceError = loaded.isEmpty ? String(localized: "服务未提供音色列表，请手动填写音色 ID。") : nil
             } catch {
                 guard self.profile?.id == profile.id else { return }
+                voiceError = error.localizedDescription
+            }
+        }
+    }
+
+    /// loginUi 预设音色（如 MiMo 的 p1()/p2()）选中后执行对应 action 并落盘；
+    /// 无 loginUi 按钮的语音包不触发。
+    private func applyLoginUIVoiceSelectionIfNeeded() {
+        guard let profile, profile.kind == .httpTTS else { return }
+        let selectedVoice = role.voice
+        let provider = HTTPTTSProvider(profile: profile)
+        let options = provider.loginUIVoiceOptions
+        guard options.contains(where: { $0.id == selectedVoice }) else { return }
+        guard provider.selectedLoginUIVoiceID() != selectedVoice else { return }
+        Task { @MainActor in
+            do {
+                try await provider.selectLoginUIVoice(selectedVoice)
+            } catch {
                 voiceError = error.localizedDescription
             }
         }
