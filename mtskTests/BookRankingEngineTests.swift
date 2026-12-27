@@ -302,6 +302,78 @@ final class BookRankingEngineTests: XCTestCase {
         }
     }
 
+    /// 固定顺序回归（复审意见）：排序后候选为 AAAAAABBBBBB 时，前段贪心会把 A
+    /// 耗尽、尾部连续 4 本 B；带剩余量前瞻的选择应输出连续不超过 2 本。
+    /// 直接构造排序后候选，绕开热度 / jitter，保证顺序固定。
+    func testScatterLookaheadAvoidsTailStreak() {
+        let genres = Array(repeating: "玄幻", count: 6) + Array(repeating: "科幻", count: 6)
+        let sorted = genres.enumerated().map { index, genre in
+            RecommendedBook(
+                item: makeItem(index, category: genre, sourceID: "s-\(index)", bookName: "书 \(index)", author: "作者\(index)"),
+                score: Double(100 - index),
+                reason: "测试",
+                genre: genre,
+                mediaKind: .text
+            )
+        }
+        let result = BookRankingEngine.selectScattered(sorted, limit: 12)
+        XCTAssertEqual(result.count, 12)
+        XCTAssertEqual(Set(result.map(\.item.id)).count, 12)
+        // A=玄幻、B=科幻：期望 AABAABABBABB，尾部不再连续 4 本 B。
+        let pattern = result.map { $0.genre == "玄幻" ? "A" : "B" }.joined()
+        XCTAssertEqual(pattern, "AABAABABBABB")
+    }
+
+    /// 配额混排后连续检查：交错输出尾部同题材连续 3 本、但保留配额与数量
+    /// 存在可行重排时，最终输出应修正为连续不超过 2 本且配额不变。
+    func testQuotaMixFinalOutputScattered() {
+        // 排序后顺序（权重递减固定）：P/H/E 三路交错取书后尾部为 AAA。
+        // 通道内顺序：个性化 AAAAA、热门 BBAA、探索 BBB（A=玄幻、B=科幻），
+        // 交错输出 ABBABBAABAAA 尾部连续 3 本 A，总量 A7/B5 存在可行重排。
+        let layout: [(lane: RecommendationLane, category: String)] = [
+            (.personalized, "玄幻"), (.popular, "科幻"), (.explore, "科幻"),
+            (.personalized, "玄幻"), (.popular, "科幻"), (.explore, "科幻"),
+            (.personalized, "玄幻"), (.popular, "玄幻"), (.explore, "科幻"),
+            (.personalized, "玄幻"), (.popular, "玄幻"), (.personalized, "玄幻")
+        ]
+        var lanes: [String: RecommendationLane] = [:]
+        let candidates = layout.enumerated().map { index, entry in
+            let item = makeItem(
+                index, category: entry.category, weight: 200 - index * 10,
+                sourceID: "q-\(index)", bookName: "配额书 \(index)", author: "作者Q\(index)"
+            )
+            lanes[item.id] = entry.lane
+            return item
+        }
+        // 只保留热度信号且无 jitter，排序顺序由权重固定。
+        var weights = BookRankingWeights()
+        weights.genre = 0
+        weights.author = 0
+        weights.media = 0
+        weights.heat = 1
+        weights.originCount = 0
+        weights.jitterPersonalized = 0
+        weights.jitterPlain = 0
+        weights.quality = 0
+        weights.freshness = 0
+        let result = BookRankingEngine.rank(
+            candidates: candidates, profile: nil, excludedTitles: [], dismissedIDs: [],
+            limit: 12, weights: weights, lanes: lanes
+        )
+        XCTAssertEqual(result.count, 12)
+        XCTAssertEqual(Set(result.map(\.item.id)).count, 12)
+        // 配额不变：个性化 5 / 热门 4 / 探索 3。
+        XCTAssertEqual(result.filter { lanes[$0.item.id] == .personalized }.count, 5)
+        XCTAssertEqual(result.filter { lanes[$0.item.id] == .popular }.count, 4)
+        XCTAssertEqual(result.filter { lanes[$0.item.id] == .explore }.count, 3)
+        var streak = 0
+        var lastGenre: String?
+        for entry in result {
+            if entry.genre == lastGenre { streak += 1 } else { streak = 1; lastGenre = entry.genre }
+            XCTAssertLessThanOrEqual(streak, 2, "配额混排后同题材连续超过 2 本：\(entry.item.bookName)")
+        }
+    }
+
     /// 冷启动分层：无历史走热门+探索，少量历史种子扩展，丰富历史个性化两路。
     func testColdStartTiersAndRoutes() {
         let cold = RecommendationKeywordPlanner.planRoutes(

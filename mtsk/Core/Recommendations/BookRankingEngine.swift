@@ -140,33 +140,117 @@ enum BookRankingEngine {
     }
 
     /// 多样性打散：同一题材连续不超过 2 本，避免整页被单一题材刷屏；同时保证不重复、不丢候选。
-    /// 从待选集合逐项选出：优先取排序最靠前且不违反连续上限者；无可行候选时
-    /// （剩余全部同题材）取最靠前者，保证唯一候选全部保留到 limit。
-    private static func selectScattered(_ diversified: [RecommendedBook], limit: Int) -> [RecommendedBook] {
+    /// 逐项选择时带剩余量前瞻：优先取排序最靠前、且选后剩余候选仍存在
+    /// 「连续不超过 2 本」补全方案者，避免前段贪心耗尽某题材、尾部被迫连续
+    /// （如 AAAAAABBBBBB 旧实现输出尾部连续 4 本 B）。只要可行排列存在即输出
+    /// 连续不超过 2 本；不可行（如单题材）时退回原贪心，候选全部保留到 limit。
+    /// 题材为空视为通配分隔，不计连续。internal 供固定顺序回归测试直接构造。
+    static func selectScattered(_ diversified: [RecommendedBook], limit: Int) -> [RecommendedBook] {
         var pending: [RecommendedBook] = []
         var seen = Set<String>()
         for candidate in diversified where seen.insert(candidate.item.id).inserted {
             pending.append(candidate)
         }
         var result: [RecommendedBook] = []
-        var recentGenres: [String] = []
+        var lastGenre = ""
+        var streak = 0
         while result.count < limit, !pending.isEmpty {
-            let streakGenre = recentGenres.last
-            let streak = streakGenre.map { genre in
-                recentGenres.reversed().prefix(while: { $0 == genre }).count
-            } ?? 0
-            let index: Int
-            if streak >= 2, let streakGenre, !streakGenre.isEmpty,
-               let alternative = pending.firstIndex(where: { ($0.genre ?? "") != streakGenre }) {
-                index = alternative
-            } else {
-                index = 0
+            let slots = min(limit - result.count, pending.count)
+            var remaining: [String: Int] = [:]
+            for candidate in pending { remaining[candidate.genre ?? "", default: 0] += 1 }
+            var index: Int?
+            var triedGenres = Set<String>()
+            for (offset, candidate) in pending.enumerated() {
+                let genre = candidate.genre ?? ""
+                guard triedGenres.insert(genre).inserted else { continue }
+                if genre == lastGenre, !genre.isEmpty, streak >= 2 { continue }
+                var afterPick = remaining
+                afterPick[genre] = (afterPick[genre] ?? 0) - 1
+                let nextStreak = genre.isEmpty ? 0 : (genre == lastGenre ? streak + 1 : 1)
+                if canCompleteScattered(afterPick, slots: slots - 1, lastGenre: genre, streak: nextStreak) {
+                    index = offset
+                    break
+                }
             }
-            let candidate = pending.remove(at: index)
+            if index == nil {
+                // 无可行补全（剩余题材分布本身不可打散）：退回原贪心，保证不丢候选。
+                if streak >= 2, !lastGenre.isEmpty,
+                   let alternative = pending.firstIndex(where: { ($0.genre ?? "") != lastGenre }) {
+                    index = alternative
+                } else {
+                    index = 0
+                }
+            }
+            let candidate = pending.remove(at: index ?? 0)
             result.append(candidate)
-            recentGenres.append(candidate.genre ?? "")
+            let genre = candidate.genre ?? ""
+            if genre.isEmpty {
+                lastGenre = ""
+                streak = 0
+            } else if genre == lastGenre {
+                streak += 1
+            } else {
+                lastGenre = genre
+                streak = 1
+            }
         }
         return result
+    }
+
+    /// 剩余题材分布能否补全出 slots 本且同题材连续不超过 2 本（可留未选候选）。
+    /// 用「每步取剩余最多且不违反连续上限的题材」模拟判定：该贪心对
+    /// 连续上限重排的可行性判定是完备的（小规模穷举核对无反例）。
+    private static func canCompleteScattered(
+        _ counts: [String: Int],
+        slots: Int,
+        lastGenre: String,
+        streak: Int
+    ) -> Bool {
+        guard slots > 0 else { return true }
+        var remaining = counts
+        var last = lastGenre
+        var run = streak
+        for _ in 0..<slots {
+            var bestGenre: String?
+            var bestCount = 0
+            for (genre, count) in remaining where count > bestCount {
+                if genre == last, !genre.isEmpty, run >= 2 { continue }
+                bestGenre = genre
+                bestCount = count
+            }
+            guard let genre = bestGenre else { return false }
+            remaining[genre] = bestCount - 1
+            if genre.isEmpty {
+                last = ""
+                run = 0
+            } else if genre == last {
+                run += 1
+            } else {
+                last = genre
+                run = 1
+            }
+        }
+        return true
+    }
+
+    /// 序列中是否存在同题材（非空）连续超过 2 本。
+    private static func hasGenreStreakViolation(_ entries: [RecommendedBook]) -> Bool {
+        var last = ""
+        var run = 0
+        for entry in entries {
+            let genre = entry.genre ?? ""
+            if genre.isEmpty {
+                last = ""
+                run = 0
+            } else if genre == last {
+                run += 1
+                if run > 2 { return true }
+            } else {
+                last = genre
+                run = 1
+            }
+        }
+        return false
     }
 
     /// 按配额从池中选入并交错排列：每轮按份额取整分配名额，通道不足时其余补位，
@@ -232,6 +316,16 @@ enum BookRankingEngine {
                 result.append(entry)
             }
             if !progressed { break }
+        }
+        // 交错输出可能在某通道耗尽后形成同题材尾部连续；若保留已选集合
+        // （即配额与数量不变）仍存在连续不超过 2 本的重排，则做同一打散修正，
+        // 不可行时保持交错原样。
+        if hasGenreStreakViolation(result) {
+            var counts: [String: Int] = [:]
+            for entry in result { counts[entry.genre ?? "", default: 0] += 1 }
+            if canCompleteScattered(counts, slots: result.count, lastGenre: "", streak: 0) {
+                return selectScattered(result, limit: result.count)
+            }
         }
         return result
     }
