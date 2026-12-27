@@ -236,12 +236,6 @@ private struct RootHomeHeaderMetrics {
 
 /// 导航路由使用全局 AppRoute（支持书源感知、工作流上下文与类型安全序列化）
 
-private struct SourcePickerSectionModel: Identifiable {
-    let id: String
-    let title: String
-    let sources: [SourceSummary]
-}
-
 private struct HistoryLocalReaderPresentation: Identifiable {
     let book: LocalBook
     let epubSpineLayout: EPUBPublicationParser.SpineLayout
@@ -358,7 +352,6 @@ struct RootView: View {
     @ObservedObject private var localReaderPresentation: LocalReaderPresentationState = .shared
     @ObservedObject private var miniPillDismissal: ListeningMiniPillDismissal = .shared
     @ObservedObject private var voicePackCoordinator: VoicePackImportCoordinator = .shared
-    @State private var sourcePickerSearchText = ""
     @State private var pendingDiscoverSourceAlias: String?
     @State private var sourcePickerSettingsAlias: String?
     /// 底部半屏书源选择器点击齿轮后，待弹窗关闭再推入书源详情的别名。
@@ -537,41 +530,6 @@ struct RootView: View {
         )
     }
 
-    private var sourcePickerSections: [SourcePickerSectionModel] {
-        let filteredSources = discoverViewModel.sources.filter(sourceMatchesPickerQuery(_:))
-        return [
-            SourcePickerSectionModel(
-                id: "text",
-                title: String(localized: "小说"),
-                sources: filteredSources.filter { normalizedSourceType($0) == "text" }
-            ),
-            SourcePickerSectionModel(
-                id: "comic",
-                title: String(localized: "漫画"),
-                sources: filteredSources.filter { normalizedSourceType($0) == "comic" }
-            ),
-            SourcePickerSectionModel(
-                id: "audio",
-                title: String(localized: "音频"),
-                sources: filteredSources.filter { normalizedSourceType($0) == "audio" }
-            ),
-            SourcePickerSectionModel(
-                id: "video",
-                title: String(localized: "视频"),
-                sources: filteredSources.filter { normalizedSourceType($0) == "video" }
-            )
-        ]
-    }
-
-    private static func sourcePickerSymbol(_ id: String) -> String {
-        switch id {
-        case "comic": return "photo.on.rectangle"
-        case "audio": return "headphones"
-        case "video": return "play.rectangle"
-        default: return "book.closed"
-        }
-    }
-
     private var discoverSourceName: String {
         let name = discoverViewModel.selectedSource?.source.sourceName
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -627,7 +585,7 @@ struct RootView: View {
                     homeRootPage(size: geo.size, menuWidth: menuWidth, insets: geo.safeAreaInsets)
 
                     // 抽屉与遮罩挂在根层：自定义底栏下无论哪一页位于最左端，右滑都能拉出同一套
-                    // 抽屉；其余页面左缘右滑则按当前可见导航顺序退回上一页。
+                    // 抽屉；其余页面右滑按当前可见导航顺序退回上一页。
                     if drawerOffset > 0.5 {
                         // 参考截图里露出的书架是原色（#FAFAFA），香色抽屉不压暗，只拦截点击用来收起（对标 CWMaskView）。
                         Color.clear
@@ -743,8 +701,7 @@ struct RootView: View {
                     SiteManagerReplicaView(viewModel: sourceLibraryViewModel)
                         .appContainerEnvironment(container)
                 case .sourceDetail(let alias):
-                    SourceDetailLoader(alias: alias, library: sourceLibraryViewModel)
-                        .appContainerEnvironment(container)
+                    sourceDetailDestination(alias: alias)
                 case .meSettings(let initialDestination):
                     if initialDestination == .shelfCustomization {
                         BookshelfCustomizationView()
@@ -1320,7 +1277,7 @@ struct RootView: View {
         .modifier(InkDrawerPushEffect(progress: drawerProgress))
         .offset(x: drawerOffset)
         .contentShape(Rectangle())
-        .modifier(homeEdgeSwipeGesture(
+        .modifier(homeHorizontalSwipeGesture(
             page: tab,
             screenWidth: screenSize.width,
             menuWidth: menuWidth,
@@ -1459,7 +1416,7 @@ struct RootView: View {
         }
         .frame(width: screenSize.width, height: pageHeight, alignment: .topLeading)
         .contentShape(Rectangle())
-        .modifier(homeEdgeSwipeGesture(
+        .modifier(homeHorizontalSwipeGesture(
             page: page,
             screenWidth: screenSize.width,
             menuWidth: menuWidth,
@@ -1581,7 +1538,7 @@ struct RootView: View {
                     .accessibilityIdentifier("root.siteManager.button")
                 }
             case .discover:
-                HomeDockHeader(title: String(localized: "发现")) {
+                HomeDockHeader(title: String(localized: "发现"), prioritizesSingleLineTitle: true) {
                     discoverDockHeaderTrailing
                 }
             case .stats:
@@ -1603,14 +1560,17 @@ struct RootView: View {
             isDockMode: true,
             dockHasSearch: visibleHomeDockItems.contains(.search)
         )
-        return AppGlassGroup(spacing: 6) {
-            HStack(spacing: 6) {
-                discoverSourceSwitchCapsule
-                discoverHeaderActionPill(
-                    showsSearch: showsSearch,
-                    searchAccessibilityID: "home.dock.header.search"
-                )
-                .fixedSize(horizontal: true, vertical: false)
+        return DiscoverDockHeaderTrailingContainer {
+            AppGlassGroup(spacing: 6) {
+                HStack(spacing: 6) {
+                    discoverSourceSwitchCapsule
+                    discoverHeaderActionPill(
+                        showsSearch: showsSearch,
+                        searchAccessibilityID: "home.dock.header.search"
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
+                }
             }
         }
     }
@@ -1632,13 +1592,14 @@ struct RootView: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(InkPaper.primaryText)
                         .frame(width: 38, height: 38)
-                        .modifier(DiscoverHeaderCapsule())
+                        .modifier(DiscoverHeaderCapsule(interactive: true))
                         .appExpandedHitArea(visibleSize: 38)
                 }
                 .buttonStyle(AppPressableButtonStyle())
                 .accessibilityLabel("返回书架")
                 .accessibilityIdentifier("root.discover.back.button")
                 .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(2)
 
                 discoverSourceSwitchCapsule
 
@@ -1649,6 +1610,7 @@ struct RootView: View {
                     searchAccessibilityID: "root.search.button"
                 )
                 .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(2)
             }
         }
         .frame(minHeight: 48)
@@ -1663,7 +1625,7 @@ struct RootView: View {
             discoverViewModel.isSourceSheetPresented = true
         } label: {
             HStack(spacing: 5) {
-                Text(discoverSourceName.replacingOccurrences(of: "🦁", with: ""))
+                Text(verbatim: DiscoverHeaderPolicy.sourceLabel(discoverSourceName))
                     .modifier(InkDiscoverTitleFont())
                     .foregroundStyle(InkPaper.primaryText)
                     .lineLimit(1)
@@ -1675,7 +1637,7 @@ struct RootView: View {
             }
             .padding(.horizontal, 12)
             .frame(height: 38)
-            .modifier(DiscoverHeaderCapsule())
+            .modifier(DiscoverHeaderCapsule(interactive: true))
             .padding(.vertical, 3)
             .contentShape(Capsule())
             .padding(.vertical, -3)
@@ -1683,6 +1645,7 @@ struct RootView: View {
         .buttonStyle(AppPressableButtonStyle())
         .accessibilityLabel("当前书源\(discoverSourceName)，切换书源")
         .accessibilityIdentifier(discoverSourceIdentifier)
+        .reservesHomeSwipe()
     }
 
     /// 发现页右侧单组融合玻璃工具胶囊：按状态收敛为 `[⋯]`、`[👤 | ⋯]`、`[🔍 | ⋯]` 或 `[🔍 | 👤 | ⋯]`。
@@ -1714,21 +1677,25 @@ struct RootView: View {
                 discoverHeaderPillDivider
             }
 
-            discoverHeaderMoreMenu
+            DiscoverHeaderMenu(
+                viewModel: discoverViewModel,
+                sourceAlias: discoverViewModel.selectedSource?.alias,
+                openSettings: { navigationCoordinator.present(.sourceDetail(alias: $0)) },
+                manageSources: { navigationCoordinator.present(.siteManager) }
+            )
+            .frame(width: 44, height: 44)
         }
-        .padding(.horizontal, 2)
-        .frame(minWidth: 38, minHeight: 38)
+        .frame(height: 38)
         .modifier(DiscoverHeaderCapsule())
+        .reservesHomeSwipe()
     }
 
     private func discoverHeaderPillSlot<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         content()
             .font(.system(size: 15.5, weight: .semibold))
             .foregroundStyle(InkPaper.primaryText)
-            .frame(width: 34, height: 38)
-            .padding(.vertical, 3)
+            .frame(width: 44, height: 44)
             .contentShape(Rectangle())
-            .padding(.vertical, -3)
     }
 
     private var discoverHeaderPillDivider: some View {
@@ -1736,47 +1703,6 @@ struct RootView: View {
             .fill(InkPaper.separator)
             .frame(width: 0.5, height: 16)
             .accessibilityHidden(true)
-    }
-
-    /// 发现页顶栏右侧 `⋯` 原生菜单：收纳书源设置、切换书源、刷新与管理入口，避免与底栏「设置」撞图标。
-    private var discoverHeaderMoreMenu: some View {
-        Menu {
-            DiscoverSourceSettingsButton(
-                source: discoverViewModel.selectedSource,
-                viewModel: discoverViewModel,
-                onOpenSettings: { alias in
-                    navigationCoordinator.present(.sourceDetail(alias: alias))
-                }
-            ) {
-                Label("书源设置", systemImage: "gearshape")
-            }
-
-            Button {
-                discoverViewModel.isSourceSheetPresented = true
-            } label: {
-                Label("切换书源", systemImage: "arrow.left.arrow.right")
-            }
-
-            if discoverViewModel.selectedSource != nil {
-                Button {
-                    Task { await discoverViewModel.refreshCurrentSource() }
-                } label: {
-                    Label("刷新书源", systemImage: "arrow.clockwise")
-                }
-            }
-
-            Divider()
-
-            Button {
-                navigationCoordinator.present(.siteManager)
-            } label: {
-                Label("管理书源", systemImage: "books.vertical")
-            }
-        } label: {
-            discoverHeaderPillSlot { Image(systemName: "ellipsis") }
-        }
-        .accessibilityLabel("更多操作")
-        .accessibilityIdentifier("discover.header.more")
     }
 
     @ViewBuilder
@@ -1977,12 +1903,11 @@ struct RootView: View {
         onSelect: @escaping (SourceSummary) -> Void
     ) -> some View {
         DiscoverSourcePickerView(
-            sections: sourcePickerSections.map {
-                DiscoverSourcePickerView.Section(id: $0.id, title: $0.title, symbol: Self.sourcePickerSymbol($0.id), sources: $0.sources)
+            catalog: discoverViewModel.sourceCatalog,
+            current: discoverViewModel.selectedSource.map { selected in
+                discoverViewModel.sourceCatalog.summary(for: selected.alias) ?? SourceSummary(selected)
             },
-            current: sourcePickerSearchText.isEmpty ? discoverViewModel.selectedSource.map(SourceSummary.init) : nil,
             selectedAlias: pendingDiscoverSourceAlias,
-            isSearching: !sourcePickerSearchText.isEmpty,
             compactSheet: compactSheet,
             onOpenSourceSettings: { alias in
                 if let selected = discoverViewModel.selectedSource, selected.alias == alias {
@@ -2014,11 +1939,6 @@ struct RootView: View {
                 },
                 onSelect: { _ in }
             )
-            .searchable(
-                text: $sourcePickerSearchText,
-                placement: .navigationBarDrawer(displayMode: .always),
-                prompt: String(localized: "搜索名称与 host")
-            )
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") {
@@ -2032,12 +1952,21 @@ struct RootView: View {
     }
 
     private func handleSourcePickerSheetDismiss() {
-        sourcePickerSearchText = ""
         sourcePickerClosedAt = ProcessInfo.processInfo.systemUptime
         if let alias = pendingSourcePickerSettingsAlias {
             pendingSourcePickerSettingsAlias = nil
             navigationCoordinator.present(.sourceDetail(alias: alias))
         }
+    }
+
+    private func sourceDetailDestination(alias: String) -> some View {
+        SourceDetailLoader(
+            alias: alias,
+            library: sourceLibraryViewModel,
+            initialSource: discoverViewModel.settingsSource
+        )
+        .id(alias)
+        .appContainerEnvironment(container)
     }
 
     private var sourcePickerPage: some View {
@@ -2058,10 +1987,8 @@ struct RootView: View {
             }
         )
         .compatibleNestedNavigationDestination(item: $sourcePickerSettingsAlias) { alias in
-            SourceDetailLoader(alias: alias, library: sourceLibraryViewModel)
-                .appContainerEnvironment(container)
+            sourceDetailDestination(alias: alias)
         }
-        .searchable(text: $sourcePickerSearchText, prompt: String(localized: "搜索名称与 host"))
         .onDisappear {
             // iOS 16.x path 驱动：齿轮进入书源设置是压在切换书源页之上的根路由 push，
             // 此时选择页只是被盖住，不算关闭。
@@ -2873,7 +2800,7 @@ struct RootView: View {
         case .openDrawer:
             return .drawer
         case .stepBack(let target):
-            if page == .discover, target == .bookshelf, isDiscoverBackGuarded(trigger: "edgeSwipe") {
+            if page == .discover, target == .bookshelf, isDiscoverBackGuarded(trigger: "homeSwipe") {
                 return nil
             }
             if isStandaloneLegacy, page == .discover, target == .bookshelf {
@@ -2883,7 +2810,7 @@ struct RootView: View {
         }
     }
 
-    private func homeEdgeSwipeGesture(
+    private func homeHorizontalSwipeGesture(
         page: HomeMode,
         screenWidth: CGFloat,
         menuWidth: CGFloat,
@@ -2891,29 +2818,34 @@ struct RootView: View {
     ) -> BookshelfHorizontalDrag {
         BookshelfHorizontalDrag(
             isActive: $isDrawerGestureActive,
-            shouldReceiveTouch: { startLocation in
+            shouldReceiveTouch: { startLocation, inReservedArea in
                 guard !isBookshelfEditing, page == homeMode else { return false }
+                if drawerOffset < 0.5 && BookshelfSwipeGate.isBlockingDrawer { return false }
                 return BookshelfDrawerPolicy.allowsHorizontalDragStart(
+                    page: page,
                     drawerOffset: drawerOffset,
-                    startX: startLocation.x
+                    startX: startLocation.x,
+                    inReservedArea: inReservedArea
                 )
             },
-            canBegin: { startLocation, velocity in
+            canBegin: { velocity in
                 guard !isBookshelfEditing, page == homeMode else { return false }
                 return BookshelfDrawerPolicy.classifyDrawerDrag(
                     drawerOffset: drawerOffset,
                     translation: velocity,
-                    isBlockingDrawer: BookshelfSwipeGate.isBlockingDrawer,
-                    startX: startLocation.x
+                    isBlockingDrawer: BookshelfSwipeGate.isBlockingDrawer
                 ) == .horizontal
             },
             onChanged: { value in
                 if drawerAxisDecision == .undecided {
+                    guard value.isStartAllowed else {
+                        drawerAxisDecision = .vertical
+                        return
+                    }
                     let decision = BookshelfDrawerPolicy.classifyDrawerDrag(
                         drawerOffset: drawerOffset,
                         translation: value.translation,
-                        isBlockingDrawer: BookshelfSwipeGate.isBlockingDrawer,
-                        startX: value.startLocation.x
+                        isBlockingDrawer: BookshelfSwipeGate.isBlockingDrawer
                     )
                     if decision == .horizontal {
                         guard let mode = resolveHorizontalSwipeMode(
@@ -2963,14 +2895,14 @@ struct RootView: View {
                 activeHorizontalSwipeMode = nil
                 if mode == nil,
                    !value.isCancelled,
+                   value.isStartAllowed,
                    previousDecision == .undecided,
                    page == homeMode,
                    !isBookshelfEditing,
                    BookshelfDrawerPolicy.classifyDrawerDrag(
                        drawerOffset: drawerOffset,
                        translation: value.translation,
-                       isBlockingDrawer: BookshelfSwipeGate.isBlockingDrawer,
-                       startX: value.startLocation.x
+                       isBlockingDrawer: BookshelfSwipeGate.isBlockingDrawer
                    ) == .horizontal {
                     mode = resolveHorizontalSwipeMode(
                         page: page,
@@ -3271,28 +3203,6 @@ struct RootView: View {
             ),
             premiumGate: container.premiumGate
         )
-    }
-
-    private func sourceMatchesPickerQuery(_ source: SourceSummary) -> Bool {
-        let query = sourcePickerSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return true }
-
-        let haystacks = [
-            source.name,
-            source.sourceURL,
-            source.alias
-        ]
-        let normalizedQuery = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-        return haystacks.contains {
-            $0.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-                .contains(normalizedQuery)
-        }
-    }
-
-    private func normalizedSourceType(_ source: SourceSummary) -> String {
-        source.sourceType
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
     }
 
     private func migrateLegacySettingsIfNeeded() {
@@ -4339,6 +4249,17 @@ extension UIView {
 }
 #endif
 
+/// 从 `DiscoverView` 的环境读取下方「分类」边界算出的最大可用宽度，仅在悬浮顶栏模式下约束右侧组宽度。
+private struct DiscoverDockHeaderTrailingContainer<Content: View>: View {
+    @Environment(\.discoverDockHeaderTrailingMaxWidth) private var maxWidth
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .frame(maxWidth: maxWidth, alignment: .trailing)
+    }
+}
+
 /// 发现页单行顶栏的书源名文字样式：遵循 chromeCap 上限，防止特大字号撑破 38pt 胶囊。
 private struct InkDiscoverTitleFont: ViewModifier {
     func body(content: Content) -> some View {
@@ -4352,19 +4273,21 @@ private struct InkDiscoverTitleFont: ViewModifier {
 
 /// 发现页顶栏胶囊底：iOS 26+ 全主题走原生液态玻璃；低版本 / 降低透明度下灯下保持纸面胶囊，其余主题复用全局 appGlass。
 private struct DiscoverHeaderCapsule: ViewModifier {
+    // 单个按钮使用玻璃按压反馈，组合工具栏由各自的控件处理触摸。
+    var interactive = false
     private var shape: Capsule { Capsule(style: .continuous) }
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if HomeHeaderAppearanceKind.active == .dengxia {
-            content.nativeGlass(in: shape, interactive: true) {
+            content.nativeGlass(in: shape, interactive: interactive) {
                 shape.fill(InkPaper.surface.opacity(0.82))
             }
         } else {
             content.appGlass(
                 in: shape,
                 fallback: InkPaper.fieldFill,
-                interactive: true,
+                interactive: interactive,
                 opaqueFallback: InkPaper.fieldFill
             )
         }

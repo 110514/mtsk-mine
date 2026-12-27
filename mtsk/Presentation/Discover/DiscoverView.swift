@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import UIKit
 
 struct DiscoverView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -14,6 +15,7 @@ struct DiscoverView: View {
     @ObservedObject var viewModel: DiscoverViewModel
     @State private var activeLoadTask: Task<Void, Never>?
     @State private var availableWidth: CGFloat = WindowMetrics.current.width
+    @State private var categoryBoundaryX: CGFloat?
     @State private var categoryLayoutCache = DiscoverCategoryLayoutCache()
     @State private var highlightCache = DiscoverHighlightCache()
     @State private var isCategoriesExpanded = false
@@ -67,11 +69,20 @@ struct DiscoverView: View {
             if let scrollHeader {
                 scrollHeader
                     .padding(.top, topContentInset)
+                    .environment(
+                        \.discoverDockHeaderTrailingMaxWidth,
+                        DiscoverHeaderPolicy.dockTrailingMaxWidth(
+                            containerWidth: availableWidth,
+                            horizontalPadding: 24,
+                            categoryBoundaryX: categoryBoundaryX
+                        )
+                    )
             }
             discoverContent
                 .padding(.top, scrollHeader == nil ? topContentInset : 0)
                 .padding(.bottom, bottomSafeAreaInset)
         }
+        .coordinateSpace(name: DiscoverScrollCoordinateSpace.name)
         .ignoresSafeArea(.container, edges: scrollHeader == nil ? .bottom : Edge.Set([.top, .bottom]))
         .hideTopScrollEdgeWhenImmersive(topContentInset > 0)
         .accessibilityIdentifier("discover.scroll")
@@ -87,6 +98,16 @@ struct DiscoverView: View {
         .onPreferenceChange(DiscoverWidthPreferenceKey.self) { newWidth in
             if newWidth > 0 && abs(availableWidth - newWidth) > 1 {
                 availableWidth = newWidth
+            }
+        }
+        .onPreferenceChange(DiscoverCategoryBoundaryPreferenceKey.self) { newX in
+            switch (categoryBoundaryX, newX) {
+            case (let old?, let next?):
+                if abs(old - next) > 0.5 { categoryBoundaryX = next }
+            case (nil, nil):
+                break
+            default:
+                categoryBoundaryX = newX
             }
         }
         .task {
@@ -183,6 +204,7 @@ struct DiscoverView: View {
                 }
             } else {
                 topTabBar
+                    .reservesHomeSwipe()
                 if !viewModel.activeEntries.isEmpty {
                     categoryFlowLayout
                     // 透明页面底（灯下）不画整行分隔线，免得在山水底上出现接缝。
@@ -547,6 +569,7 @@ struct DiscoverView: View {
                         }
                         .padding(.horizontal, 7)
                     }
+                    .reservesHomeSwipe()
                     if dimension.rows.count > 1 {
                         categoryExpansionButton(dimension.id, expanded: false)
                     }
@@ -800,29 +823,129 @@ struct DiscoverView: View {
     }
 }
 
-/// 发现页顶栏菜单共用的书源设置入口：统一点击动作（记录设置往返基线 → 打开书源详情）与无障碍标识；无已选书源时不显示。
-struct DiscoverSourceSettingsButton<Label: View>: View {
-    let source: StoredSource?
-    @ObservedObject var viewModel: DiscoverViewModel
-    let onOpenSettings: (String) -> Void
-    @ViewBuilder let label: () -> Label
+/// 发现页加载内容时保留正在展示的原生菜单，只有切换书源时更新操作项。
+struct DiscoverHeaderMenu: UIViewRepresentable {
+    let viewModel: DiscoverViewModel
+    let sourceAlias: String?
+    let openSettings: (String) -> Void
+    let manageSources: () -> Void
 
-    var body: some View {
-        if let source {
-            Button {
-                viewModel.beginSettingsRoundTrip(for: source)
-                onOpenSettings(source.alias)
-            } label: {
-                label()
+    func makeUIView(context: Context) -> MenuButton {
+        let button = MenuButton(frame: .zero)
+        let configuration = UIImage.SymbolConfiguration(pointSize: 15.5, weight: .semibold)
+        button.setImage(UIImage(systemName: "ellipsis", withConfiguration: configuration), for: .normal)
+        button.showsMenuAsPrimaryAction = true
+        button.accessibilityLabel = String(localized: "更多操作")
+        button.accessibilityIdentifier = "discover.header.more"
+        return button
+    }
+
+    func updateUIView(_ button: MenuButton, context: Context) {
+        button.tintColor = UIColor(InkPaper.primaryText)
+        guard button.menu == nil || button.sourceAlias != sourceAlias else { return }
+        button.sourceAlias = sourceAlias
+        var items: [UIMenuElement] = []
+        if let sourceAlias {
+            let settings = UIAction(title: String(localized: "书源设置"), image: UIImage(systemName: "gearshape")) { [weak button] _ in
+                button?.onMenuClosing {
+                    // 退出 UIKit 菜单回调后再推入，避免导航继承菜单收起的动画事务。
+                    DispatchQueue.main.async {
+                        guard let source = viewModel.selectedSource, source.alias == sourceAlias else { return }
+                        viewModel.beginSettingsRoundTrip(for: source)
+                        openSettings(sourceAlias)
+                    }
+                }
             }
-            .accessibilityLabel("书源设置")
-            .accessibilityIdentifier("discover.source.settings")
+            settings.accessibilityIdentifier = "discover.source.settings"
+            items.append(settings)
         }
+        items.append(UIAction(title: String(localized: "切换书源"), image: UIImage(systemName: "arrow.left.arrow.right")) { [weak button] _ in
+            button?.onMenuClosing { viewModel.isSourceSheetPresented = true }
+        })
+        if sourceAlias != nil {
+            items.append(UIAction(title: String(localized: "刷新书源"), image: UIImage(systemName: "arrow.clockwise")) { _ in
+                Task { await viewModel.refreshCurrentSource() }
+            })
+        }
+        let manage = UIAction(title: String(localized: "管理书源"), image: UIImage(systemName: "books.vertical")) { [weak button] _ in
+            button?.onMenuClosing(manageSources)
+        }
+        items.append(UIMenu(options: .displayInline, children: [manage]))
+        button.menu = UIMenu(children: items)
+    }
+
+    final class MenuButton: UIButton {
+        var sourceAlias: String?
+        private var presentingMenu = false
+        private var pendingAction: (() -> Void)?
+
+        func onMenuClosing(_ action: @escaping () -> Void) {
+            if presentingMenu { pendingAction = action } else { action() }
+        }
+
+        override func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction, willDisplayMenuFor configuration: UIContextMenuConfiguration,
+            animator: (any UIContextMenuInteractionAnimating)?
+        ) {
+            presentingMenu = true
+            super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
+        }
+
+        override func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction, willEndFor configuration: UIContextMenuConfiguration,
+            animator: (any UIContextMenuInteractionAnimating)?
+        ) {
+            super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
+            // UIKit 开始收起菜单后即可交给根路由，避免串行播放两段完整转场。
+            presentingMenu = false
+            let action = pendingAction
+            pendingAction = nil
+            action?()
+        }
+    }
+}
+
+enum DiscoverScrollCoordinateSpace {
+    static let name = "discover.scroll.coordinateSpace"
+}
+
+struct DiscoverCategoryBoundaryPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat? = nil
+    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
+        if let next = nextValue() { value = next }
+    }
+}
+
+private struct DiscoverDockHeaderTrailingMaxWidthKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
+extension EnvironmentValues {
+    var discoverDockHeaderTrailingMaxWidth: CGFloat? {
+        get { self[DiscoverDockHeaderTrailingMaxWidthKey.self] }
+        set { self[DiscoverDockHeaderTrailingMaxWidthKey.self] = newValue }
     }
 }
 
 /// 发现页顶栏与无悬浮栏切页的行为策略（集中决策，便于单测验证）。
 enum DiscoverHeaderPolicy {
+    /// 仅移除装饰符号与首尾空白，实际截断交由顶栏可用宽度与系统尾省略号决定。
+    static func sourceLabel(_ name: String) -> String {
+        name.replacingOccurrences(of: "🦁", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 悬浮顶栏模式下右侧（书源胶囊 + 工具组）的最大可用宽度，使书源名左边界不超过下方「分类」的「分」位置。
+    static func dockTrailingMaxWidth(
+        containerWidth: CGFloat,
+        horizontalPadding: CGFloat = 24,
+        categoryBoundaryX: CGFloat?
+    ) -> CGFloat? {
+        guard containerWidth > 0, let categoryBoundaryX, categoryBoundaryX > 0 else { return nil }
+        let available = containerWidth - horizontalPadding - categoryBoundaryX
+        return available > 0 ? available : nil
+    }
+
     /// 顶栏是否展示搜索按钮：
     /// - 无底部悬浮栏时常驻展示（否则发现页无快捷搜索入口）；
     /// - 开启底部悬浮栏时，仅在用户手动关闭底栏搜索按钮后自动补位，避免与底栏重复。
