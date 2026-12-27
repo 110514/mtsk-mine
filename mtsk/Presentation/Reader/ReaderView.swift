@@ -273,6 +273,8 @@ private struct ReaderScreen: View {
     @State private var isShowingTTSConfigSheet = false
     @State private var listeningRequest: SpeechListeningRequest?
     @State private var didRequestReaderExit = false
+    /// 加入书架失败的原因；非空时弹出提示，并暂停目录手势避免误触。
+    @State private var bookshelfSaveError: String?
     @State private var currentPage = 0
     @State private var totalPages = 1
     @State private var currentPageLocation: ReaderPageLocation = .initial
@@ -1300,6 +1302,12 @@ private struct ReaderScreen: View {
             let progressInfo = conflict.existingChapterTitle != nil ? "（已读至：\(conflict.existingChapterTitle!)）" : ""
             Text("书架中已存在该书源的《\(conflict.bookTitle)》\(progressInfo)。请选择直接打开已有书籍，或使用当前进度覆盖它。")
         }
+        .alert("加入书架失败", isPresented: Binding(
+            get: { bookshelfSaveError != nil },
+            set: { if !$0 { bookshelfSaveError = nil } }
+        )) {
+            Button("知道了", role: .cancel) { bookshelfSaveError = nil }
+        } message: { Text(bookshelfSaveError ?? "请稍后重试。") }
         .sheet(item: $pendingPaymentPayload, onDismiss: runDeferredPaymentAction) { payload in
             ReaderActionChoiceSheet(
                 title: "确认购买或解锁",
@@ -2165,6 +2173,7 @@ private struct ReaderScreen: View {
             || pendingPaymentPayload != nil
             || recapState != nil
             || viewModel.sourceSwitchConflict != nil
+            || bookshelfSaveError != nil
             || typographyEditorSession != nil
             || appearanceManagerMode != nil
             || wallpaperPaywallFeature != nil
@@ -6401,6 +6410,25 @@ private struct ReaderScreen: View {
         UIPasteboard.general.string = viewModel.diagnosticSummary
         #endif
         presentToast("已复制诊断信息")
+    }
+
+    /// 阅读器工具栏的「加入书架」：成功提示并同步书源事件，失败保留原因弹窗。
+    private func saveToBookshelf() {
+        guard !viewModel.isAddingToBookshelf else { return }
+        Task { @MainActor in
+            guard !viewModel.isPersistedBookshelfEntry else { return }
+            let source = legadoContentSource
+            let book = viewModel.readerBookReviewMetadata
+            do {
+                try await viewModel.addToBookshelf()
+                if let source {
+                    container.legadoAccessActionService.enqueueBookshelfEvent(.addBookShelf, source: source, book: book)
+                }
+                await showToast("已加入书架")
+            } catch {
+                bookshelfSaveError = error.localizedDescription
+            }
+        }
     }
 
     private func presentToast(_ message: String) {
