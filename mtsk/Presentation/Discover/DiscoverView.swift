@@ -183,6 +183,7 @@ struct DiscoverView: View {
                 }
             } else {
                 topTabBar
+                    .reservesHomeSwipe()
                 if !viewModel.activeEntries.isEmpty {
                     categoryFlowLayout
                     // 透明页面底（灯下）不画整行分隔线，免得在山水底上出现接缝。
@@ -547,6 +548,7 @@ struct DiscoverView: View {
                         }
                         .padding(.horizontal, 7)
                     }
+                    .reservesHomeSwipe()
                     if dimension.rows.count > 1 {
                         categoryExpansionButton(dimension.id, expanded: false)
                     }
