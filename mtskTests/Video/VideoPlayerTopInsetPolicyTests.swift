@@ -106,6 +106,35 @@ struct VideoPlayerTopInsetPolicyTests {
         #expect(VideoFullscreenPolicy.topSafeInset(mode: .inlinePortrait, reported: 0, rememberedPortrait: memory.rememberedTop) == 0)
     }
 
+    @Test func landscapeSampleKeepsPortraitMemoryAndCandidate() {
+        // 横屏样本不改竖屏记忆，也不碰已有的 0 候选（否则旋转回竖屏的过渡期会按 0 留白）。
+        var memory = WindowPortraitInsetMemory()
+        memory.record(sample(47, at: 0))
+        #expect(!memory.record(sample(0, at: 1), countsAsPortrait: false))
+        #expect(memory.rememberedTop == 47)
+        #expect(memory.zeroCandidateSince == nil)
+        // 竖屏先出现一个 0 候选，横屏样本不能把它清掉。
+        #expect(!memory.record(sample(0, at: 2)))
+        #expect(memory.zeroCandidateSince == 2)
+        #expect(!memory.record(sample(0, at: 2.2), countsAsPortrait: false))
+        #expect(memory.zeroCandidateSince == 2)
+        #expect(memory.rememberedTop == 47)
+    }
+
+    @Test func windowChangeWhileLandscapeStillResetsMemory() {
+        // 横屏时切到外接屏 / 多窗口重排：换窗口的重置必须无条件生效。
+        // 否则旧窗口的 59 会带进真实 top=0 的新窗口；新窗口竖屏 top 也是 0 时探针不再上报，
+        // 顶部会一直空 59。
+        var memory = WindowPortraitInsetMemory()
+        memory.record(sample(59, at: 0, window: windowA))
+        #expect(memory.rememberedTop == 59)
+        #expect(memory.record(sample(0, at: 1, window: windowB), countsAsPortrait: false))
+        #expect(memory.rememberedTop == 0)
+        #expect(memory.windowID == windowB)
+        #expect(memory.zeroCandidateSince == nil)
+        #expect(VideoFullscreenPolicy.topSafeInset(mode: .inlinePortrait, reported: 0, rememberedPortrait: memory.rememberedTop) == 0)
+    }
+
     @Test func sampleWithoutValidWindowKeepsMemory() {
         // 还没挂窗 / 尺寸为 0 的采样不算本窗口有效采样：不动记忆。
         var memory = WindowPortraitInsetMemory()

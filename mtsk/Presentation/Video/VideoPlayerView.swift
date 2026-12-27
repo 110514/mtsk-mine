@@ -103,8 +103,8 @@ struct VideoPlayerView: View {
             WindowSafeAreaObserver { sample in
                 if abs(sample.top - windowTopInset) > 0.5 { windowTopInset = sample.top }
                 // 横屏样本不能写进竖屏记忆：否则旋转回竖屏的过渡期会按 0 留白，返回按钮压状态栏。
-                guard !isLandscapeContainer else { return }
-                portraitInsetMemory.record(sample)
+                // 但换窗口的重置要照常生效：横屏时切到外接屏 / 多窗口重排，旧窗口的 59 不能带进新窗口。
+                portraitInsetMemory.record(sample, countsAsPortrait: !isLandscapeContainer)
             }
             .allowsHitTesting(false)
         )
@@ -877,8 +877,12 @@ struct WindowPortraitInsetMemory: Equatable {
     private(set) var zeroCandidateSince: TimeInterval?
 
     /// 记录一次本窗口采样；返回 `rememberedTop` 是否变化。
+    ///
+    /// - Parameter countsAsPortrait: 本次采样是否代表竖屏布局。横屏样本不能写进竖屏记忆
+    ///   （否则旋转回竖屏的过渡期会按 0 留白），但**换窗口的重置必须无条件生效**：
+    ///   横屏时切到外接屏 / 多窗口重排，旧窗口的 59 不能带进新窗口。
     @discardableResult
-    mutating func record(_ sample: WindowSafeAreaSample) -> Bool {
+    mutating func record(_ sample: WindowSafeAreaSample, countsAsPortrait: Bool = true) -> Bool {
         let before = rememberedTop
         // 换窗口才重置；暂时没挂窗（windowID 为 nil）不算换窗口，不能清掉记忆。
         if let id = sample.windowID, id != windowID {
@@ -886,22 +890,23 @@ struct WindowPortraitInsetMemory: Equatable {
             rememberedTop = 0
             zeroCandidateSince = nil
         }
-        // 还没有本窗口的有效采样：不动记忆。
-        if sample.isAttached, sample.hasValidBounds {
-            if sample.top > 0 {
-                // 非 0 直接采用：让被隐形导航栏撑大的旧值能回落。
+        // 横屏样本不改记忆、也不动 0 候选；还没有本窗口的有效采样同样不动记忆。
+        guard countsAsPortrait, sample.isAttached, sample.hasValidBounds else {
+            return rememberedTop != before
+        }
+        if sample.top > 0 {
+            // 非 0 直接采用：让被隐形导航栏撑大的旧值能回落。
+            zeroCandidateSince = nil
+            rememberedTop = sample.top
+        } else if let since = zeroCandidateSince {
+            // 同一窗口里 0 已经保持了足够久：认作真实 0。
+            if sample.timestamp - since >= Self.stableZeroInterval {
                 zeroCandidateSince = nil
-                rememberedTop = sample.top
-            } else if let since = zeroCandidateSince {
-                // 同一窗口里 0 已经保持了足够久：认作真实 0。
-                if sample.timestamp - since >= Self.stableZeroInterval {
-                    zeroCandidateSince = nil
-                    rememberedTop = 0
-                }
-            } else {
-                // 0 刚出现：先记下时刻，旋转过渡的临时 0 不会立刻被采用。
-                zeroCandidateSince = sample.timestamp
+                rememberedTop = 0
             }
+        } else {
+            // 0 刚出现：先记下时刻，旋转过渡的临时 0 不会立刻被采用。
+            zeroCandidateSince = sample.timestamp
         }
         return rememberedTop != before
     }
