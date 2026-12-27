@@ -868,7 +868,11 @@ struct DiscoverHeaderMenu: UIViewRepresentable {
             })
         }
         let manage = UIAction(title: String(localized: "管理书源"), image: UIImage(systemName: "books.vertical")) { [weak button] _ in
-            button?.onMenuClosing(manageSources)
+            button?.onMenuClosing {
+                DispatchQueue.main.async {
+                    manageSources()
+                }
+            }
         }
         items.append(UIMenu(options: .displayInline, children: [manage]))
         button.menu = UIMenu(children: items)
