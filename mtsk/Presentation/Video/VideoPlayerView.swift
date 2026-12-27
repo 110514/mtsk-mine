@@ -29,6 +29,9 @@ struct VideoPlayerView: View {
     @State private var didRequestExit = false
     @State private var isPortraitFullscreen = false
     @State private var portraitTopSafeInset: CGFloat = 0
+    /// 承载窗口的顶部安全区。初值取窗口口径兜底，之后由 `WindowSafeAreaObserver`
+    /// 在旋转 / 外接屏 / 分屏 / iPad 多窗口重排时回写。
+    @State private var windowTopInset: CGFloat = ReaderViewportLayout.currentWindowSafeAreaInsets().top
 
     private enum HUD: Equatable {
         case seek(target: TimeInterval, delta: TimeInterval)
@@ -47,7 +50,7 @@ struct VideoPlayerView: View {
             // 页面安全区在 iOS 26 带「保留但透明」的导航栏高度，补偿首帧未生效时偏大，
             // 被 max 记忆锁住后顶部多空一段；GeometryReader 忽略安全区后页面上报还可能变 0。
             // 窗口口径不受导航栏占位与旋转残留影响，阅读页已这么用。
-            let windowTop = ReaderViewportLayout.currentWindowSafeAreaInsets().top
+            let windowTop = windowTopInset
             let topInset = VideoFullscreenPolicy.topSafeInset(
                 mode: mode,
                 reported: windowTop,
@@ -102,6 +105,14 @@ struct VideoPlayerView: View {
         // 忽略顶部安全区必须加在 GeometryReader 本身：加在内层时容器仍从安全区下方起排，
         // padding 再加一次顶部留白，竖屏顶部会空出双倍高度的白边（#137 回归）。
         .ignoresSafeArea(.container, edges: .top)
+        // 本窗口探针：忽略安全区后这块背景与窗口等大，取到的就是窗口安全区。
+        .background(
+            WindowSafeAreaObserver { insets in
+                let top = insets.top
+                if abs(top - windowTopInset) > 0.5 { windowTopInset = top }
+            }
+            .allowsHitTesting(false)
+        )
         .background(Color(uiColor: .systemBackground))
         .statusBarHidden(true)
         .navigationBarBackButtonHidden(true)
