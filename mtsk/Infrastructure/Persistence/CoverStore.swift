@@ -105,19 +105,55 @@ actor CoverStore {
         requestHeaders: [String: String],
         dataTransformer: DataTransformer?
     ) async -> DownloadOutcome {
-        var request = URLRequest(url: remoteURL)
+        let primary = await downloadCoverAttempt(
+            url: remoteURL,
+            originalRemoteURLString: remoteURLString,
+            cacheKeySalt: cacheKeySalt,
+            requestHeaders: requestHeaders,
+            dataTransformer: dataTransformer,
+            attempt: CoverRequestReference.isImageProxyHost(remoteURL) ? "proxy" : "primary"
+        )
+        if case .stored = primary { return primary }
+        // 封面经 images.weserv.nl 等代理失败时，回退直连原图重试一次。
+        if let directString = CoverRequestReference.directImageURL(from: remoteURLString),
+           let directURL = URL(string: directString), directURL != remoteURL {
+            return await downloadCoverAttempt(
+                url: directURL,
+                originalRemoteURLString: remoteURLString,
+                cacheKeySalt: cacheKeySalt,
+                requestHeaders: requestHeaders,
+                dataTransformer: dataTransformer,
+                attempt: "direct"
+            )
+        }
+        return primary
+    }
+
+    private func downloadCoverAttempt(
+        url: URL,
+        originalRemoteURLString: String,
+        cacheKeySalt: String?,
+        requestHeaders: [String: String],
+        dataTransformer: DataTransformer?,
+        attempt: String
+    ) async -> DownloadOutcome {
+        var request = URLRequest(url: url)
         request.timeoutInterval = requestTimeout
-        for (key, value) in requestHeaders {
+        // 代理是第三方：不要把书源的 Authorization / Cookie / Referer 发给它。
+        let headers = CoverRequestReference.headersForRequest(requestHeaders, url: url)
+        for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
         do {
             let (data, response) = try await session.data(for: request)
-            guard !data.isEmpty else { return .permanentFailure }
-
+            let httpStatus = (response as? HTTPURLResponse)?.statusCode ?? 0
             if let http = response as? HTTPURLResponse,
                !(200 ... 299).contains(http.statusCode) {
                 // 5xx 多为站点瞬时抖动，短时间后值得再试；4xx 通常是防盗链/不存在。
                 return http.statusCode >= 500 ? .transientFailure : .permanentFailure
+            }
+            guard !data.isEmpty else {
+                return .permanentFailure
             }
 
             let imageData: Data
@@ -127,45 +163,23 @@ actor CoverStore {
                 }
                 imageData = transformed
             } else {
-                // 部分图片 CDN（例如拷贝漫画的 s*.mangafunb.fun 节点）把 JPEG/PNG 以
-                // `binary/octet-stream` 下发，Content-Type 不可信：不是 image/* 时用文件头
-                // 确认确实是图片，避免把 HTML 错误页写进封面缓存，同时不再误杀这类封面。
                 if let mimeType = response.mimeType?.lowercased(),
-                   !mimeType.hasPrefix("image/"),
-                   !Self.looksLikeImageData(data) {
+                   !mimeType.hasPrefix("image/") {
                     return .permanentFailure
                 }
                 imageData = data
             }
 
             let localURL = localFileURL(
-                forRemoteURLString: remoteURLString,
+                forRemoteURLString: originalRemoteURLString,
                 cacheKeySalt: cacheKeySalt
             )
             try imageData.write(to: localURL, options: [.atomic])
             return .stored(localURL.path)
         } catch {
+            let ns = error as NSError
             return .transientFailure
         }
-    }
-
-    /// 按文件头判断字节是否像图片（JPEG / PNG / GIF / WebP / BMP / TIFF / HEIC·AVIF 等 `ftyp` 容器）。
-    /// 只用于 Content-Type 不是 `image/*` 时兜底放行，最终仍由图片解码器校验。
-    static func looksLikeImageData(_ data: Data) -> Bool {
-        let bytes = [UInt8](data.prefix(16))
-        guard bytes.count >= 4 else { return false }
-        if bytes[0] == 0xFF, bytes[1] == 0xD8, bytes[2] == 0xFF { return true } // JPEG
-        if bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47 { return true } // PNG
-        if bytes[0] == 0x47, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x38 { return true } // GIF
-        if bytes[0] == 0x42, bytes[1] == 0x4D { return true } // BMP
-        if bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,
-           bytes.count >= 12,
-           bytes[8] == 0x57, bytes[9] == 0x45, bytes[10] == 0x42, bytes[11] == 0x50 { return true } // WebP
-        if bytes[0] == 0x49, bytes[1] == 0x49, bytes[2] == 0x2A, bytes[3] == 0x00 { return true } // TIFF LE
-        if bytes[0] == 0x4D, bytes[1] == 0x4D, bytes[2] == 0x00, bytes[3] == 0x2A { return true } // TIFF BE
-        if bytes.count >= 12,
-           bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70 { return true } // HEIC / AVIF
-        return false
     }
 
     private func coverRequestKey(remoteURLString: String, cacheKeySalt: String?) -> String {
