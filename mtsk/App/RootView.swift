@@ -356,6 +356,8 @@ struct RootView: View {
     @State private var sourcePickerSettingsAlias: String?
     /// 底部半屏书源选择器点击齿轮后，待弹窗关闭再推入书源详情的别名。
     @State private var pendingSourcePickerSettingsAlias: String?
+    /// 关闭动画期间 sheet 绑定已复位，等 onDismiss 处理完书源设置跳转再恢复导入。
+    @State private var sourcePickerSheetOnScreen = false
     /// 切换书源页最近一次关闭的时刻（`ProcessInfo.systemUptime`），给 DiscoverBackGuard 用。
     @State private var sourcePickerClosedAt: TimeInterval?
     @State private var isBookshelfEditing = false
@@ -372,6 +374,9 @@ struct RootView: View {
     @State private var widgetTrialItem: BookshelfItemViewData?
     @StateObject private var localBookLibrary: LocalBookLibrary
     @State private var showsDocumentImport = false
+    @State private var showsSourceQRScanner = false
+    @State private var pendingScannedSourceText: String?
+    @State private var hasActiveBookshelfPresentation = false
     @State private var showsWiFiTransfer = false
     @State private var showsLANReading = false
     @State private var allowsLANReading = true
@@ -866,6 +871,11 @@ struct RootView: View {
             localLibrary: localBookLibrary
         )
     }
+    .sheet(isPresented: $showsSourceQRScanner, onDismiss: handleDismissedSourceQRScanner) {
+        SourceQRCodeScannerSheet { scannedText in
+            pendingScannedSourceText = scannedText
+        }
+    }
     .alert("本地书籍", isPresented: Binding(get: { localBookLibrary.errorMessage != nil }, set: { if !$0 { localBookLibrary.errorMessage = nil } })) {
         Button("确定", role: .cancel) { localBookLibrary.errorMessage = nil }
     } message: { Text(localBookLibrary.errorMessage ?? "") }
@@ -1045,6 +1055,14 @@ struct RootView: View {
         .onReceive(sourceLibraryViewModel.$isExternalImportPreviewPending) { pending in
             guard !pending, !externalSourceFiles.isEmpty else { return }
             scheduleExternalSourceResume()
+        }
+        .onChangeCompat(of: canPresentDeferredSiteManagerImportPreview) { ready in
+            guard ready else { return }
+            Task { @MainActor in
+                await Task.yield()
+                guard canPresentDeferredSiteManagerImportPreview else { return }
+                navigationCoordinator.present(.siteManager)
+            }
         }
         .onChangeCompat(of: discoverViewModel.isSourceSheetPresented) { isPresented in
             guard isPresented else { return }
@@ -1456,7 +1474,8 @@ struct RootView: View {
             readerFactory: { item, onSourceSwitch in readerDestination(for: item, onSourceSwitch: onSourceSwitch) },
             opensOutsideNavigation: { presentAudioBookIfNeeded($0) },
             onDelete: { pendingBookshelfDeletion = $0 },
-            scrollHeader: scrollHeader
+            scrollHeader: scrollHeader,
+            onActivePresentationChange: { hasActiveBookshelfPresentation = $0 }
         )
         .alert(
             "从书架删除《\(pendingBookshelfDeletion?.title ?? "")》？",
@@ -1841,10 +1860,129 @@ struct RootView: View {
     private var homeImportActions: HomeImportActions {
         HomeImportActions(
             onImportDocument: { showsDocumentImport = true },
+            onScanSourceQRCode: { showsSourceQRScanner = true },
+            onImportSourceFromClipboard: { importSourceFromClipboardFromHome() },
             onWiFiTransfer: { showsWiFiTransfer = true },
             onLANReading: { openLANReading() },
             showsLANProBadge: !allowsLANReading
         )
+    }
+
+    private func handleDismissedSourceQRScanner() {
+        guard let scannedText = pendingScannedSourceText else { return }
+        pendingScannedSourceText = nil
+        presentSiteManagerAndImportSource(
+            loadingMessage: String(localized: "正在解析二维码书源…"),
+            failureFallback: String(localized: "二维码书源导入失败"),
+            presentBeforeParse: false
+        ) {
+            await sourceLibraryViewModel.importFromScannedText(scannedText)
+        }
+    }
+
+    private func importSourceFromClipboardFromHome() {
+        #if canImport(UIKit)
+        let validation = SourceImportLinkParser.validatedClipboardText(UIPasteboard.general.string)
+        guard let raw = validation.text else {
+            appState.showToast(validation.errorMessage ?? String(localized: "剪贴板为空"))
+            return
+        }
+        presentSiteManagerAndImportSource(
+            loadingMessage: String(localized: "正在解析剪贴板书源…"),
+            failureFallback: String(localized: "剪贴板书源导入失败"),
+            presentBeforeParse: false
+        ) {
+            await sourceLibraryViewModel.importFromURL(raw)
+        }
+        #else
+        appState.showToast(String(localized: "当前平台不支持剪贴板导入"))
+        #endif
+    }
+
+    private var isAtHomeIdleForSiteManagerPresentation: Bool {
+        navigationCoordinator.path.isEmpty
+            && navigationCoordinator.route == nil
+            && !isBookshelfEditing
+            && !discoverViewModel.isSourceSheetPresented
+            && !sourcePickerSheetOnScreen
+            && !hasActiveBookshelfPresentation
+            && historyLocalReader == nil
+            && historyLocalOpeningBookID == nil
+            && discoverDetailBook == nil
+            && !readAloudSession.isFullPlayerPresented
+            && !audioBookSession.isFullPlayerPresented
+            && !showsLANReading
+            && !showsWiFiTransfer
+            && !showsSourceQRScanner
+            && !showsDocumentImport
+            && pendingExternalBackup == nil
+            && pendingConfigurationImport == nil
+            && pendingExternalLayoutPreset == nil
+            && pendingExternalLayoutTrial == nil
+            && skinStore.pendingImport == nil
+            && voicePackCoordinator.pendingImport == nil
+            && lanReadingPaywallFeature == nil
+    }
+
+    private var canPresentDeferredSiteManagerImportPreview: Bool {
+        sourceLibraryViewModel.isExternalImportPreviewPending
+            && sourceLibraryViewModel.importPreview != nil
+            && !sourceLibraryViewModel.isImporting
+            && isAtHomeIdleForSiteManagerPresentation
+    }
+
+    /// 复用书源管理页现有的导入预览确认弹窗，避免首页再复制一份解析预览宿主。
+    private func presentSiteManagerAndImportSource(
+        loadingMessage: String,
+        failureFallback: String,
+        resetsNavigationPath: Bool = false,
+        presentBeforeParse: Bool = true,
+        operation: @escaping @MainActor () async -> Bool?
+    ) {
+        guard !isSourceImportChannelBusy else {
+            appState.showToast(String(localized: "正在处理书源导入，请稍候…"))
+            return
+        }
+        if presentBeforeParse {
+            if resetsNavigationPath {
+                navigationCoordinator.resetPath()
+            }
+            navigationCoordinator.present(.siteManager)
+        }
+        Task { @MainActor in
+            appState.showToast(loadingMessage)
+            guard let parsed = await operation() else { return }
+            if parsed {
+                if !presentBeforeParse {
+                    let isAlreadyInSiteManager = navigationCoordinator.route == .siteManager
+                        && !hasActiveBookshelfPresentation
+                        && historyLocalReader == nil
+                        && discoverDetailBook == nil
+                        && !readAloudSession.isFullPlayerPresented
+                        && !audioBookSession.isFullPlayerPresented
+                    switch ExternalSourceImportPreviewGate.presentationAction(
+                        isAlreadyInSiteManager: isAlreadyInSiteManager,
+                        isAtHomeIdle: isAtHomeIdleForSiteManagerPresentation
+                    ) {
+                    case .alreadyInSiteManager:
+                        sourceLibraryViewModel.isExternalImportPreviewPending = true
+                    case .presentNow:
+                        if resetsNavigationPath {
+                            navigationCoordinator.resetPath()
+                        }
+                        navigationCoordinator.present(.siteManager)
+                        sourceLibraryViewModel.isExternalImportPreviewPending = true
+                    case .deferUntilHomeIdle:
+                        sourceLibraryViewModel.isExternalImportPreviewPending = true
+                        appState.showToast(String(localized: "书源已解析，返回首页或打开书源管理即可确认导入"))
+                    }
+                } else {
+                    sourceLibraryViewModel.isExternalImportPreviewPending = true
+                }
+            } else {
+                appState.showToast(sourceLibraryViewModel.notice?.message ?? failureFallback)
+            }
+        }
     }
 
     private func openLANReading() {
@@ -1949,6 +2087,7 @@ struct RootView: View {
         }
         .appContainerEnvironment(container)
         .discoverSheetDetents(showsDragIndicator: true)
+        .onAppear { sourcePickerSheetOnScreen = true }
     }
 
     private func handleSourcePickerSheetDismiss() {
@@ -1957,6 +2096,7 @@ struct RootView: View {
             pendingSourcePickerSettingsAlias = nil
             navigationCoordinator.present(.sourceDetail(alias: alias))
         }
+        sourcePickerSheetOnScreen = false
     }
 
     private func sourceDetailDestination(alias: String) -> some View {
@@ -2159,16 +2299,13 @@ struct RootView: View {
         // xiangse://...、xsreader://...、mtsk://import?src=... 及直接书源文件链接。
         if let remoteSourceURL = SourceImportLinkParser.extractRemoteURL(fromDeepLink: url)
             ?? (SourceImportLinkParser.isDirectSourceFileURL(url) ? url.absoluteString : nil) {
-            navigationCoordinator.resetPath()
-            navigationCoordinator.present(.siteManager)
-            Task { @MainActor in
-                appState.showToast(String(localized: "正在下载书源…"))
-                guard let parsed = await sourceLibraryViewModel.importFromURL(remoteSourceURL) else { return }
-                if parsed {
-                    sourceLibraryViewModel.isExternalImportPreviewPending = true
-                } else {
-                    appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "书源下载失败"))
-                }
+            presentSiteManagerAndImportSource(
+                loadingMessage: String(localized: "正在下载书源…"),
+                failureFallback: String(localized: "书源下载失败"),
+                resetsNavigationPath: true,
+                presentBeforeParse: true
+            ) {
+                await sourceLibraryViewModel.importFromURL(remoteSourceURL)
             }
             return
         }
@@ -2219,16 +2356,13 @@ struct RootView: View {
                 appState.showToast(String(localized: "导入链接缺少书源地址。"))
                 return
             }
-            navigationCoordinator.resetPath()
-            navigationCoordinator.present(.siteManager)
-            Task { @MainActor in
-                appState.showToast(String(localized: "正在下载书源…"))
-                guard let parsed = await sourceLibraryViewModel.importFromURL(src) else { return }
-                if parsed {
-                    sourceLibraryViewModel.isExternalImportPreviewPending = true
-                } else {
-                    appState.showToast(sourceLibraryViewModel.notice?.message ?? String(localized: "书源下载失败"))
-                }
+            presentSiteManagerAndImportSource(
+                loadingMessage: String(localized: "正在下载书源…"),
+                failureFallback: String(localized: "书源下载失败"),
+                resetsNavigationPath: true,
+                presentBeforeParse: true
+            ) {
+                await sourceLibraryViewModel.importFromURL(src)
             }
         case "sources", "site", "site-manager":
             navigationCoordinator.present(.siteManager)
