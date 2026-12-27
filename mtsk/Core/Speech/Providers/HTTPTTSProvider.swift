@@ -64,6 +64,45 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
     /// handing the player an unbounded blob.
     static let maxBase64OverrideBytes = 32 * 1024 * 1024
 
+    /// Decodes a `java.setResponseBase64` argument. Fail-closed: empty,
+    /// malformed or oversized input throws instead of falling back to the
+    /// (usually JSON) response body, which would only fail later as
+    /// non-audio and could be cached as a bad segment.
+    static func decodeBase64Override(_ raw: String) throws -> Data {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.lowercased().hasPrefix("data:"),
+           let comma = text.firstIndex(of: ",") {
+            text = String(text[text.index(after: comma)...])
+        }
+        let compact = text.filter { !$0.isWhitespace }
+        guard !compact.isEmpty else {
+            throw TTSServiceError.synthesisFailed("java.setResponseBase64 收到空的 base64 音频数据")
+        }
+        // Reject before allocating: base64 expands by 4/3.
+        guard compact.count <= (maxBase64OverrideBytes / 3 + 1) * 4 else {
+            throw TTSServiceError.synthesisFailed("java.setResponseBase64 音频数据超过大小上限")
+        }
+        // 安卓语音包可能用 URL-safe 字母表（-_）或省略尾部 = 填充：
+        // 统一成标准 base64（+/）并补齐到 4 的倍数再解码，标准 base64 原样通过。
+        var normalized = compact
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = normalized.count % 4
+        if remainder == 1 {
+            throw TTSServiceError.synthesisFailed("java.setResponseBase64 收到无效的 base64 音频数据")
+        }
+        if remainder > 0 {
+            normalized += String(repeating: "=", count: 4 - remainder)
+        }
+        guard let data = Data(base64Encoded: normalized), !data.isEmpty else {
+            throw TTSServiceError.synthesisFailed("java.setResponseBase64 收到无效的 base64 音频数据")
+        }
+        guard data.count <= maxBase64OverrideBytes else {
+            throw TTSServiceError.synthesisFailed("java.setResponseBase64 音频数据超过大小上限")
+        }
+        return data
+    }
+
     init(
         profile: TTSProviderProfile,
         secureStore: any SecureCredentialStoring = KeychainCredentialStore.shared,
@@ -695,7 +734,7 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
                     retryCapture.overrideError = nil
                     let trimmedType = contentType?.trimmingCharacters(in: .whitespacesAndNewlines)
                     retryCapture.overrideContentType = (trimmedType?.isEmpty == false) ? trimmedType : nil
-                },
+                }
             )
         } catch let error as TTSServiceError {
             throw error

@@ -236,4 +236,16 @@ struct HTTPTTSSetResponseBase64Tests {
         #expect(throws: (any Error).self) { try HTTPTTSProvider.decodeBase64Override("A") }
         #expect(throws: (any Error).self) { try HTTPTTSProvider.decodeBase64Override("A===") }
     }
+
+    @Test func decodeHelperRejectsMalformedPaddingAndMissingPayload() throws {
+        for raw in ["!!!!", "====", "AA=A", "data:audio/mpeg;base64", "data:audio/mpeg;base64,"] {
+            #expect(throws: (any Error).self) { try HTTPTTSProvider.decodeBase64Override(raw) }
+        }
+    }
+
+    @Test func decodeHelperRejectsOversizedPayloadBeforeDecoding() {
+        // 32MB 上限：构造超过上限的紧凑 base64 字符串，应在解码前直接拒绝。
+        let oversized = String(repeating: "A", count: (HTTPTTSProvider.maxBase64OverrideBytes / 3 + 1) * 4 + 8)
+        #expect(throws: (any Error).self) { try HTTPTTSProvider.decodeBase64Override(oversized) }
+    }
 }
