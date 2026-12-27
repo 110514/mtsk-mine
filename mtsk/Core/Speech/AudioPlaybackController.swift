@@ -56,18 +56,36 @@ enum QueueRecoveryConfirmationOutcome: Equatable {
 }
 
 enum QueueRecoveryConfirmationPolicy {
+    /// 轮询间隔：比原来的固定 1.5 秒更密，真卡死能更早结算。
+    static let checkInterval: TimeInterval = 0.4
+    /// 观察总预算：等满这么久仍无推进就结算，避免会话一直假装在播。
+    static let stallBudget: TimeInterval = 8
+    /// 连续多少次「无等待理由 + paused + 无推进」才结算，避免单次采样抖动。
+    static let idleChecksToSettle = 2
+
+    static func shouldSettle(idleChecks: Int) -> Bool {
+        idleChecks >= idleChecksToSettle
+    }
+
+    static func isBudgetExhausted(waited: TimeInterval) -> Bool {
+        waited >= stallBudget
+    }
+
     static func outcome(
         isCurrentGeneration: Bool,
         isSameQueueItem: Bool,
         wantsPlayback: Bool,
         isPaused: Bool,
         isWaiting: Bool,
+        hasWaitReason: Bool = false,
         startPlaybackTime: TimeInterval,
         currentPlaybackTime: TimeInterval
     ) -> QueueRecoveryConfirmationOutcome {
         guard isCurrentGeneration, isSameQueueItem, wantsPlayback else { return .stale }
-        if isWaiting { return .waiting }
+        // 已经实际推进过：不管此刻是否在缓冲都不再结算（保持「推进即清理」语义）。
         if currentPlaybackTime - startPlaybackTime >= 0.25 { return .progressed }
+        // 还有等待理由（条目未就绪 / 缓冲空 / 系统自己在等）：慢起播不是假播放。
+        if isWaiting || hasWaitReason { return .waiting }
         return isPaused ? .settlePaused : .progressed
     }
 }
@@ -637,8 +655,12 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
         scheduleQueueRecoveryConfirmation()
     }
 
-    /// 起播/续播后 1.5 秒确认一次：没有第二条 paused 通知时，
-    /// 也能把持续 paused 且无推进的假播放结算成暂停。
+    /// 起播/续播后的确认：按 `QueueRecoveryConfirmationPolicy.checkInterval` 轮询，
+    /// 用「等待理由 + 推进证据」判定，不再靠固定 1.5 秒的一次性采样。
+    /// - 有等待理由（条目未就绪 / 缓冲空 / 系统在等）→ 继续观察，不结算；
+    /// - 无等待理由、持续 paused 且无推进，连续达到 `idleChecksToSettle` 次 → 结算为暂停；
+    /// - 等满 `stallBudget` 仍无推进 → 也结算，避免会话一直假装在播；
+    /// - 有推进，或世代 / 条目已变 → 立即结束观察。
     private func scheduleQueueRecoveryConfirmation() {
         guard let queue = queuePlayer, let current = currentQueueItem else { return }
         cancelQueueRecoveryConfirmation()
@@ -647,15 +669,49 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
         let queueID = ObjectIdentifier(queue)
         let itemID = ObjectIdentifier(current)
         let startPlaybackTime = currentTime
+        let interval = QueueRecoveryConfirmationPolicy.checkInterval
         queueRecoveryConfirmationTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard !Task.isCancelled else { return }
-            self?.confirmQueueRecovery(
+            var waited: TimeInterval = 0
+            var idleChecks = 0
+            var loggedWaiting = false
+            while !QueueRecoveryConfirmationPolicy.isBudgetExhausted(waited: waited) {
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                waited += interval
+                guard !Task.isCancelled, let self else { return }
+                switch self.evaluateQueueRecovery(
+                    generation: generation,
+                    queueID: queueID,
+                    itemID: itemID,
+                    startPlaybackTime: startPlaybackTime
+                ) {
+                case .stale, .progressed:
+                    return
+                case .waiting:
+                    idleChecks = 0
+                    if !loggedWaiting {
+                        loggedWaiting = true
+                        self.onDiagnosticEvent?("queueRecoveryConfirmationWaiting", .warning)
+                    }
+                case .settlePaused:
+                    idleChecks += 1
+                    if QueueRecoveryConfirmationPolicy.shouldSettle(idleChecks: idleChecks) {
+                        self.settleQueueRecoveryPaused(reason: "idle")
+                        return
+                    }
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            switch self.evaluateQueueRecovery(
                 generation: generation,
                 queueID: queueID,
                 itemID: itemID,
                 startPlaybackTime: startPlaybackTime
-            )
+            ) {
+            case .stale, .progressed:
+                return
+            case .waiting, .settlePaused:
+                self.settleQueueRecoveryPaused(reason: "budget")
+            }
         }
     }
 
@@ -665,34 +721,43 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
         queueRecoveryConfirmationTask = nil
     }
 
-    private func confirmQueueRecovery(
+    private func evaluateQueueRecovery(
         generation: Int,
         queueID: ObjectIdentifier,
         itemID: ObjectIdentifier,
         startPlaybackTime: TimeInterval
-    ) {
+    ) -> QueueRecoveryConfirmationOutcome {
+        let item = currentQueueItem
         let isSameQueueItem = queuePlayer.map(ObjectIdentifier.init) == queueID
-            && currentQueueItem.map(ObjectIdentifier.init) == itemID
-            && queuePlayer?.currentItem === currentQueueItem
-        let outcome = QueueRecoveryConfirmationPolicy.outcome(
+            && item.map(ObjectIdentifier.init) == itemID
+            && queuePlayer?.currentItem === item
+        return QueueRecoveryConfirmationPolicy.outcome(
             isCurrentGeneration: generation == queueRecoveryConfirmationGeneration,
             isSameQueueItem: isSameQueueItem,
             wantsPlayback: isPlaying,
             isPaused: queuePlayer?.timeControlStatus == .paused,
             isWaiting: queuePlayer?.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+            hasWaitReason: item.map { hasQueueWaitReason(for: $0) } ?? false,
             startPlaybackTime: startPlaybackTime,
             currentPlaybackTime: currentTime
         )
-        guard outcome == .settlePaused, let current = currentQueueItem else {
-            if outcome == .waiting {
-                onDiagnosticEvent?("queueRecoveryConfirmationWaiting", .warning)
-            }
-            return
-        }
+    }
+
+    /// 条目还在正常准备的信号：没就绪、缓冲空、或系统判断跟不上。
+    /// 这些情况下「没有推进」不代表 `playImmediately` 失败，不能结算成暂停。
+    private func hasQueueWaitReason(for item: AVPlayerItem) -> Bool {
+        if item.status == .unknown { return true }
+        if item.isPlaybackBufferEmpty { return true }
+        if !item.isPlaybackLikelyToKeepUp { return true }
+        return false
+    }
+
+    private func settleQueueRecoveryPaused(reason: String) {
+        guard let current = currentQueueItem else { return }
         // 先失效本检查再通知，保证只结算一次。
         cancelQueueRecoveryConfirmation()
         onDiagnosticEvent?(
-            "queueRecoveryConfirmationSettledPaused status=\(current.status.rawValue) time=\(String(format: "%.2f", currentTime)) dur=\(String(format: "%.2f", duration))",
+            "queueRecoveryConfirmationSettledPaused reason=\(reason) status=\(current.status.rawValue) time=\(String(format: "%.2f", currentTime)) dur=\(String(format: "%.2f", duration))",
             .warning
         )
         isPlaying = false
