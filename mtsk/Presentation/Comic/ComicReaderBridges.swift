@@ -13,6 +13,7 @@ import UIKit
     weak var session: ComicReaderViewModel?
     @ObservedObject var settings: ComicReaderSettings
     @Binding var isChromeVisible: Bool
+    var comicBackgroundSystemIsDark: Bool = false
     var onTapCenter: () -> Void
     /// 菜单显示时开始滑动：收起菜单，滚动照常进行。
     var onSwipeWhileChromeVisible: () -> Void
@@ -43,6 +44,8 @@ import UIKit
         engine.prefetchingEnabled = settings.prefetchingEnabled
         engine.fastScrollEnabled = settings.fastScroll
         engine.chapterHeaderStyle = settings.chapterHeaderStyle
+        engine.comicBackground = settings.comicBackground
+        engine.comicBackgroundSystemIsDark = comicBackgroundSystemIsDark
     }
 
     func makeCoordinator() -> Coordinator {
@@ -136,9 +139,11 @@ import UIKit
 @MainActor struct ComicPageBridgeView: UIViewControllerRepresentable {
     weak var session: ComicReaderViewModel?
     @Binding var isChromeVisible: Bool
-    /// 日漫模式（右左）与页间隔来自翻页方式；变更由上层 `.id` 重建引擎。
+    /// 反转翻页方向与卡片模式来自漫画设置，变更由上层 `.id` 重建引擎；背景色原地刷新。
     var isRightToLeft: Bool = false
-    var hasPageGap: Bool = false
+    var isCardMode: Bool = false
+    var comicBackground: ComicBackgroundColor = .system
+    var comicBackgroundSystemIsDark: Bool = false
     var onTapCenter: () -> Void
     /// 菜单显示时开始滑动翻页：收起菜单，翻页照常进行。
     var onSwipeWhileChromeVisible: () -> Void
@@ -160,7 +165,9 @@ import UIKit
         engine.session = session
         engine.isChromeVisible = isChromeVisible
         engine.isRightToLeft = isRightToLeft
-        engine.hasPageGap = hasPageGap
+        engine.isCardMode = isCardMode
+        engine.comicBackground = comicBackground
+        engine.comicBackgroundSystemIsDark = comicBackgroundSystemIsDark
     }
 
     func makeCoordinator() -> Coordinator {
