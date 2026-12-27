@@ -190,6 +190,12 @@ final class ComicScrollImageCell: UITableViewCell {
     /// 当前绑定的稳定页身份；异步结果返回时核对，不一致直接丢弃。
     private(set) var boundPageID: String?
     var hasDisplayedImage: Bool { pageImageView.image != nil && errorView.isHidden }
+
+    /// 页面图片在整行第 `fraction` 高度处的明暗；还没出图时 nil。
+    func pageIsDark(atVerticalFraction fraction: CGFloat) -> Bool? {
+        guard hasDisplayedImage else { return nil }
+        return pageImageView.isDark(atVerticalFraction: fraction)
+    }
     var onImageDisplayed: ((ComicScrollImageCell) -> Void)?
     private var boundPage: ComicPage?
     private var usesNativeRaster = false
@@ -558,6 +564,14 @@ final class ComicReaderScrollEngine: UIViewController {
             applyComicBackground()
         }
     }
+
+    /// 底栏状态行所在高度（自屏幕底边起算，含安全区）：浮层文字的亮暗按这一带的实际背景决定。
+    var statusProbeBottomInset: CGFloat = 0 {
+        didSet {
+            guard oldValue != statusProbeBottomInset, isViewLoaded else { return }
+            reportStatusBackdrop()
+        }
+    }
     var showsDividers = false
     var prefetchingEnabled = true {
         didSet { if !prefetchingEnabled { cancelPrefetches() } }
@@ -664,6 +678,7 @@ final class ComicReaderScrollEngine: UIViewController {
                 restoreAnchor((anchor.row, progress * height))
             }
         }
+        reportStatusBackdrop()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -1085,6 +1100,28 @@ final class ComicReaderScrollEngine: UIViewController {
         return "\(page.pageID)|\(manifest?.revision ?? "")|\(scope)|\(Int(imagePixelDimension))" as NSString
     }
 
+    /// 底栏状态行背后是否偏暗：那一带正好是页面图片就按纸页，留白或章节边界则按漫画底色。
+    /// 状态行没有底色，文字只能在亮字和暗字里挑对比度更高的那个。
+    private func reportStatusBackdrop() {
+        guard let session, statusProbeBottomInset > 0 else { return }
+        let point = CGPoint(x: tableView.bounds.midX, y: tableView.bounds.height - statusProbeBottomInset)
+        var pageDark: Bool?
+        if point.y > 0,
+           let path = tableView.indexPathForRow(at: point),
+           rows.indices.contains(path.row),
+           case .page = rows[path.row],
+           let cell = tableView.cellForRow(at: path) as? ComicScrollImageCell {
+            let rect = tableView.rectForRow(at: path)
+            let fraction = (tableView.contentOffset.y + point.y - rect.minY) / max(rect.height, 1)
+            pageDark = cell.pageIsDark(atVerticalFraction: fraction)
+        }
+        session.reportStatusBackdrop(
+            isDark: pageDark ?? ComicImageTone.isDark(
+                color: comicBackground.resolvedColor(systemIsDark: comicBackgroundSystemIsDark)
+            )
+        )
+    }
+
     private func reportVisiblePosition(force: Bool = false) {
         guard !isRestoringPosition,
               let visible = tableView.indexPathsForVisibleRows, !visible.isEmpty else { return }
@@ -1255,6 +1292,7 @@ extension ComicReaderScrollEngine: UITableViewDelegate {
         guard !isRestoringPosition else { return }
         updateNativeRecovery()
         reportVisiblePosition()
+        reportStatusBackdrop()
         guard !rows.isEmpty else { return }
         // 边缘仅补相邻章清单；滚动本身不产生 programmaticNavigationTarget。
         let distance = scrollView.contentSize.height + scrollView.adjustedContentInset.bottom - (scrollView.contentOffset.y + scrollView.bounds.height)
@@ -1336,6 +1374,7 @@ private extension ComicReaderScrollEngine {
         comicBackground.apply(to: view, systemIsDark: comicBackgroundSystemIsDark)
         comicBackground.apply(to: tableView, systemIsDark: comicBackgroundSystemIsDark)
         nativeFooter.setTextColor(comicBackground.secondaryTextColor(systemIsDark: comicBackgroundSystemIsDark))
+        reportStatusBackdrop()
     }
 
     func isCurrentImage(_ key: NSString, chapterIndex: Int, page: ComicPage, session: ComicReaderViewModel) -> Bool {
@@ -1359,6 +1398,8 @@ private extension ComicReaderScrollEngine {
         imageCells.add(cell)
         cell.onImageDisplayed = { [weak self] displayedCell in
             self?.confirmDisplayedImageIfVisible(for: displayedCell, at: nil)
+            // 新页出图会改变状态行背后的明暗，原地刷新一次（不动行、不重排）。
+            self?.reportStatusBackdrop()
         }
         let total = session?.pageCount(chapterIndex: chapterIndex) ?? 0
         let pageText = total > 0 ? "\(page.pageIndex + 1) / \(total)" : "\(page.pageIndex + 1)"

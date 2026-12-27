@@ -258,6 +258,7 @@ import UIKit
                 settings: settings,
                 isChromeVisible: $isChromeVisible,
                 comicBackgroundSystemIsDark: deviceColorScheme == .dark,
+                statusProbeBottomInset: statusProbeBottomInset,
                 onTapCenter: toggleChrome,
                 onSwipeWhileChromeVisible: hideChrome,
                 onRequestChapter: { index in Task { await viewModel.loadScrollChapter(index) } }
@@ -271,6 +272,7 @@ import UIKit
                 isCardMode: settings.pageTurn.isCard,
                 comicBackground: settings.comicBackground,
                 comicBackgroundSystemIsDark: deviceColorScheme == .dark,
+                statusProbeBottomInset: statusProbeBottomInset,
                 onTapCenter: toggleChrome,
                 onSwipeWhileChromeVisible: hideChrome
             )
@@ -293,7 +295,6 @@ import UIKit
 
     /// chrome 常深色（经典皮肤）；纸墨皮肤随阅读器明暗走统一色板。
     private static var chromeBackground: Color { ReadingChromeStyle.background }
-    private static var chromeInactive: Color { ReadingChromeStyle.inactive }
 
     /// 选中态与文字阅读器强调色同源（香色红 / 朱砂）。
     private static var accent: Color { ReadingChromeStyle.accent }
@@ -318,6 +319,17 @@ import UIKit
     /// 底栏上方是否有下载 / 加载 / 错误状态行。
     private var hasDownloadStatusLine: Bool {
         downloadProgressText != nil || viewModel.isLoadingChapter || viewModel.chapterErrorMessage != nil
+    }
+
+    /// 状态行文字所在高度（自屏幕底边起算）：工具栏 + 进度行 + 状态行自身的一半。
+    /// 引擎在这一点上采样页面纸色，决定浮层文字该用亮字还是暗字。
+    private var statusProbeBottomInset: CGFloat {
+        comicSafeAreaBottomInset + ReaderBottomBarLayout().height + 12
+    }
+
+    /// 状态行没有底色，文字跟着底下的页面走：浅色纸页用暗字，深色页用亮字。
+    private var downloadStatusColor: Color {
+        viewModel.statusTextIsLight ? Color(white: 0.96) : Color(white: 0.08)
     }
 
     /// 整块底栏高度（可选状态行 + 进度行 + 工具栏 + 底部安全区）：
@@ -367,9 +379,10 @@ import UIKit
     private var bottomOverlay: some View {
         let layout = ReaderBottomBarLayout()
         return VStack(spacing: 0) {
+            // 状态行只画文字：不再铺整行底色，缓存进度/完成提示浮在页面上，
+            // 不要额外一条与工具栏同色的带子。
             Group { downloadStatusLine }
                 .frame(maxWidth: .infinity)
-                .background(layout.background)
             ReaderBottomControls(
                 layout: layout,
                 stepper: readerChapterStepper,
@@ -737,12 +750,12 @@ import UIKit
         if let downloadProgressText {
             Text(downloadProgressText)
                 .appChromeFont(size: 11)
-                .foregroundStyle(Self.chromeInactive)
+                .foregroundStyle(downloadStatusColor)
                 .lineLimit(1)
         }
         if viewModel.isLoadingChapter {
             ProgressView()
-                .tint(ReadingChromeStyle.onChrome(0.8))
+                .tint(downloadStatusColor)
                 .scaleEffect(0.7)
         }
         if let error = viewModel.chapterErrorMessage {

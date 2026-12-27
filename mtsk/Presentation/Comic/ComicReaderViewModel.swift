@@ -161,6 +161,9 @@ final class ComicReaderViewModel: ObservableObject {
     @Published var mode: ComicReadingMode = .scroll
     @Published private(set) var bufferRevision: Int = 0
     @Published var programmaticNavigationTarget: ComicNavigationTarget?
+    /// 浮在页面上的文字（底栏缓存状态行）用亮字还是暗字：由引擎按状态行背后的实际纸色上报，
+    /// 页面没铺到那一带时退回漫画底色。默认亮字，与深色 chrome 一致。
+    @Published private(set) var statusTextIsLight = true
 
     var onProgressUpdate: ((ComicReaderLocator) -> Void)?
 
@@ -318,6 +321,12 @@ final class ComicReaderViewModel: ObservableObject {
     @discardableResult
     func moveToChapter(_ index: Int, page: Int = 0, progressInPage: Float = 0.0) async -> Bool {
         guard descriptor(at: index) != nil, !Task.isCancelled else { return false }
+        // 同章跳页（拖动进度条）是位置变化，不是章节加载：整章流程会重置滚动缓冲、
+        // 重建分页容器，缓存好并已上屏的页面也得重新排一遍，看着就是从白屏重新加载。
+        if index == currentChapterIndex, manifests[index] != nil {
+            jumpWithinChapter(page: page, progressInPage: progressInPage)
+            return true
+        }
         let requestID = UUID()
         pendingNavigation = (requestID, index)
         isLoadingChapter = true
@@ -363,6 +372,25 @@ final class ComicReaderViewModel: ObservableObject {
         logger?.log("[ComicNavigation] success id=\(requestID) chapter=\(index) page=\(currentPageIndex)",
                     category: .reader, storeInMemory: false)
         return true
+    }
+
+    /// 章节内跳页（拖动进度条）：只改阅读位置并下发一次定位。
+    /// 不走整章流程，免得把章节标成加载中、重置滚动缓冲、对相邻章重发预取。
+    private func jumpWithinChapter(page: Int, progressInPage: Float = 0.0) {
+        guard let manifest = manifests[currentChapterIndex] else { return }
+        let target = min(max(page, 0), max(manifest.pages.count - 1, 0))
+        // 页码被钳制即换了图，页内比例归零（与整章导航同一条规则）。
+        let clamped = target == page ? max(0, min(1, progressInPage)) : 0
+        // 拖动进度条每个像素都回调一次：位置没变就不再下发定位。
+        guard target != currentPageIndex || abs(clamped - self.progressInPage) > 0.0005 else { return }
+        currentPageIndex = target
+        self.progressInPage = clamped
+        programmaticNavigationTarget = ComicNavigationTarget(
+            chapterIndex: currentChapterIndex,
+            pageIndex: target,
+            progressInPage: clamped
+        )
+        publishProgress()
     }
 
     @discardableResult
@@ -723,6 +751,13 @@ final class ComicReaderViewModel: ObservableObject {
         }
         // 下一章清单就绪后补前几页图片（可见屏优先由容器行覆盖）。
         prefetchNextChapterImages()
+    }
+
+    /// 引擎上报底栏状态行背后的明暗；值没变就不发布，滚动时不会反复重算视图。
+    func reportStatusBackdrop(isDark: Bool) {
+        let isLight = !isDark
+        guard isLight != statusTextIsLight else { return }
+        statusTextIsLight = isLight
     }
 
     private func publishProgress() {
