@@ -101,6 +101,9 @@ struct CoverRequestReference: Equatable, Sendable {
                 decoded = unescaped
             } else if decoded.hasPrefix("//") {
                 decoded = "https:" + decoded
+            } else if decoded.contains(":") {
+                // 只允许 http(s) 原图地址，拒绝 javascript:/data: 等非图片协议。
+                return nil
             } else {
                 decoded = "https://" + decoded
             }
