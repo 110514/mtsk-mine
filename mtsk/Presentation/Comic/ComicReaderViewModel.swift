@@ -383,6 +383,9 @@ final class ComicReaderViewModel: ObservableObject {
         let clamped = target == page ? max(0, min(1, progressInPage)) : 0
         // 拖动进度条每个像素都回调一次：位置没变就不再下发定位。
         guard target != currentPageIndex || abs(clamped - self.progressInPage) > 0.0005 else { return }
+        // 这次定位晚于在途跳章，代表用户要留在当前章：先废止旧请求，
+        // 否则它加载完仍凭自己的 requestID 通过校验，把这次位置和进度覆盖掉。
+        cancelPendingNavigation()
         currentPageIndex = target
         self.progressInPage = clamped
         programmaticNavigationTarget = ComicNavigationTarget(
@@ -391,6 +394,19 @@ final class ComicReaderViewModel: ObservableObject {
             progressInPage: clamped
         )
         publishProgress()
+    }
+
+    /// 废止在途跳章请求：它是「最新导航」的唯一凭据，清掉后旧请求回来不再命中校验。
+    /// 已发出的章节请求不取消 —— 共享任务可能仍被预取使用，清单进缓冲无害。
+    private func cancelPendingNavigation() {
+        guard let pending = pendingNavigation else { return }
+        pendingNavigation = nil
+        isLoadingChapter = false
+        logger?.log(
+            "[ComicNavigation] superseded id=\(pending.id) target=\(pending.chapterIndex) by in-chapter jump at \(currentChapterIndex)",
+            category: .reader,
+            storeInMemory: false
+        )
     }
 
     @discardableResult
