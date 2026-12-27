@@ -36,50 +36,78 @@ struct WindowSafeAreaSample: Equatable {
 /// （iPhone 11 / iOS 27.3.1 真机诊断实测：稳态 top=0，只在状态栏短暂显现时报 48），
 /// 但刘海仍然占着 48pt。这个 0 不能当作「没有刘海」，否则顶部留白归 0、标题压状态栏。
 ///
-/// 所以把观测到的、达到刘海高度的竖屏窗口 top 按**屏幕**记下来，给竖屏采样当留白下限：
-/// - 刘海机（iPhone 11 的 48、iPhone 14 的 47、灵动岛机型的 59 等）→ 记为刘海高度；
-/// - iPad（状态栏 24）、无刘海 iPhone（20）、外接屏（0）→ 低于阈值或为 0，不记，
-///   隐藏状态栏后的 0 照常采纳（上游 `stableZeroAfterNonZeroInSameWindowIsAdopted` 语义不变）。
-///
-/// 按屏幕而不是按窗口记：刘海是屏幕的物理属性，窗口被移到外接屏后屏幕身份变了，下限自然归 0。
-/// 只在主线程读写（探针、根视图、SwiftUI body 都在主线程）。
+/// 缓存以屏幕对象弱引用为身份：屏幕对象释放后条目自动失效，外接屏断开重连
+/// 即使复用同一地址也不会误用旧值。只在主线程读写（探针、根视图、SwiftUI body 都在主线程）。
 enum ScreenCutoutTopInsetCache {
     /// 达到这个高度才算物理刘海 / 灵动岛：状态栏本身只有 20（无刘海 iPhone）或 24（iPad）。
     static let cutoutThreshold: CGFloat = 44
 
-    private static var cutoutByScreen: [ObjectIdentifier: CGFloat] = [:]
+    private final class Entry {
+        weak var screen: AnyObject?
+        var top: CGFloat
 
-    /// 只记不下调：窗口 top 达到刘海高度才写入（状态栏短暂显现时的瞬时 48 也算数）。
-    static func recordIfCutout(screenID: ObjectIdentifier, windowTop: CGFloat) {
-        guard windowTop >= cutoutThreshold else { return }
-        cutoutByScreen[screenID] = max(cutoutByScreen[screenID] ?? 0, windowTop)
+        init(screen: AnyObject, top: CGFloat) {
+            self.screen = screen
+            self.top = top
+        }
     }
 
-    static func cutoutTop(forScreenID screenID: ObjectIdentifier) -> CGFloat {
-        cutoutByScreen[screenID] ?? 0
+    private static var cutoutByScreen: [ObjectIdentifier: Entry] = [:]
+
+    /// 只记不下调：窗口 top 达到刘海高度才写入（状态栏短暂显现时的瞬时 48 也算数）。
+    /// 按屏幕对象身份校验，旧对象释放后的地址复用不会命中旧条目。
+    static func recordIfCutout(screen: AnyObject, windowTop: CGFloat) {
+        guard windowTop >= cutoutThreshold else { return }
+        pruneReleasedScreens()
+        let key = ObjectIdentifier(screen)
+        if let existing = cutoutByScreen[key], existing.screen === screen {
+            existing.top = max(existing.top, windowTop)
+        } else {
+            cutoutByScreen[key] = Entry(screen: screen, top: windowTop)
+        }
+    }
+
+    /// 只在竖屏记录物理刘海高度：横屏样本不写入，避免横屏顶部安全区污染竖屏缓存。
+    static func recordIfPortraitCutout(screen: AnyObject, windowTop: CGFloat, isPortraitWindow: Bool) {
+        guard isPortraitWindow else { return }
+        recordIfCutout(screen: screen, windowTop: windowTop)
+    }
+
+    static func cutoutTop(for screen: AnyObject) -> CGFloat {
+        pruneReleasedScreens()
+        let key = ObjectIdentifier(screen)
+        guard let entry = cutoutByScreen[key], entry.screen === screen else {
+            cutoutByScreen.removeValue(forKey: key)
+            return 0
+        }
+        return entry.top
     }
 
     /// 竖屏有效顶部安全区：窗口报 0 时补回本屏幕的物理刘海高度；横屏不补（顶部让给左右刘海）。
-    static func effectiveTop(windowTop: CGFloat, screenID: ObjectIdentifier, isPortraitWindow: Bool) -> CGFloat {
+    static func effectiveTop(windowTop: CGFloat, screen: AnyObject, isPortraitWindow: Bool) -> CGFloat {
         guard isPortraitWindow else { return windowTop }
-        return max(windowTop, cutoutTop(forScreenID: screenID))
+        return max(windowTop, cutoutTop(for: screen))
     }
 
     /// 根视图在状态栏可见时同步当前 key window 的竖屏 top，把物理刘海高度尽早记下来。
     static func syncFromKeyWindow() {
         guard let window = keyWindow(), window.bounds.height >= window.bounds.width else { return }
-        recordIfCutout(screenID: ObjectIdentifier(window.screen), windowTop: window.safeAreaInsets.top)
+        recordIfCutout(screen: window.screen, windowTop: window.safeAreaInsets.top)
     }
 
     /// 当前屏幕的刘海高度（视频页 `windowTopInset` 初值用，避免首帧 0 留白）。
     static func keyScreenCutoutTop() -> CGFloat {
         guard let window = keyWindow() else { return 0 }
-        return cutoutTop(forScreenID: ObjectIdentifier(window.screen))
+        return cutoutTop(for: window.screen)
     }
 
     /// 测试用：清空进程级缓存。
     static func reset() {
         cutoutByScreen.removeAll()
+    }
+
+    private static func pruneReleasedScreens() {
+        cutoutByScreen = cutoutByScreen.filter { $0.value.screen != nil }
     }
 
     private static func keyWindow() -> UIWindow? {
@@ -150,13 +178,15 @@ struct WindowSafeAreaObserver: UIViewRepresentable {
             guard let window, bounds.width > 0, bounds.height > 0 else { return }
             let rawInsets = ReaderViewportLayout.windowSafeAreaInsets(in: self)
             let windowID = ObjectIdentifier(window)
-            let screenID = ObjectIdentifier(window.screen)
-            // 原始窗口 top 达到刘海高度就记下来：状态栏可见时的 48 是物理刘海高度的可靠来源，
-            // 视频页隐藏状态栏后窗口报 0 时靠它补回。
-            ScreenCutoutTopInsetCache.recordIfCutout(screenID: screenID, windowTop: rawInsets.top)
             let isPortraitWindow = window.bounds.height >= window.bounds.width
+            // 只在竖屏用真实窗口 top 记物理刘海高度；探针相对值、横屏样本都不写入缓存。
+            ScreenCutoutTopInsetCache.recordIfPortraitCutout(
+                screen: window.screen,
+                windowTop: window.safeAreaInsets.top,
+                isPortraitWindow: isPortraitWindow
+            )
             let top = ScreenCutoutTopInsetCache.effectiveTop(
-                windowTop: rawInsets.top, screenID: screenID, isPortraitWindow: isPortraitWindow
+                windowTop: rawInsets.top, screen: window.screen, isPortraitWindow: isPortraitWindow
             )
             let insets = UIEdgeInsets(top: top, left: rawInsets.left, bottom: rawInsets.bottom, right: rawInsets.right)
             // 换窗口即使安全区数值相同也要重新上报：消费方要靠窗口身份重置旧记忆。
