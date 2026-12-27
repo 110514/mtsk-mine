@@ -26,12 +26,29 @@ enum ComicPageNumberStyle {
 final class ComicPageImageView: UIImageView {
     private var nativeSourceImage: UIImage?
     private var renderedWidth: CGFloat = 0
+    /// 横带明暗采样缓存（档位 → 是否偏暗）：滚动时同一页会被反复问，重算要重新裁切。
+    private var toneBuckets: [Int: Bool] = [:]
+    /// 纵向切成这么多条横带采样：跟得上页面明暗变化，又不至于每行现算。
+    private static let toneBucketCount = 20
 
     func display(_ decoded: UIImage?, renderAtNativeWidth: Bool) {
         nativeSourceImage = renderAtNativeWidth ? decoded : nil
         renderedWidth = 0
+        toneBuckets.removeAll()
         image = decoded
         if nativeSourceImage != nil { setNeedsLayout() }
+    }
+
+    /// 图片第 `fraction` 条横带是否偏暗（0 顶边、1 底边）；取不到像素时 nil。
+    func isDark(atVerticalFraction fraction: CGFloat) -> Bool? {
+        guard let image else { return nil }
+        let count = Self.toneBucketCount
+        let bucket = min(count - 1, max(0, Int(fraction * CGFloat(count))))
+        if let cached = toneBuckets[bucket] { return cached }
+        let mid = (CGFloat(bucket) + 0.5) / CGFloat(count)
+        guard let value = ComicImageTone.bandIsDark(of: image, verticalFraction: mid) else { return nil }
+        toneBuckets[bucket] = value
+        return value
     }
 
     override func layoutSubviews() {
@@ -85,6 +102,18 @@ final class ComicZoomPageView: UIView {
     /// 当前绑定的稳定页身份；异步结果核对后显示。
     private(set) var boundPageID: String?
     var hasDisplayedImage: Bool { imageView.image != nil && errorView.isHidden }
+    /// 底栏状态行所在高度（自页面底边起算）：由引擎按外壳布局写入。
+    var statusProbeBottomInset: CGFloat = 0
+
+    /// 状态行背后是否偏暗：图片铺到那一带就按纸页明暗，留白（或缩放平移中）返回 nil 交给底色判断。
+    var statusBackdropIsDark: Bool? {
+        guard !nativeUnavailable, imageView.image != nil, imageView.bounds.height > 0,
+              bounds.height > 0, scrollView.zoomScale <= 1.001 else { return nil }
+        let probeY = bounds.height - statusProbeBottomInset
+        guard imageView.frame.minY < probeY, probeY < imageView.frame.maxY,
+              imageView.frame.width >= bounds.width - 1 else { return nil }
+        return imageView.isDark(atVerticalFraction: (probeY - imageView.frame.minY) / imageView.frame.height)
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -417,6 +446,14 @@ final class ComicReaderPageEngine: UIViewController {
         }
     }
 
+    /// 底栏状态行所在高度（自屏幕底边起算，含安全区）：浮层文字的亮暗按这一带的实际背景决定。
+    var statusProbeBottomInset: CGFloat = 0 {
+        didSet {
+            guard oldValue != statusProbeBottomInset else { return }
+            reportStatusBackdrop()
+        }
+    }
+
     /// 反转翻页方向：下一张从左侧进入；对平移与卡片生效。变更由上层重建引擎。
     var isRightToLeft = false
 
@@ -427,6 +464,13 @@ final class ComicReaderPageEngine: UIViewController {
     private weak var observedCardScrollView: UIScrollView?
     /// 跟踪已创建的页控制器，背景色变化时原地刷新而不重建分页引擎。
     private let pageControllers = NSHashTable<ComicReaderPageContentViewController>.weakObjects()
+
+    /// 卡片堆叠改过的分页容器及其原始 zPosition，落定后原样还回去。
+    private struct CardStackingEntry {
+        weak var view: UIView?
+        let originalZPosition: CGFloat
+    }
+    private var cardStackingEntries: [CardStackingEntry] = []
 
     private var pagingScrollView: UIScrollView? {
         if let observedCardScrollView { return observedCardScrollView }
@@ -486,6 +530,7 @@ final class ComicReaderPageEngine: UIViewController {
         if isCardMode || observedCardScrollView != nil {
             refreshCardEffect()
         }
+        reportStatusBackdrop()
     }
 
     override func didMove(toParent parent: UIViewController?) {
@@ -667,6 +712,7 @@ final class ComicReaderPageEngine: UIViewController {
               vc.zoomView.boundPageID == vc.page.pageID,
               vc.zoomView.hasDisplayedImage else { return }
         session?.confirmDisplayedImage(chapterIndex: vc.chapterIndex, pageIndex: vc.page.pageIndex)
+        reportStatusBackdrop()
     }
 
     private var imagePixelDimension: CGFloat { max(view.bounds.width * traitCollection.displayScale, 1024) }
@@ -700,6 +746,23 @@ final class ComicReaderPageEngine: UIViewController {
         for case let page as ComicReaderPageContentViewController in pageControllers.allObjects {
             page.applyComicBackgroundColor(color)
         }
+        reportStatusBackdrop()
+    }
+
+    // MARK: - 底栏状态行的可读性
+
+    /// 底栏状态行背后是否偏暗：当前页铺到那一带就按纸页明暗，页图留白时按漫画底色。
+    /// 状态行没有底色，文字只能用亮字或暗字里对比度更高的那个。
+    private func reportStatusBackdrop() {
+        guard let session else { return }
+        let current = pager.viewControllers?.first as? ComicReaderPageContentViewController
+        current?.zoomView.statusProbeBottomInset = statusProbeBottomInset
+        let pageDark = current?.zoomView.statusBackdropIsDark
+        session.reportStatusBackdrop(
+            isDark: pageDark ?? ComicImageTone.isDark(
+                color: comicBackground.resolvedColor(systemIsDark: comicBackgroundSystemIsDark)
+            )
+        )
     }
 
     // MARK: - 卡片翻页
@@ -740,6 +803,9 @@ final class ComicReaderPageEngine: UIViewController {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
+        // 每帧先还原本帧之前的堆叠，再按本帧角色重写：UIKit 会复用、替换分页容器，
+        // 只在新容器上叠加会残留上一帧的上下层。
+        releaseAllCardStacking()
         for case let page as ComicReaderPageContentViewController in pageControllers.allObjects {
             guard let surface = page.viewIfLoaded as? ComicPageSurfaceView else { continue }
             guard cardEffect, viewportWidth > 1, surface.isDescendant(of: viewport),
@@ -765,9 +831,9 @@ final class ComicReaderPageEngine: UIViewController {
             active.forEach { $0.surface.applyCardLayerState(ComicCardPageLayerState()) }
             return
         }
-        let neighbor = active.first { $0.linearPosition != current }?.linearPosition
-        let goingForward = neighbor.map { $0 > current } ?? false
-        let goingBackward = neighbor.map { $0 < current } ?? false
+        // 当前页只在「上一页盖入」时才是底页：前进时它是随身带走的那张卡，始终在上层。
+        let hasPrevious = active.contains { $0.linearPosition < current }
+        let hasNext = active.contains { $0.linearPosition > current }
         for item in active {
             let isBottomPage: Bool
             if item.linearPosition > current {
@@ -775,17 +841,44 @@ final class ComicReaderPageEngine: UIViewController {
             } else if item.linearPosition < current {
                 isBottomPage = false
             } else {
-                isBottomPage = goingBackward && !goingForward
+                isBottomPage = hasPrevious && !hasNext
             }
-            item.surface.applyCardLayerState(
-                ComicCardPageGeometry.layerState(
-                    forPosition: item.position,
-                    width: viewportWidth,
-                    screenCornerRadius: screenCornerRadius,
-                    isBottomPage: isBottomPage
-                )
+            let state = ComicCardPageGeometry.layerState(
+                forPosition: item.position,
+                width: viewportWidth,
+                screenCornerRadius: screenCornerRadius,
+                isBottomPage: isBottomPage
             )
+            item.surface.applyCardLayerState(state)
+            // 页面视图自身的 zPosition 只在自己容器内生效，跨页顺序得写到容器上。
+            applyCardStacking(state.zPosition, for: item.surface)
         }
+    }
+
+    /// 卡片之间谁盖住谁只能写在分页滚动视图的子视图上：页面视图被 UIKit 放进自己的分页容器后，
+    /// 改它自己的 zPosition 仅在该容器内部生效，跨页仍按容器顺序渲染；而容器顺序在书写方向反转时
+    /// 会镜像，正是未反转时上下层角色颠倒的来源。逐层向上写，不假设容器的嵌套层数。
+    private func applyCardStacking(_ zPosition: CGFloat, for surface: ComicPageSurfaceView) {
+        guard let scrollView = pagingScrollView, surface.isDescendant(of: scrollView) else { return }
+        var node = surface.superview
+        while let view = node, view !== scrollView {
+            if !cardStackingEntries.contains(where: { $0.view === view }) {
+                cardStackingEntries.append(CardStackingEntry(view: view, originalZPosition: view.layer.zPosition))
+            }
+            view.layer.zPosition = zPosition
+            node = view.superview
+        }
+    }
+
+    /// 堆叠回到装配前的顺序；顺带丢掉已释放的容器记录。
+    private func releaseAllCardStacking() {
+        var kept: [CardStackingEntry] = []
+        for entry in cardStackingEntries {
+            guard let view = entry.view else { continue }
+            view.layer.zPosition = entry.originalZPosition
+            kept.append(entry)
+        }
+        cardStackingEntries = kept
     }
 
     /// 读取当前设备的真实屏幕圆角（UIKit 未公开公开属性）；读取不到时使用几何比例回退。

@@ -5,6 +5,7 @@ enum ComicBackgroundColor: String, CaseIterable, Hashable, Identifiable, Sendabl
     case system
     case white
     case offWhite
+    case darkGray
     case black
 
     var id: String { rawValue }
@@ -14,6 +15,7 @@ enum ComicBackgroundColor: String, CaseIterable, Hashable, Identifiable, Sendabl
         case .system: return "跟随系统"
         case .white: return "纯白"
         case .offWhite: return "灰白"
+        case .darkGray: return "深灰"
         case .black: return "黑色"
         }
     }
@@ -23,6 +25,7 @@ enum ComicBackgroundColor: String, CaseIterable, Hashable, Identifiable, Sendabl
         case .system: return .systemBackground
         case .white: return .white
         case .offWhite: return UIColor(white: 0.95, alpha: 1)
+        case .darkGray: return UIColor(white: 0.22, alpha: 1)
         case .black: return .black
         }
     }
@@ -32,12 +35,12 @@ enum ComicBackgroundColor: String, CaseIterable, Hashable, Identifiable, Sendabl
         switch self {
         case .system: return .unspecified
         case .white, .offWhite: return .light
-        case .black: return .dark
+        case .darkGray, .black: return .dark
         }
     }
 
     /// 解析后的实际底色：跟随系统时按真实设备明暗解析系统背景（夜间为黑、日间为白）；
-    /// 用户手动选择的纯白、灰白、黑色不受系统明暗影响。此方法只决定渲染，不改写已保存的选项。
+    /// 用户手动选择的纯白、灰白、深灰、黑色不受系统明暗影响。此方法只决定渲染，不改写已保存的选项。
     func resolvedColor(systemIsDark: Bool) -> UIColor {
         guard self == .system else { return color }
         let traits = UITraitCollection(userInterfaceStyle: systemIsDark ? .dark : .light)
@@ -53,7 +56,7 @@ enum ComicBackgroundColor: String, CaseIterable, Hashable, Identifiable, Sendabl
     /// 原生章节页脚等自绘文字的灰度；跟随系统时按设备明暗选择对比度。
     func secondaryTextColor(systemIsDark: Bool) -> UIColor {
         switch self {
-        case .black: return UIColor(white: 0.72, alpha: 1)
+        case .darkGray, .black: return UIColor(white: 0.72, alpha: 1)
         case .system where systemIsDark: return UIColor(white: 0.72, alpha: 1)
         case .system, .white, .offWhite: return UIColor(white: 90.0 / 255.0, alpha: 1)
         }

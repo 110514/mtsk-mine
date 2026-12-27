@@ -15,7 +15,7 @@
 //  - comic_prefetchingEnabled：预加载开关（参考二进制内键，无 plist 条目，默认开）
 //  - cr_pageType：翻页方式（滚动/平移/卡片），default 滚动
 //  - comic.pageTurn.reverseDirection：反转翻页方向（平移/卡片），default false
-//  - comic.background：漫画背景颜色（跟随系统/纯白/灰白/黑色），default 跟随系统
+//  - comic.background：漫画背景颜色（跟随系统/纯白/灰白/深灰/黑色），default 跟随系统
 //
 
 import Combine
@@ -126,7 +126,7 @@ import SwiftUI
 
 // MARK: - 设置面板
 
-/// 漫画背景四选一，阅读器设置面板与「我的 → 漫画阅读」设置页共用。
+/// 漫画背景五选一，阅读器设置面板与「我的 → 漫画阅读」设置页共用。
 struct ComicBackgroundOptionsPicker: View {
     @Binding var selection: ComicBackgroundColor
 

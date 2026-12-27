@@ -5,14 +5,14 @@ import XCTest
 /// 漫画背景：选项、颜色、系统风格覆盖与持久化。
 final class ComicBackgroundColorTests: XCTestCase {
     func testOptionsTitlesAndRawValues() {
-        XCTAssertEqual(ComicBackgroundColor.allCases, [.system, .white, .offWhite, .black])
+        XCTAssertEqual(ComicBackgroundColor.allCases, [.system, .white, .offWhite, .darkGray, .black])
         XCTAssertEqual(
             ComicBackgroundColor.allCases.map(\.title),
-            ["跟随系统", "纯白", "灰白", "黑色"]
+            ["跟随系统", "纯白", "灰白", "深灰", "黑色"]
         )
         XCTAssertEqual(
             ComicBackgroundColor.allCases.map(\.rawValue),
-            ["system", "white", "offWhite", "black"]
+            ["system", "white", "offWhite", "darkGray", "black"]
         )
         XCTAssertEqual(ComicBackgroundColor.fromStoredValue(nil), .system)
         XCTAssertEqual(ComicBackgroundColor.fromStoredValue("black"), .black)
@@ -22,11 +22,13 @@ final class ComicBackgroundColorTests: XCTestCase {
     func testFixedColorsAndInterfaceStyles() {
         XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.white.color), 1, accuracy: 0.001)
         XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.offWhite.color), 0.95, accuracy: 0.001)
+        XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.darkGray.color), 0.22, accuracy: 0.001)
         XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.black.color), 0, accuracy: 0.001)
 
         XCTAssertEqual(ComicBackgroundColor.system.interfaceStyle, .unspecified)
         XCTAssertEqual(ComicBackgroundColor.white.interfaceStyle, .light)
         XCTAssertEqual(ComicBackgroundColor.offWhite.interfaceStyle, .light)
+        XCTAssertEqual(ComicBackgroundColor.darkGray.interfaceStyle, .dark)
         XCTAssertEqual(ComicBackgroundColor.black.interfaceStyle, .dark)
 
         // 跟随系统按真实设备明暗解析，不受阅读器外框强制明暗影响。
@@ -35,16 +37,23 @@ final class ComicBackgroundColorTests: XCTestCase {
         XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.system.resolvedColor(systemIsDark: false)), 1, accuracy: 0.001)
         XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.system.resolvedColor(systemIsDark: true)), 0, accuracy: 0.001)
         XCTAssertEqual(ComicBackgroundColor.black.resolvedInterfaceStyle(systemIsDark: false), .dark)
+        XCTAssertEqual(ComicBackgroundColor.darkGray.resolvedInterfaceStyle(systemIsDark: false), .dark)
         XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.white.resolvedColor(systemIsDark: true)), 1, accuracy: 0.001)
         // 手动选择的背景与系统明暗解耦，不会被设备夜间模式改写。
         for isDark in [false, true] {
             XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.white.resolvedColor(systemIsDark: isDark)), 1, accuracy: 0.001)
             XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.offWhite.resolvedColor(systemIsDark: isDark)), 0.95, accuracy: 0.001)
+            XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.darkGray.resolvedColor(systemIsDark: isDark)), 0.22, accuracy: 0.001)
             XCTAssertEqual(whiteLevel(of: ComicBackgroundColor.black.resolvedColor(systemIsDark: isDark)), 0, accuracy: 0.001)
         }
         XCTAssertNotEqual(
             ComicBackgroundColor.system.secondaryTextColor(systemIsDark: false),
             ComicBackgroundColor.system.secondaryTextColor(systemIsDark: true)
+        )
+        // 深灰与黑色同属暗底，章节页脚等自绘文字沿用亮灰。
+        XCTAssertEqual(
+            ComicBackgroundColor.darkGray.secondaryTextColor(systemIsDark: false),
+            ComicBackgroundColor.black.secondaryTextColor(systemIsDark: false)
         )
     }
 
