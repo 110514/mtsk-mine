@@ -74,8 +74,23 @@ struct VideoPlayerTopInsetPolicyTests {
         // 首次上报 0：只记候选，记忆不动。
         #expect(!memory.record(sample(0, at: 10)))
         #expect(VideoFullscreenPolicy.topSafeInset(mode: .inlinePortrait, reported: 0, rememberedPortrait: memory.rememberedTop) == 0)
-        // 探针的复核上报（0.6 秒后）：0 已稳定，记忆归 0，不会再被别的窗口的 59 锁住。
-        #expect(memory.record(sample(0, at: 10.6)))
+        // 探针的复核上报（0.6 秒后）：0 已稳定并清掉候选；记忆本就是 0，record 返回 false，
+        // 不会再被别的窗口的 59 锁住。
+        #expect(!memory.record(sample(0, at: 10.6)))
+        #expect(memory.zeroCandidateSince == nil)
+        #expect(memory.rememberedTop == 0)
+        #expect(VideoFullscreenPolicy.topSafeInset(mode: .inlinePortrait, reported: 0, rememberedPortrait: memory.rememberedTop) == 0)
+    }
+
+    @Test func stableZeroAfterNonZeroInSameWindowIsAdopted() {
+        // 同一窗口先记住 59：临时 0 不动记忆，0 稳定满窗口后才归 0，确认这次返回 true。
+        var memory = WindowPortraitInsetMemory()
+        #expect(memory.record(sample(59, at: 0)))
+        #expect(memory.rememberedTop == 59)
+        #expect(!memory.record(sample(0, at: 1)))
+        #expect(memory.rememberedTop == 59)
+        #expect(memory.record(sample(0, at: 1.6)))
+        #expect(memory.zeroCandidateSince == nil)
         #expect(memory.rememberedTop == 0)
         #expect(VideoFullscreenPolicy.topSafeInset(mode: .inlinePortrait, reported: 0, rememberedPortrait: memory.rememberedTop) == 0)
     }
