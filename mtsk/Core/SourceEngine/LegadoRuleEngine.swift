@@ -295,25 +295,8 @@ final class LegadoRuleAnalyzer {
         let separators: String  // joined form, stable ordering
     }
 
-    /// Flush all caches. Call after processing a large batch to release memory.
-    func flushCaches() {
-        splitRuleCache.removeAll(keepingCapacity: false)
-        splitRuleCacheAccessStamps.removeAll(keepingCapacity: false)
-        splitRuleCacheAccessClock = 0
-        cssRuleCache.removeAll(keepingCapacity: false)
-        replaceRuleCache.removeAll(keepingCapacity: false)
-        xpathCache.removeAll(keepingCapacity: false)
-        cssResultCache.removeAll(keepingCapacity: false)
-        segmentCache.removeAll(keepingCapacity: false)
-        regexCache.removeAll(keepingCapacity: false)
-        javaGetterSourceRuleCache.removeAll(keepingCapacity: false)
-        putGetVariables.removeAll(keepingCapacity: false)
-        putGetVariableAccessStamps.removeAll(keepingCapacity: false)
-        putGetVariableAccessClock = 0
-    }
-
     /// Clears declarative @put values for one Android-like variable scope.
-    /// This is intentionally narrower than flushCaches(): a refreshed TOC
+    /// Parser caches stay reusable: a refreshed TOC
     /// chapter gets a new variable map, while parser caches remain reusable.
     func resetPutGetVariableScope(sourceKey: String) {
         let normalizedSourceKey = sourceKey.trimmingCharacters(in: .whitespacesAndNewlines)
