@@ -568,7 +568,7 @@ struct RootView: View {
 
                 ZStack(alignment: .leading) {
                     if !homeDockEnabled {
-                        homeBackdrop
+                        homeBackdrop()
                     }
 
                     // 全 App 唯一的登录/验证呈现入口；产品页只发 request。
@@ -619,6 +619,7 @@ struct RootView: View {
                     .modifier(ThemeRenderIdentity(skinStore: skinStore))
                     .frame(width: menuWidth, height: geo.size.height + geo.safeAreaInsets.bottom)
                     .offset(x: drawerOffset - menuWidth)
+                    .opacity(min(max(drawerOffset / 8, 0), 1))
                     .accessibilityHidden(drawerOffset < 0.5)
                     .allowsHitTesting(drawerOffset > 0)
 
@@ -1211,13 +1212,17 @@ struct RootView: View {
     }
 
     /// 抽屉和透明页面共用固定底图。系统标签页内也要绘制，避免被 TabView 的背景挡住。
+    /// 传入 `fixedSize` 时不忽略安全区，供无悬浮栏发现页滑入层复用。
     @ViewBuilder
-    private var homeBackdrop: some View {
-        if AppSkinLayout.active.rootDrawer.isInk {
-            if HomeHeaderAppearanceKind.active.usesPaperBackdrop { DengxiaBackdrop() }
-            else { InkPaper.canvas.ignoresSafeArea() }
+    private func homeBackdrop(fixedSize: CGSize? = nil) -> some View {
+        if HomeHeaderAppearanceKind.active.usesPaperBackdrop {
+            DengxiaBackdrop(fixedSize: fixedSize)
+        } else if fixedSize != nil {
+            InkPaper.pageCanvas
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         } else {
-            Color(.systemBackground).ignoresSafeArea()
+            InkPaper.pageCanvas.ignoresSafeArea()
         }
     }
 
@@ -1235,7 +1240,7 @@ struct RootView: View {
                 importActions: homeImportActions
             ) { page in
                 homePage(tab: page, screenSize: size, menuWidth: menuWidth, insets: insets)
-                    .background { homeBackdrop }
+                    .background { homeBackdrop() }
                     .tint(skinStore.theme.palette.optional(.appTint))
                     .id(skinStore.renderIdentity)
             }
@@ -1374,17 +1379,21 @@ struct RootView: View {
                             .allowsHitTesting(activeHorizontalSwipeMode != .legacyDiscoverDismiss)
                             .frame(width: screenSize.width, height: pageHeight)
                             .background {
-                                if HomeHeaderAppearanceKind.active.usesPaperBackdrop {
-                                    DengxiaBackdrop(fixedSize: CGSize(
-                                        width: screenSize.width,
-                                        height: pageHeight ?? screenSize.height
-                                    ))
-                                } else {
-                                    InkPaper.pageCanvas.allowsHitTesting(false).accessibilityHidden(true)
-                                }
+                                homeBackdrop(fixedSize: CGSize(
+                                    width: screenSize.width,
+                                    height: screenSize.height + insets.top + insets.bottom
+                                ))
+                                .frame(width: screenSize.width, height: pageHeight, alignment: .bottom)
+                                .clipped()
+                                .compositingGroup()
+                                .shadow(
+                                    color: .black.opacity(slidesDiscover ? 0.14 * (1 - discoverDismissProgress) : 0),
+                                    radius: 16,
+                                    x: -4,
+                                    y: 0
+                                )
                             }
                             .offset(x: slidesDiscover ? discoverDismissOffset : 0)
-                            .shadow(color: .black.opacity(slidesDiscover ? 0.14 * (1 - discoverDismissProgress) : 0), radius: 16, x: -4, y: 0)
                             .transition(slidesDiscover ? .move(edge: .trailing) : .identity)
                             .onDisappear {
                                 discoverDismissOffset = 0
@@ -1538,8 +1547,8 @@ struct RootView: View {
         HomeDockConfiguration.decoded(from: dockConfigRaw).visibleItems
     }
 
-    /// 书架/发现/统计共用的悬浮顶栏内容，不含背景（设置页直接在 `MeTabView` 内渲染具名 `HomeDockHeader`）。
-    /// 全部复用 `HomeDockHeader` 统一 38pt 第一行行高与 32pt 标题字号，切页零跳动。
+    /// 五页（书架/发现/推荐/统计/设置）共用的悬浮顶栏说明（设置页在 `MeTabView`、推荐页在 `RecommendedBooksPage` 直接复用 `HomeDockHeader`）。
+    /// 全部复用 `HomeDockHeader` 统一 36pt 第一行行高与 38pt 标题字号，切页零跳动。
     @ViewBuilder
     private func dockHeaderContent(for page: HomeMode) -> some View {
         VStack(spacing: 0) {
@@ -1568,7 +1577,6 @@ struct RootView: View {
                 EmptyView()
             }
         }
-        .padding(.bottom, 6)
         .frame(maxWidth: .infinity, alignment: .top)
     }
 
@@ -1607,12 +1615,7 @@ struct RootView: View {
                     guard !isDiscoverBackGuarded(trigger: "button") else { return }
                     homeMode = .bookshelf
                 } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(InkPaper.primaryText)
-                        .frame(width: 38, height: 38)
-                        .modifier(DiscoverHeaderCapsule(interactive: true))
-                        .appExpandedHitArea(visibleSize: 38)
+                    HomeDockHeaderCircleIcon(systemImage: "chevron.left", fontSize: 16, weight: .semibold)
                 }
                 .buttonStyle(AppPressableButtonStyle())
                 .accessibilityLabel("返回书架")
@@ -1655,11 +1658,9 @@ struct RootView: View {
                     .fixedSize()
             }
             .padding(.horizontal, 12)
-            .frame(height: 38)
-            .modifier(DiscoverHeaderCapsule(interactive: true))
-            .padding(.vertical, 3)
-            .contentShape(Capsule())
-            .padding(.vertical, -3)
+            .frame(height: homeDockHeaderRowHeight)
+            .homeHeaderGlassCapsule(interactive: true)
+            .appControlTarget()
         }
         .buttonStyle(AppPressableButtonStyle())
         .accessibilityLabel("当前书源\(discoverSourceName)，切换书源")
@@ -1704,8 +1705,8 @@ struct RootView: View {
             )
             .frame(width: 44, height: 44)
         }
-        .frame(height: 38)
-        .modifier(DiscoverHeaderCapsule())
+        .frame(height: homeDockHeaderRowHeight)
+        .homeHeaderGlassCapsule()
         .reservesHomeSwipe()
     }
 
@@ -3050,13 +3051,15 @@ struct RootView: View {
                     BookshelfSwipeGate.isDrawerDragging = false
                     return
                 }
+                let usedAnchor = previousDecision == .horizontal ? anchorX : 0
+                let netTranslation = value.translation.width - usedAnchor
+                let netPredicted = value.predictedEndTranslation.width - usedAnchor
                 switch mode {
                 case .drawer:
-                    let usedAnchor = previousDecision == .horizontal ? anchorX : 0
                     settleDrawer(
                         menuWidth: menuWidth,
-                        translation: value.translation.width - usedAnchor,
-                        predicted: value.predictedEndTranslation.width - usedAnchor
+                        translation: netTranslation,
+                        predicted: netPredicted
                     )
                 case .legacyDiscoverDismiss:
                     BookshelfSwipeGate.isDrawerDragging = false
@@ -3064,8 +3067,8 @@ struct RootView: View {
                     if !value.isCancelled,
                        BookshelfDrawerPolicy.shouldCommitStepBack(
                            pageWidth: screenWidth,
-                           translation: value.translation.width,
-                           predicted: value.predictedEndTranslation.width
+                           translation: netTranslation,
+                           predicted: netPredicted
                        ) {
                         homeMode = .bookshelf
                     } else {
@@ -3079,8 +3082,8 @@ struct RootView: View {
                     guard !value.isCancelled,
                           BookshelfDrawerPolicy.shouldCommitStepBack(
                               pageWidth: screenWidth,
-                              translation: value.translation.width,
-                              predicted: value.predictedEndTranslation.width
+                              translation: netTranslation,
+                              predicted: netPredicted
                           ) else { return }
                     homeMode = target
                 }
@@ -4416,29 +4419,6 @@ private struct InkDiscoverTitleFont: ViewModifier {
             content.dengxiaChromeTitle(size: 14.5, bold: true)
         } else {
             content.appChromeFont(size: 14, weight: .semibold)
-        }
-    }
-}
-
-/// 发现页顶栏胶囊底：iOS 26+ 全主题走原生液态玻璃；低版本 / 降低透明度下灯下保持纸面胶囊，其余主题复用全局 appGlass。
-private struct DiscoverHeaderCapsule: ViewModifier {
-    // 单个按钮使用玻璃按压反馈，组合工具栏由各自的控件处理触摸。
-    var interactive = false
-    private var shape: Capsule { Capsule(style: .continuous) }
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if HomeHeaderAppearanceKind.active == .dengxia {
-            content.nativeGlass(in: shape, interactive: interactive) {
-                shape.fill(InkPaper.surface.opacity(0.82))
-            }
-        } else {
-            content.appGlass(
-                in: shape,
-                fallback: InkPaper.fieldFill,
-                interactive: interactive,
-                opaqueFallback: InkPaper.fieldFill
-            )
         }
     }
 }
