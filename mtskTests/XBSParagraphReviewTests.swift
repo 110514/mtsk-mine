@@ -410,7 +410,7 @@ final class XBSParagraphReviewTests: XCTestCase {
         config["段评·回复正文"] = "$.comment.common.content.text"
         let (source, normalized) = try fixture(config)
         let loader = ReplyToggleHTTP()
-        await loader.setFirstDelay(150_000_000)
+        await loader.setHoldFirst(true)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -422,39 +422,74 @@ final class XBSParagraphReviewTests: XCTestCase {
         let state = ReaderParagraphReplyLoader()
 
         state.toggle(review, context: context, chapter: chapter, mark: mark)
+        // 等 fixture 确认第一请求已真正进入网络层，再收起/重开，确保旧结果确实在途。
+        await loader.waitForFirstStart()
         state.collapse()
         state.toggle(review, context: context, chapter: chapter, mark: mark)
         await waitForReplyLoader(state)
         XCTAssertEqual(state.replies?.first?.detail, "回复2")
-        try? await Task.sleep(nanoseconds: 250_000_000)
+        let beforeRelease = await loader.requests.count
+        XCTAssertEqual(beforeRelease, 2)
+        XCTAssertEqual(state.requestCount, 2)
+
+        // 释放第一请求的迟到响应，确认它被代次拦截、不覆盖新结果。
+        await loader.releaseFirst()
+        try? await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(state.replies?.first?.detail, "回复2")
         XCTAssertTrue(state.isExpanded(review))
-        XCTAssertEqual(state.requestCount, 2)
+        let afterRelease = await loader.requests.count
+        XCTAssertEqual(afterRelease, 2)
     }
 }
 
 private actor ReplyToggleHTTP: XBSHTTPLoading {
     private(set) var requests: [String] = []
     private var failNext = false
-    private var firstDelay: UInt64 = 0
+    private var holdFirst = false
+    private var firstStarted = false
+    private var firstStartedWaiters: [CheckedContinuation<Void, Never>] = []
+    private var firstReleaseWaiters: [CheckedContinuation<Void, Never>] = []
+    private var firstReleased = false
 
     func setFailNext(_ value: Bool) { failNext = value }
-    func setFirstDelay(_ nanoseconds: UInt64) { firstDelay = nanoseconds }
+    func setHoldFirst(_ value: Bool) { holdFirst = value }
+
+    func waitForFirstStart() async {
+        if firstStarted { return }
+        await withCheckedContinuation { firstStartedWaiters.append($0) }
+    }
+
+    func releaseFirst() {
+        firstReleased = true
+        let waiters = firstReleaseWaiters
+        firstReleaseWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
 
     func load(_ request: RequestDescriptor) async throws -> LoadedResponse {
         let index = requests.count + 1
         requests.append(request.url)
         let shouldFail = failNext
         failNext = false
-        let delay = index == 1 ? firstDelay : 0
-        if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
-        if shouldFail {
-            let body = #"{"detail":"boom"}"#
-            return LoadedResponse(finalURL: request.url, statusCode: 500, headers: ["Content-Type":"application/json"],
-                                  rawData: Data(body.utf8), text: body, runtimeEngine: .http)
+        let shouldHold = index == 1 && holdFirst
+        if index == 1 {
+            firstStarted = true
+            let waiters = firstStartedWaiters
+            firstStartedWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
         }
-        let body = "{\"data\":{\"data_list\":[{\"comment\":{\"common\":{\"content\":{\"text\":\"回复\\(index)\"}}}}]}}"
-        return LoadedResponse(finalURL: request.url, statusCode: 200, headers: ["Content-Type":"application/json"],
-                              rawData: Data(body.utf8), text: body, runtimeEngine: .http)
+        if shouldHold, !firstReleased {
+            await withCheckedContinuation { firstReleaseWaiters.append($0) }
+        }
+        if shouldFail {
+            let data = try JSONSerialization.data(withJSONObject: ["detail": "boom"])
+            return LoadedResponse(finalURL: request.url, statusCode: 500, headers: ["Content-Type": "application/json"],
+                                  rawData: data, text: String(decoding: data, as: UTF8.self), runtimeEngine: .http)
+        }
+        let data = try JSONSerialization.data(withJSONObject: [
+            "data": ["data_list": [["comment": ["common": ["content": ["text": "回复\(index)"]]]]]]
+        ])
+        return LoadedResponse(finalURL: request.url, statusCode: 200, headers: ["Content-Type": "application/json"],
+                              rawData: data, text: String(decoding: data, as: UTF8.self), runtimeEngine: .http)
     }
 }
