@@ -356,6 +356,8 @@ struct RootView: View {
     @State private var sourcePickerSettingsAlias: String?
     /// 底部半屏书源选择器点击齿轮后，待弹窗关闭再推入书源详情的别名。
     @State private var pendingSourcePickerSettingsAlias: String?
+    /// 关闭动画期间 sheet 绑定已复位，等 onDismiss 处理完书源设置跳转再恢复导入。
+    @State private var sourcePickerSheetOnScreen = false
     /// 切换书源页最近一次关闭的时刻（`ProcessInfo.systemUptime`），给 DiscoverBackGuard 用。
     @State private var sourcePickerClosedAt: TimeInterval?
     @State private var isBookshelfEditing = false
@@ -1900,6 +1902,9 @@ struct RootView: View {
     private var isAtHomeIdleForSiteManagerPresentation: Bool {
         navigationCoordinator.path.isEmpty
             && navigationCoordinator.route == nil
+            && !isBookshelfEditing
+            && !discoverViewModel.isSourceSheetPresented
+            && !sourcePickerSheetOnScreen
             && !hasActiveBookshelfPresentation
             && historyLocalReader == nil
             && historyLocalOpeningBookID == nil
@@ -2082,6 +2087,7 @@ struct RootView: View {
         }
         .appContainerEnvironment(container)
         .discoverSheetDetents(showsDragIndicator: true)
+        .onAppear { sourcePickerSheetOnScreen = true }
     }
 
     private func handleSourcePickerSheetDismiss() {
@@ -2090,6 +2096,7 @@ struct RootView: View {
             pendingSourcePickerSettingsAlias = nil
             navigationCoordinator.present(.sourceDetail(alias: alias))
         }
+        sourcePickerSheetOnScreen = false
     }
 
     private func sourceDetailDestination(alias: String) -> some View {
