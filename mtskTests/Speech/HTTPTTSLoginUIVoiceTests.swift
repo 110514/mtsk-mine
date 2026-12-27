@@ -218,4 +218,96 @@ struct HTTPTTSLoginUIVoiceTests {
         #expect(query.contains(URLQueryItem(name: "preset", value: "说书人")))
         #expect(provider.currentSourceVariables()["preset"] == "说书人")
     }
+
+    @Test func rapidSelectionAToBToAFinalStateIsLastSelection() async throws {
+        let env = try makeEnvironment()
+        defer { env.defaults.removePersistentDomain(forName: env.suite) }
+        let rule = try makeRule()
+        let profile = makeProfile(rule: rule)
+        let provider = HTTPTTSProvider(profile: profile, secureStore: env.credentials, cookieManager: env.cookieManager)
+        try provider.executeLogin(formValues: ["API Key": "sk-test"])
+
+        let first = Task { try await provider.selectLoginUIVoiceSerialized("评书先生") }
+        try await Task.sleep(nanoseconds: 1_000_000)
+        let second = Task { try await provider.selectLoginUIVoiceSerialized("说书人") }
+        try await Task.sleep(nanoseconds: 1_000_000)
+        let third = Task { try await provider.selectLoginUIVoiceSerialized("评书先生") }
+        _ = try await (first.value, second.value, third.value)
+
+        #expect(provider.currentSourceVariables()["preset"] == "评书先生")
+        #expect(provider.selectedLoginUIVoiceID() == "评书先生")
+        // 另一个 Provider 实例读到的也是最终选择，没有被中间 B 覆盖。
+        let fresh = HTTPTTSProvider(profile: profile, secureStore: env.credentials, cookieManager: env.cookieManager)
+        #expect(fresh.selectedLoginUIVoiceID() == "评书先生")
+    }
+
+    @Test func failedSelectionThrowsKeepsPreviousPresetAndQueueContinues() async throws {
+        let env = try makeEnvironment()
+        defer { env.defaults.removePersistentDomain(forName: env.suite) }
+        let brokenScript = Self.loginScript.replacingOccurrences(
+            of: "function p2() { pickPreset(_VL[1]); }",
+            with: "function p2() { throw new Error('switch failed'); }"
+        )
+        let rule = LegadoHTTPTTSRule(
+            id: 952,
+            name: "MiMo 失败包",
+            url: #"@js:"https://tts.example.test/synth?preset=" + encodeURIComponent(String(source.get('preset') || '')) + "&text=" + encodeURIComponent(speakText)"#,
+            contentType: "audio/mpeg",
+            loginUrl: brokenScript,
+            loginUi: try makeLoginUI()
+        )
+        let profile = makeProfile(rule: rule)
+        let provider = HTTPTTSProvider(profile: profile, secureStore: env.credentials, cookieManager: env.cookieManager)
+        try provider.executeLogin(formValues: ["API Key": "sk-test"])
+        try await provider.selectLoginUIVoiceSerialized("评书先生")
+        #expect(provider.currentSourceVariables()["preset"] == "评书先生")
+
+        await #expect(throws: (any Error).self) {
+            try await provider.selectLoginUIVoiceSerialized("说书人")
+        }
+        // 失败不落盘新预设，仍是上一次成功的音色。
+        #expect(provider.currentSourceVariables()["preset"] == "评书先生")
+        #expect(provider.selectedLoginUIVoiceID() == "评书先生")
+
+        // 失败后队列仍能继续处理后续选择。
+        try await provider.selectLoginUIVoiceSerialized("评书先生")
+        #expect(provider.selectedLoginUIVoiceID() == "评书先生")
+    }
+
+    @Test func differentRoleConsecutiveSynthesisUseEachRoleVoice() async throws {
+        let env = try makeEnvironment()
+        defer { env.defaults.removePersistentDomain(forName: env.suite) }
+        let rule = try makeRule()
+        let profile = makeProfile(rule: rule, voice: "评书先生")
+        let seed = HTTPTTSProvider(profile: profile, secureStore: env.credentials, cookieManager: env.cookieManager)
+        try seed.executeLogin(formValues: ["API Key": "sk-test"])
+
+        StubURLProtocol.reset()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        let provider = HTTPTTSProvider(
+            profile: profile,
+            secureStore: env.credentials,
+            urlSession: URLSession(configuration: config),
+            cookieManager: env.cookieManager
+        )
+        async let first = provider.synthesize(
+            TTSSynthesisRequest(text: "角色A", voice: "评书先生", speed: 1.0, format: .mp3)
+        )
+        async let second = provider.synthesize(
+            TTSSynthesisRequest(text: "角色B", voice: "说书人", speed: 1.0, format: .mp3)
+        )
+        _ = try await (first, second)
+
+        let urls = StubURLProtocol.capturedURLs()
+        #expect(urls.count == 2)
+        let pairs = urls.compactMap { url -> String? in
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let preset = items.first(where: { $0.name == "preset" })?.value ?? ""
+            let text = items.first(where: { $0.name == "text" })?.value ?? ""
+            return "\(preset)|\(text)"
+        }
+        #expect(pairs.contains("评书先生|角色A"))
+        #expect(pairs.contains("说书人|角色B"))
+    }
 }

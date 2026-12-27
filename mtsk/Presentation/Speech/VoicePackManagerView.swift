@@ -582,8 +582,7 @@ struct VoicePackManagerView: View {
         Task { @MainActor in
             do {
                 let provider = HTTPTTSProvider(profile: pack)
-                try await provider.selectLoginUIVoice(voiceID)
-                let label = provider.currentLoginUIVoiceLabel() ?? voiceID
+                let label = try await provider.selectLoginUIVoiceSerialized(voiceID) ?? voiceID
                 var updated = store.profiles.first(where: { $0.id == pack.id }) ?? pack
                 guard updated.voice != label else { return }
                 updated.voice = label

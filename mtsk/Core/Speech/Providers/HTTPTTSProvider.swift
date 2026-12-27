@@ -38,6 +38,8 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
     private let jsonPathParser = JSONPathParser()
     private let jsRuntimeLock = NSLock()
     private var cachedJSRuntime: JSRuntime?
+    /// 串行化「切换预设 + 构建请求」：多角色并发合成时不同 voice 不会互相覆盖源级变量。
+    private let requestBuildLock = NSLock()
     private let syncWorkQueue = DispatchQueue(
         label: "com.mantou.mtsk.http-tts.sync-js",
         qos: .userInitiated,
@@ -54,45 +56,6 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
     /// 源级变量默认只在单个 JSRuntime 内存里，登录页的 Provider 用完即弃，
     /// 合成时的新 Provider 看不到，选中的音色就会丢。
     static let sourceVariablesCredentialID = "sourceVariables"
-
-    /// Decodes a `java.setResponseBase64` argument. Fail-closed: empty,
-    /// malformed or oversized input throws instead of falling back to the
-    /// (usually JSON) response body, which would only fail later as
-    /// non-audio and could be cached as a bad segment.
-    static func decodeBase64Override(_ raw: String) throws -> Data {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.lowercased().hasPrefix("data:"),
-           let comma = text.firstIndex(of: ",") {
-            text = String(text[text.index(after: comma)...])
-        }
-        let compact = text.filter { !$0.isWhitespace }
-        guard !compact.isEmpty else {
-            throw TTSServiceError.synthesisFailed("java.setResponseBase64 收到空的 base64 音频数据")
-        }
-        // Reject before allocating: base64 expands by 4/3.
-        guard compact.count <= (maxBase64OverrideBytes / 3 + 1) * 4 else {
-            throw TTSServiceError.synthesisFailed("java.setResponseBase64 音频数据超过大小上限")
-        }
-        // 安卓语音包可能用 URL-safe 字母表（-_）或省略尾部 = 填充：
-        // 统一成标准 base64（+/）并补齐到 4 的倍数再解码，标准 base64 原样通过。
-        var normalized = compact
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let remainder = normalized.count % 4
-        if remainder == 1 {
-            throw TTSServiceError.synthesisFailed("java.setResponseBase64 收到无效的 base64 音频数据")
-        }
-        if remainder > 0 {
-            normalized += String(repeating: "=", count: 4 - remainder)
-        }
-        guard let data = Data(base64Encoded: normalized), !data.isEmpty else {
-            throw TTSServiceError.synthesisFailed("java.setResponseBase64 收到无效的 base64 音频数据")
-        }
-        guard data.count <= maxBase64OverrideBytes else {
-            throw TTSServiceError.synthesisFailed("java.setResponseBase64 音频数据超过大小上限")
-        }
-        return data
-    }
 
     init(
         profile: TTSProviderProfile,
@@ -124,28 +87,6 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
     /// 无此类按钮的语音包返回空数组，音色列表保持原有逻辑。
     var loginUIVoiceOptions: [LegadoLoginUIVoiceOption] {
         profile.voicePackConfig?.httpRule?.loginUIVoiceOptions ?? []
-    }
-
-    func voices() async throws -> [TTSVoice] {
-        let loginOptions = loginUIVoiceOptions
-        if !loginOptions.isEmpty {
-            return loginOptions.map {
-                TTSVoice(id: $0.id, name: $0.name, language: "zh-CN")
-            }
-        }
-        if let config = profile.voicePackConfig, config.supportsVoiceSelection {
-            return config.availableVoices.map {
-                TTSVoice(
-                    id: $0.id,
-                    name: $0.name,
-                    language: $0.language,
-                    gender: $0.gender,
-                    description: nil
-                )
-            }
-        }
-        let defaultID = profile.voice.isEmpty ? "default" : profile.voice
-        return [TTSVoice(id: defaultID, name: profile.name, language: "zh-CN")]
     }
 
     func voices() async throws -> [TTSVoice] {
@@ -204,6 +145,8 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
         )
 
         let (descriptor, urlRequest) = try await runOffCooperativePool {
+            self.requestBuildLock.lock()
+            defer { self.requestBuildLock.unlock() }
             // 朗读时若 profile/role 指定的音色是 loginUi 预设按钮，但源级变量里的 preset
             // 还没切过去（比如从角色设置或旧数据进入），先补执行一次对应 action 并落盘。
             try self.applyLoginUISelectionIfNeeded(for: request.voice ?? self.profile.voice)
@@ -403,6 +346,16 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
         try await runOffCooperativePool {
             try self.applyLoginUIVoiceOption(option)
         }
+    }
+
+    /// 所有 UI 入口统一的音色切换：按语音包串行排队，返回切换后的 voice 标签；
+    /// 失败抛错且不吞掉（调用方不得在失败后自动回退到旧音色开始播放）。
+    func selectLoginUIVoiceSerialized(_ voiceID: String) async throws -> String? {
+        let task = LoginUIVoiceSelectionCoordinator.shared.enqueue(profileID: profile.id) {
+            try await self.selectLoginUIVoice(voiceID)
+        }
+        try await task.value
+        return currentLoginUIVoiceLabel() ?? voiceID
     }
 
     /// 同步执行预设音色按钮的 loginUi action，并把源级变量快照持久化到 Keychain。

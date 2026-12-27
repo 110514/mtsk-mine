@@ -934,8 +934,7 @@ struct TTSConfigSettingsView: View {
         Task { @MainActor in
             do {
                 let provider = HTTPTTSProvider(profile: profile)
-                try await provider.selectLoginUIVoice(voiceID)
-                let label = provider.currentLoginUIVoiceLabel() ?? voiceID
+                let label = try await provider.selectLoginUIVoiceSerialized(voiceID) ?? voiceID
                 var updated = store.profiles.first(where: { $0.id == profile.id }) ?? profile
                 guard updated.voice != label else { return }
                 updated.voice = label

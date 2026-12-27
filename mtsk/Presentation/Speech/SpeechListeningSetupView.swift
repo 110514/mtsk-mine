@@ -157,7 +157,9 @@ struct SpeechListeningSetupView: View {
     @State private var voice = ""
     @State private var voices: [TTSVoice] = []
     /// loginUi 预设音色下拉选中后执行 action 的串行任务（避免连续点选时旧动作覆盖新选择）。
-    @State private var pendingVoiceSelection: Task<Void, Never>?
+    @State private var pendingVoiceSelection: Task<Void, Error>?
+    /// 最近一次点选的令牌：被后续选择取代的旧任务不再回写 UI / 错误提示。
+    @State private var voiceSelectionToken = UUID()
     @State private var catalogReady = false
     @State private var draft: SpeechBookCastDraft?
     @State private var analysis: Task<Void, Never>?
@@ -1080,20 +1082,28 @@ struct SpeechListeningSetupView: View {
         let options = provider.loginUIVoiceOptions
         guard let option = options.first(where: { $0.id == newVoice }) else { return }
         guard provider.selectedLoginUIVoiceID() != option.id else { return }
-        let previous = pendingVoiceSelection
         let profileID = profile.id
-        pendingVoiceSelection = Task { @MainActor in
-            await previous?.value
-            guard !Task.isCancelled else { return }
+        let token = UUID()
+        voiceSelectionToken = token
+        let task = Task { @MainActor in
+            let label = try await provider.selectLoginUIVoiceSerialized(option.id) ?? option.name
+            guard voiceSelectionToken == token else { return }
+            if let current = profiles.profiles.first(where: { $0.id == profileID }), current.voice != label {
+                var updated = current
+                updated.voice = label
+                profiles.updateVoicePackProfile(updated)
+            }
+        }
+        pendingVoiceSelection = task
+        Task { @MainActor in
             do {
-                try await provider.selectLoginUIVoice(option.id)
-                let label = provider.currentLoginUIVoiceLabel() ?? option.name
-                if let current = profiles.profiles.first(where: { $0.id == profileID }), current.voice != label {
-                    var updated = current
-                    updated.voice = label
-                    profiles.updateVoicePackProfile(updated)
-                }
+                try await task.value
             } catch {
+                guard voiceSelectionToken == token else { return }
+                // 切换失败：恢复显示为已持久化的旧音色并提示错误，不静默成功。
+                if let persisted = provider.selectedLoginUIVoiceID(), persisted != voice {
+                    voice = persisted
+                }
                 message = error.localizedDescription
             }
         }
@@ -1161,14 +1171,19 @@ struct SpeechListeningSetupView: View {
                     let pending = pendingVoiceSelection
                     let targetVoice = voice
                     Task { @MainActor in
-                        await pending?.value
-                        let provider = HTTPTTSProvider(profile: selected)
-                        let optionID = provider.selectedLoginUIVoiceID(preferring: targetVoice) ?? targetVoice
-                        if !optionID.isEmpty, provider.selectedLoginUIVoiceID() != optionID {
-                            try? await provider.selectLoginUIVoice(optionID)
+                        do {
+                            try await pending?.value
+                            let provider = HTTPTTSProvider(profile: selected)
+                            let optionID = provider.selectedLoginUIVoiceID(preferring: targetVoice) ?? targetVoice
+                            if !optionID.isEmpty, provider.selectedLoginUIVoiceID() != optionID {
+                                try await provider.selectLoginUIVoiceSerialized(optionID)
+                            }
+                            let label = provider.currentLoginUIVoiceLabel() ?? (optionID.isEmpty ? nil : optionID)
+                            finishPlay(selected, resolvedVoice: label)
+                        } catch {
+                            // 音色切换失败：只提示错误，不用旧音色自动开始播放。
+                            message = error.localizedDescription
                         }
-                        let label = provider.currentLoginUIVoiceLabel() ?? (optionID.isEmpty ? nil : optionID)
-                        finishPlay(selected, resolvedVoice: label)
                     }
                     return
                 }

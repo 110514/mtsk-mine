@@ -827,8 +827,12 @@ struct SpeechRoleEditor: View {
         guard provider.selectedLoginUIVoiceID() != selectedVoice else { return }
         Task { @MainActor in
             do {
-                try await provider.selectLoginUIVoice(selectedVoice)
+                _ = try await provider.selectLoginUIVoiceSerialized(selectedVoice)
             } catch {
+                // 切换失败：恢复为已持久化音色并提示错误。
+                if let persisted = provider.selectedLoginUIVoiceID(), persisted != selectedVoice {
+                    role.voice = persisted
+                }
                 voiceError = error.localizedDescription
             }
         }
