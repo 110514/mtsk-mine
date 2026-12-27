@@ -325,6 +325,7 @@ struct XBSReviewRow: View {
     var showsReplyToggle = false
     var repliesExpanded = false
     var onToggleReplies: (() -> Void)?
+    var onRetryReplies: (() -> Void)?
     @State private var expanded = false
 
     private var displayTime: String? {
@@ -371,9 +372,12 @@ struct XBSReviewRow: View {
                 if isLoadingReplies {
                     ProgressView().frame(maxWidth: .infinity, alignment: .leading)
                 } else if repliesFailed {
-                    Button("加载回复失败，轻点重试") { onToggleReplies?() }
+                    // 独立重试动作：保持展开态重新请求，不触发收起切换。
+                    Text("加载回复失败，轻点重试")
                         .appFont(size: 12)
                         .foregroundStyle(XiangseStyle.accent)
+                        .contentShape(Rectangle())
+                        .onTapGesture { onRetryReplies?() }
                 } else if let replies {
                     if replies.isEmpty {
                         Text("暂无回复").appFont(size: 12).foregroundStyle(.tertiary)

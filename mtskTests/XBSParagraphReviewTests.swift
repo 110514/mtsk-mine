@@ -298,7 +298,8 @@ final class XBSParagraphReviewTests: XCTestCase {
         let counts = try await kernel.paragraphCounts(source: source, normalized: normalized, chapter: chapter)
         XCTAssertEqual(counts, [XBSParagraphChapter.Count(index: 0, count: 8),
                                 XBSParagraphChapter.Count(index: 2, count: 4)])
-        XCTAssertEqual(try await kernel.paragraphIndexes(source: source, normalized: normalized, chapter: chapter), [0, 2])
+        let indexes = try await kernel.paragraphIndexes(source: source, normalized: normalized, chapter: chapter)
+        XCTAssertEqual(indexes, [0, 2])
     }
 
     func testParagraphCountsFromExplicitRuleOutput() async throws {
@@ -353,5 +354,107 @@ final class XBSParagraphReviewTests: XCTestCase {
         XCTAssertEqual(replies.first?.detail, "好一场春雨")
         let sent = await loader.requests
         XCTAssertEqual(sent.last, "https://reader.example/replies?chapter=7345678901234567890&index=2&review=r-42")
+    }
+
+    @MainActor
+    private func waitForReplyLoader(_ loader: ReaderParagraphReplyLoader, timeout: UInt64 = 1_000_000_000) async {
+        let deadline = Date().addingTimeInterval(TimeInterval(timeout) / 1_000_000_000)
+        while Date() < deadline {
+            if !loader.isLoading { return }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    @MainActor
+    func testReplyLoaderRetryAfterFailureKeepsExpandedAndRefetches() async throws {
+        var config = fields
+        config["段评·编号"] = "$.id"
+        config["段评·回复请求"] = "/replies?review=%@reviewId"
+        config["段评·回复列表"] = "$.data.data_list"
+        config["段评·回复正文"] = "$.comment.common.content.text"
+        let (source, normalized) = try fixture(config)
+        let loader = ReplyToggleHTTP()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let kernel = XBSKernelService(transport: XBSTransport(loader: loader, cache: XBSResponseCache(directory: root)), fileRoot: root)
+        let context = XBSCommunityContext(source: source, normalized: normalized, kernel: kernel)
+        let review = XBSReview(id: "r-42", title: nil, detail: "段评正文", author: "甲", avatar: nil,
+                               time: nil, score: nil, replyCount: "2")
+        let mark = ReaderParagraphMark(index: 2, end: 3, text: "甲", count: 9)
+        let state = ReaderParagraphReplyLoader()
+
+        await loader.setFailNext(true)
+        state.toggle(review, context: context, chapter: chapter, mark: mark)
+        await waitForReplyLoader(state)
+        XCTAssertTrue(state.isExpanded(review))
+        XCTAssertTrue(state.failed)
+        XCTAssertNil(state.replies)
+        XCTAssertEqual(state.requestCount, 1)
+
+        state.retry(review, context: context, chapter: chapter, mark: mark)
+        await waitForReplyLoader(state)
+        XCTAssertTrue(state.isExpanded(review))
+        XCTAssertFalse(state.failed)
+        XCTAssertEqual(state.replies?.count, 1)
+        XCTAssertEqual(state.replies?.first?.detail, "回复2")
+        XCTAssertEqual(state.requestCount, 2)
+    }
+
+    @MainActor
+    func testReplyLoaderGenerationBlocksStaleResults() async throws {
+        var config = fields
+        config["段评·编号"] = "$.id"
+        config["段评·回复请求"] = "/replies?review=%@reviewId"
+        config["段评·回复列表"] = "$.data.data_list"
+        config["段评·回复正文"] = "$.comment.common.content.text"
+        let (source, normalized) = try fixture(config)
+        let loader = ReplyToggleHTTP()
+        await loader.setFirstDelay(150_000_000)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let kernel = XBSKernelService(transport: XBSTransport(loader: loader, cache: XBSResponseCache(directory: root)), fileRoot: root)
+        let context = XBSCommunityContext(source: source, normalized: normalized, kernel: kernel)
+        let review = XBSReview(id: "r-42", title: nil, detail: "段评正文", author: "甲", avatar: nil,
+                               time: nil, score: nil, replyCount: "2")
+        let mark = ReaderParagraphMark(index: 2, end: 3, text: "甲", count: 9)
+        let state = ReaderParagraphReplyLoader()
+
+        state.toggle(review, context: context, chapter: chapter, mark: mark)
+        state.collapse()
+        state.toggle(review, context: context, chapter: chapter, mark: mark)
+        await waitForReplyLoader(state)
+        XCTAssertEqual(state.replies?.first?.detail, "回复2")
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertEqual(state.replies?.first?.detail, "回复2")
+        XCTAssertTrue(state.isExpanded(review))
+        XCTAssertEqual(state.requestCount, 2)
+    }
+}
+
+private actor ReplyToggleHTTP: XBSHTTPLoading {
+    private(set) var requests: [String] = []
+    private var failNext = false
+    private var firstDelay: UInt64 = 0
+
+    func setFailNext(_ value: Bool) { failNext = value }
+    func setFirstDelay(_ nanoseconds: UInt64) { firstDelay = nanoseconds }
+
+    func load(_ request: RequestDescriptor) async throws -> LoadedResponse {
+        let index = requests.count + 1
+        requests.append(request.url)
+        let shouldFail = failNext
+        failNext = false
+        let delay = index == 1 ? firstDelay : 0
+        if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+        if shouldFail {
+            let body = #"{"detail":"boom"}"#
+            return LoadedResponse(finalURL: request.url, statusCode: 500, headers: ["Content-Type":"application/json"],
+                                  rawData: Data(body.utf8), text: body, runtimeEngine: .http)
+        }
+        let body = "{\"data\":{\"data_list\":[{\"comment\":{\"common\":{\"content\":{\"text\":\"回复\\(index)\"}}}}]}}"
+        return LoadedResponse(finalURL: request.url, statusCode: 200, headers: ["Content-Type":"application/json"],
+                              rawData: Data(body.utf8), text: body, runtimeEngine: .http)
     }
 }

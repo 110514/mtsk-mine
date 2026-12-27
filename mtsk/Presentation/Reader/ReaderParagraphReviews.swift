@@ -12,6 +12,78 @@ struct ReaderParagraphSelection: Identifiable {
     let mark: ReaderParagraphMark
 }
 
+/// 段评条目子回复的按需加载状态机。
+/// 用请求代次隔离过期回调，避免快速收起/重开同一条时的旧结果覆盖新结果。
+@MainActor
+final class ReaderParagraphReplyLoader: ObservableObject {
+    @Published private(set) var expandedReviewID: String?
+    @Published private(set) var replies: [XBSReview]?
+    @Published private(set) var isLoading = false
+    @Published private(set) var failed = false
+    /// 仅用于测试断言：记录已发出的子回复请求次数。
+    private(set) var requestCount = 0
+
+    private var generation = 0
+    private var currentTask: Task<Void, Never>?
+
+    func isExpanded(_ review: XBSReview) -> Bool { expandedReviewID == review.id }
+
+    func toggle(_ review: XBSReview, context: XBSCommunityContext,
+                chapter: XBSParagraphChapter, mark: ReaderParagraphMark) {
+        if expandedReviewID == review.id {
+            collapse()
+        } else {
+            load(review, context: context, chapter: chapter, mark: mark)
+        }
+    }
+
+    /// 失败后「轻点重试」：保持展开态，直接发起新请求，不先收起。
+    func retry(_ review: XBSReview, context: XBSCommunityContext,
+               chapter: XBSParagraphChapter, mark: ReaderParagraphMark) {
+        load(review, context: context, chapter: chapter, mark: mark)
+    }
+
+    func collapse() {
+        generation += 1
+        currentTask?.cancel()
+        currentTask = nil
+        expandedReviewID = nil
+        replies = nil
+        isLoading = false
+        failed = false
+    }
+
+    private func load(_ review: XBSReview, context: XBSCommunityContext,
+                      chapter: XBSParagraphChapter, mark: ReaderParagraphMark) {
+        generation += 1
+        let token = generation
+        currentTask?.cancel()
+        expandedReviewID = review.id
+        replies = nil
+        failed = false
+        isLoading = true
+        requestCount += 1
+        currentTask = Task { [weak self] in
+            do {
+                let items = try await context.kernel.paragraphReplies(
+                    source: context.source, normalized: context.normalized, chapter: chapter,
+                    index: mark.index, text: mark.text, review: review
+                )
+                guard let self, !Task.isCancelled, token == self.generation,
+                      self.expandedReviewID == review.id else { return }
+                self.replies = items
+                self.isLoading = false
+                self.failed = false
+            } catch {
+                guard let self, !Task.isCancelled, token == self.generation,
+                      self.expandedReviewID == review.id else { return }
+                self.failed = true
+                self.isLoading = false
+            }
+        }
+    }
+}
+
 /// 列表在用户点击后按需加载，关闭弹窗时 SwiftUI 取消当前任务。
 struct ReaderParagraphReviewSheet: View {
     let selection: ReaderParagraphSelection
@@ -19,10 +91,7 @@ struct ReaderParagraphReviewSheet: View {
     @State private var attempt = 0
     @State private var reviews: [XBSReview]?
     @State private var failed = false
-    @State private var expandedReviewID: String?
-    @State private var expandedReplies: [XBSReview]?
-    @State private var repliesLoading = false
-    @State private var repliesFailed = false
+    @StateObject private var replyLoader = ReaderParagraphReplyLoader()
 
     private var canExpandReplies: Bool {
         selection.context.source.paragraphRules?.hasReplyRules == true
@@ -44,13 +113,21 @@ struct ReaderParagraphReviewSheet: View {
                     } else {
                         ForEach(reviews.indices, id: \.self) { index in
                             let review = reviews[index]
-                            let expanded = expandedReviewID == review.id
+                            let expanded = replyLoader.isExpanded(review)
                             XBSReviewRow(sourceID: selection.context.normalized.alias, review: review, isParagraph: true,
-                                         replies: expanded ? expandedReplies : nil,
-                                         isLoadingReplies: expanded && repliesLoading,
-                                         repliesFailed: expanded && repliesFailed,
+                                         replies: expanded ? replyLoader.replies : nil,
+                                         isLoadingReplies: expanded && replyLoader.isLoading,
+                                         repliesFailed: expanded && replyLoader.failed,
                                          showsReplyToggle: canExpandReplies,
-                                         repliesExpanded: expanded) { toggleReplies(review) }
+                                         repliesExpanded: expanded) {
+                                guard canExpandReplies else { return }
+                                replyLoader.toggle(review, context: selection.context,
+                                                   chapter: selection.chapter, mark: selection.mark)
+                            } onRetryReplies: {
+                                guard canExpandReplies else { return }
+                                replyLoader.retry(review, context: selection.context,
+                                                  chapter: selection.chapter, mark: selection.mark)
+                            }
                                 .accessibilityElement(children: .contain)
                         }
                     }
@@ -80,43 +157,6 @@ struct ReaderParagraphReviewSheet: View {
                 reviews = items
             } catch {
                 if !Task.isCancelled { failed = true }
-            }
-        }
-    }
-
-    private func toggleReplies(_ review: XBSReview) {
-        guard canExpandReplies else { return }
-        if expandedReviewID == review.id {
-            expandedReviewID = nil
-            expandedReplies = nil
-            repliesLoading = false
-            repliesFailed = false
-            return
-        }
-        expandedReviewID = review.id
-        expandedReplies = nil
-        repliesFailed = false
-        repliesLoading = true
-        let context = selection.context
-        let chapter = selection.chapter
-        let mark = selection.mark
-        Task {
-            do {
-                let items = try await context.kernel.paragraphReplies(
-                    source: context.source, normalized: context.normalized, chapter: chapter,
-                    index: mark.index, text: mark.text, review: review
-                )
-                await MainActor.run {
-                    guard !Task.isCancelled, expandedReviewID == review.id else { return }
-                    expandedReplies = items
-                    repliesLoading = false
-                }
-            } catch {
-                await MainActor.run {
-                    guard !Task.isCancelled, expandedReviewID == review.id else { return }
-                    repliesFailed = true
-                    repliesLoading = false
-                }
             }
         }
     }
