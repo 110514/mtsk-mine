@@ -310,4 +310,82 @@ struct HTTPTTSLoginUIVoiceTests {
         #expect(pairs.contains("评书先生|角色A"))
         #expect(pairs.contains("说书人|角色B"))
     }
+
+    @Test func selectionPolicyKeepsLastIntentDuringInFlightAToBToA() async throws {
+        // A→B→A：B 尚未完成时持久化仍是 A，最后一次 A 不能被去重丢弃。
+        #expect(LoginUIVoiceSelectionCoordinator.shouldEnqueue(target: "B", persisted: "A", hasInFlight: false))
+        #expect(LoginUIVoiceSelectionCoordinator.shouldEnqueue(target: "A", persisted: "A", hasInFlight: true))
+        #expect(!LoginUIVoiceSelectionCoordinator.shouldEnqueue(target: "A", persisted: "A", hasInFlight: false))
+
+        let gate = LoginUIVoiceAsyncGate()
+        let recorder = LoginUIVoiceOrderRecorder()
+        let coordinator = LoginUIVoiceSelectionCoordinator()
+        let profileID = UUID()
+        let first = coordinator.enqueue(profileID: profileID) {
+            await gate.wait()
+            await recorder.append("B")
+        }
+        let second = coordinator.enqueue(profileID: profileID) {
+            await recorder.append("A")
+        }
+        await gate.release()
+        _ = try await (first.value, second.value)
+        #expect(await recorder.values == ["B", "A"])
+        await coordinator.waitForIdle(profileID: profileID)
+    }
+
+    @Test func failedSelectionClearsInFlightAndAllowsRetry() async throws {
+        let env = try makeEnvironment()
+        defer { env.defaults.removePersistentDomain(forName: env.suite) }
+        let brokenScript = Self.loginScript.replacingOccurrences(
+            of: "function p2() { pickPreset(_VL[1]); }",
+            with: "function p2() { throw new Error('switch failed'); }"
+        )
+        let rule = LegadoHTTPTTSRule(
+            id: 953,
+            name: "MiMo 失败重试包",
+            url: #"@js:"https://tts.example.test/synth?preset=" + encodeURIComponent(String(source.get('preset') || '')) + "&text=" + encodeURIComponent(speakText)"#,
+            contentType: "audio/mpeg",
+            loginUrl: brokenScript,
+            loginUi: try makeLoginUI()
+        )
+        let profile = makeProfile(rule: rule)
+        let provider = HTTPTTSProvider(profile: profile, secureStore: env.credentials, cookieManager: env.cookieManager)
+        try provider.executeLogin(formValues: ["API Key": "sk-test"])
+        try await provider.selectLoginUIVoiceSerialized("评书先生")
+
+        let failed = Task { try await provider.selectLoginUIVoiceSerialized("说书人") }
+        await #expect(throws: (any Error).self) { _ = try await failed.value }
+        // 失败后没有在途任务，重新选择已持久化音色是 no-op，重新选择可修复的音色仍可成功。
+        #expect(!LoginUIVoiceSelectionCoordinator.shouldEnqueue(
+            target: "评书先生", persisted: provider.selectedLoginUIVoiceID(), hasInFlight: false
+        ))
+        #expect(LoginUIVoiceSelectionCoordinator.shouldEnqueue(
+            target: "评书先生", persisted: provider.selectedLoginUIVoiceID(), hasInFlight: true
+        ))
+        let retried = try await provider.selectLoginUIVoiceSerialized("评书先生")
+        #expect(retried == "评书先生")
+        #expect(provider.currentSourceVariables()["preset"] == "评书先生")
+    }
+}
+
+private actor LoginUIVoiceAsyncGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func wait() async {
+        if released { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+private actor LoginUIVoiceOrderRecorder {
+    private(set) var values: [String] = []
+    func append(_ value: String) { values.append(value) }
 }

@@ -1081,13 +1081,19 @@ struct SpeechListeningSetupView: View {
         let provider = HTTPTTSProvider(profile: profile)
         let options = provider.loginUIVoiceOptions
         guard let option = options.first(where: { $0.id == newVoice }) else { return }
-        guard provider.selectedLoginUIVoiceID() != option.id else { return }
+        let persisted = provider.selectedLoginUIVoiceID()
+        guard LoginUIVoiceSelectionCoordinator.shouldEnqueue(
+            target: option.id,
+            persisted: persisted,
+            hasInFlight: pendingVoiceSelection != nil
+        ) else { return }
         let profileID = profile.id
         let token = UUID()
         voiceSelectionToken = token
         let task = Task { @MainActor in
             let label = try await provider.selectLoginUIVoiceSerialized(option.id) ?? option.name
             guard voiceSelectionToken == token else { return }
+            pendingVoiceSelection = nil
             if let current = profiles.profiles.first(where: { $0.id == profileID }), current.voice != label {
                 var updated = current
                 updated.voice = label
@@ -1100,6 +1106,7 @@ struct SpeechListeningSetupView: View {
                 try await task.value
             } catch {
                 guard voiceSelectionToken == token else { return }
+                pendingVoiceSelection = nil
                 // 切换失败：恢复显示为已持久化的旧音色并提示错误，不静默成功。
                 if let persisted = provider.selectedLoginUIVoiceID(), persisted != voice {
                     voice = persisted

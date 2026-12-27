@@ -581,6 +581,8 @@ struct SpeechRoleEditor: View {
     @State private var consentApproved = false
     @State private var voices: [TTSVoice] = []
     @State private var voiceError: String?
+    @State private var pendingLoginUIVoiceSelection: Task<Void, Error>?
+    @State private var loginUIVoiceSelectionToken = UUID()
     @Environment(\.dismiss) private var dismiss
 
     init(role: SpeechRole, isNarrator: Bool, fallback: TTSProviderProfile? = nil, sample: String? = nil,
@@ -615,6 +617,8 @@ struct SpeechRoleEditor: View {
                 role.voice = ""
                 voices = []
                 voiceError = nil
+                pendingLoginUIVoiceSelection = nil
+                loginUIVoiceSelectionToken = UUID()
                 audition.reset()
             }
             .onDisappear { audition.stop() }
@@ -824,13 +828,27 @@ struct SpeechRoleEditor: View {
         let provider = HTTPTTSProvider(profile: profile)
         let options = provider.loginUIVoiceOptions
         guard options.contains(where: { $0.id == selectedVoice }) else { return }
-        guard provider.selectedLoginUIVoiceID() != selectedVoice else { return }
+        guard LoginUIVoiceSelectionCoordinator.shouldEnqueue(
+            target: selectedVoice,
+            persisted: provider.selectedLoginUIVoiceID(),
+            hasInFlight: pendingLoginUIVoiceSelection != nil
+        ) else { return }
+        let token = UUID()
+        loginUIVoiceSelectionToken = token
+        let task = Task { @MainActor in
+            _ = try await provider.selectLoginUIVoiceSerialized(selectedVoice)
+            guard loginUIVoiceSelectionToken == token else { return }
+            pendingLoginUIVoiceSelection = nil
+        }
+        pendingLoginUIVoiceSelection = task
         Task { @MainActor in
             do {
-                _ = try await provider.selectLoginUIVoiceSerialized(selectedVoice)
+                try await task.value
             } catch {
+                guard loginUIVoiceSelectionToken == token else { return }
+                pendingLoginUIVoiceSelection = nil
                 // 切换失败：恢复为已持久化音色并提示错误。
-                if let persisted = provider.selectedLoginUIVoiceID(), persisted != selectedVoice {
+                if let persisted = provider.selectedLoginUIVoiceID(), persisted != role.voice {
                     role.voice = persisted
                 }
                 voiceError = error.localizedDescription

@@ -38,4 +38,12 @@ final class LoginUIVoiceSelectionCoordinator: @unchecked Sendable {
         let tail = lock.withLock { tails[profileID] }
         _ = await tail?.result
     }
+
+    /// 是否应该把这次点击追加进串行队列。
+    /// 存在在途选择时不能用“持久化值已经等于目标”去重：A→B→A 中 B 尚未完成时
+    /// 持久化仍是 A，直接返回会把最后一次 A 丢掉，B 完成后反而覆盖成 B。
+    nonisolated static func shouldEnqueue(target: String, persisted: String?, hasInFlight: Bool) -> Bool {
+        if hasInFlight { return true }
+        return persisted != target
+    }
 }
