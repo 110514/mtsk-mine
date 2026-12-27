@@ -1005,13 +1005,9 @@ struct SiteManagerReplicaView: View {
 
     private func importFromClipboard() {
         #if canImport(UIKit)
-        guard let raw = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else {
-            showToast("剪贴板为空")
-            return
-        }
-        guard SourceImportLinkParser.parse(raw) != nil else {
-            showToast("剪贴板未检测到有效的书源链接或 JSON")
+        let validation = SourceImportLinkParser.validatedClipboardText(UIPasteboard.general.string)
+        guard let raw = validation.text else {
+            showToast(validation.errorMessage ?? "剪贴板为空")
             return
         }
         dismissClipboardHint()
