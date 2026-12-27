@@ -4081,7 +4081,8 @@ extension View {
         onInterceptedBack: (() -> Void)? = nil,
         interactiveClose: BookInteractiveCloseAction? = nil,
         isNavigationRoot: Bool = false,
-        fullScreenBack: FullScreenBackAction? = nil
+        fullScreenBack: FullScreenBackAction? = nil,
+        backButtonAccessibilityIdentifier: String? = nil
     ) -> some View {
         // 栈底页没有可返回的地方，照旧真隐藏：它的安全区会随首页内容自己变，透明栏的高度校正跟不住。
         // compiler(>=6.2)：scrollEdgeEffectHidden 是 iOS 26 新 API，旧版 Xcode 应急出包时走下面的分支。
@@ -4095,19 +4096,25 @@ extension View {
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
                                           interactiveClose: interactiveClose, keepsInvisibleBar: true,
-                                          fullScreenBack: fullScreenBack)
+                                          prefersHiddenBar: hidden,
+                                          fullScreenBack: fullScreenBack,
+                                          backButtonAccessibilityIdentifier: backButtonAccessibilityIdentifier)
                 }
         } else if #available(iOS 17.0, *) {
             toolbar(hidden ? .hidden : .visible, for: .navigationBar)
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
-                                          interactiveClose: interactiveClose, fullScreenBack: fullScreenBack)
+                                          interactiveClose: interactiveClose, prefersHiddenBar: hidden,
+                                          fullScreenBack: fullScreenBack,
+                                          backButtonAccessibilityIdentifier: backButtonAccessibilityIdentifier)
                 }
         } else {
             navigationBarHidden(hidden)
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
-                                          interactiveClose: interactiveClose, fullScreenBack: fullScreenBack)
+                                          interactiveClose: interactiveClose, prefersHiddenBar: hidden,
+                                          fullScreenBack: fullScreenBack,
+                                          backButtonAccessibilityIdentifier: backButtonAccessibilityIdentifier)
                 }
         }
         #else
@@ -4115,13 +4122,17 @@ extension View {
             toolbar(hidden ? .hidden : .visible, for: .navigationBar)
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
-                                          interactiveClose: interactiveClose, fullScreenBack: fullScreenBack)
+                                          interactiveClose: interactiveClose, prefersHiddenBar: hidden,
+                                          fullScreenBack: fullScreenBack,
+                                          backButtonAccessibilityIdentifier: backButtonAccessibilityIdentifier)
                 }
         } else {
             navigationBarHidden(hidden)
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
-                                          interactiveClose: interactiveClose, fullScreenBack: fullScreenBack)
+                                          interactiveClose: interactiveClose, prefersHiddenBar: hidden,
+                                          fullScreenBack: fullScreenBack,
+                                          backButtonAccessibilityIdentifier: backButtonAccessibilityIdentifier)
                 }
         }
         #endif
@@ -4130,11 +4141,15 @@ extension View {
     @ViewBuilder
     private func navigationBackGesture(isEnabled: Bool, onInterceptedBack: (() -> Void)?,
                                        interactiveClose: BookInteractiveCloseAction?, keepsInvisibleBar: Bool = false,
-                                       fullScreenBack: FullScreenBackAction? = nil) -> some View {
+                                       prefersHiddenBar: Bool = false,
+                                       fullScreenBack: FullScreenBackAction? = nil,
+                                       backButtonAccessibilityIdentifier: String? = nil) -> some View {
         #if canImport(UIKit)
         NavigationBackGesture(isEnabled: isEnabled, onInterceptedBack: onInterceptedBack,
                               interactiveClose: interactiveClose, keepsInvisibleBar: keepsInvisibleBar,
-                              fullScreenBack: fullScreenBack)
+                              prefersHiddenBar: prefersHiddenBar,
+                              fullScreenBack: fullScreenBack,
+                              backButtonAccessibilityIdentifier: backButtonAccessibilityIdentifier)
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
