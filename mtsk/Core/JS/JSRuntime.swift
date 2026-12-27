@@ -48,6 +48,9 @@ struct JSRuntimeEvaluationHooks {
     let sourceLogin: (() throws -> Void)?
     /// HttpTTS `loginCheckJs` retry hook (`java.getResponse()`), preserving raw binary bytes in Swift.
     let javaGetResponse: (([String: String]) throws -> [String: Any])?
+    /// HttpTTS `loginCheckJs` generic synchronous WebSocket hook (`java.webSocket`).
+    /// Takes a JSON request string and returns a JSON result string.
+    let javaWebSocket: ((String) throws -> String)?
     /// Batch content context (Android BatchContentContext) for `java.cacheContent`.
     let batchContext: BatchContentContext?
 
@@ -64,6 +67,7 @@ struct JSRuntimeEvaluationHooks {
         refreshTocURL: ((String, String, [String: String]) -> String?)? = nil,
         sourceLogin: (() throws -> Void)? = nil,
         javaGetResponse: (([String: String]) throws -> [String: Any])? = nil,
+        javaWebSocket: ((String) throws -> String)? = nil,
         batchContext: BatchContentContext? = nil
     ) {
         self.runtimeParams = runtimeParams
@@ -78,6 +82,7 @@ struct JSRuntimeEvaluationHooks {
         self.refreshTocURL = refreshTocURL
         self.sourceLogin = sourceLogin
         self.javaGetResponse = javaGetResponse
+        self.javaWebSocket = javaWebSocket
         self.batchContext = batchContext
     }
 }
@@ -1430,6 +1435,29 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
         }
         context.setObject(nativeJavaGetResponse, forKeyedSubscript: "_nativeJavaGetResponse" as NSString)
+
+        // Generic synchronous WebSocket bridge (`java.webSocket`): takes a JSON
+        // request string and returns a JSON result string. Unavailable outside
+        // HttpTTS loginCheckJs evaluation, failing closed.
+        let nativeJavaWebSocket: @convention(block) (String) -> String = { [weak self] requestJSON in
+            guard let self, let context = JSContext.current() else {
+                return "{\"ok\":false,\"status\":0,\"error\":\"java.webSocket is unavailable in this evaluation\"}"
+            }
+            guard let javaWebSocket = self.currentEvaluationHooks(for: context)?.javaWebSocket else {
+                return "{\"ok\":false,\"status\":0,\"error\":\"java.webSocket is unavailable in this evaluation\"}"
+            }
+            do {
+                return try javaWebSocket(requestJSON)
+            } catch {
+                let escaped = error.localizedDescription
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                    .replacingOccurrences(of: "\n", with: "\\n")
+                    .replacingOccurrences(of: "\r", with: "\\r")
+                return "{\"ok\":false,\"status\":0,\"error\":\"\(escaped)\"}"
+            }
+        }
+        context.setObject(nativeJavaWebSocket, forKeyedSubscript: "_nativeJavaWebSocket" as NSString)
     }
 
     private static let pooledContextCleanupFactoryScript = """
