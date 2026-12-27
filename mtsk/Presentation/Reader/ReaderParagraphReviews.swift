@@ -19,6 +19,14 @@ struct ReaderParagraphReviewSheet: View {
     @State private var attempt = 0
     @State private var reviews: [XBSReview]?
     @State private var failed = false
+    @State private var expandedReviewID: String?
+    @State private var expandedReplies: [XBSReview]?
+    @State private var repliesLoading = false
+    @State private var repliesFailed = false
+
+    private var canExpandReplies: Bool {
+        selection.context.source.paragraphRules?.hasReplyRules == true
+    }
 
     var body: some View {
         NavigationView {
@@ -35,7 +43,14 @@ struct ReaderParagraphReviewSheet: View {
                         Text("暂无段评").foregroundStyle(.secondary)
                     } else {
                         ForEach(reviews.indices, id: \.self) { index in
-                            XBSReviewRow(sourceID: selection.context.normalized.alias, review: reviews[index], isParagraph: true)
+                            let review = reviews[index]
+                            let expanded = expandedReviewID == review.id
+                            XBSReviewRow(sourceID: selection.context.normalized.alias, review: review, isParagraph: true,
+                                         replies: expanded ? expandedReplies : nil,
+                                         isLoadingReplies: expanded && repliesLoading,
+                                         repliesFailed: expanded && repliesFailed,
+                                         showsReplyToggle: canExpandReplies,
+                                         repliesExpanded: expanded) { toggleReplies(review) }
                                 .accessibilityElement(children: .contain)
                         }
                     }
@@ -65,6 +80,43 @@ struct ReaderParagraphReviewSheet: View {
                 reviews = items
             } catch {
                 if !Task.isCancelled { failed = true }
+            }
+        }
+    }
+
+    private func toggleReplies(_ review: XBSReview) {
+        guard canExpandReplies else { return }
+        if expandedReviewID == review.id {
+            expandedReviewID = nil
+            expandedReplies = nil
+            repliesLoading = false
+            repliesFailed = false
+            return
+        }
+        expandedReviewID = review.id
+        expandedReplies = nil
+        repliesFailed = false
+        repliesLoading = true
+        let context = selection.context
+        let chapter = selection.chapter
+        let mark = selection.mark
+        Task {
+            do {
+                let items = try await context.kernel.paragraphReplies(
+                    source: context.source, normalized: context.normalized, chapter: chapter,
+                    index: mark.index, text: mark.text, review: review
+                )
+                await MainActor.run {
+                    guard !Task.isCancelled, expandedReviewID == review.id else { return }
+                    expandedReplies = items
+                    repliesLoading = false
+                }
+            } catch {
+                await MainActor.run {
+                    guard !Task.isCancelled, expandedReviewID == review.id else { return }
+                    repliesFailed = true
+                    repliesLoading = false
+                }
             }
         }
     }

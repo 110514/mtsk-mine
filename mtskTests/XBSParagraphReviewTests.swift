@@ -287,4 +287,71 @@ final class XBSParagraphReviewTests: XCTestCase {
         let sent = await loader.requests
         XCTAssertTrue(sent.isEmpty)
     }
+
+    func testParagraphCountsRecoveredFromRawCountResponse() async throws {
+        let (source, normalized) = try fixture(fields)
+        let loader = ParagraphHTTP()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let kernel = XBSKernelService(transport: XBSTransport(loader: loader, cache: XBSResponseCache(directory: root)), fileRoot: root)
+        let counts = try await kernel.paragraphCounts(source: source, normalized: normalized, chapter: chapter)
+        XCTAssertEqual(counts, [XBSParagraphChapter.Count(index: 0, count: 8),
+                                XBSParagraphChapter.Count(index: 2, count: 4)])
+        XCTAssertEqual(try await kernel.paragraphIndexes(source: source, normalized: normalized, chapter: chapter), [0, 2])
+    }
+
+    func testParagraphCountsFromExplicitRuleOutput() async throws {
+        var config = fields
+        config["段评·计数解析"] = "$.indices"
+        config["段评·计数请求"] = "@js: return {response:{indices:'0:8,2:4,3:0'}};"
+        let (source, normalized) = try fixture(config)
+        let loader = ParagraphHTTP()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let kernel = XBSKernelService(transport: XBSTransport(loader: loader, cache: XBSResponseCache(directory: root)), fileRoot: root)
+        let counts = try await kernel.paragraphCounts(source: source, normalized: normalized, chapter: chapter)
+        XCTAssertEqual(counts, [XBSParagraphChapter.Count(index: 0, count: 8),
+                                XBSParagraphChapter.Count(index: 2, count: 4)])
+        XCTAssertEqual(XBSParagraphChapter.entries("{\"0\":3,\"2\":{\"count\":12}}"),
+                       [XBSParagraphChapter.Count(index: 0, count: 3),
+                        XBSParagraphChapter.Count(index: 2, count: 12)])
+    }
+
+    func testReaderParagraphMarkCarriesCounts() {
+        let marks = ReaderParagraphMark.make(in: "甲\n乙\n丙", indexes: [0, 1, 2], counts: [0: 8, 2: 1200])
+        XCTAssertEqual(marks.map(\.count), [8, nil, 1200])
+    }
+
+    func testCommentBubbleCapsAt99Plus() {
+        let big = ReaderInlineMedia.attachments(in: "<comment count=\"108891\" onpress=\"x\">").first
+        XCTAssertEqual(big?.commentCount, "99+")
+        let small = ReaderInlineMedia.attachments(in: "<comment count=\"42\" onpress=\"x\">").first
+        XCTAssertEqual(small?.commentCount, "42")
+    }
+
+    func testParagraphRepliesLoadWhenReplyRulesConfigured() async throws {
+        var config = fields
+        config["段评·编号"] = "$.id"
+        config["段评·回复请求"] = "/replies?chapter=%@chapterId&index=%@paragraph&review=%@reviewId"
+        config["段评·回复列表"] = "$.data.data_list"
+        config["段评·回复正文"] = "$.comment.common.content.text"
+        config["段评·回复昵称"] = "$.comment.common.user_info.base_info.user_name"
+        let (source, normalized) = try fixture(config)
+        XCTAssertTrue(source.paragraphRules?.hasReplyRules == true)
+        let loader = ParagraphHTTP()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let kernel = XBSKernelService(transport: XBSTransport(loader: loader, cache: XBSResponseCache(directory: root)), fileRoot: root)
+        let review = XBSReview(id: "r-42", title: nil, detail: "段评正文", author: "甲", avatar: nil,
+                               time: nil, score: nil, replyCount: "1")
+        let replies = try await kernel.paragraphReplies(source: source, normalized: normalized,
+                                                       chapter: chapter, index: 2, text: "甲&乙=1#?", review: review)
+        XCTAssertEqual(replies.count, 1)
+        XCTAssertEqual(replies.first?.detail, "好一场春雨")
+        let sent = await loader.requests
+        XCTAssertEqual(sent.last, "https://reader.example/replies?chapter=7345678901234567890&index=2&review=r-42")
+    }
 }
