@@ -223,6 +223,85 @@ final class BookRankingEngineTests: XCTestCase {
         XCTAssertEqual(result.filter { lanes[$0.item.id] == .personalized }.count, 5)
     }
 
+    /// 配额补位：探索为空时其余通道补足到 limit，不提前结束。
+    func testQuotaMixFillsWhenExploreEmpty() {
+        let personalized = (0..<8).map {
+            makeItem($0, category: "玄幻", weight: 100 - $0, sourceID: "p-\($0)", bookName: "个性书 \($0)", author: "作者P\($0)")
+        }
+        let popular = (10..<18).map {
+            makeItem($0, category: "都市", weight: 60, sourceID: "h-\($0)", bookName: "热门书 \($0)", author: "作者H\($0)")
+        }
+        var lanes: [String: RecommendationLane] = [:]
+        personalized.forEach { lanes[$0.id] = .personalized }
+        popular.forEach { lanes[$0.id] = .popular }
+        let result = BookRankingEngine.rank(
+            candidates: personalized + popular,
+            profile: nil, excludedTitles: [], dismissedIDs: [], limit: 10, lanes: lanes
+        )
+        XCTAssertEqual(result.count, 10)
+        XCTAssertEqual(Set(result.map(\.item.id)).count, 10)
+    }
+
+    /// 配额补位：探索只有 1 本时仍补足到 limit，且探索位保留。
+    func testQuotaMixFillsWhenExploreShort() {
+        let personalized = (0..<8).map {
+            makeItem($0, category: "玄幻", weight: 100 - $0, sourceID: "p-\($0)", bookName: "个性书 \($0)", author: "作者P\($0)")
+        }
+        let popular = (10..<18).map {
+            makeItem($0, category: "都市", weight: 60, sourceID: "h-\($0)", bookName: "热门书 \($0)", author: "作者H\($0)")
+        }
+        let explore = [makeItem(20, category: "军事", weight: 10, sourceID: "e-0", bookName: "探索书 0", author: "作者E0")]
+        var lanes: [String: RecommendationLane] = [:]
+        personalized.forEach { lanes[$0.id] = .personalized }
+        popular.forEach { lanes[$0.id] = .popular }
+        explore.forEach { lanes[$0.id] = .explore }
+        let result = BookRankingEngine.rank(
+            candidates: personalized + popular + explore,
+            profile: nil, excludedTitles: [], dismissedIDs: [], limit: 10, lanes: lanes
+        )
+        XCTAssertEqual(result.count, 10)
+        XCTAssertEqual(result.filter { lanes[$0.item.id] == .explore }.count, 1)
+    }
+
+    /// 缺桶场景：只有个性化一路时也补足到 limit；池不足时返回全部。
+    func testQuotaMixSingleLaneFillsToLimit() {
+        let personalized = (0..<12).map {
+            makeItem($0, category: "玄幻", weight: 100 - $0, sourceID: "p-\($0)", bookName: "个性书 \($0)", author: "作者P\($0)")
+        }
+        var lanes: [String: RecommendationLane] = [:]
+        personalized.forEach { lanes[$0.id] = .personalized }
+        let result = BookRankingEngine.rank(
+            candidates: personalized,
+            profile: nil, excludedTitles: [], dismissedIDs: [], limit: 10, lanes: lanes
+        )
+        XCTAssertEqual(result.count, 10)
+        let short = BookRankingEngine.rank(
+            candidates: Array(personalized.prefix(4)),
+            profile: nil, excludedTitles: [], dismissedIDs: [], limit: 10, lanes: lanes
+        )
+        XCTAssertEqual(short.count, 4)
+    }
+
+    /// 题材打散不丢候选：6 本 A + 6 本 B、limit=12 时全部保留且同题材连续不超过 2 本。
+    func testScatterKeepsAllCandidates() {
+        let candidates = (0..<6).map {
+            makeItem($0, category: "玄幻", weight: 100 - $0, sourceID: "a-\($0)", bookName: "玄幻书 \($0)", author: "作者A\($0)")
+        } + (6..<12).map {
+            makeItem($0, category: "科幻", weight: 90 - ($0 - 6), sourceID: "b-\($0)", bookName: "科幻书 \($0)", author: "作者B\($0)")
+        }
+        let result = BookRankingEngine.rank(
+            candidates: candidates, profile: nil, excludedTitles: [], dismissedIDs: [], limit: 12
+        )
+        XCTAssertEqual(result.count, 12)
+        XCTAssertEqual(Set(result.map(\.item.id)).count, 12)
+        var streak = 0
+        var lastGenre: String?
+        for entry in result {
+            if entry.genre == lastGenre { streak += 1 } else { streak = 1; lastGenre = entry.genre }
+            XCTAssertLessThanOrEqual(streak, 2, "同题材连续超过 2 本：\(entry.item.bookName)")
+        }
+    }
+
     /// 冷启动分层：无历史走热门+探索，少量历史种子扩展，丰富历史个性化两路。
     func testColdStartTiersAndRoutes() {
         let cold = RecommendationKeywordPlanner.planRoutes(

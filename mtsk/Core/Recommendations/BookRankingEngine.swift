@@ -139,33 +139,32 @@ enum BookRankingEngine {
         return selectScattered(diversified, limit: limit)
     }
 
-    /// 多样性打散：同一题材连续不超过 2 本，避免整页被单一题材刷屏；同时保证不重复。
+    /// 多样性打散：同一题材连续不超过 2 本，避免整页被单一题材刷屏；同时保证不重复、不丢候选。
+    /// 从待选集合逐项选出：优先取排序最靠前且不违反连续上限者；无可行候选时
+    /// （剩余全部同题材）取最靠前者，保证唯一候选全部保留到 limit。
     private static func selectScattered(_ diversified: [RecommendedBook], limit: Int) -> [RecommendedBook] {
+        var pending: [RecommendedBook] = []
+        var seen = Set<String>()
+        for candidate in diversified where seen.insert(candidate.item.id).inserted {
+            pending.append(candidate)
+        }
         var result: [RecommendedBook] = []
-        var used = Set<String>()
         var recentGenres: [String] = []
-        for candidate in diversified {
-            if result.count >= limit { break }
-            if used.contains(candidate.item.id) { continue }
-            if let genre = candidate.genre {
-                let consecutive = recentGenres.reversed().prefix(while: { $0 == genre }).count
-                // 有其他题材时打散；若全部候选同题材，回退当前候选而不是跳过，
-                // 避免单题材搜索即使有 20 本有效候选、limit=60 也只展示 2 本。
-                if consecutive >= 2,
-                   let alternative = diversified.first(where: {
-                       !used.contains($0.item.id) && $0.genre != genre
-                   }) {
-                    result.append(alternative)
-                    used.insert(alternative.item.id)
-                    recentGenres.append(alternative.genre ?? "")
-                    continue
-                }
-                recentGenres.append(genre)
+        while result.count < limit, !pending.isEmpty {
+            let streakGenre = recentGenres.last
+            let streak = streakGenre.map { genre in
+                recentGenres.reversed().prefix(while: { $0 == genre }).count
+            } ?? 0
+            let index: Int
+            if streak >= 2, let streakGenre, !streakGenre.isEmpty,
+               let alternative = pending.firstIndex(where: { ($0.genre ?? "") != streakGenre }) {
+                index = alternative
             } else {
-                recentGenres.append("")
+                index = 0
             }
+            let candidate = pending.remove(at: index)
             result.append(candidate)
-            used.insert(candidate.item.id)
+            recentGenres.append(candidate.genre ?? "")
         }
         return result
     }
@@ -183,21 +182,45 @@ enum BookRankingEngine {
             buckets[lanes[entry.item.id] ?? .popular, default: []].append(entry)
         }
         let order: [RecommendationLane] = [.personalized, .popular, .explore]
+        // 第一阶段：各通道先取目标名额（向上取整保证小列表也有探索位），不足的通道全取。
+        var counts: [RecommendationLane: Int] = [:]
+        for lane in order {
+            let allowance = max(1, Int((Double(limit) * quota.share(for: lane)).rounded(.up)))
+            counts[lane] = min(allowance, buckets[lane]?.count ?? 0)
+        }
+        // 第二阶段：某通道为空 / 不足留下的空位，按池中原排序从其余通道剩余候选补足，
+        // 直到 min(limit, pool.count)，不因彼此让位提前结束。
+        var selected = counts.values.reduce(0, +)
+        while selected > limit {
+            // 各路名额向上取整之和可能超过 limit，从名额最多的通道回收，保住小列表的探索位。
+            guard let lane = order.max(by: { (counts[$0] ?? 0) < (counts[$1] ?? 0) }),
+                  (counts[lane] ?? 0) > 0 else { break }
+            counts[lane] = (counts[lane] ?? 0) - 1
+            selected -= 1
+        }
+        if selected < limit {
+            var takenPerLane = counts
+            for entry in pool where selected < limit {
+                let lane = lanes[entry.item.id] ?? .popular
+                let taken = takenPerLane[lane] ?? 0
+                // 池中该条目在所属桶内的序号 = 已见同通道条目数；仅补目标名额之外的剩余候选。
+                if taken >= (counts[lane] ?? 0), taken < (buckets[lane]?.count ?? 0) {
+                    counts[lane] = taken + 1
+                    selected += 1
+                }
+                takenPerLane[lane] = taken + 1
+            }
+        }
+        // 交错输出：每轮按通道顺序各取一本，通道内保持原排序。
         var result: [RecommendedBook] = []
-        var taken: [RecommendationLane: Int] = [:]
-        while result.count < limit {
+        var emitted: [RecommendationLane: Int] = [:]
+        while result.count < selected {
             var progressed = false
             for lane in order {
-                if result.count >= limit { break }
-                let bucket = buckets[lane] ?? []
-                let index = taken[lane] ?? 0
-                // 该通道应占名额（向上取整保证小列表也有探索位）；已达名额且其他通道还有候选时让位。
-                let allowance = max(1, Int((Double(limit) * quota.share(for: lane)).rounded(.up)))
-                let othersHave = order.contains { $0 != lane && (taken[$0] ?? 0) < (buckets[$0]?.count ?? 0) }
-                if index >= allowance, othersHave { continue }
-                guard index < bucket.count else { continue }
+                let index = emitted[lane] ?? 0
+                guard index < (counts[lane] ?? 0), let bucket = buckets[lane], index < bucket.count else { continue }
                 var entry = bucket[index]
-                taken[lane] = index + 1
+                emitted[lane] = index + 1
                 progressed = true
                 if lane == .explore, !entry.reason.hasPrefix("换个口味") {
                     entry = RecommendedBook(
