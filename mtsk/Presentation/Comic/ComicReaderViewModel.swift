@@ -771,9 +771,10 @@ final class ComicReaderViewModel: ObservableObject {
 
     /// 引擎上报底栏状态行背后的明暗；值没变就不发布，滚动时不会反复重算视图。
     func reportStatusBackdrop(isDark: Bool) {
-        let isLight = !isDark
-        guard isLight != statusTextIsLight else { return }
-        statusTextIsLight = isLight
+        // 背后偏暗 → 文字用亮色；状态行没有底色，只能靠文字与页面对比。
+        let textIsLight = isDark
+        guard textIsLight != statusTextIsLight else { return }
+        statusTextIsLight = textIsLight
     }
 
     private func publishProgress() {

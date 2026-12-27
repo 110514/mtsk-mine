@@ -113,14 +113,14 @@ private actor DeferredChapterGate {
     }
 }
 
-/// 导航用例不加载图片，管线只作为依赖存在。
-private struct UnusedComicTransport: ComicImageTransport {
+/// 导航与状态行用例不加载图片，管线只作为依赖存在。
+struct UnusedComicTransport: ComicImageTransport {
     func fetch(_ request: RequestDescriptor) async throws -> LoadedResponse {
         throw ComicImageError.network("测试不加载图片")
     }
 }
 
-private struct UnusedComicBytesDecoder: ComicImageBytesDecoding {
+struct UnusedComicBytesDecoder: ComicImageBytesDecoding {
     func decode(
         data: Data,
         script: String?,
