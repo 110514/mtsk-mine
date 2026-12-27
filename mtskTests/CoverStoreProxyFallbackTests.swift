@@ -196,6 +196,65 @@ struct CoverStoreProxyFallbackTests {
         #expect(await store.cachedPath(forRemoteURL: Self.directURL) == nil)
     }
 
+    @Test func cancellingOneWaiterDoesNotFailSharedDownload() async throws {
+        let (store, dir) = makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let jpeg = Self.jpeg
+        StubURLProtocol.reset { _ in
+            StubResponse(
+                status: 200,
+                headers: ["Content-Type": "image/jpeg"],
+                body: jpeg,
+                delay: 0.6
+            )
+        }
+        let a = Task { await store.cacheCoverIfNeeded(remoteURLString: Self.directURL) }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let b = Task { await store.cacheCoverIfNeeded(remoteURLString: Self.directURL) }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        // B 取消只移除 B 自己，不能取消 A 仍在等待的共享下载。
+        b.cancel()
+        let bResult = await b.value
+        #expect(bResult == nil)
+        let aResult = await a.value
+        let storedPath = try #require(aResult)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: storedPath)) == jpeg)
+        #expect(await store.cachedPath(forRemoteURL: Self.directURL) == storedPath)
+        #expect(StubURLProtocol.requests().count == 1)
+
+        // 第三次调用直接命中缓存，不再发起请求。
+        let cached = await store.cacheCoverIfNeeded(remoteURLString: Self.directURL)
+        #expect(cached == storedPath)
+        #expect(StubURLProtocol.requests().count == 1)
+    }
+
+    @Test func cancellingAllWaitersCancelsSharedDownloadWithoutFailureTTL() async throws {
+        let (store, dir) = makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let jpeg = Self.jpeg
+        StubURLProtocol.reset { _ in
+            StubResponse(
+                status: 200,
+                headers: ["Content-Type": "image/jpeg"],
+                body: jpeg,
+                delay: 0.6
+            )
+        }
+        let a = Task { await store.cacheCoverIfNeeded(remoteURLString: Self.directURL) }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        a.cancel()
+        #expect(await a.value == nil)
+        #expect(await store.cachedPath(forRemoteURL: Self.directURL) == nil)
+
+        // 取消不计入失败 TTL：下一次调用立即重新发起并成功。
+        StubURLProtocol.reset { _ in
+            StubResponse(status: 200, headers: ["Content-Type": "image/jpeg"], body: jpeg)
+        }
+        let retried = await store.cacheCoverIfNeeded(remoteURLString: Self.directURL)
+        #expect(retried != nil)
+        #expect(StubURLProtocol.requests().count == 1)
+    }
+
     @Test func directImageURLResolvesProxyTargetAndRejectsNonProxy() {
         #expect(CoverRequestReference.directImageURL(from: Self.proxyURL) == Self.directURL)
         #expect(

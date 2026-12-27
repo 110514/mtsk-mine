@@ -14,7 +14,7 @@ actor CoverStore {
     private let fileManager: FileManager
     private let directoryURL: URL
     private let session: URLSession
-    private enum DownloadOutcome {
+    private enum DownloadOutcome: Sendable {
         case stored(String)
         /// HTTP 4xx/5xx or a non-image body: retrying soon will not help.
         case permanentFailure
@@ -22,7 +22,44 @@ actor CoverStore {
         case transientFailure
     }
 
-    private var inFlightDownloads: [String: Task<DownloadOutcome, Never>] = [:]
+    /// 一次共享下载及其等待者集合。等待者取消只移除自己；只有没有任何有效等待者时才取消共享任务。
+    private final class InFlightDownload: @unchecked Sendable {
+        let task: Task<DownloadOutcome, Never>
+        private let lock = NSLock()
+        private var waiters: Set<UUID>
+        private var abandoned = false
+
+        init(task: Task<DownloadOutcome, Never>, waiterID: UUID) {
+            self.task = task
+            self.waiters = [waiterID]
+        }
+
+        func addWaiter(_ id: UUID) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !abandoned else { return false }
+            waiters.insert(id)
+            return true
+        }
+
+        /// 返回 true 表示已无有效等待者，调用方应取消共享任务。
+        func removeWaiter(_ id: UUID, cancelIfEmpty: Bool) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard waiters.remove(id) != nil else { return false }
+            guard cancelIfEmpty, waiters.isEmpty else { return false }
+            abandoned = true
+            return true
+        }
+
+        var waiterCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return waiters.count
+        }
+    }
+
+    private var inFlightDownloads: [String: InFlightDownload] = [:]
     private var failedDownloadTimes: [String: (at: Date, ttl: TimeInterval)] = [:]
     private let permanentFailureTTL: TimeInterval = 600
     private let transientFailureTTL: TimeInterval = 20
@@ -69,33 +106,35 @@ actor CoverStore {
         guard !isRecentlyFailed(requestKey) else {
             return nil
         }
-        if let inFlight = inFlightDownloads[requestKey] {
-            let outcome = await withTaskCancellationHandler {
-                await inFlight.value
-            } onCancel: {
-                inFlight.cancel()
+        let waiterID = UUID()
+        let inFlight: InFlightDownload
+        if let existing = inFlightDownloads[requestKey], existing.addWaiter(waiterID) {
+            inFlight = existing
+        } else {
+            let task = Task { [remoteURL, remoteURLString, cacheKeySalt, requestHeaders, dataTransformer] in
+                await self.downloadAndCacheCover(
+                    remoteURL: remoteURL,
+                    remoteURLString: remoteURLString,
+                    cacheKeySalt: cacheKeySalt,
+                    requestHeaders: requestHeaders,
+                    dataTransformer: dataTransformer
+                )
             }
-            if Task.isCancelled { return nil }
-            if case .stored(let path) = outcome { return path }
-            return nil
+            inFlight = InFlightDownload(task: task, waiterID: waiterID)
+            inFlightDownloads[requestKey] = inFlight
         }
-
-        let task = Task { [remoteURL, remoteURLString, cacheKeySalt, requestHeaders, dataTransformer] in
-            await self.downloadAndCacheCover(
-                remoteURL: remoteURL,
-                remoteURLString: remoteURLString,
-                cacheKeySalt: cacheKeySalt,
-                requestHeaders: requestHeaders,
-                dataTransformer: dataTransformer
-            )
-        }
-        inFlightDownloads[requestKey] = task
         let outcome = await withTaskCancellationHandler {
-            await task.value
+            await inFlight.task.value
         } onCancel: {
-            task.cancel()
+            // 每个等待者的取消只移除自己；仍有其他等待者时共享下载继续完成。
+            if inFlight.removeWaiter(waiterID, cancelIfEmpty: true) {
+                inFlight.task.cancel()
+            }
         }
-        inFlightDownloads[requestKey] = nil
+        inFlight.removeWaiter(waiterID, cancelIfEmpty: false)
+        if inFlightDownloads[requestKey] === inFlight, inFlight.waiterCount == 0 {
+            inFlightDownloads[requestKey] = nil
+        }
         // 调用方取消不算下载失败：不写失败 TTL，直接返回 nil。
         if Task.isCancelled { return nil }
         switch outcome {
