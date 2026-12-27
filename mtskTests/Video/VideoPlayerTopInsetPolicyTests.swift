@@ -84,6 +84,8 @@ struct VideoPlayerTopInsetPolicyTests {
 
     @Test func stableZeroAfterNonZeroInSameWindowIsAdopted() {
         // 同一窗口先记住 59：临时 0 不动记忆，0 稳定满窗口后才归 0，确认这次返回 true。
+        // 刘海机隐藏状态栏造成的假 0 在探针层就补回刘海高度（ScreenCutoutTopInsetCache），
+        // 不会以 0 的形式进到这里；这里仍是外接屏 / iPad 分屏的真 0 语义。
         var memory = WindowPortraitInsetMemory()
         #expect(memory.record(sample(59, at: 0)))
         #expect(memory.rememberedTop == 59)
@@ -155,5 +157,62 @@ struct VideoPlayerTopInsetPolicyTests {
 
     @Test func portraitFullscreenKeepsTopInset() {
         #expect(VideoFullscreenPolicy.topSafeInset(mode: .portraitFullscreen, reported: 0, rememberedPortrait: 59) == 59)
+    }
+}
+
+/// 隐藏状态栏后窗口 top 报 0 的补救：按屏幕缓存物理刘海高度，竖屏采样时补回。
+@Suite("屏幕刘海高度缓存", .serialized)
+struct ScreenCutoutTopInsetCacheTests {
+    @Test func notchedScreenKeepsCutoutHeightWhenStatusBarHides() {
+        let screen = ObjectIdentifier(NSObject())
+        ScreenCutoutTopInsetCache.reset()
+        defer { ScreenCutoutTopInsetCache.reset() }
+        // 状态栏可见时观测到刘海高度 48（真机诊断：RecommendedBooksPage topInset=48）。
+        ScreenCutoutTopInsetCache.recordIfCutout(screenID: screen, windowTop: 48)
+        #expect(ScreenCutoutTopInsetCache.cutoutTop(forScreenID: screen) == 48)
+        // 视频页隐藏状态栏后窗口报 0：竖屏有效值补回 48，顶部留白不归零、标题不压状态栏。
+        #expect(ScreenCutoutTopInsetCache.effectiveTop(windowTop: 0, screenID: screen, isPortraitWindow: true) == 48)
+        // 窗口报出更大值时取较大者。
+        #expect(ScreenCutoutTopInsetCache.effectiveTop(windowTop: 59, screenID: screen, isPortraitWindow: true) == 59)
+        // 横屏不补：顶部让给左右刘海。
+        #expect(ScreenCutoutTopInsetCache.effectiveTop(windowTop: 0, screenID: screen, isPortraitWindow: false) == 0)
+    }
+
+    @Test func nonCutoutScreensKeepGenuineZero() {
+        let ipad = ObjectIdentifier(NSObject())
+        let noNotchPhone = ObjectIdentifier(NSObject())
+        let external = ObjectIdentifier(NSObject())
+        ScreenCutoutTopInsetCache.reset()
+        defer { ScreenCutoutTopInsetCache.reset() }
+        // iPad 状态栏 24、无刘海 iPhone 20：低于刘海阈值，不记下限。
+        ScreenCutoutTopInsetCache.recordIfCutout(screenID: ipad, windowTop: 24)
+        ScreenCutoutTopInsetCache.recordIfCutout(screenID: noNotchPhone, windowTop: 20)
+        #expect(ScreenCutoutTopInsetCache.cutoutTop(forScreenID: ipad) == 0)
+        #expect(ScreenCutoutTopInsetCache.cutoutTop(forScreenID: noNotchPhone) == 0)
+        // 隐藏状态栏后的 0 照常采纳，不会被当成假 0（外接屏 / 分屏 / iPad 不回归）。
+        #expect(ScreenCutoutTopInsetCache.effectiveTop(windowTop: 0, screenID: ipad, isPortraitWindow: true) == 0)
+        #expect(ScreenCutoutTopInsetCache.effectiveTop(windowTop: 0, screenID: noNotchPhone, isPortraitWindow: true) == 0)
+        #expect(ScreenCutoutTopInsetCache.effectiveTop(windowTop: 0, screenID: external, isPortraitWindow: true) == 0)
+    }
+
+    @Test func cutoutFloorIsPerScreen() {
+        let phone = ObjectIdentifier(NSObject())
+        let external = ObjectIdentifier(NSObject())
+        ScreenCutoutTopInsetCache.reset()
+        defer { ScreenCutoutTopInsetCache.reset() }
+        ScreenCutoutTopInsetCache.recordIfCutout(screenID: phone, windowTop: 48)
+        // 手机屏幕记 48；窗口被移到外接屏后是另一个屏幕身份，下限仍为 0。
+        #expect(ScreenCutoutTopInsetCache.effectiveTop(windowTop: 0, screenID: phone, isPortraitWindow: true) == 48)
+        #expect(ScreenCutoutTopInsetCache.effectiveTop(windowTop: 0, screenID: external, isPortraitWindow: true) == 0)
+    }
+
+    @Test func repeatedObservationsKeepMaximumCutoutHeight() {
+        let screen = ObjectIdentifier(NSObject())
+        ScreenCutoutTopInsetCache.reset()
+        defer { ScreenCutoutTopInsetCache.reset() }
+        ScreenCutoutTopInsetCache.recordIfCutout(screenID: screen, windowTop: 48)
+        // 旋转过渡里可能先出现更小的非 0（如 20），不能把已记下的刘海高度拉低。
+        ScreenCutoutTopInsetCache.recordIfCutout(screenID: screen, windowTop: 20)
+        #expect(ScreenCutoutTopInsetCache.cutoutTop(forScreenID: screen) == 48)
     }
 }

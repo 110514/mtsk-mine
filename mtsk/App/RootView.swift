@@ -664,6 +664,12 @@ struct RootView: View {
                 .ignoresSafeArea(.keyboard)
                 .onAppear {
                     syncDrawerState(menuWidth: menuWidth)
+                    // 根视图状态栏可见：趁窗口 top 还是真实值时记下本屏幕的物理刘海高度，
+                    // 视频页隐藏状态栏后窗口报 0 时用它补回（见 ScreenCutoutTopInsetCache）。
+                    ScreenCutoutTopInsetCache.syncFromKeyWindow()
+                }
+                .onChangeCompat(of: geo.safeAreaInsets.top) { _ in
+                    ScreenCutoutTopInsetCache.syncFromKeyWindow()
                 }
                 .onChangeCompat(of: menuWidth) { updated in
                     syncDrawerState(menuWidth: updated)
