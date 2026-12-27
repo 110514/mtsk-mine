@@ -18,6 +18,8 @@ final class BookshelfDrawerPolicyTests: XCTestCase {
         XCTAssertEqual(BookshelfDrawerPolicy.progress(offset: 120, menuWidth: 0), 0)
     }
 
+    /// 起点门控（与方向锁定分开）：书架整页可起手；其余首页只有非保留区或左缘 40pt 内可起手，
+    /// 保留区（横向列表、图表等）上的右滑留给控件本身；抽屉已打开时任意位置都能拖回。
     func testHomeSwipeAllowsCenterAndPreservesInteractiveRegionsOutsideShelf() {
         XCTAssertTrue(BookshelfDrawerPolicy.allowsHorizontalDragStart(
             page: .bookshelf, drawerOffset: 0, startX: 190, inReservedArea: true
@@ -81,59 +83,55 @@ final class BookshelfDrawerPolicyTests: XCTestCase {
         )
     }
 
+    /// 方向锁定只依据位移与阻塞门；起点策略由 `allowsHorizontalDragStart` 承担（见上一个用例）。
+    /// 两个阶段相互独立：抽屉关闭时任意位置起手都能右滑拉出，只有落在横向滚动区等保留区域才由起点门控拦下，
+    /// 因此这里不再接收 `startX`，也不断言「非左缘一律拒绝」。
     func testClassifyDrawerDragLocksDirectionAndRespectsGate() {
-        // 关闭状态：左缘起手、右滑主导且纵向分量不大才拉起抽屉。
+        // 关闭状态：右滑主导且纵向分量不大 → 横向。
         XCTAssertEqual(
             BookshelfDrawerPolicy.classifyDrawerDrag(
-                drawerOffset: 0, translation: CGSize(width: 24, height: 8), isBlockingDrawer: false, startX: 20
+                drawerOffset: 0, translation: CGSize(width: 24, height: 8), isBlockingDrawer: false
             ),
             .horizontal
-        )
-        // 不在左缘起手（抽屉关闭）：右滑不拉起抽屉，留给页面本身。
-        XCTAssertEqual(
-            BookshelfDrawerPolicy.classifyDrawerDrag(
-                drawerOffset: 0, translation: CGSize(width: 24, height: 8), isBlockingDrawer: false, startX: 120
-            ),
-            .vertical
         )
         // 关闭状态左滑留给书籍行原生操作。
         XCTAssertEqual(
             BookshelfDrawerPolicy.classifyDrawerDrag(
-                drawerOffset: 0, translation: CGSize(width: -24, height: 8), isBlockingDrawer: false, startX: 20
+                drawerOffset: 0, translation: CGSize(width: -24, height: 8), isBlockingDrawer: false
             ),
             .vertical
         )
         // 纵向主导：让给滚动视图。
         XCTAssertEqual(
             BookshelfDrawerPolicy.classifyDrawerDrag(
-                drawerOffset: 0, translation: CGSize(width: 12, height: 12), isBlockingDrawer: false, startX: 20
+                drawerOffset: 0, translation: CGSize(width: 12, height: 12), isBlockingDrawer: false
             ),
             .vertical
         )
         // 位移不足最小判定距离：方向未定。
         XCTAssertEqual(
             BookshelfDrawerPolicy.classifyDrawerDrag(
-                drawerOffset: 0, translation: CGSize(width: 6, height: 2), isBlockingDrawer: false, startX: 20
+                drawerOffset: 0, translation: CGSize(width: 6, height: 2), isBlockingDrawer: false
             ),
             .undecided
         )
         // 书籍行展开或正在左滑：整次触摸都不拉起抽屉。
         XCTAssertEqual(
             BookshelfDrawerPolicy.classifyDrawerDrag(
-                drawerOffset: 0, translation: CGSize(width: 40, height: 2), isBlockingDrawer: true, startX: 20
+                drawerOffset: 0, translation: CGSize(width: 40, height: 2), isBlockingDrawer: true
             ),
             .vertical
         )
-        // 已打开：只有左滑能收回，右滑不响应（起点不受左缘限制）。
+        // 已打开：只有左滑能收回，右滑不响应。
         XCTAssertEqual(
             BookshelfDrawerPolicy.classifyDrawerDrag(
-                drawerOffset: 200, translation: CGSize(width: -24, height: 4), isBlockingDrawer: false, startX: 260
+                drawerOffset: 200, translation: CGSize(width: -24, height: 4), isBlockingDrawer: false
             ),
             .horizontal
         )
         XCTAssertEqual(
             BookshelfDrawerPolicy.classifyDrawerDrag(
-                drawerOffset: 200, translation: CGSize(width: 24, height: 4), isBlockingDrawer: false, startX: 260
+                drawerOffset: 200, translation: CGSize(width: 24, height: 4), isBlockingDrawer: false
             ),
             .vertical
         )
