@@ -36,6 +36,37 @@ final class TTSProfileStore: ObservableObject {
     private static let legacyCustomHTTPProfileID = UUID(uuidString: "10000000-0000-0000-0000-000000000099")!
     private static let legacyCustomHTTPExternalID = "legacy-custom-http-tts"
 
+    /// 单条配置的解码容器：未知 kind / 字段不兼容只让这一条解码失败，不拖垮整份数组。
+    private struct LossyDecodedProfile: Decodable {
+        let profile: TTSProviderProfile?
+
+        init(from decoder: Decoder) throws {
+            profile = try? TTSProviderProfile(from: decoder)
+        }
+    }
+
+    /// 逐条解码已存配置。
+    /// - Returns: nil 表示整份数据不可读（损坏 / 不是数组）；否则返回成功解码的条目与被跳过的条目数。
+    ///   被跳过的条目通常是更新版本新增的未知 kind，调用方不得用内存结果覆写磁盘原文。
+    private static func decodeStoredProfilesLossy(
+        _ data: Data
+    ) -> (profiles: [TTSProviderProfile], skipped: Int)? {
+        guard let wrapped = try? JSONDecoder().decode([LossyDecodedProfile].self, from: data) else {
+            return nil
+        }
+        let profiles = wrapped.compactMap(\.profile)
+        return (profiles, wrapped.count - profiles.count)
+    }
+
+    /// 新装 / 存储不可读时的内置预设（系统语音排第一，开箱即用）。
+    private static let builtInSeedProfiles: [TTSProviderProfile] = [
+        .defaultSystem,
+        .defaultMiMo,
+        .defaultMiniMax,
+        .defaultDoubao,
+        .defaultOpenAI
+    ]
+
     private let defaults: UserDefaults
     private let session: ReadAloudSessionStore?
     private let archiveInstaller: VoicePackArchiveInstaller
@@ -233,24 +264,36 @@ final class TTSProfileStore: ObservableObject {
         self.officialServiceConfiguredProvider = officialServiceConfiguredProvider
 
         var loaded: [TTSProviderProfile] = []
-        if let data = defaults.data(forKey: Key.profiles),
-           let decoded = try? JSONDecoder().decode([TTSProviderProfile].self, from: data),
-           !decoded.isEmpty {
-            loaded = decoded
-            for i in 0..<loaded.count {
-                if loaded[i].kind == .mimo && (loaded[i].endpoint.contains("api.mimo.mi.com") || loaded[i].endpoint.isEmpty) {
-                    loaded[i].endpoint = "https://api.xiaomimimo.com/v1/chat/completions"
+        // 已存配置有条目没能解码（未知 kind / 字段损坏）或整份不可读时，
+        // 本次启动保留磁盘原文不覆写，避免旧版本把新版本写入的配置抹成默认预设。
+        var preserveStoredProfilesOnDisk = false
+        if let data = defaults.data(forKey: Key.profiles) {
+            if let decoded = Self.decodeStoredProfilesLossy(data) {
+                if !decoded.profiles.isEmpty {
+                    loaded = decoded.profiles
+                    // 有条目因未知 kind / 字段损坏被跳过：内存用已知条目，磁盘原文保留。
+                    preserveStoredProfilesOnDisk = decoded.skipped > 0
+                    for i in 0..<loaded.count {
+                        if loaded[i].kind == .mimo && (loaded[i].endpoint.contains("api.mimo.mi.com") || loaded[i].endpoint.isEmpty) {
+                            loaded[i].endpoint = "https://api.xiaomimimo.com/v1/chat/completions"
+                        }
+                    }
+                } else if decoded.skipped == 0 {
+                    // 存的是空数组：按旧行为回落到内置预设并落盘。
+                    loaded = Self.builtInSeedProfiles
+                } else {
+                    // 全部条目都来自更新版本的未知 kind：内存先用内置预设兜底，磁盘原文保留。
+                    preserveStoredProfilesOnDisk = true
+                    loaded = Self.builtInSeedProfiles
                 }
+            } else {
+                // 整份数据读不出来（损坏 / 不是数组）：内存先用内置预设兜底，磁盘原文保留。
+                preserveStoredProfilesOnDisk = true
+                loaded = Self.builtInSeedProfiles
             }
         } else {
             // Built-in presets (System default first for out-of-the-box operation)
-            loaded = [
-                .defaultSystem,
-                .defaultMiMo,
-                .defaultMiniMax,
-                .defaultDoubao,
-                .defaultOpenAI
-            ]
+            loaded = Self.builtInSeedProfiles
         }
         if !defaults.bool(forKey: Key.systemVoiceMigrated),
            let voice = defaults.string(forKey: Key.legacySystemVoice), !voice.isEmpty,
@@ -298,7 +341,9 @@ final class TTSProfileStore: ObservableObject {
             self.enablePrefetch = true
         }
 
-        saveProfilesToDisk()
+        if !preserveStoredProfilesOnDisk {
+            saveProfilesToDisk()
+        }
         defaults.set(true, forKey: Key.systemVoiceMigrated)
         if legacyMigration.completed {
             defaults.set(true, forKey: Key.legacySpeechMigrated)
