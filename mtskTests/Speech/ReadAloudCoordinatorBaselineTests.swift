@@ -14,12 +14,18 @@ struct ReadAloudCoordinatorBaselineTests {
     private actor SynthesisGate {
         private var isOpen = false
         private var waiters: [CheckedContinuation<Void, Never>] = []
+        private var activeWaiters = 0
+
+        /// 当前已进入闸门并挂起的 responder 数量，用来确认首个请求确实停在 Provider 内。
+        var waitingCount: Int { activeWaiters }
 
         func wait() async {
             if isOpen { return }
+            activeWaiters += 1
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 waiters.append(continuation)
             }
+            activeWaiters -= 1
         }
 
         func open() {
@@ -28,6 +34,17 @@ struct ReadAloudCoordinatorBaselineTests {
             waiters.removeAll()
             for waiter in pending { waiter.resume() }
         }
+    }
+
+    /// 标记第二个调用已经启动，供用例确认它已进入调度（不依赖固定睡眠作为证明）。
+    private actor StartSignal {
+        private var started = false
+
+        func markStarted() {
+            started = true
+        }
+
+        var hasStarted: Bool { started }
     }
 
     /// 在 `ControlledTTSProvider` 之上补充导演指令解析的装饰器：
@@ -120,6 +137,20 @@ struct ReadAloudCoordinatorBaselineTests {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if condition() { return }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        Issue.record("等待超时：\(description)")
+    }
+
+    /// 轮询等待异步条件成立；超时记录 issue，避免测试静默挂起。
+    private func waitUntilAsync(
+        timeout: TimeInterval = 5.0,
+        _ description: String,
+        condition: () async -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if await condition() { return }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
         Issue.record("等待超时：\(description)")
@@ -235,6 +266,7 @@ struct ReadAloudCoordinatorBaselineTests {
         })
         let profile = makeProfile(voice: "voice-a")
         let segment = makeSegment(id: "seg-0", text: "第一句话。")
+        let plan = ReadAloudCoordinator.synthesisPlan(for: segment, profile: profile, provider: provider)
 
         let firstTask = Task {
             try await coordinator.loadPlayableAudio(
@@ -242,14 +274,31 @@ struct ReadAloudCoordinatorBaselineTests {
             )
         }
         await waitUntil("首个合成请求进入 Provider") { provider.synthesisCount == 1 }
+        await waitUntilAsync("首个合成请求挂起在闸门") {
+            let count = await gate.waitingCount
+            return count == 1
+        }
 
+        let secondStarted = StartSignal()
         let secondTask = Task {
-            try await coordinator.loadPlayableAudio(
+            await secondStarted.markStarted()
+            return try await coordinator.loadPlayableAudio(
                 for: segment, profile: profile, provider: provider, sessionGeneration: 1
             )
         }
-        // 给第二个调用足够时间进入协调器的在途检查。
-        try? await Task.sleep(nanoseconds: 120_000_000)
+        await waitUntilAsync("第二个调用已启动") {
+            let started = await secondStarted.hasStarted
+            return started
+        }
+        // 给第二个调用调度窗口进入协调器的在途检查；闸门未放开，首个任务不会完成。
+        // 是否真的命中在途分支由下方 audioData 断言证明：若第二个调用在首个任务落盘后
+        // 才进入，resolveAudio 会命中磁盘缓存并返回空 audioData（readCachedData: false），
+        // 断言会失败而不是假通过。
+        for _ in 0..<50 { await Task.yield() }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(provider.synthesisCount == 1)
+        let gateWaitingCount = await gate.waitingCount
+        #expect(gateWaitingCount == 1)
         await gate.open()
 
         let first = try await firstTask.value
@@ -259,7 +308,11 @@ struct ReadAloudCoordinatorBaselineTests {
             Issue.record("两个调用都应得到音频结果")
             return
         }
+        #expect(firstArtifact.audioData == Self.opaqueAudioBytes)
+        #expect(secondArtifact.audioData == Self.opaqueAudioBytes)
         #expect(firstArtifact.fileURL == secondArtifact.fileURL)
+        #expect(firstArtifact.fileURL != nil)
+        #expect(temporaryCache.cache.cachedAudioURL(for: plan.cacheKey, format: plan.request.format) == firstArtifact.fileURL)
     }
 
     @Test func severeAnomalyDirectorAudioRetriesBasicOnceAndCachesUnderBasicKey() async throws {
