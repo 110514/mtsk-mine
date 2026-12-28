@@ -4060,7 +4060,7 @@ extension View {
         backButtonAccessibilityIdentifier: String? = nil
     ) -> some View {
         // 模态弹窗根页（`isNavigationRoot && !keepsInvisibleBarOnRoot`）照旧真隐藏。
-        // 首页根栈（`keepsInvisibleBarOnRoot == true`）在 iOS 26+ 保持导航栏挂载（全透明不接触摸、固定退回栏高），
+        // 首页根栈（`keepsInvisibleBarOnRoot == true`）在 iOS 26+ 保持导航栏挂载（全透明不接触摸、仅退回实际占用的栏高），
         // 使一级 → 二级推入与二级 → 三级同走 `isNavigationBarHidden: false → false`，避免 iOS 27 重建顶栏引起整栏闪动。
         // compiler(>=6.2)：scrollEdgeEffectHidden 是 iOS 26 新 API，旧版 Xcode 应急出包时走下面的分支。
         #if compiler(>=6.2)

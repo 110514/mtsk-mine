@@ -317,40 +317,36 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
                     let baselineTop = originalAdditionalTop ?? 0
                     let bar = navigation.navigationBar
                     let barHeight = navigation.isNavigationBarHidden ? 0 : bar.bounds.height
-                    if isNavigationRoot {
-                        // 首页根页始终占满屏幕且会随抽屉缩放 transform 改变窗口坐标，
-                        // 直接按系统导航栏自身高度退回安全区，不受抽屉缩放影响。
-                        target = baselineTop - barHeight
-                    } else {
-                        // UIKit clamps safeAreaInsets at zero. When our negative
-                        // compensation clamped the page's top inset to zero (for
-                        // example when a modal sheet or status-bar transition
-                        // strips the status-bar inset), temporarily restore the
-                        // baseline so UIKit exposes the true uncompensated inset.
-                        if page.view.safeAreaInsets.top <= 0, insets.top < 0 {
-                            insets.top = 0
-                            page.additionalSafeAreaInsets = insets
-                            page.view.layoutIfNeeded()
-                        }
-                        let pageMinYInWindow = max(0, page.view.convert(page.view.bounds, to: window).minY - window.bounds.minY)
-                        let physicalTop = max(0, effectiveWindowTop - pageMinYInWindow)
-                        let systemSafeAreaTop = page.view.safeAreaInsets.top - insets.top
-                        let compensation: CGFloat
-                        if systemSafeAreaTop <= 0 {
-                            compensation = 0
-                        } else {
-                            // When a modal sheet or transient status-bar update strips the
-                            // status-bar inset from `page.view` while `page.view` still sits
-                            // at the top of the window (`systemSafeAreaTop == barHeight`),
-                            // keep the physical status-bar clearance instead of subtracting
-                            // `barHeight` and collapsing `page.view.safeAreaInsets.top` to 0.
-                            let maxPositiveCompensation = (!navigation.isNavigationBarHidden && pageMinYInWindow < effectiveWindowTop)
-                                ? max(0, physicalTop - barHeight)
-                                : 0
-                            compensation = max(-barHeight, min(maxPositiveCompensation, physicalTop - systemSafeAreaTop))
-                        }
-                        target = baselineTop + compensation
+                    // UIKit clamps safeAreaInsets at zero. When our negative
+                    // compensation clamped the page's top inset to zero (for
+                    // example when a modal sheet or status-bar transition
+                    // strips the status-bar inset), temporarily restore the
+                    // baseline so UIKit exposes the true uncompensated inset.
+                    if page.view.safeAreaInsets.top <= 0, insets.top < 0 {
+                        insets.top = 0
+                        page.additionalSafeAreaInsets = insets
+                        page.view.layoutIfNeeded()
                     }
+                    // 根页随抽屉缩放，不能使用变换后的坐标。按实际安全区退回栏高，
+                    // 避免嵌套的宿主没有为导航栏预留空间时扣掉状态栏。
+                    let pageMinYInWindow = isNavigationRoot ? 0 : max(0, page.view.convert(page.view.bounds, to: window).minY - window.bounds.minY)
+                    let physicalTop = max(0, effectiveWindowTop - pageMinYInWindow)
+                    let systemSafeAreaTop = page.view.safeAreaInsets.top - insets.top
+                    let compensation: CGFloat
+                    if systemSafeAreaTop <= 0 {
+                        compensation = 0
+                    } else {
+                        // When a modal sheet or transient status-bar update strips the
+                        // status-bar inset from `page.view` while `page.view` still sits
+                        // at the top of the window (`systemSafeAreaTop == barHeight`),
+                        // keep the physical status-bar clearance instead of subtracting
+                        // `barHeight` and collapsing `page.view.safeAreaInsets.top` to 0.
+                        let maxPositiveCompensation = (!navigation.isNavigationBarHidden && pageMinYInWindow < effectiveWindowTop)
+                            ? max(0, physicalTop - barHeight)
+                            : 0
+                        compensation = max(-barHeight, min(maxPositiveCompensation, physicalTop - systemSafeAreaTop))
+                    }
+                    target = baselineTop + compensation
                 }
                 if let target, abs(insets.top - target) > 0.5 {
                     insets.top = target
