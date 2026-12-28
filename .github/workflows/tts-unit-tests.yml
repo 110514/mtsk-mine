@@ -5,16 +5,16 @@ name: TTS unit tests
 # 所以单测验证走这里。
 #
 # 触发：
-# - 同一仓库内指向 main 的 PR，改动 TTS 相关路径时自动运行；
-# - push 到 main 或 refactor/tts-* 分支时运行（用于在 fork 仓库里验证单测，
-#   因为从 fork 向上游提 PR 时，上游不会加载 PR 里新增的 workflow 文件）；
+# - 指向 main 的 PR，改动 TTS 相关路径时自动运行。pull_request 事件会使用 PR
+#   合并提交里的 workflow，因此从 fork 提 PR 时上游同样会运行，不需要在 fork
+#   分支 push 上再触发一次（否则 fork 与上游会重复跑两条）；
+# - push 到 main 时运行，作为合入后的回归；
 # - Actions 页手动 Run workflow。
 
 on:
   push:
     branches:
       - main
-      - 'refactor/tts-*'
     paths:
       - 'mtsk/Core/Speech/**'
       - 'mtsk/Presentation/Speech/**'
