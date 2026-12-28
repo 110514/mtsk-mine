@@ -76,7 +76,17 @@ jobs:
           TEST_FILTER: ${{ inputs.test_filter }}
         run: |
           set -o pipefail
-          DEST='platform=iOS Simulator,name=iPhone SE (3rd generation)'
+          # runner 镜像里的模拟器型号会变（例如 macos-26 上没有 iPhone SE 3），
+          # 所以不写死机型，直接取当前机器上第一个可用的 iPhone 模拟器。
+          SIM_UDID=$(xcrun simctl list devices available \
+            | sed -nE 's/^[[:space:]]+iPhone[^(]*\(([0-9A-Fa-f-]+)\).*/\1/p' \
+            | head -1)
+          if [ -z "$SIM_UDID" ]; then
+            echo "No available iPhone simulator found:"
+            xcrun simctl list devices available
+            exit 1
+          fi
+          DEST="platform=iOS Simulator,id=$SIM_UDID"
           FILTER="${TEST_FILTER:-mtskTests}"
           echo "Running: $FILTER on $DEST"
           xcodebuild test \
