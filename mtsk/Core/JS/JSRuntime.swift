@@ -51,6 +51,9 @@ struct JSRuntimeEvaluationHooks {
     /// HttpTTS `loginCheckJs` generic synchronous WebSocket hook (`java.webSocket`).
     /// Takes a JSON request string and returns a JSON result string.
     let javaWebSocket: ((String) throws -> String)?
+    /// HttpTTS `loginCheckJs` base64 audio override hook (`java.setResponseBase64`).
+    /// Only set during HTTP TTS synthesis; nil elsewhere so the call fails closed.
+    let javaSetResponseBase64: ((String, String?) throws -> Void)?
     /// Batch content context (Android BatchContentContext) for `java.cacheContent`.
     let batchContext: BatchContentContext?
 
@@ -68,6 +71,7 @@ struct JSRuntimeEvaluationHooks {
         sourceLogin: (() throws -> Void)? = nil,
         javaGetResponse: (([String: String]) throws -> [String: Any])? = nil,
         javaWebSocket: ((String) throws -> String)? = nil,
+        javaSetResponseBase64: ((String, String?) throws -> Void)? = nil,
         batchContext: BatchContentContext? = nil
     ) {
         self.runtimeParams = runtimeParams
@@ -83,6 +87,7 @@ struct JSRuntimeEvaluationHooks {
         self.sourceLogin = sourceLogin
         self.javaGetResponse = javaGetResponse
         self.javaWebSocket = javaWebSocket
+        self.javaSetResponseBase64 = javaSetResponseBase64
         self.batchContext = batchContext
     }
 }
@@ -1458,6 +1463,26 @@ final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
             }
         }
         context.setObject(nativeJavaWebSocket, forKeyedSubscript: "_nativeJavaWebSocket" as NSString)
+        // Returns nil on success, or the failure text for the JavaScript
+        // wrapper to throw, like the source-login bridge above.
+        let nativeJavaSetResponseBase64: @convention(block) (JSValue?, JSValue?) -> String? = { [weak self] base64Value, contentTypeValue in
+            guard let self, let context = JSContext.current() else {
+                return "java.setResponseBase64 is unavailable in this evaluation"
+            }
+            guard let javaSetResponseBase64 = self.currentEvaluationHooks(for: context)?.javaSetResponseBase64 else {
+                return "java.setResponseBase64 is unavailable in this evaluation"
+            }
+            let base64 = self.bridgeString(base64Value) ?? ""
+            let contentType = self.bridgeString(contentTypeValue)
+            do {
+                try javaSetResponseBase64(base64, contentType)
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        context.setObject(nativeJavaSetResponseBase64, forKeyedSubscript: "_nativeJavaSetResponseBase64" as NSString)
+
     }
 
     private static let pooledContextCleanupFactoryScript = """
