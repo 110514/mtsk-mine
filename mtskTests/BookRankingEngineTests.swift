@@ -98,7 +98,7 @@ final class BookRankingEngineTests: XCTestCase {
     func testExposureDecayAndCooldown() {
         let now = Date()
         let stale = makeItem(0, category: "玄幻", weight: 60, bookName: "常曝光", author: "甲")
-        let fresh = makeItem(1, category: "科幻", weight: 50, bookName: "新面孔", author: "乙")
+        let fresh = makeItem(1, category: "科幻", weight: 50, sourceID: "fresh-source", bookName: "新面孔", author: "乙")
         var feedback = RecommendationFeedback.empty
         feedback.exposures[BookRankingEngine.feedbackKey(for: stale)] =
             RecommendationExposure(count: 5, lastExposedAt: now, clicked: false)
@@ -134,7 +134,7 @@ final class BookRankingEngineTests: XCTestCase {
         profile.genreWeights = ["玄幻": 5.0]
         profile.representativeTitles = ["已读书"]
         let disliked = makeItem(0, category: "玄幻", weight: 50, bookName: "同作者新书", author: "讨厌的作者")
-        let other = makeItem(1, category: "玄幻", weight: 50, bookName: "别人新书", author: "其他作者")
+        let other = makeItem(1, category: "玄幻", weight: 50, sourceID: "another-source", bookName: "别人新书", author: "其他作者")
         var feedback = RecommendationFeedback.empty
         feedback.negativeAuthors["讨厌的作者"] = now
 
@@ -381,6 +381,13 @@ final class BookRankingEngineTests: XCTestCase {
         )
         XCTAssertFalse(cold.contains { $0.lane == .personalized })
         XCTAssertTrue(cold.contains { $0.lane == .explore })
+        for rotation in -8...8 {
+            let routes = RecommendationKeywordPlanner.planRoutes(
+                profile: nil, historyKeywords: ["都市"], historyCount: 0, rotation: rotation
+            )
+            XCTAssertTrue(routes.contains { $0.lane == .explore })
+            XCTAssertEqual(Set(routes.map(\.keyword)).count, routes.count)
+        }
 
         var profile = UserTasteProfile()
         profile.genreWeights = ["玄幻": 5.0]

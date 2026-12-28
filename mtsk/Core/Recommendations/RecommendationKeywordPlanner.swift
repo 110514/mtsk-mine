@@ -68,7 +68,7 @@ enum RecommendationKeywordPlanner {
             if let history = historyKeywords.first {
                 routes.append(RecommendationRecallRoute(lane: .popular, keyword: history))
             }
-            if let explore = exploreGenre(profile: profile, rotation: rotation) {
+            if let explore = exploreGenre(profile: profile, rotation: rotation, excluding: routes) {
                 routes.append(RecommendationRecallRoute(lane: .explore, keyword: explore))
             }
         case .seed:
@@ -84,7 +84,7 @@ enum RecommendationKeywordPlanner {
             if let popular = rotatedFallback(rotation: rotation, count: 1).first {
                 routes.append(RecommendationRecallRoute(lane: .popular, keyword: popular))
             }
-            if let explore = exploreGenre(profile: profile, rotation: rotation) {
+            if let explore = exploreGenre(profile: profile, rotation: rotation, excluding: routes) {
                 routes.append(RecommendationRecallRoute(lane: .explore, keyword: explore))
             }
         case .full:
@@ -103,7 +103,7 @@ enum RecommendationKeywordPlanner {
             if let popular = rotatedFallback(rotation: rotation, count: 1).first {
                 routes.append(RecommendationRecallRoute(lane: .popular, keyword: popular))
             }
-            if let explore = exploreGenre(profile: profile, rotation: rotation) {
+            if let explore = exploreGenre(profile: profile, rotation: rotation, excluding: routes) {
                 routes.append(RecommendationRecallRoute(lane: .explore, keyword: explore))
             }
         }
@@ -123,8 +123,8 @@ enum RecommendationKeywordPlanner {
     }
 
     /// 换口味探索题材：画像未覆盖的题材桶，按 rotation 轮换。
-    private static func exploreGenre(profile: UserTasteProfile?, rotation: Int) -> String? {
-        let known = Set(profile?.genreWeights.keys ?? [:].keys)
+    private static func exploreGenre(profile: UserTasteProfile?, rotation: Int, excluding routes: [RecommendationRecallRoute]) -> String? {
+        let known = Set(profile?.genreWeights.keys ?? [:].keys).union(routes.map { $0.keyword.trimmingCharacters(in: .whitespacesAndNewlines) })
         let pool = BookRecommendationGenre.all.map(\.name).filter { !known.contains($0) }
         guard !pool.isEmpty else { return nil }
         return pool[((rotation % pool.count) + pool.count) % pool.count]
