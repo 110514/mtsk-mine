@@ -588,6 +588,28 @@ struct TTSProviderSynthesisContractTests {
         await expectServiceError(.emptyAudioData) { try await provider.synthesize(request) }
     }
 
+    // MARK: - H03 共享发送入口
+
+    @Test
+    func transportRejectsNonHTTPResponse() {
+        let url = URL(string: "https://stub.example/tts")!
+        let plainResponse = URLResponse(
+            url: url,
+            mimeType: "audio/mpeg",
+            expectedContentLength: 4,
+            textEncodingName: nil
+        )
+        do {
+            _ = try TTSHTTPTransport.validated(data: Data([0x01, 0x02, 0x03, 0x04]), response: plainResponse)
+            Issue.record("非 HTTP 响应应抛出 networkFailure")
+        } catch let error as TTSServiceError {
+            #expect(error == .networkFailure("无效的 HTTP 响应"))
+            #expect(error.errorDescription == "TTS 网络请求失败: 无效的 HTTP 响应")
+        } catch {
+            Issue.record("应抛出 TTSServiceError，实际 \(error)")
+        }
+    }
+
     @Test
     func underlyingNetworkErrorsPropagateUnchanged() async throws {
         let stub = SynthesisStub()
