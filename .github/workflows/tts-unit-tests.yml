@@ -3,9 +3,26 @@ name: TTS unit tests
 # 在 GitHub 的 macOS runner 上编译并运行单元测试（mtskTests）。
 # Windows + xcross 不能跑单测（测试 target 会被跳过、模拟器只编译不运行），
 # 所以单测验证走这里。
-# 触发：PR 改动 TTS 相关路径时自动运行；合并到 main 后也可在 Actions 页手动 Run workflow。
+#
+# 触发：
+# - 同一仓库内指向 main 的 PR，改动 TTS 相关路径时自动运行；
+# - push 到 main 或 refactor/tts-* 分支时运行（用于在 fork 仓库里验证单测，
+#   因为从 fork 向上游提 PR 时，上游不会加载 PR 里新增的 workflow 文件）；
+# - Actions 页手动 Run workflow。
 
 on:
+  push:
+    branches:
+      - main
+      - 'refactor/tts-*'
+    paths:
+      - 'mtsk/Core/Speech/**'
+      - 'mtsk/Presentation/Speech/**'
+      - 'mtsk/App/ListeningActivityController.swift'
+      - 'mtskTests/Speech/**'
+      - 'mtskTests/ReadAloudPositionChoiceTests.swift'
+      - 'mtsk.xcodeproj/**'
+      - '.github/workflows/tts-unit-tests.yml'
   pull_request:
     branches: [main]
     paths:
@@ -15,6 +32,7 @@ on:
       - 'mtskTests/Speech/**'
       - 'mtskTests/ReadAloudPositionChoiceTests.swift'
       - 'mtsk.xcodeproj/**'
+      - '.github/workflows/tts-unit-tests.yml'
   workflow_dispatch:
     inputs:
       ref:
@@ -30,7 +48,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: tts-unit-tests-${{ github.event.pull_request.number || inputs.ref }}
+  group: tts-unit-tests-${{ github.event.pull_request.number || inputs.ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -41,7 +59,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          # pull_request 时留空：默认检出合并提交，验证的是"合入后"的结果。
+          # 手动触发时用输入的 ref；push / pull_request 时留空，默认检出触发它的提交/合并提交。
           ref: ${{ inputs.ref || '' }}
           persist-credentials: false
 
