@@ -87,4 +87,50 @@ final class LegadoBookHelpFormatterTests: XCTestCase {
             "张三"
         )
     }
+
+    /// Custom elements whose names merely start with a non-content tag
+    /// name (`<style-card>` etc.) are ordinary markup: only the tags are
+    /// stripped, the visible text inside stays.
+    func testHyphenatedCustomElementsKeepVisibleText() {
+        XCTAssertEqual(
+            LegadoBookHelpFormatter.author("<style-card>作者：张三</style-card>"),
+            "张三"
+        )
+        XCTAssertEqual(
+            LegadoBookHelpFormatter.intro(
+                "<style>.card{color:red}</style><style-card>简介正文。</style-card>"
+            ),
+            "简介正文。"
+        )
+        for tag in ["script-card", "head-card", "title-card", "noscript-card", "template-card"] {
+            XCTAssertEqual(
+                LegadoBookHelpFormatter.intro("<\(tag)>简介正文。</\(tag)>"),
+                "简介正文。",
+                tag
+            )
+        }
+    }
+
+    /// Omitting `</head>` before `<body>` is valid HTML; the head block
+    /// ends there instead of swallowing the whole intro.
+    func testIntroHeadWithOmittedCloseTagKeepsBodyText() {
+        let raw = "<html><head><title>页面标题</title>"
+            + "<style>.card{color:red}</style>"
+            + "<body class=\"card\">简介正文。</body></html>"
+        let intro = LegadoBookHelpFormatter.intro(raw)
+        XCTAssertFalse(intro.contains("页面标题"), intro)
+        XCTAssertFalse(intro.contains("color:red"), intro)
+        XCTAssertTrue(intro.contains("简介正文。"), intro)
+    }
+
+    /// An unclosed `head` with no `body` after it must not swallow the
+    /// visible text; its `title`/`style` contents are still removed.
+    func testIntroUnclosedHeadWithoutBodyKeepsVisibleText() {
+        let raw = "<head><title>页面标题</title>"
+            + "<style>.a{color:red}</style>简介正文。"
+        let intro = LegadoBookHelpFormatter.intro(raw)
+        XCTAssertFalse(intro.contains("页面标题"), intro)
+        XCTAssertFalse(intro.contains("color:red"), intro)
+        XCTAssertTrue(intro.contains("简介正文。"), intro)
+    }
 }

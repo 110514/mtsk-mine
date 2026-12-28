@@ -12,10 +12,21 @@ enum LegadoBookHelpFormatter {
     /// Whole non-content blocks, including their contents. Some sources
     /// return the intro as a styled HTML card (`<style>…</style>` plus body
     /// markup); stripping only the tags would leave the CSS itself behind as
-    /// visible text. An unclosed block runs to the end of the string, the
-    /// same way a browser would treat the remainder as block content.
+    /// visible text. The tag name must end at whitespace, `/` or `>`: a
+    /// `\b` boundary would also match the hyphen in a custom element such
+    /// as `<style-card>`, deleting its visible text. An unclosed block runs
+    /// to the end of the string, the same way a browser would treat the
+    /// remainder as raw-text block content. `title` is included so head
+    /// contents cannot leak when `head` itself is left unclosed (below).
     private static let nonContentBlockPattern =
-        #"(?is)<(style|script|head|noscript|template)\b[^>]*>.*?(?:</\1\s*>|$)"#
+        #"(?is)<(style|script|title|noscript|template)(?=[\s/>])[^>]*>.*?(?:</\1(?=[\s/>])[^>]*>|$)"#
+    /// `head` ends implicitly where `body` begins, so an omitted `</head>`
+    /// must not swallow the intro: the block stops at `</head>` or just
+    /// before `<body…>`, and an unclosed `head` with no `body` after it is
+    /// not stripped as a block at all (its `style`/`title` contents are
+    /// removed by the pattern above, visible text after it is kept).
+    private static let headBlockPattern =
+        #"(?is)<head(?=[\s/>])[^>]*>.*?(?:</head(?=[\s/>])[^>]*>|(?=<body(?=[\s/>])))"#
 
     /// Mirrors `BookHelp.formatBookAuthor`, plus HTML tag/entity cleanup:
     /// some sources return `<b>nick</b>` style author fields.
@@ -51,8 +62,14 @@ enum LegadoBookHelpFormatter {
     }
 
     private static func stripNonContentBlocks(_ raw: String) -> String {
+        // Non-content blocks first: a `</head>` or `<body>` string inside
+        // CSS/JS must not terminate the head block early.
         raw.replacingOccurrences(
             of: nonContentBlockPattern,
+            with: "",
+            options: .regularExpression
+        ).replacingOccurrences(
+            of: headBlockPattern,
             with: "",
             options: .regularExpression
         )
