@@ -47,6 +47,60 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
     private final class RetryCapture: @unchecked Sendable {
         var response: HTTPURLResponse?
         var data: Data?
+        /// Audio supplied by `java.setResponseBase64` in `loginCheckJs`
+        /// (Android HttpTTS compatibility, e.g. MiMo JSON + base64 audio).
+        /// When set it is the final payload: it replaces both the initial
+        /// response body and any `java.getResponse()` retry body.
+        var overrideData: Data?
+        var overrideContentType: String?
+        /// Set when a `setResponseBase64` call failed, even if the script
+        /// caught the JS exception: synthesis must still fail closed
+        /// unless a later call supplies valid audio.
+        var overrideError: String?
+    }
+
+    /// Upper bound for a base64 override payload (decoded bytes). One spoken
+    /// segment is far below this; the cap only stops a broken rule from
+    /// handing the player an unbounded blob.
+    static let maxBase64OverrideBytes = 32 * 1024 * 1024
+
+    /// Decodes a `java.setResponseBase64` argument. Fail-closed: empty,
+    /// malformed or oversized input throws instead of falling back to the
+    /// (usually JSON) response body, which would only fail later as
+    /// non-audio and could be cached as a bad segment.
+    static func decodeBase64Override(_ raw: String) throws -> Data {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.lowercased().hasPrefix("data:"),
+           let comma = text.firstIndex(of: ",") {
+            text = String(text[text.index(after: comma)...])
+        }
+        let compact = text.filter { !$0.isWhitespace }
+        guard !compact.isEmpty else {
+            throw TTSServiceError.synthesisFailed("java.setResponseBase64 收到空的 base64 音频数据")
+        }
+        // Reject before allocating: base64 expands by 4/3.
+        guard compact.count <= (maxBase64OverrideBytes / 3 + 1) * 4 else {
+            throw TTSServiceError.synthesisFailed("java.setResponseBase64 音频数据超过大小上限")
+        }
+        // 安卓语音包可能用 URL-safe 字母表（-_）或省略尾部 = 填充：
+        // 统一成标准 base64（+/）并补齐到 4 的倍数再解码，标准 base64 原样通过。
+        var normalized = compact
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = normalized.count % 4
+        if remainder == 1 {
+            throw TTSServiceError.synthesisFailed("java.setResponseBase64 收到无效的 base64 音频数据")
+        }
+        if remainder > 0 {
+            normalized += String(repeating: "=", count: 4 - remainder)
+        }
+        guard let data = Data(base64Encoded: normalized), !data.isEmpty else {
+            throw TTSServiceError.synthesisFailed("java.setResponseBase64 收到无效的 base64 音频数据")
+        }
+        guard data.count <= maxBase64OverrideBytes else {
+            throw TTSServiceError.synthesisFailed("java.setResponseBase64 音频数据超过大小上限")
+        }
+        return data
     }
 
     init(
@@ -174,6 +228,26 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
             if let retryResponse = retryCapture.response, let retryData = retryCapture.data {
                 finalResponse = retryResponse
                 finalData = retryData
+            }
+            if let overrideError = retryCapture.overrideError {
+                throw TTSServiceError.synthesisFailed(overrideError)
+            }
+            if let overrideData = retryCapture.overrideData {
+                // The script explicitly supplied the audio bytes, so the
+                // HTTP status/body of the JSON response no longer decides
+                // success; the bytes still go through AudioFormatInspector
+                // below with the script-declared content type.
+                let artifact = try AudioFormatInspector.validateAndNormalize(
+                    data: overrideData,
+                    // Omitted content type falls back to the rule's
+                    // declared type so the inspector's regex still applies
+                    // instead of being skipped for an empty MIME.
+                    responseContentType: retryCapture.overrideContentType ?? rule.contentType,
+                    expectedContentTypeRegex: rule.contentType,
+                    declaredFormat: request.format,
+                    sampleRate: request.sampleRate ?? profile.synthesisOptions.sampleRate
+                )
+                return .audio(artifact)
             }
         }
 
@@ -591,6 +665,15 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
               get: function(k) { return __ttsOverrideHeaders[String(k)]; }
             };
           };
+          java.setResponseBase64 = function(base64, contentType) {
+            var err = _nativeJavaSetResponseBase64(
+              base64 === undefined || base64 === null ? "" : String(base64),
+              contentType === undefined || contentType === null ? null : String(contentType)
+            );
+            if (err) {
+              throw new Error(String(err));
+            }
+          };
           java.getResponse = function() {
             var rawRetry = _nativeJavaGetResponse(__ttsOverrideHeaders);
             if (rawRetry && rawRetry.__error) {
@@ -633,6 +716,24 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
                     retryCapture.response = httpResp
                     retryCapture.data = data
                     return self.makeJSResponsePayload(httpResponse: httpResp, data: data)
+                },
+                javaSetResponseBase64: { base64, contentType in
+                    // Last call wins, matching Android where the setter
+                    // replaces the pending response payload. A failed call
+                    // clears any earlier override and poisons the segment
+                    // (even if the script catches the exception) until a
+                    // later call supplies valid audio.
+                    do {
+                        retryCapture.overrideData = try Self.decodeBase64Override(base64)
+                    } catch {
+                        retryCapture.overrideData = nil
+                        retryCapture.overrideContentType = nil
+                        retryCapture.overrideError = error.localizedDescription
+                        throw error
+                    }
+                    retryCapture.overrideError = nil
+                    let trimmedType = contentType?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    retryCapture.overrideContentType = (trimmedType?.isEmpty == false) ? trimmedType : nil
                 }
             )
         } catch let error as TTSServiceError {
