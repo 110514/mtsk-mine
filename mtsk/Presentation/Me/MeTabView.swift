@@ -733,6 +733,8 @@ private struct ReaderSettingsPage: View {
                 .pickerStyle(.menu)
                 Button("字体管理") { appearanceManagerMode = .fonts }
                     .accessibilityIdentifier("reader.settings.manageFonts")
+                Button("自定义背景与 XMS 主题") { appearanceManagerMode = .backgrounds }
+                    .accessibilityIdentifier("reader.settings.manageBackgrounds")
                 Button {
                     openTypographyEditor()
                 } label: {
@@ -975,12 +977,7 @@ private struct ComicReaderSettingsPage: View {
     var body: some View {
         Form {
             Section {
-                Picker("阅读时侧滑返回方式", selection: $popGestureType) {
-                    ForEach(ReaderPopGestureMode.allCases) { mode in
-                        Text(mode.title).tag(mode.rawValue)
-                    }
-                }
-                .pickerStyle(.menu)
+                ComicPopGesturePickerRow(selection: $popGestureType)
             }
 
             Section("进度信息") {
