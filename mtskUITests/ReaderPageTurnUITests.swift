@@ -192,7 +192,7 @@ final class ReaderPageTurnUITests: XCTestCase {
                     last = value
                     let parts = value.split(separator: "|")
                     if parts.count == 4, let slice = Int(parts[1]), let current = Int(parts[2]),
-                       current > offset, !requireSave || parts[3] == "saved" {
+                       current > offset, parts[3] != "active", !requireSave || parts[3] == "saved" {
                         return (String(parts[0]), slice, current)
                     }
                 }
