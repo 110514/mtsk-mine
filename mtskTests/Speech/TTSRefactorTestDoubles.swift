@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import UIKit
 @testable import mtsk
@@ -300,6 +301,13 @@ actor InMemoryReadAloudProgressRepository: ReadAloudProgressRepositoryProtocol {
 
 /// 可控播放控制器：记录播放命令与来源，不启动系统语音或音频会话。
 /// 系统事件与远程命令通过 `emit*` 显式驱动，便于按固定顺序断言。
+///
+/// 状态语义对齐生产 `AudioPlaybackController`：
+/// - `isPlaying` 仅在值变化时触发 `onPlaybackStateChanged`；
+/// - `hasSeekableAudio` 在音频起播成功后即为 true（内存 WAV 无需 fileURL）；
+/// - `duration` 对内存 WAV 解析 RIFF 头，对本地文件用 `AVAudioFile` 读取；
+/// - `stop()` / `resetPlayback()` 清空音频、时长、当前时间与系统语音偏移；
+/// - 没有有效音频或无可恢复的系统语音时，`resume()` 不会把 `isPlaying` 置为 true。
 @MainActor
 final class RecordingPlaybackController: AudioPlaybackControlling {
     enum PlayedSource: Equatable, Sendable {
@@ -321,11 +329,18 @@ final class RecordingPlaybackController: AudioPlaybackControlling {
         case updateNowPlaying(title: String, chapterTitle: String)
     }
 
-    private(set) var isPlaying: Bool = false
+    private(set) var isPlaying: Bool = false {
+        didSet {
+            // 对齐生产：只在 true/false 真正变化时回调一次。
+            if isPlaying != oldValue {
+                onPlaybackStateChanged?(isPlaying)
+            }
+        }
+    }
     private(set) var isSystemSpeech: Bool = false
     private(set) var systemSpeechBaseOffset: Int = 0
-    var supportsTimeSeek: Bool = true
-    var hasSeekableAudio: Bool = false
+    var supportsTimeSeek: Bool { !isSystemSpeech }
+    private(set) var hasSeekableAudio: Bool = false
     private(set) var currentTime: TimeInterval = 0
     private(set) var duration: TimeInterval = 0
 
@@ -346,6 +361,14 @@ final class RecordingPlaybackController: AudioPlaybackControlling {
     /// 测试注入：`play` 记录事件后抛出一次错误。
     var playError: (any Error)?
 
+    /// 模拟生产 `AVSpeechSynthesizer.isPaused / isSpeaking`：
+    /// 只有被 pause 或外部打断过的系统语音才能被 resume 恢复；
+    /// 播完或取消后没有可恢复的 utterance。
+    private var systemSpeechPaused = false
+    private var systemSpeechSpeaking = false
+    /// 本次音频来源是否为本地文件（生产对应 AVQueuePlayer 分支）。
+    private var queuedFileLoaded = false
+
     func resetRecording() {
         events = []
         sentRemoteCommands = []
@@ -360,25 +383,49 @@ final class RecordingPlaybackController: AudioPlaybackControlling {
     }
 
     func play(source: TTSSynthesisOutput, rate: Float, systemBaseOffset: Int) throws {
+        // 生产 AudioPlaybackController.play 先调用 resetPlayback()：
+        // 若原本在播放，会先回调一次 false；新来源真正起播后再回调 true。
+        clearPlaybackState()
+
         let played: PlayedSource
         switch source {
         case .system(let text, let voiceIdentifier, let speed, let pitch):
             played = .system(text: text, voiceIdentifier: voiceIdentifier, speed: speed, pitch: pitch)
-            isSystemSpeech = true
-            hasSeekableAudio = false
-            duration = 0
         case .audio(let artifact):
             played = .audio(duration: artifact.duration, hasFileURL: artifact.fileURL != nil)
-            isSystemSpeech = false
-            hasSeekableAudio = artifact.fileURL != nil
-            duration = artifact.duration ?? 0
         }
-        currentTime = 0
-        self.systemSpeechBaseOffset = max(systemBaseOffset, 0)
         events.append(.play(source: played, rate: rate, systemBaseOffset: systemBaseOffset))
         if let error = playError {
             playError = nil
             throw error
+        }
+
+        switch source {
+        case .system(let text, _, let speed, _):
+            isSystemSpeech = true
+            systemSpeechBaseOffset = max(systemBaseOffset, 0)
+            systemSpeechSpeaking = true
+            systemSpeechPaused = false
+            hasSeekableAudio = false
+            queuedFileLoaded = false
+            currentTime = 0
+            // 与生产 playSystemSpeech 一致：传入的 speed 已乘以 rate。
+            duration = max(Double(text.count) / (4.2 * speed * Double(rate)), 1.0)
+        case .audio(let artifact):
+            isSystemSpeech = false
+            systemSpeechBaseOffset = 0
+            systemSpeechSpeaking = false
+            systemSpeechPaused = false
+            // 生产 playAudioData 成功后 audioPlayer != nil，playQueuedFile 成功后
+            // queuePlayer/currentQueueItem != nil，两条路径 hasSeekableAudio 都为 true。
+            hasSeekableAudio = true
+            queuedFileLoaded = artifact.fileURL != nil
+            currentTime = 0
+            if let fileURL = artifact.fileURL {
+                duration = Self.audioFileDuration(at: fileURL) ?? artifact.duration ?? 0
+            } else {
+                duration = Self.wavDuration(of: artifact.audioData) ?? artifact.duration ?? 0
+            }
         }
         isPlaying = true
     }
@@ -389,34 +436,43 @@ final class RecordingPlaybackController: AudioPlaybackControlling {
 
     func resume() {
         events.append(.resume)
-        isPlaying = true
+        if isSystemSpeech {
+            if systemSpeechPaused && systemSpeechSpeaking {
+                systemSpeechPaused = false
+                isPlaying = true
+            } else if !systemSpeechSpeaking {
+                // 生产：没有可恢复的 utterance 时把 isPlaying 置回 false。
+                isPlaying = false
+            }
+        } else if hasSeekableAudio {
+            isPlaying = true
+        }
+        // 其余情况生产代码不做任何改动：没有有效音频的 resume 不会把 isPlaying 置为 true。
     }
 
     func pause() {
         events.append(.pause)
+        if isSystemSpeech && systemSpeechSpeaking {
+            systemSpeechPaused = true
+        }
         isPlaying = false
     }
 
     func stop() {
         events.append(.stop)
-        isPlaying = false
-        isSystemSpeech = false
-        currentTime = 0
+        clearPlaybackState()
     }
 
     func resetPlayback() {
         events.append(.resetPlayback)
-        isPlaying = false
-        isSystemSpeech = false
-        hasSeekableAudio = false
-        currentTime = 0
-        duration = 0
-        systemSpeechBaseOffset = 0
+        clearPlaybackState()
     }
 
     func seek(to position: TimeInterval) {
         events.append(.seek(position))
-        currentTime = position
+        // 生产：系统语音无可 seek 的时间轴；没有持有音频时也是 no-op。
+        guard !isSystemSpeech, hasSeekableAudio else { return }
+        currentTime = min(max(position, 0), max(duration, 0))
     }
 
     func setRate(_ rate: Float) {
@@ -441,15 +497,40 @@ final class RecordingPlaybackController: AudioPlaybackControlling {
     // MARK: - 系统事件驱动
 
     func emitFinished() {
+        if isSystemSpeech {
+            // 生产 speechSynthesizer(_:didFinish:)：清掉活跃 utterance，时长与当前时间归零。
+            isSystemSpeech = false
+            systemSpeechSpeaking = false
+            systemSpeechPaused = false
+            currentTime = 0
+            duration = 0
+        } else if queuedFileLoaded {
+            // 生产队列最后一项播完：currentQueueItem 置空，不再持有可 seek 音频。
+            queuedFileLoaded = false
+            hasSeekableAudio = false
+            currentTime = 0
+            duration = 0
+        }
         isPlaying = false
         onPlaybackFinished?()
     }
 
     func emitError(_ error: Error) {
+        if isSystemSpeech {
+            // 生产 speechSynthesizer(_:didCancel:)：取消活跃 utterance 后再报错。
+            isSystemSpeech = false
+            systemSpeechSpeaking = false
+            systemSpeechPaused = false
+        }
+        isPlaying = false
         onPlaybackError?(error)
     }
 
     func emitPausedExternally() {
+        // 系统打断会把正在播放的语音暂停，之后 resume 才能恢复。
+        if isSystemSpeech && systemSpeechSpeaking {
+            systemSpeechPaused = true
+        }
         isPlaying = false
         onPlaybackPausedExternally?()
     }
@@ -469,5 +550,72 @@ final class RecordingPlaybackController: AudioPlaybackControlling {
     func sendRemoteCommand(_ command: AudioPlaybackRemoteCommand) {
         sentRemoteCommands.append(command)
         onRemoteCommand?(command)
+    }
+
+    // MARK: - 私有状态与解析
+
+    /// 对齐生产 `resetPlayback()` 的状态清理：最后把 `isPlaying` 置回 false，
+    /// 若原本在播放会触发一次 `onPlaybackStateChanged(false)`。
+    private func clearPlaybackState() {
+        isSystemSpeech = false
+        systemSpeechBaseOffset = 0
+        hasSeekableAudio = false
+        queuedFileLoaded = false
+        currentTime = 0
+        duration = 0
+        systemSpeechPaused = false
+        systemSpeechSpeaking = false
+        isPlaying = false
+    }
+
+    /// 读取本地音频文件时长，对齐生产 `readAudioFileDuration(at:)`。
+    private static func audioFileDuration(at url: URL) -> TimeInterval? {
+        guard let file = try? AVAudioFile(forReading: url) else { return nil }
+        let sampleRate = file.processingFormat.sampleRate
+        guard sampleRate > 0, file.length > 0 else { return nil }
+        return Double(file.length) / sampleRate
+    }
+
+    /// 从内存 WAV 数据解析时长，对齐生产 `AVAudioPlayer(data:).duration` 的结果，
+    /// 让“内存音频无需 fileURL 也能 seek”这一语义在替身里可被断言。
+    private static func wavDuration(of data: Data) -> TimeInterval? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 12 else { return nil }
+
+        func text(_ offset: Int) -> String? {
+            guard offset >= 0, offset + 4 <= bytes.count else { return nil }
+            return String(bytes: bytes[offset..<(offset + 4)], encoding: .ascii)
+        }
+        func uint32(_ offset: Int) -> UInt32? {
+            guard offset >= 0, offset + 4 <= bytes.count else { return nil }
+            let value = UInt32(bytes[offset])
+                | (UInt32(bytes[offset + 1]) << 8)
+                | (UInt32(bytes[offset + 2]) << 16)
+                | (UInt32(bytes[offset + 3]) << 24)
+            return value
+        }
+
+        guard text(0) == "RIFF", text(8) == "WAVE" else { return nil }
+
+        var byteRate: UInt32 = 0
+        var dataByteCount: UInt32 = 0
+        var offset = 12
+        while offset + 8 <= bytes.count {
+            guard let chunkID = text(offset), let chunkSize = uint32(offset + 4) else { break }
+            let body = offset + 8
+            if chunkID == "fmt " {
+                // fmt 块：audioFormat(2) + numChannels(2) + sampleRate(4) + byteRate(4) ...
+                guard let value = uint32(body + 8) else { return nil }
+                byteRate = value
+            } else if chunkID == "data" {
+                dataByteCount = chunkSize
+            }
+            // RIFF 块按偶数字节对齐。
+            let advance = Int(chunkSize) + Int(chunkSize % 2)
+            guard advance >= 0, body + advance > offset else { break }
+            offset = body + advance
+        }
+        guard byteRate > 0, dataByteCount > 0 else { return nil }
+        return Double(dataByteCount) / Double(byteRate)
     }
 }

@@ -296,4 +296,86 @@ struct TTSRefactorFixtureSmokeTests {
         #expect(quota.remainingSeconds() == 1800)
         #expect(!quota.isExhausted())
     }
+
+    @MainActor
+    @Test func recordingPlaybackControllerMirrorsInMemoryAudioTransitions() throws {
+        let controller = RecordingPlaybackController()
+        var states: [Bool] = []
+        controller.onPlaybackStateChanged = { states.append($0) }
+
+        // 纯内存 WAV：没有 fileURL，生产 playAudioData 成功后同样持有可 seek 音频。
+        let wav = TTSRefactorFixtures.silentWAVData(durationSeconds: 0.2)
+        let artifact = TTSAudioArtifact(audioData: wav, format: .wav)
+        try controller.play(source: .audio(artifact), rate: 1.0, systemBaseOffset: 0)
+
+        #expect(controller.isPlaying)
+        #expect(!controller.isSystemSpeech)
+        #expect(controller.supportsTimeSeek)
+        #expect(controller.hasSeekableAudio)
+        #expect(abs(controller.duration - 0.2) < 0.01)
+        #expect(states == [true])
+
+        controller.seek(to: 0.1)
+        #expect(abs(controller.currentTime - 0.1) < 0.01)
+        controller.seek(to: 99)
+        #expect(abs(controller.currentTime - controller.duration) < 0.001)
+
+        // play -> pause -> 重复 pause -> resume -> stop：true/false/true/false 各一次。
+        controller.pause()
+        controller.pause()
+        controller.resume()
+        #expect(states == [true, false, true])
+
+        controller.stop()
+        #expect(states == [true, false, true, false])
+        #expect(!controller.isPlaying)
+        #expect(!controller.hasSeekableAudio)
+        #expect(controller.duration == 0)
+        #expect(controller.currentTime == 0)
+
+        // stop 后没有有效音频：resume 不应假成功，也不应重复回调。
+        controller.resume()
+        #expect(!controller.isPlaying)
+        #expect(states == [true, false, true, false])
+    }
+
+    @MainActor
+    @Test func recordingPlaybackControllerMirrorsSystemSpeechTransitions() throws {
+        let controller = RecordingPlaybackController()
+        var states: [Bool] = []
+        controller.onPlaybackStateChanged = { states.append($0) }
+
+        try controller.play(
+            source: .system(text: "你好", voiceIdentifier: "zh-CN", speed: 1.0, pitch: 1.0),
+            rate: 1.25,
+            systemBaseOffset: 7
+        )
+        #expect(controller.isPlaying)
+        #expect(controller.isSystemSpeech)
+        #expect(!controller.supportsTimeSeek)
+        #expect(!controller.hasSeekableAudio)
+        #expect(controller.systemSpeechBaseOffset == 7)
+        #expect(states == [true])
+
+        // 系统语音没有时间轴，seek 是 no-op。
+        controller.seek(to: 3)
+        #expect(controller.currentTime == 0)
+
+        controller.pause()
+        controller.pause()
+        controller.resume()
+        #expect(states == [true, false, true])
+
+        controller.emitFinished()
+        #expect(states == [true, false, true, false])
+        #expect(!controller.isPlaying)
+        #expect(!controller.isSystemSpeech)
+        #expect(controller.duration == 0)
+        #expect(controller.currentTime == 0)
+
+        // 播完后没有可恢复的 utterance，resume 不应把 isPlaying 置回 true。
+        controller.resume()
+        #expect(!controller.isPlaying)
+        #expect(states == [true, false, true, false])
+    }
 }
