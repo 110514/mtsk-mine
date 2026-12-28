@@ -286,7 +286,7 @@ struct ReadAloudStartDecisionBaselineTests {
             chapterIndex: 2,
             textOffset: 42
         )
-        await repository.save(stored)
+        try await repository.save(stored)
         let storedPlan = try await ReadAloudStartResolver.plan(
             currentBookID: TTSRefactorFixtures.BookA.bookID,
             session: session,
