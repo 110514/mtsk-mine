@@ -29,6 +29,11 @@ struct RecommendationFeedSnapshot: Codable, Equatable {
     /// 不能把子集当全部新鲜展示（见 isFresh）。旧快照无此字段为 nil，
     /// 只能作占位、必须重跑管线。Optional 保证旧 JSON 仍可解码。
     var mediaFilterRaw: String?
+    /// 保存时启用书源集合指纹（见 RecommendationSourceSetFingerprint）：
+    /// 新鲜期与源集绑定，停用/新增书源后旧快照不再算新鲜、触发补刷，
+    /// 不让失效条目或空页在新鲜期内长期展示。旧快照无此字段为 nil，
+    /// 只能作占位、必须补刷。Optional 保证旧 JSON 仍可解码。
+    var sourceSetFingerprint: String?
     var entries: [Entry]
 
     struct Entry: Codable, Equatable {
@@ -117,11 +122,13 @@ struct RecommendationFeedSnapshot: Codable, Equatable {
         lanes: [String: RecommendationLane],
         personalized: Bool,
         mediaFilter: RecommendationMediaFilter = .all,
+        sourceSetFingerprint: String? = nil,
         savedAt: Date = Date()
     ) {
         self.savedAt = savedAt
         self.personalized = personalized
         self.mediaFilterRaw = mediaFilter.rawValue
+        self.sourceSetFingerprint = sourceSetFingerprint
         self.entries = feed.prefix(Self.maxEntries).map {
             Entry(book: $0, lane: lanes[$0.item.id] ?? .popular)
         }
@@ -195,6 +202,52 @@ enum RecommendationFeedSnapshotStore {
 
     static func clear(defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: key)
+    }
+}
+
+/// 启用书源集合指纹：排序后 FNV-1a 哈希 + 数量，源集增删/启停即变化，
+/// 顺序无关。只存哈希不存别名清单，快照体积不随书源数膨胀。
+enum RecommendationSourceSetFingerprint {
+    static func make(sourceIDs: some Collection<String>) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for id in Set(sourceIDs).sorted() {
+            for byte in id.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 0x100000001b3
+            }
+            hash ^= 0x1f
+            hash &*= 0x100000001b3
+        }
+        return "\(Set(sourceIDs).count):\(String(hash, radix: 16))"
+    }
+}
+
+/// 新鲜期有效性判定（纯函数，审核回归锁定）：时间新鲜不等于内容有效。
+/// feed 为空、候选来源已不在启用源集、或源集指纹变化（停用旧源/
+/// 新增新源）都取消新鲜状态并触发有界补刷；源集未知（读取失败）时
+/// 不凭空判定失效，避免读取抖动引发连环重跑，下次进页再校验。
+enum RecommendationFeedFreshness {
+    enum Decision: Equatable {
+        case valid
+        case emptyFeed
+        case invalidSources
+        case sourceSetChanged
+        case unverifiable
+    }
+
+    static func decision(
+        feedSourceIDs: [String],
+        validSourceIDs: Set<String>?,
+        savedFingerprint: String?,
+        currentFingerprint: String?
+    ) -> Decision {
+        guard !feedSourceIDs.isEmpty else { return .emptyFeed }
+        guard let validSourceIDs, let currentFingerprint else { return .unverifiable }
+        if feedSourceIDs.contains(where: { !validSourceIDs.contains($0) }) {
+            return .invalidSources
+        }
+        guard let savedFingerprint else { return .sourceSetChanged }
+        return savedFingerprint == currentFingerprint ? .valid : .sourceSetChanged
     }
 }
 

@@ -698,6 +698,76 @@ final class RecommendationDataLayerTests: XCTestCase {
         XCTAssertFalse(legacy.isFresh(now: savedAt.addingTimeInterval(60), mediaFilter: .all))
     }
 
+    /// 审核回归：新鲜期与有效候选/源集绑定。A 源快照后停用 A、启用 B，
+    /// 判定失效触发补刷（A 不显示、B 可补齐）；修剪后为空同样补刷；
+    /// 无有效源后新增源不被新鲜期挡住；源集未变仍新鲜短路。
+    func testFreshnessDecisionBindsFeedToCurrentSourceSet() {
+        let fingerprintA = RecommendationSourceSetFingerprint.make(sourceIDs: ["a"])
+        let fingerprintB = RecommendationSourceSetFingerprint.make(sourceIDs: ["b"])
+        let fingerprintAB = RecommendationSourceSetFingerprint.make(sourceIDs: ["b", "a"])
+        // 指纹顺序无关、增删敏感。
+        XCTAssertEqual(fingerprintAB,
+                       RecommendationSourceSetFingerprint.make(sourceIDs: ["a", "b", "a"]))
+        XCTAssertNotEqual(fingerprintA, fingerprintB)
+        XCTAssertNotEqual(fingerprintA, fingerprintAB)
+
+        // 源集未变且候选有效：新鲜短路（0 请求正常路径）。
+        XCTAssertEqual(
+            RecommendationFeedFreshness.decision(
+                feedSourceIDs: ["a"], validSourceIDs: ["a"],
+                savedFingerprint: fingerprintA, currentFingerprint: fingerprintA),
+            .valid)
+        // 停用 A、启用 B：旧候选失效，取消新鲜补刷。
+        XCTAssertEqual(
+            RecommendationFeedFreshness.decision(
+                feedSourceIDs: ["a"], validSourceIDs: ["b"],
+                savedFingerprint: fingerprintA, currentFingerprint: fingerprintB),
+            .invalidSources)
+        // 修剪后为空（A 全量剔除）：空页不占新鲜期，补刷由 B 补齐。
+        XCTAssertEqual(
+            RecommendationFeedFreshness.decision(
+                feedSourceIDs: [], validSourceIDs: ["b"],
+                savedFingerprint: fingerprintA, currentFingerprint: fingerprintB),
+            .emptyFeed)
+        // 无有效源时空 feed 判定为空（显示空态、不确认新鲜）；
+        // 新增有效源后同一判定仍触发补刷，无需等新鲜期。
+        XCTAssertEqual(
+            RecommendationFeedFreshness.decision(
+                feedSourceIDs: [], validSourceIDs: [],
+                savedFingerprint: RecommendationSourceSetFingerprint.make(sourceIDs: [String]()),
+                currentFingerprint: RecommendationSourceSetFingerprint.make(sourceIDs: [String]())),
+            .emptyFeed)
+        // 仅新增 B（A 仍有效）：源集变化同样补刷，新源可进入推荐。
+        XCTAssertEqual(
+            RecommendationFeedFreshness.decision(
+                feedSourceIDs: ["a"], validSourceIDs: ["a", "b"],
+                savedFingerprint: fingerprintA, currentFingerprint: fingerprintAB),
+            .sourceSetChanged)
+        // 旧快照无源集指纹：不算新鲜、补刷后绑定。
+        XCTAssertEqual(
+            RecommendationFeedFreshness.decision(
+                feedSourceIDs: ["a"], validSourceIDs: ["a"],
+                savedFingerprint: nil, currentFingerprint: fingerprintA),
+            .sourceSetChanged)
+        // 书源表读取失败：不凭空失效，下次进页再校验。
+        XCTAssertEqual(
+            RecommendationFeedFreshness.decision(
+                feedSourceIDs: ["a"], validSourceIDs: nil,
+                savedFingerprint: fingerprintA, currentFingerprint: nil),
+            .unverifiable)
+    }
+
+    func testSnapshotRoundTripKeepsSourceSetFingerprint() {
+        let fingerprint = RecommendationSourceSetFingerprint.make(sourceIDs: ["a", "b"])
+        let snapshot = RecommendationFeedSnapshot(
+            feed: [makeBook(0)], lanes: [:], personalized: false,
+            sourceSetFingerprint: fingerprint)
+        let decoded = try! JSONDecoder().decode(
+            RecommendationFeedSnapshot.self,
+            from: try! JSONEncoder().encode(snapshot))
+        XCTAssertEqual(decoded.sourceSetFingerprint, fingerprint)
+    }
+
     func testCacheTTLJitterDeterministicBoundedAndSpread() {
         let base: TimeInterval = 600
         var values: Set<Int> = []

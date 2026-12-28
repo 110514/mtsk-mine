@@ -160,12 +160,15 @@ final class RecommendationFeedViewModel: ObservableObject {
     private var publishTask: Task<Void, Never>?
     /// 空闲预取的延迟任务与上次尝试时间（失败不连环重试，见预取策略）。
     private var prefetchTask: Task<Void, Never>?
-    /// 快照新鲜路径的轻量修剪任务（不跑管线也要剔除已删源/已读书）。
-    private var snapshotPruneTask: Task<Void, Never>?
     private var lastPrefetchAttemptAt: Date?
     /// 上次管线完整完成时间：进页时距今超过新鲜期才自动刷新。
     /// 被取消/早退的管线不写此时间，返回页面时按新鲜期重新判定。
     private var lastPipelineCompletedAt: Date?
+    /// 当前 feed/快照对应的启用源集指纹与源数：新鲜期与源集绑定，
+    /// 进页轻量校验发现源集变化/候选失效/空 feed 时取消新鲜补刷。
+    private var feedSourceSetFingerprint: String?
+    private var lastKnownValidSourceCount: Int?
+    private var freshnessValidationTask: Task<Void, Never>?
     /// 当前管线来源：离页/进后台只取消页面发起的管线，空闲预取受其门控不取消。
     private enum PipelineOrigin { case page, prefetch }
     private var pipelineOrigin: PipelineOrigin = .page
@@ -215,15 +218,20 @@ final class RecommendationFeedViewModel: ObservableObject {
                 let age = Date().timeIntervalSince(completedAt)
                 if age >= -RecommendationFeedSnapshot.clockSkewTolerance,
                    age < RecommendationFeedSnapshot.freshInterval {
+                    // 时间新鲜仍须轻量校验内容有效性（feed 非空、候选来源
+                    // 仍启用、源集未变）：停用旧源/新增新源/修剪后为空时
+                    // 取消新鲜状态补刷，不让失效快照或空页占满新鲜期。
+                    // 校验只读本地书源表，不发搜索请求，正常路径仍 0 请求。
+                    scheduleFreshnessValidation()
                     return
                 }
             }
-            // 内存 feed 仍在且快照新鲜（预取刚落盘等）同样不重跑；
+            // 内存 feed 仍在且快照新鲜（预取刚落盘等）同样先校验再决定；
             // 快照筛选与当前不一致时是子集，不算新鲜、照常补刷。
             if !feed.isEmpty,
                let snapshot = RecommendationFeedSnapshotStore.load(),
                snapshot.isFresh(mediaFilter: mediaFilter) {
-                lastPipelineCompletedAt = snapshot.savedAt
+                scheduleFreshnessValidation(snapshotSavedAt: snapshot.savedAt)
                 return
             }
             reload(advanceKeyword: false)
@@ -236,9 +244,11 @@ final class RecommendationFeedViewModel: ObservableObject {
         if restoreFeedSnapshot(), !feed.isEmpty,
            let snapshot = RecommendationFeedSnapshotStore.load(),
            snapshot.isFresh(mediaFilter: mediaFilter) {
-            lastPipelineCompletedAt = snapshot.savedAt
-            logger.log("[recommend] snapshot fresh, skip pipeline feed=\(feed.count)", category: "diagnostic")
-            scheduleSnapshotPrune()
+            // 先修剪校验、后确认新鲜：全量修剪后为空或源集已变时不写
+            // 完成时间并补刷，避免空页被新鲜期短路长期展示。
+            feedSourceSetFingerprint = snapshot.sourceSetFingerprint
+            logger.log("[recommend] snapshot fresh, validate before skip feed=\(feed.count)", category: "diagnostic")
+            scheduleFreshnessValidation(snapshotSavedAt: snapshot.savedAt)
             return
         }
         reload(advanceKeyword: false)
@@ -248,6 +258,9 @@ final class RecommendationFeedViewModel: ObservableObject {
     /// 空闲预取管线受其门控（Wi-Fi/间隔）不在此取消。已展示 feed 保留，
     /// 返回时 onAppear 按新鲜期决定是否补刷。
     func pageDidDisappear() {
+        // 新鲜校验未完成就离页：取消校验，返回时重新校验，不在后台补刷。
+        freshnessValidationTask?.cancel()
+        freshnessValidationTask = nil
         guard pipelineOrigin == .page, activeTask != nil else { return }
         logger.log("[recommend] page disappear, cancel pipeline", category: "diagnostic")
         activeTask?.cancel()
@@ -321,29 +334,72 @@ final class RecommendationFeedViewModel: ObservableObject {
         return true
     }
 
-    /// 新鲜快照的轻量修剪：不跑搜索管线，只补恢复时缺的两份一致性输入
-    /// （启用书源集合 + 阅读历史），剔除已删/停用源与已读/不感兴趣条目。
-    /// 修剪后不回写快照保存时间，新鲜期不被修剪动作延长。
-    private func scheduleSnapshotPrune() {
-        snapshotPruneTask?.cancel()
-        snapshotPruneTask = Task { [weak self] in
-            await self?.pruneSnapshotToValidSources()
+    /// 新鲜期轻量校验：只读本地启用书源表 + 阅读历史，不发搜索请求。
+    /// 修剪失效条目后按纯函数判定：有效才确认新鲜状态（正常路径仍
+    /// 0 请求）；为空/来源失效/源集变化则清新鲜状态并走既有有界管线
+    /// 补刷一次（召回预算/缓存不变，不无限重试——补刷结果再进页时
+    /// 重新校验，源集未变且 feed 有效即恢复新鲜短路）。
+    private func scheduleFreshnessValidation(snapshotSavedAt: Date? = nil) {
+        guard freshnessValidationTask == nil, !isWorking else { return }
+        freshnessValidationTask = Task { [weak self] in
+            await self?.validateFreshness(snapshotSavedAt: snapshotSavedAt)
+            self?.freshnessValidationTask = nil
         }
     }
 
-    /// 快照占位期一致性过滤：书源已删/停用、已读/已在书架、不感兴趣的
-    /// 条目不展示、不进候选池。恢复时历史尚未加载，这里先补加载；
-    /// 管线路径与新鲜路径共用同一修剪，管线随后照常搜索。
-    private func pruneSnapshotToValidSources() async {
-        guard showingSnapshot else { return }
+    private func validateFreshness(snapshotSavedAt: Date?) async {
+        let validIDs = await pruneFeedToValidSources()
+        guard !Task.isCancelled, !isWorking else { return }
+        let currentFingerprint = validIDs.map {
+            RecommendationSourceSetFingerprint.make(sourceIDs: $0)
+        }
+        let decision = RecommendationFeedFreshness.decision(
+            feedSourceIDs: feed.map(\.item.sourceID),
+            validSourceIDs: validIDs,
+            savedFingerprint: feedSourceSetFingerprint,
+            currentFingerprint: currentFingerprint
+        )
+        logger.log("[recommend] freshness validate decision=\(decision) feed=\(feed.count) sources=\(validIDs?.count ?? -1)", category: "diagnostic")
+        switch decision {
+        case .valid:
+            feedSourceSetFingerprint = currentFingerprint
+            if let snapshotSavedAt {
+                lastPipelineCompletedAt = snapshotSavedAt
+            }
+            showingSnapshot = false
+        case .unverifiable:
+            // 书源表读取失败：不凭空失效、不确认新完成时间，下次进页再校验。
+            if let snapshotSavedAt, lastPipelineCompletedAt == nil {
+                lastPipelineCompletedAt = snapshotSavedAt
+            }
+        case .emptyFeed, .invalidSources, .sourceSetChanged:
+            lastPipelineCompletedAt = nil
+            if feed.isEmpty {
+                // 空 feed 的旧快照已无展示价值，清除避免下次进页再占位。
+                RecommendationFeedSnapshotStore.clear()
+                showingSnapshot = false
+            }
+            reload(advanceKeyword: false)
+        }
+    }
+
+    /// 一致性修剪：书源已删/停用、已读/已在书架、不感兴趣的条目
+    /// 不展示、不进候选池。快照占位与新鲜校验共用；管线开始时也调用
+    /// （管线随后照常搜索）。返回当前启用源集（读取失败为 nil），
+    /// 并更新已知源集指纹供落快照绑定。修剪不延长新鲜期。
+    @discardableResult
+    private func pruneFeedToValidSources() async -> Set<String>? {
         if historyViewModel.items.isEmpty {
             await historyViewModel.load(limit: 200)
         }
         let validIDs = (try? await sourceRepository.fetchSearchCandidates())
             .map { Set($0.map(\.alias)) }
-        // 等待期间管线可能已接管并发布新 feed（showingSnapshot 置假），
-        // 此时修剪对象已不是快照，直接放弃不误伤新结果。
-        guard showingSnapshot, !Task.isCancelled else { return }
+        if let validIDs {
+            lastKnownValidSourceCount = validIDs.count
+        }
+        // 等待期间任务被取消（离页/手动刷新接管）则放弃修剪，
+        // 不误伤接管方即将发布的新结果。
+        guard !Task.isCancelled else { return validIDs }
         let excluded = Set(historyViewModel.items.map { BookRankingEngine.normalized($0.title) })
         let kept = feed.filter { entry in
             if let validIDs, !validIDs.contains(entry.item.sourceID) { return false }
@@ -353,12 +409,13 @@ final class RecommendationFeedViewModel: ObservableObject {
                 || dismissedIDs.contains(entry.item.searchResultID) { return false }
             return true
         }
-        guard kept.count != feed.count else { return }
+        guard kept.count != feed.count else { return validIDs }
         feed = kept
         let keepIDs = Set(kept.map(\.item.id))
         candidates = candidates.filter { keepIDs.contains($0.key) }
         candidateLanes = candidateLanes.filter { keepIDs.contains($0.key) }
-        logger.log("[recommend] snapshot pruned feed=\(feed.count)", category: "diagnostic")
+        logger.log("[recommend] feed pruned feed=\(feed.count)", category: "diagnostic")
+        return validIDs
     }
 
     /// 保存当前 feed 为下次进页快照；空 feed 默认不清旧快照（搜索失败时保留占位），
@@ -372,7 +429,8 @@ final class RecommendationFeedViewModel: ObservableObject {
         // 能否当完整 feed 新鲜展示（见 RecommendationFeedSnapshot.isFresh）。
         RecommendationFeedSnapshotStore.save(RecommendationFeedSnapshot(
             feed: feed, lanes: candidateLanes, personalized: enabled,
-            mediaFilter: mediaFilter
+            mediaFilter: mediaFilter,
+            sourceSetFingerprint: feedSourceSetFingerprint
         ))
     }
 
@@ -485,8 +543,8 @@ final class RecommendationFeedViewModel: ObservableObject {
         pendingPublishTask?.cancel()
         pendingPublishTask = nil
         // 管线自己会修剪快照，新鲜路径的轻量修剪任务不再需要。
-        snapshotPruneTask?.cancel()
-        snapshotPruneTask = nil
+        freshnessValidationTask?.cancel()
+        freshnessValidationTask = nil
         activeTask?.cancel()
         if advanceKeyword {
             keywordRotation += 1
@@ -517,7 +575,7 @@ final class RecommendationFeedViewModel: ObservableObject {
             await historyViewModel.load(limit: 200)
         }
         guard id == runID, !Task.isCancelled else { return }
-        await pruneSnapshotToValidSources()
+        await pruneFeedToValidSources()
         guard id == runID, !Task.isCancelled else { return }
 
         // 1. 端侧画像（只在用户开启个性化后构建）。
@@ -655,9 +713,24 @@ final class RecommendationFeedViewModel: ObservableObject {
 
         guard id == runID else { return }
         showingSnapshot = false
+        // 管线完成时绑定当前源集指纹；空 feed 不确认新鲜（无有效源时
+        // 显示空态，新增源后下次进页立即补刷，不等新鲜期）。
+        if let validIDs = try? await sourceRepository.fetchSearchCandidates() {
+            let ids = Set(validIDs.map(\.alias))
+            lastKnownValidSourceCount = ids.count
+            feedSourceSetFingerprint = RecommendationSourceSetFingerprint.make(sourceIDs: ids)
+        }
+        guard id == runID, !Task.isCancelled else { return }
         saveFeedSnapshot()
         logFeedSnapshot(tag: "final")
-        lastPipelineCompletedAt = Date()
+        if feed.isEmpty {
+            lastPipelineCompletedAt = nil
+            if lastKnownValidSourceCount == 0 {
+                RecommendationFeedSnapshotStore.clear()
+            }
+        } else {
+            lastPipelineCompletedAt = Date()
+        }
     }
 
     /// explore 榜单召回：选源限流（启用发现、非 WebView、健康分/镜像
