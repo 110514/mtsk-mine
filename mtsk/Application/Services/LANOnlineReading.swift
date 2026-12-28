@@ -114,7 +114,7 @@ final class LANOnlineReading {
         } else if allowNetwork {
             let (model, _) = try await fetchContent.execute(sourceID: sourceID, chapterURL: chapter.url,
                 chapterTitle: chapter.title, bookContext: ["bookUrl": opened.summary.bookID],
-                validateReadability: true, prepareDisplayRichText: false)
+                cachePolicy: .text, prepareDisplayRichText: false)
             guard model.nextPageUrl == nil else { throw LANReadingError.unavailable }
             raw = model.readerDisplayableText
         } else {

@@ -1004,16 +1004,8 @@ struct RootView: View {
             }
             Task { [weak container] in
                 guard let container else { return }
-                let cleanupReport = await container.sanitizeReadingDataUseCase.execute()
-                let combinedReport = ReadingDataCleanupReport(
-                    repairedProgressCount: cleanupReport.repairedProgressCount + criticalProgressRepairCount,
-                    repairedCacheCount: cleanupReport.repairedCacheCount,
-                    removedCacheCount: cleanupReport.removedCacheCount
-                )
-                guard let message = combinedReport.toastMessage else { return }
-                await MainActor.run {
-                    appState.showToast(message)
-                }
+                // 后台静默执行一次性旧缓存自愈与进度结构修复，仅写 storage 日志，不打扰用户。
+                _ = await container.sanitizeReadingDataUseCase.execute()
             }
         }
         .onChangeCompat(of: homeMode) { mode in
