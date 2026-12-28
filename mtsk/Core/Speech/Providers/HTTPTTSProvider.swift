@@ -17,7 +17,7 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
     var capabilities: TTSProviderCapabilities {
         TTSProviderCapabilities(
             supportsStreaming: false,
-            supportsVoiceList: profile.voicePackConfig?.supportsVoiceSelection ?? false,
+            supportsVoiceList: profile.voicePackConfig?.supportsVoiceSelection == true || !loginUIVoiceOptions.isEmpty,
             supportsVoiceClone: false,
             supportsSSML: false,
             supportsEmotion: false,
@@ -38,6 +38,8 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
     private let jsonPathParser = JSONPathParser()
     private let jsRuntimeLock = NSLock()
     private var cachedJSRuntime: JSRuntime?
+    /// 串行化「切换预设 + 构建请求」：多角色并发合成时不同 voice 不会互相覆盖源级变量。
+    private let requestBuildLock = NSLock()
     private let syncWorkQueue = DispatchQueue(
         label: "com.mantou.mtsk.http-tts.sync-js",
         qos: .userInitiated,
@@ -103,6 +105,12 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
         return data
     }
 
+    /// loginUi / login() 通过 `source.put(...)` 写入的源级变量（如 MiMo 的
+    /// apikey / preset / style / roledesc / tag）持久化到语音包凭据的账号名。
+    /// 源级变量默认只在单个 JSRuntime 内存里，登录页的 Provider 用完即弃，
+    /// 合成时的新 Provider 看不到，选中的音色就会丢。
+    static let sourceVariablesCredentialID = "sourceVariables"
+
     init(
         profile: TTSProviderProfile,
         secureStore: any SecureCredentialStoring = KeychainCredentialStore.shared,
@@ -129,7 +137,19 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
         }
     }
 
+    /// loginUi 里的预设音色按钮（type=button、action 形如 p1()）。
+    /// 无此类按钮的语音包返回空数组，音色列表保持原有逻辑。
+    var loginUIVoiceOptions: [LegadoLoginUIVoiceOption] {
+        profile.voicePackConfig?.httpRule?.loginUIVoiceOptions ?? []
+    }
+
     func voices() async throws -> [TTSVoice] {
+        let loginOptions = loginUIVoiceOptions
+        if !loginOptions.isEmpty {
+            return loginOptions.map {
+                TTSVoice(id: $0.id, name: $0.name, language: "zh-CN")
+            }
+        }
         if let config = profile.voicePackConfig, config.supportsVoiceSelection {
             return config.availableVoices.map {
                 TTSVoice(
@@ -179,6 +199,11 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
         )
 
         let (descriptor, urlRequest) = try await runOffCooperativePool {
+            self.requestBuildLock.lock()
+            defer { self.requestBuildLock.unlock() }
+            // 朗读时若 profile/role 指定的音色是 loginUi 预设按钮，但源级变量里的 preset
+            // 还没切过去（比如从角色设置或旧数据进入），先补执行一次对应 action 并落盘。
+            try self.applyLoginUISelectionIfNeeded(for: request.voice ?? self.profile.voice)
             let descriptor = try self.buildRequestDescriptor(rule: rule, source: source, params: params)
             let urlRequest = try self.makeURLRequest(from: descriptor, overrideHeaders: [:])
             return (descriptor, urlRequest)
@@ -306,6 +331,8 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
             )
             let analyzer = makeAnalyzer()
             try analyzer.evaluateSourceLogin(from: params)
+            // login() 里 source.put 的 apikey / preset / style 等变量落盘，供后续合成使用。
+            persistSourceVariables(from: getJSRuntime())
             syncCookieManagerCredentialsBackToProfileStore(sourceKey: source.bookSourceUrl)
         }
     }
@@ -318,10 +345,142 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
         return try await runOffCooperativePool {
             let source = self.makeLegadoSource(from: rule)
             self.seedCookieManagerCredentialsIfNeeded(sourceKey: source.bookSourceUrl)
+            // loginUi 按钮/下拉动作跑在 service 的共享 runtime 里：先把已持久化的源级变量灌进去，
+            // 动作里读到的 preset/style 才是用户上次选的值；动作后再把变量快照收回并落盘。
+            let persisted = self.loadPersistedSourceVariables()
+            if !persisted.isEmpty {
+                service.replaceLegadoSourceVariables(persisted, for: source.bookSourceUrl)
+            }
+            defer {
+                let snapshot = service.legadoSourceVariables(for: source.bookSourceUrl)
+                self.persistSourceVariablesSnapshot(snapshot)
+            }
             let url = try service.performLoginButtonAction(source: source, row: row, values: values)
             self.syncCookieManagerCredentialsBackToProfileStore(sourceKey: source.bookSourceUrl)
             return url
         }
+    }
+
+    /// 当前已持久化的源级变量（`source.put` 写入的那些，如 preset / style）。
+    func currentSourceVariables() -> [String: String] {
+        loadPersistedSourceVariables()
+    }
+
+    /// 从源级变量推导"当前选中的音色"标签（MiMo 语音包：preset + 非默认 style）。
+    /// 没有 preset/style 的普通 HTTP TTS 包返回 nil。
+    static func selectedVoiceLabel(fromSourceVariables variables: [String: String]) -> String? {
+        let preset = (variables["preset"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let style = (variables["style"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var parts: [String] = []
+        if !preset.isEmpty { parts.append(preset) }
+        if !style.isEmpty, style != "自然" { parts.append(style) }
+        guard !parts.isEmpty else { return nil }
+        return parts.joined(separator: " · ")
+    }
+
+    /// 当前选中的 loginUi 预设音色 id。优先取已落盘的 `preset`，其次从候选 voice
+    /// （如 "说书人 · 温柔"）前缀解析；都没有时回落到第一个预设按钮，保证下拉有勾选项。
+    func selectedLoginUIVoiceID(preferring voice: String? = nil) -> String? {
+        let options = loginUIVoiceOptions
+        guard !options.isEmpty else { return nil }
+        let variables = loadPersistedSourceVariables()
+        let preset = (variables["preset"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !preset.isEmpty,
+           let match = options.first(where: { $0.id == preset || $0.preset == preset || $0.name == preset }) {
+            return match.id
+        }
+        for candidate in [voice, profile.voice] {
+            let trimmed = (candidate ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if let match = options.first(where: {
+                trimmed == $0.id || trimmed == $0.name
+                    || trimmed.hasPrefix($0.id + " ·") || trimmed.hasPrefix($0.name + " ·")
+            }) {
+                return match.id
+            }
+        }
+        return options.first?.id
+    }
+
+    /// 当前选中音色的展示标签（preset + 非默认 style）；非 loginUi 音色包返回 nil。
+    func currentLoginUIVoiceLabel() -> String? {
+        guard !loginUIVoiceOptions.isEmpty else { return nil }
+        return Self.selectedVoiceLabel(fromSourceVariables: loadPersistedSourceVariables())
+    }
+
+    /// 选中 loginUi 预设音色：执行按钮对应的 action（如 `p2()`）并把 source.put 的
+    /// 源级变量落盘，后续合成时新 Provider 实例能读到新的 preset。
+    func selectLoginUIVoice(_ voiceID: String) async throws {
+        let trimmed = voiceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let option = loginUIVoiceOptions.first(where: {
+            $0.id == trimmed || $0.name == trimmed || $0.preset == trimmed
+        }) else {
+            throw TTSServiceError.synthesisFailed("该语音包没有名为「\(trimmed)」的预设音色")
+        }
+        try await runOffCooperativePool {
+            try self.applyLoginUIVoiceOption(option)
+        }
+    }
+
+    /// 所有 UI 入口统一的音色切换：按语音包串行排队，返回切换后的 voice 标签；
+    /// 失败抛错且不吞掉（调用方不得在失败后自动回退到旧音色开始播放）。
+    func selectLoginUIVoiceSerialized(_ voiceID: String) async throws -> String? {
+        let task = LoginUIVoiceSelectionCoordinator.shared.enqueue(profileID: profile.id) {
+            try await self.selectLoginUIVoice(voiceID)
+        }
+        try await task.value
+        return currentLoginUIVoiceLabel() ?? voiceID
+    }
+
+    /// 同步执行预设音色按钮的 loginUi action，并把源级变量快照持久化到 Keychain。
+    private func applyLoginUIVoiceOption(_ option: LegadoLoginUIVoiceOption) throws {
+        guard let rule = profile.voicePackConfig?.httpRule else {
+            throw TTSServiceError.unconfigured("该语音包缺少 HTTP TTS 规则配置")
+        }
+        let source = makeLegadoSource(from: rule)
+        guard let script = try LegadoAccessActionService.loginActionEvaluationScript(
+            loginUrl: rule.loginUrl,
+            action: option.action,
+            isJsSource: false
+        ) else {
+            throw TTSServiceError.synthesisFailed("该语音包缺少可执行的 loginUrl 脚本，无法切换音色")
+        }
+        let runtime = getJSRuntime()
+        seedPersistedSourceVariables(into: runtime)
+        let params = LegadoRuntimeParams(
+            key: nil,
+            page: 1,
+            baseURL: source.bookSourceUrl,
+            book: ["name": rule.name],
+            chapter: [:],
+            filters: [:],
+            source: source,
+            extras: ["voice": option.id]
+        )
+        _ = try makeAnalyzer().evaluateLegadoJS(
+            script: script,
+            result: [String: String](),
+            params: params,
+            executionContext: .baseSource
+        )
+        persistSourceVariables(from: runtime)
+    }
+
+    /// 合成前兜底：profile.voice / request.voice 指向某个 loginUi 预设，但源级变量
+    /// 里的 preset 还是旧值（例如从角色设置或旧配置进入），补执行对应 action。
+    private func applyLoginUISelectionIfNeeded(for voice: String) throws {
+        let options = loginUIVoiceOptions
+        guard !options.isEmpty else { return }
+        let trimmed = voice.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let option = options.first(where: {
+                  trimmed == $0.id || trimmed == $0.name || trimmed == $0.preset
+                      || trimmed.hasPrefix($0.id + " ·") || trimmed.hasPrefix($0.name + " ·")
+              }) else { return }
+        let variables = loadPersistedSourceVariables()
+        let preset = (variables["preset"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard preset != option.preset else { return }
+        try applyLoginUIVoiceOption(option)
     }
 
     func executeLoginAsync(formValues: [String: String]) async throws {
@@ -357,6 +516,46 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
 
     // MARK: - Legado Runtime Setup
 
+    /// 语音包在 Legado 运行时里的源标识；loginUi/login() 与合成共用同一个 key，
+    /// 源级变量（source.put）按它归属。
+    private var legadoSourceKey: String {
+        "httpTts:\(profile.id.uuidString)"
+    }
+
+    private func loadPersistedSourceVariables() -> [String: String] {
+        let raw = profile.loadCredential(Self.sourceVariablesCredentialID, from: secureStore)
+        guard let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    /// 把 JSRuntime 里该语音包的源级变量快照落盘（Keychain，与 loginInfo 同一保护级别）。
+    private func persistSourceVariables(from runtime: JSRuntime) {
+        let snapshot = runtime.legadoVariableSnapshot(sourceKey: legadoSourceKey)
+        persistSourceVariablesSnapshot(snapshot)
+    }
+
+    private func persistSourceVariablesSnapshot(_ snapshot: [String: String]) {
+        guard !snapshot.isEmpty else { return }
+        if let data = try? JSONEncoder().encode(snapshot),
+           let json = String(data: data, encoding: .utf8) {
+            _ = profile.saveCredential(json, for: Self.sourceVariablesCredentialID, to: secureStore)
+        }
+        // 同一 Provider 实例若已建 runtime，也同步一份，避免读到旧值。
+        jsRuntimeLock.lock()
+        let runtime = cachedJSRuntime
+        jsRuntimeLock.unlock()
+        runtime?.replaceLegadoVariables(sourceKey: legadoSourceKey, values: snapshot)
+    }
+
+    private func seedPersistedSourceVariables(into runtime: JSRuntime) {
+        let persisted = loadPersistedSourceVariables()
+        guard !persisted.isEmpty else { return }
+        runtime.replaceLegadoVariables(sourceKey: legadoSourceKey, values: persisted)
+    }
+
     private func getJSRuntime() -> JSRuntime {
         jsRuntimeLock.lock()
         defer { jsRuntimeLock.unlock() }
@@ -376,6 +575,8 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
                 )
             }
         )
+        // 合成时 url 模板里的 source.get('preset'/'style'/'apikey') 要读到登录页选中的值。
+        seedPersistedSourceVariables(into: runtime)
         cachedJSRuntime = runtime
         return runtime
     }
@@ -391,7 +592,7 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
 
     private func makeLegadoSource(from rule: LegadoHTTPTTSRule) -> LegadoBookSource {
         LegadoBookSource(
-            bookSourceUrl: "httpTts:\(profile.id.uuidString)",
+            bookSourceUrl: legadoSourceKey,
             bookSourceName: rule.name,
             bookSourceGroup: "httpTTS",
             enabledCookieJar: .bool(rule.enabledCookieJar),
