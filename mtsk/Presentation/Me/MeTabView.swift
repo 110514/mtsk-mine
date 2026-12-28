@@ -975,12 +975,7 @@ private struct ComicReaderSettingsPage: View {
     var body: some View {
         Form {
             Section {
-                Picker("阅读时侧滑返回方式", selection: $popGestureType) {
-                    ForEach(ReaderPopGestureMode.allCases) { mode in
-                        Text(mode.title).tag(mode.rawValue)
-                    }
-                }
-                .pickerStyle(.menu)
+                ComicPopGesturePickerRow(selection: $popGestureType)
             }
 
             Section("进度信息") {
