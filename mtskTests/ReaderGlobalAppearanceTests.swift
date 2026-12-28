@@ -1665,6 +1665,7 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
             chapterIndex: 0,
             chapterID: "ch-0",
             sourceID: "test",
+            totalChapterCount: 2,
             adjacentCandidates: [candidate1]
         )
         host.view.layoutIfNeeded()

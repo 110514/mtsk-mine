@@ -87,7 +87,7 @@ final class AppLaunchHomeSmokeTests: XCTestCase {
             return
         }
 
-        for identifier in ["home.dock.bookshelf", "home.dock.discover", "home.dock.stats", "home.dock.settings", "home.dock.search"] {
+        for identifier in ["home.dock.bookshelf", "home.dock.discover", "home.dock.recommend", "home.dock.stats", "home.dock.search"] {
             XCTAssertTrue(
                 app.dockItem(identifier).waitForExistence(timeout: 5),
                 "Missing dock item: \(identifier)"
