@@ -303,6 +303,74 @@ final class NetworkReconnectRecoveryTests: XCTestCase {
         XCTAssertEqual(finalCallCount, 3)
     }
 
+    func testChapterRequestsShareOnlyWithinTheSameCachePolicy() async throws {
+        let sourceID = "policy-test"
+        let chapterURL = "https://entry-test.example/ch/1"
+        let bookURL = "https://entry-test.example/book/1"
+        let monitor = NetworkPathGenerationMonitor(startsSystemMonitor: false)
+        let cache = EntryCacheRepoStub()
+        let runner = EntryChapterRunnerStub()
+        let store = SharedAsyncRequestStore<(ChapterContentModel, SourceRunReport)>(failureTTL: 0)
+        let useCase = FetchChapterContentUseCase(
+            environment: .current,
+            sourceRepository: EntrySourceRepoStub(source: makeStoredSource(alias: sourceID)),
+            cacheRepository: cache, runner: runner, contentCleaner: ContentCleaner(),
+            pathMonitor: monitor, inFlightStore: store
+        )
+        func start(_ policy: ChapterContentCachePolicy, expectedCalls: Int, subscribers: Int = 1) async -> Task<String, Error> {
+            let task = Task {
+                let (content, _) = try await useCase.execute(
+                    sourceID: sourceID, chapterURL: chapterURL, bookContext: ["bookUrl": bookURL],
+                    cachePolicy: policy, prepareDisplayRichText: false
+                )
+                return content.cleanContent
+            }
+            let key = ChapterContentInFlightStore.key(
+                sourceID: sourceID, bookURL: bookURL, chapterURL: chapterURL,
+                generation: monitor.currentGeneration, policy: policy
+            )
+            let deadline = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < deadline {
+                if await runner.totalCalls >= expectedCalls, store.subscriberCount(for: key) >= subscribers {
+                    break
+                }
+                await Task.yield()
+            }
+            let calls = await runner.totalCalls
+            XCTAssertEqual(calls, expectedCalls)
+            XCTAssertEqual(store.subscriberCount(for: key), subscribers)
+            return task
+        }
+
+        // 先挂起临时媒体，再加入两个文字订阅和漫画，按逆序完成。
+        let media = await start(.ephemeralMedia, expectedCalls: 1)
+        let first = await start(.text, expectedCalls: 2)
+        let second = await start(.text, expectedCalls: 2, subscribers: 2)
+        let comic = await start(.comic, expectedCalls: 3)
+        // 合并失效时也要释放多出的请求，让失败断言能正常结束。
+        if await runner.totalCalls > 3 {
+            await runner.complete(callNumber: 4, sourceID: sourceID, url: chapterURL, text: "图")
+        }
+        let body = String(repeating: "同一章的正文请求应当合并，只持久化一份可读的小说正文。", count: 6)
+        await runner.complete(callNumber: 3, sourceID: sourceID, url: chapterURL, text: "图")
+        await runner.complete(callNumber: 2, sourceID: sourceID, url: chapterURL, text: body)
+        await runner.complete(callNumber: 1, sourceID: sourceID, url: chapterURL, text: "流")
+        let mediaResult = try await media.value
+        let comicResult = try await comic.value
+        let firstResult = try await first.value
+        let secondResult = try await second.value
+        XCTAssertEqual(mediaResult, "流")
+        XCTAssertEqual(comicResult, "图")
+        XCTAssertEqual(firstResult, body)
+        XCTAssertEqual(secondResult, body)
+        let calls = await runner.totalCalls
+        let saves = await cache.saveCount
+        let saved = try await cache.fetch(sourceID: sourceID, chapterURL: chapterURL)
+        XCTAssertEqual(calls, 3)
+        XCTAssertEqual(saves, 1)
+        XCTAssertEqual(saved?.cleanContent, body)
+    }
+
     private func makeStoredSource(alias: String) -> StoredSource {
         let action = SourceAction(
             actionID: "chapterContent", parserID: "Legado", host: nil, httpHeaders: nil, validConfig: nil,
@@ -436,12 +504,14 @@ private actor EntrySourceRepoStub: SourceRepositoryProtocol {
 }
 
 private actor EntryCacheRepoStub: CacheRepositoryProtocol {
+    private(set) var saveCount = 0
     private var entries: [String: ChapterCacheEntry] = [:]
     func fetch(sourceID: String, chapterURL: String) async throws -> ChapterCacheEntry? {
         entries["\(sourceID)::\(chapterURL)"]
     }
     func cachedChapterIDs(sourceID: String, chapterIDs: [String]) async throws -> Set<String> { [] }
     func save(_ entry: ChapterCacheEntry) async throws {
+        saveCount += 1
         entries["\(entry.sourceID)::\(entry.chapterURL)"] = entry
     }
     func remove(sourceID: String, chapterURL: String) async throws {

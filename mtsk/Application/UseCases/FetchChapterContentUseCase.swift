@@ -11,10 +11,17 @@ import Foundation
 enum ChapterContentInFlightStore {
     static let shared = SharedAsyncRequestStore<(ChapterContentModel, SourceRunReport)>(failureTTL: 0)
     static let richText = SharedAsyncRequestStore<ReaderAttributedText>(failureTTL: 0)
+
+    // 共享任务同时执行正文校验和落盘，只有策略相同的调用才能复用。
+    static func key(sourceID: String, bookURL: String?, chapterURL: String,
+                    generation: UInt64, policy: ChapterContentCachePolicy) -> String {
+        let bookScope = bookURL.map { "\(normalizedChapterURLMatchText($0))::" } ?? ""
+        return "\(sourceID)::\(bookScope)\(normalizedChapterURLMatchText(chapterURL))::gen=\(generation)::policy=\(policy.rawValue)"
+    }
 }
 
 /// 章节正文持久化缓存策略：统一写入、读取与离线迁移三方的口径，避免媒体流与漫画缓存被误判。
-enum ChapterContentCachePolicy: Equatable, Sendable {
+enum ChapterContentCachePolicy: String, Sendable {
     case text
     case comic
     case ephemeralMedia
@@ -273,12 +280,10 @@ struct FetchChapterContentUseCase {
         }
         let result: (ChapterContentModel, SourceRunReport)
         let requestGeneration = pathMonitor.currentGeneration
-        let inFlightKey: String
-        if let effectiveBookURL {
-            inFlightKey = "\(sourceID)::\(normalizedChapterURLMatchText(effectiveBookURL))::\(normalizedChapterURLMatchText(requestChapterURL))::gen=\(requestGeneration)"
-        } else {
-            inFlightKey = "\(sourceID)::\(normalizedChapterURLMatchText(requestChapterURL))::gen=\(requestGeneration)"
-        }
+        let inFlightKey = ChapterContentInFlightStore.key(
+            sourceID: sourceID, bookURL: effectiveBookURL, chapterURL: requestChapterURL,
+            generation: requestGeneration, policy: cachePolicy
+        )
         // Only persist completed, policy-eligible content. Partial pages, ephemeral media streams,
         // and invalid payloads must not poison future disk cache hits.
         let persist: (ChapterContentModel) async throws -> Void = { content in
