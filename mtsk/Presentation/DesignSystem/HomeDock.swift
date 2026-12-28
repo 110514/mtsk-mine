@@ -518,10 +518,12 @@ private final class HomeDockTabBarFadeView: UIView {
         self.fade = min(max(fade, 0), 1)
         let animate = !followsGesture && abs((tabBar?.alpha ?? self.fade) - self.fade) > 0.001
         apply(self.fade, followsGesture: followsGesture, animate: animate)
-        // 系统工具栏布局可能在下一轮 runloop 重置 alpha，补一次同值写入。
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.tabBar != nil else { return }
-            self.apply(self.fade, followsGesture: true, animate: false)
+        // 仅在无动画写入时补一次同值校对，避免下一轮 runloop 直接打断正在运行的渐隐/渐显动画。
+        if !animate {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.tabBar != nil else { return }
+                self.apply(self.fade, followsGesture: true, animate: false)
+            }
         }
     }
 
@@ -545,9 +547,7 @@ private final class HomeDockTabBarFadeView: UIView {
     private func apply(_ fade: CGFloat, followsGesture: Bool, animate: Bool) {
         guard let bar = tabBar else { return }
         let changes = {
-            bar.alpha = fade
-            bar.isUserInteractionEnabled = fade > 0.05
-            bar.accessibilityElementsHidden = fade < 0.05
+            bar.applyHomeDockFade(fade)
         }
         if animate {
             UIView.animate(
@@ -561,6 +561,16 @@ private final class HomeDockTabBarFadeView: UIView {
         } else {
             changes()
         }
+    }
+}
+
+extension UITabBar {
+    /// 统一写入悬浮底栏的可见度、触控与无障碍状态；供路由渐隐桥接与抽屉容器同源复用。
+    func applyHomeDockFade(_ fade: CGFloat) {
+        let clamped = min(max(fade, 0), 1)
+        alpha = clamped
+        isUserInteractionEnabled = clamped > 0.05
+        accessibilityElementsHidden = clamped < 0.05
     }
 }
 #endif

@@ -218,4 +218,48 @@ final class BookshelfDrawerPolicyTests: XCTestCase {
         // 尚未布局。
         XCTAssertFalse(BookshelfDrawerPolicy.isHorizontalScroller(contentSize: .zero, boundsSize: .zero))
     }
+
+    func testSpringPhysicsCalculationAndVelocityClamping() {
+        let omega = 2.0 * Double.pi / 0.34
+        let physics = BookshelfDrawerPolicy.springPhysics(
+            response: 0.34,
+            dampingFraction: 0.88,
+            currentOffset: 120,
+            targetOffset: 320,
+            velocityX: 800
+        )
+        XCTAssertEqual(Double(physics.stiffness), omega * omega, accuracy: 0.01)
+        XCTAssertEqual(Double(physics.damping), 2.0 * 0.88 * omega, accuracy: 0.01)
+        XCTAssertEqual(Double(physics.normalizedInitialVelocity), 4.0, accuracy: 0.001)
+
+        // 反向甩动保留负向初速度。
+        let reverse = BookshelfDrawerPolicy.springPhysics(
+            response: 0.28,
+            dampingFraction: 1.0,
+            currentOffset: 200,
+            targetOffset: 0,
+            velocityX: -600
+        )
+        XCTAssertEqual(Double(reverse.normalizedInitialVelocity), 3.0, accuracy: 0.001)
+
+        // 极速甩动限幅在 [-18, 18]。
+        let clamped = BookshelfDrawerPolicy.springPhysics(
+            response: 0.34,
+            dampingFraction: 0.96,
+            currentOffset: 310,
+            targetOffset: 320,
+            velocityX: 5000
+        )
+        XCTAssertEqual(Double(clamped.normalizedInitialVelocity), 18.0, accuracy: 0.001)
+
+        // 剩余距离极小时初速度归零。
+        let settled = BookshelfDrawerPolicy.springPhysics(
+            response: 0.34,
+            dampingFraction: 0.88,
+            currentOffset: 319.6,
+            targetOffset: 320,
+            velocityX: 900
+        )
+        XCTAssertEqual(Double(settled.normalizedInitialVelocity), 0.0, accuracy: 0.001)
+    }
 }
