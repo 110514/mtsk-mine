@@ -13,6 +13,27 @@ enum ChapterContentInFlightStore {
     static let richText = SharedAsyncRequestStore<ReaderAttributedText>(failureTTL: 0)
 }
 
+/// 章节正文持久化缓存策略：统一写入、读取与离线迁移三方的口径，避免媒体流与漫画缓存被误判。
+enum ChapterContentCachePolicy: Equatable, Sendable {
+    case text
+    case comic
+    case ephemeralMedia
+
+    var normalizesTextPresentation: Bool { self == .text }
+    var persistsToDisk: Bool { self != .ephemeralMedia }
+
+    func accepts(cleanContent: String, rawContent: String, chapterURL: String) -> Bool {
+        switch self {
+        case .text:
+            return ReadingDataHealth.isReadableChapterContent(cleanContent: cleanContent, requestedURL: chapterURL)
+        case .comic:
+            return ReadingDataHealth.isValidComicCacheContent(cleanContent: cleanContent, rawContent: rawContent, chapterURL: chapterURL)
+        case .ephemeralMedia:
+            return false
+        }
+    }
+}
+
 struct FetchChapterContentUseCase {
     private let environment: AppEnvironment
     private let sourceRepository: SourceRepositoryProtocol
@@ -46,13 +67,6 @@ struct FetchChapterContentUseCase {
         self.confirmedContentKindStore = confirmedContentKindStore
         self.pathMonitor = pathMonitor
         self.inFlightStore = inFlightStore
-    }
-
-    static func isUsableNonTextCache(cleanContent: String, rawContent: String, chapterURL: String, allowImageOnly: Bool) -> Bool {
-        if !cleanContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
-        guard allowImageOnly else { return false }
-        if case .success = ComicImageListExtractor.extract(from: rawContent, chapterURL: chapterURL) { return true }
-        return false
     }
 
     func cachedChapterIDs(for requests: [ReaderChapterCacheRequest]) async -> Set<String> {
@@ -115,8 +129,7 @@ struct FetchChapterContentUseCase {
         chapterTitle: String? = nil,
         bookContext: [String: String] = [:],
         chapterVariables: [String: String] = [:],
-        validateReadability: Bool = true,
-        allowImageOnlyCache: Bool = false,
+        cachePolicy: ChapterContentCachePolicy = .text,
         prepareDisplayRichText: Bool = ReaderRichTextPolicy.preparesDisplayAttributes
     ) async throws -> (ChapterContentModel, SourceRunReport) {
         try Task.checkCancellation()
@@ -137,7 +150,7 @@ struct FetchChapterContentUseCase {
         let bookScope = ReaderFilterBookScope(sourceID: sourceID, context: bookContext)
         let cacheLookupURLs = Array(Set([chapterURL, requestChapterURL]))
 
-        for cacheLookupURL in cacheLookupURLs where !forceRefresh {
+        for cacheLookupURL in cacheLookupURLs where cachePolicy.persistsToDisk && !forceRefresh {
             guard let cached = try await cacheRepository.fetch(
                 sourceID: sourceID,
                 chapterURL: cacheLookupURL,
@@ -145,14 +158,8 @@ struct FetchChapterContentUseCase {
             ) else {
                 continue
             }
-            let cachedContent = await displayContent(from: cached, chapterURL: cacheLookupURL, restoreParagraphs: validateReadability)
-            let isUsableCachedContent: Bool
-            if validateReadability {
-                isUsableCachedContent = ReadingDataHealth.isReadableChapterContent(cachedContent, requestedURL: cacheLookupURL)
-            } else {
-                isUsableCachedContent = Self.isUsableNonTextCache(cleanContent: cachedContent.cleanContent, rawContent: cachedContent.rawContent, chapterURL: cacheLookupURL, allowImageOnly: allowImageOnlyCache)
-            }
-            if isUsableCachedContent {
+            let cachedContent = await displayContent(from: cached, chapterURL: cacheLookupURL, restoreParagraphs: cachePolicy.normalizesTextPresentation)
+            if cachePolicy.accepts(cleanContent: cachedContent.cleanContent, rawContent: cachedContent.rawContent, chapterURL: cacheLookupURL) {
                 trace?.mark("contentCacheLookupFinished", count: 1)
                 await confirmDetectedContentKindIfNeeded(
                     content: cachedContent,
@@ -165,7 +172,7 @@ struct FetchChapterContentUseCase {
                 )
                 let filteredCached = try await cacheRichTextApplyingFilter(
                     for: cachedContent, chapterURL: cacheLookupURL, trace: trace, bookScope: bookScope,
-                    prepareRichText: prepareDisplayRichText, normalizeTextPresentation: validateReadability
+                    prepareRichText: prepareDisplayRichText, normalizeTextPresentation: cachePolicy.normalizesTextPresentation
                 )
                 return (
                     filteredCached,
@@ -252,7 +259,7 @@ struct FetchChapterContentUseCase {
                 effectiveBookURL: effectiveBookURL,
                 forceDetect: forceRefresh
             )
-            if validateReadability, result.1.responseStatusCode != 401,
+            if cachePolicy == .text, result.1.responseStatusCode != 401,
                let rejection = ReadingDataHealth.chapterContentRejectionReason(
                    cleanContent: processedContent.cleanContent,
                    requestedURL: requestChapterURL
@@ -272,10 +279,14 @@ struct FetchChapterContentUseCase {
         } else {
             inFlightKey = "\(sourceID)::\(normalizedChapterURLMatchText(requestChapterURL))::gen=\(requestGeneration)"
         }
-        // Only persist completed content. If the source still exposes a next page,
-        // the current payload is partial and should not poison future cache hits.
+        // Only persist completed, policy-eligible content. Partial pages, ephemeral media streams,
+        // and invalid payloads must not poison future disk cache hits.
         let persist: (ChapterContentModel) async throws -> Void = { content in
-            guard content.nextPageUrl == nil else { return }
+            guard cachePolicy.persistsToDisk,
+                  content.nextPageUrl == nil,
+                  cachePolicy.accepts(cleanContent: content.cleanContent, rawContent: content.rawContent, chapterURL: requestChapterURL) else {
+                return
+            }
             try Task.checkCancellation()
             guard requestGeneration == pathMonitor.currentGeneration else { return }
             trace?.mark("contentCacheSaveStart")
@@ -324,7 +335,7 @@ struct FetchChapterContentUseCase {
         }
         let displayContent = try await cacheRichTextApplyingFilter(
             for: result.0, chapterURL: requestChapterURL, trace: trace, bookScope: bookScope,
-            prepareRichText: prepareDisplayRichText, normalizeTextPresentation: validateReadability
+            prepareRichText: prepareDisplayRichText, normalizeTextPresentation: cachePolicy.normalizesTextPresentation
         )
 
         if forceRefresh {
