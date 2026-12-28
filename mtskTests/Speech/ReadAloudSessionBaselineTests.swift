@@ -18,12 +18,18 @@ struct ReadAloudSessionBaselineTests {
     private actor SynthesisGate {
         private var isOpen = false
         private var waiters: [CheckedContinuation<Void, Never>] = []
+        private var activeWaiters = 0
+
+        /// 当前已进入闸门并挂起的 responder 数量。
+        var waitingCount: Int { activeWaiters }
 
         func wait() async {
             if isOpen { return }
+            activeWaiters += 1
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 waiters.append(continuation)
             }
+            activeWaiters -= 1
         }
 
         func open() {
@@ -180,6 +186,60 @@ struct ReadAloudSessionBaselineTests {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
         Issue.record("等待超时：\(description)")
+    }
+
+    @MainActor
+    private func waitUntilAsync(
+        timeout: TimeInterval = 5.0,
+        _ description: String,
+        condition: @MainActor () async -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if await condition() { return }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        Issue.record("等待超时：\(description)")
+    }
+
+    /// 让 MainActor 上已排队的回调（例如迟到结果触发的入队/播放）先执行完。
+    @MainActor
+    private func drainMainActorQueue() async {
+        for _ in 0..<2 {
+            await Task { @MainActor in }.value
+        }
+    }
+
+    // 生产代码未暴露合成/预取任务句柄；测试内只读反射获取当前任务句柄，
+    // 用于确定性等待迟到结果处理完毕，不修改生产代码、也不作为被测行为断言。
+    private func reflectedRawValue(_ object: Any, label: String) -> Any? {
+        for child in Mirror(reflecting: object).children where child.label == label {
+            return child.value
+        }
+        return nil
+    }
+
+    private func reflectedOptionalTask(_ object: Any, label: String) -> Task<Void, Never>? {
+        guard let raw = reflectedRawValue(object, label: label) else { return nil }
+        if let task = raw as? Task<Void, Never> { return task }
+        let mirror = Mirror(reflecting: raw)
+        if mirror.displayStyle == .optional, let some = mirror.children.first?.value as? Task<Void, Never> {
+            return some
+        }
+        return nil
+    }
+
+    private func reflectedPrefetchTasks(of coordinator: ReadAloudCoordinator) -> [Task<Void, Never>] {
+        guard let raw = reflectedRawValue(coordinator, label: "prefetchTasks") else { return [] }
+        var tasks: [Task<Void, Never>] = []
+        for dictChild in Mirror(reflecting: raw).children {
+            for tupleChild in Mirror(reflecting: dictChild.value).children {
+                for entryChild in Mirror(reflecting: tupleChild.value).children where entryChild.label == "task" {
+                    if let task = entryChild.value as? Task<Void, Never> { tasks.append(task) }
+                }
+            }
+        }
+        return tasks
     }
 
     @MainActor
@@ -340,27 +400,35 @@ struct ReadAloudSessionBaselineTests {
         await waitUntil("音色 B 的合成请求进入 Provider") {
             provider.requests.contains(where: { $0.voice == "fixture-voice-b" })
         }
+        await waitUntilAsync("音色 B 合成挂起在闸门") {
+            let count = await gate.waitingCount
+            return count == 1
+        }
         #expect(harness.session.phase == .preparing)
+        let oldVoiceTask = try #require(reflectedOptionalTask(harness.session, label: "synthesisTask"))
 
         // 旧音色尚未返回时切回系统语音：系统语音立即接替播放。
+        let eventsBeforeSystemSwitch = harness.controller.events.count
         harness.session.switchProfile(.defaultSystem, forceReconfigure: true, availableProfiles: [profileA, profileB, .defaultSystem])
         await waitUntil("切回系统语音后起播") { harness.session.phase == .playing }
-        let systemPlayIndex = try #require(
-            harness.controller.events.lastIndex(where: { event in
-                if case .play(let source, _, _) = event { return self.isSystemPlay(source) }
-                return false
-            })
-        )
 
-        // 放行迟到的音色 B 结果：不得再入队或覆盖系统语音。
+        // 放行迟到的音色 B 结果，并等待旧合成任务真正处理完毕后再断言：
+        // 从切换点起不得出现旧音色的音频播放，也不得把任何旧音频放入 .syncQueue。
         await gate.open()
-        try? await Task.sleep(nanoseconds: 200_000_000)
-        let eventsAfterSystemPlay = harness.controller.events.suffix(from: systemPlayIndex + 1)
-        let audioPlaysAfterSystem = eventsAfterSystemPlay.filter { event in
+        await oldVoiceTask.value
+        await drainMainActorQueue()
+        let eventsAfterSwitch = Array(harness.controller.events.dropFirst(eventsBeforeSystemSwitch))
+        let audioPlaysAfterSwitch = eventsAfterSwitch.filter { event in
             if case .play(let source, _, _) = event { return self.isAudioPlay(source) }
             return false
         }
-        #expect(audioPlaysAfterSystem.isEmpty)
+        #expect(audioPlaysAfterSwitch.isEmpty)
+        let queuedAfterSwitch = eventsAfterSwitch.flatMap { event -> [QueuedAudioSegment] in
+            if case .syncQueue(let segments) = event { return segments }
+            return []
+        }
+        #expect(queuedAfterSwitch.isEmpty)
+        #expect(playedSources(harness.controller).contains(where: { self.isSystemPlay($0) }))
         #expect(harness.session.phase == .playing)
         #expect(harness.session.currentSpeechProfile.kind == .system)
         // 迟到结果只对应那一次在途请求，不触发补合成。
@@ -484,21 +552,48 @@ struct ReadAloudSessionBaselineTests {
         await waitUntil("下一章音频预取请求进入 Provider") {
             provider.requests.contains(where: { $0.text.contains(nextChapterMarker) })
         }
+        await waitUntilAsync("下一章预取合成挂起在闸门") {
+            let count = await gate.waitingCount
+            return count == 1
+        }
+        let coordinatorRaw = try #require(reflectedRawValue(harness.session, label: "coordinator"))
+        let coordinator = try #require(coordinatorRaw as? ReadAloudCoordinator)
+        let heldPrefetchTasks = reflectedPrefetchTasks(of: coordinator)
+        #expect(!heldPrefetchTasks.isEmpty)
 
         // 预取未完成时跳到第一章：丢弃下一章预取并取消在途合成。
         harness.session.jumpToChapter(index: 0)
         await waitUntil("跳回第一章起播") {
             harness.session.currentChapterIndex == 0 && harness.session.phase == .playing
         }
+        let eventsBeforeLateResult = harness.controller.events.count
+        let currentSegmentIDs = Set(harness.session.segments.map(\.id))
 
+        // 放行迟到的下一章预取结果，并等待预取任务真正处理完毕后再断言。
         await gate.open()
-        try? await Task.sleep(nanoseconds: 200_000_000)
+        for task in heldPrefetchTasks {
+            await task.value
+        }
+        await drainMainActorQueue()
         #expect(harness.session.currentChapterIndex == 0)
         #expect(harness.session.phase == .playing)
         #expect(provider.requests.filter { $0.text.contains(nextChapterMarker) }.count == 1)
-        // 迟到的第二章音频没有被起播或入队：当前播放的文本来自第一章。
+        // 从放行点起不得出现任何播放事件，也不得把旧章节/旧音频放入 .syncQueue。
+        let eventsAfterLateResult = Array(harness.controller.events.dropFirst(eventsBeforeLateResult))
+        let playsAfterLateResult = eventsAfterLateResult.filter { event in
+            if case .play = event { return true }
+            return false
+        }
+        #expect(playsAfterLateResult.isEmpty)
+        let queuedAfterLateResult = eventsAfterLateResult.flatMap { event -> [QueuedAudioSegment] in
+            if case .syncQueue(let segments) = event { return segments }
+            return []
+        }
+        #expect(queuedAfterLateResult.allSatisfy { currentSegmentIDs.contains($0.segmentID) })
+        // 当前会话的段落与当前句都只来自第一章，不包含迟到的旧章节内容。
         let currentText = try #require(harness.session.currentCue?.text)
         #expect(!currentText.contains(nextChapterMarker))
+        #expect(harness.session.segments.flatMap(\.cues).allSatisfy { !$0.text.contains(nextChapterMarker) })
     }
 
     // MARK: - T09：强制重配与同值倍速
