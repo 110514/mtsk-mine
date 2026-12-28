@@ -1409,7 +1409,7 @@ struct RootView: View {
                     }
                     .clipped()
                     .animation(
-                        slidesDiscover ? AppMotion.navigation(reduceMotion: false) : nil,
+                        slidesDiscover ? AppMotion.navigation(reduceMotion: reduceMotion) : nil,
                         value: isShowingDiscover
                     )
                 } else {
