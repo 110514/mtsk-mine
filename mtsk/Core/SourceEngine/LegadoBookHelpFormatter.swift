@@ -9,6 +9,13 @@ enum LegadoBookHelpFormatter {
     private static let authorPattern = #"^\s*作\s*者[:：\s]+|\s+著"#
     private static let namePattern = #"\s+作\s*者.*|\s+\S+\s+著"#
     private static let htmlTagPattern = #"(?is)<[^>]*>"#
+    /// Whole non-content blocks, including their contents. Some sources
+    /// return the intro as a styled HTML card (`<style>…</style>` plus body
+    /// markup); stripping only the tags would leave the CSS itself behind as
+    /// visible text. An unclosed block runs to the end of the string, the
+    /// same way a browser would treat the remainder as block content.
+    private static let nonContentBlockPattern =
+        #"(?is)<(style|script|head|noscript|template)\b[^>]*>.*?(?:</\1\s*>|$)"#
 
     /// Mirrors `BookHelp.formatBookAuthor`, plus HTML tag/entity cleanup:
     /// some sources return `<b>nick</b>` style author fields.
@@ -26,18 +33,29 @@ enum LegadoBookHelpFormatter {
     /// BookInfo / search intro: strip markup and decode common entities.
     static func intro(_ raw: String?) -> String {
         guard let raw, !raw.isEmpty else { return "" }
-        return plainText(LegadoHtmlFormatter.format(raw))
+        // Drop style/script/head blocks before `format` runs: it removes
+        // the tags themselves, after which the CSS/JS contents could no
+        // longer be told apart from intro text.
+        return plainText(LegadoHtmlFormatter.format(stripNonContentBlocks(raw)))
     }
 
     /// Remove HTML tags and decode common named/numeric entities.
     static func plainText(_ raw: String) -> String {
-        var text = raw.replacingOccurrences(
+        var text = stripNonContentBlocks(raw).replacingOccurrences(
             of: htmlTagPattern,
             with: "",
             options: .regularExpression
         )
         text = decodeHTMLEntities(text)
         return text
+    }
+
+    private static func stripNonContentBlocks(_ raw: String) -> String {
+        raw.replacingOccurrences(
+            of: nonContentBlockPattern,
+            with: "",
+            options: .regularExpression
+        )
     }
 
     private static func decodeHTMLEntities(_ raw: String) -> String {
