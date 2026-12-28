@@ -45,6 +45,12 @@ struct FullScreenBackAction {
     var allowsRootPage = false
 }
 
+/// 返回手势实时拖动进度，供阅读器等页面复用统一手势提示胶囊（不反向依赖 Reader 模块）。
+struct NavigationBackSwipeProgress: Equatable {
+    let progress: CGFloat
+    let isArmed: Bool
+}
+
 #if canImport(UIKit)
 import UIKit
 
@@ -61,7 +67,27 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
     var keepsInvisibleBar = false
     var prefersHiddenBar = false
     var fullScreenBack: FullScreenBackAction? = nil
+    var onEdgeBackDismiss: (() -> Void)? = nil
+    /// 返回手势实时拖动进度（`nil` 表示手势未在进行或已结束），供阅读器复用统一手势提示胶囊。
+    var onBackSwipeProgress: ((NavigationBackSwipeProgress?) -> Void)? = nil
     var backButtonAccessibilityIdentifier: String? = nil
+
+    /// 让阅读器内的滚动 / 分页手势对系统左缘返回与模态左缘返回让权，
+    /// 避免正文拖动或水平翻页把边缘侧滑吃掉；单向让权不形成环。
+    @MainActor
+    static func requireBackGesturesToFail(for scrollView: UIScrollView, in viewController: UIViewController) {
+        let pan = scrollView.panGestureRecognizer
+        if let pop = viewController.navigationController?.interactivePopGestureRecognizer {
+            pan.require(toFail: pop)
+        }
+        var current: UIView? = viewController.view
+        while let view = current {
+            for gesture in view.gestureRecognizers ?? [] where gesture is UIScreenEdgePanGestureRecognizer {
+                pan.require(toFail: gesture)
+            }
+            current = view.superview
+        }
+    }
 
     func makeUIViewController(context: Context) -> Controller {
         let controller = Controller()
@@ -71,6 +97,8 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
         controller.keepsInvisibleBar = keepsInvisibleBar
         controller.prefersHiddenBar = prefersHiddenBar
         controller.fullScreenBack = fullScreenBack
+        controller.onEdgeBackDismiss = onEdgeBackDismiss
+        controller.onBackSwipeProgress = onBackSwipeProgress
         controller.backButtonAccessibilityIdentifier = backButtonAccessibilityIdentifier
         return controller
     }
@@ -82,7 +110,10 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
         controller.keepsInvisibleBar = keepsInvisibleBar
         controller.prefersHiddenBar = prefersHiddenBar
         controller.fullScreenBack = fullScreenBack
+        controller.onEdgeBackDismiss = onEdgeBackDismiss
+        controller.onBackSwipeProgress = onBackSwipeProgress
         controller.backButtonAccessibilityIdentifier = backButtonAccessibilityIdentifier
+        if !isEnabled { controller.clearBackSwipeProgress() }
         controller.applyInvisibleBar()
         controller.installIfVisible()
     }
@@ -107,9 +138,13 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
         var prefersHiddenBar = false
         private var suppressesVisibleBar: Bool { keepsInvisibleBar || prefersHiddenBar }
         var fullScreenBack: FullScreenBackAction?
+        var onEdgeBackDismiss: (() -> Void)?
+        var onBackSwipeProgress: ((NavigationBackSwipeProgress?) -> Void)?
+        private var lastReportedBackSwipeProgress: NavigationBackSwipeProgress?
         private weak var activeBackPan: UIPanGestureRecognizer?
         private var releaseBackSwipe: (() -> Void)?
         private var bodyBackPan: UIPanGestureRecognizer?
+        private var edgeBackPan: UIScreenEdgePanGestureRecognizer?
         /// 退回安全区的是本页在导航栈里的那一层控制器（不是 SwiftUI 插进来的中间层）。
         private weak var insetHost: UIViewController?
         private var originalAdditionalTop: CGFloat?
@@ -498,8 +533,11 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
         }
 
         func installIfVisible() {
-            guard hasAppeared, !hasTransferredInsetOwnership,
-                  let navigation = visibleNavigationController else { return }
+            guard hasAppeared, !hasTransferredInsetOwnership else { return }
+            guard let navigation = visibleNavigationController else {
+                updateEdgeBackDismiss(in: nil)
+                return
+            }
             // 统一精简系统返回按钮，去掉「返回」文字，避免 iOS 26/27 玻璃胶囊进页时宽度重算左移。
             // 转场期间不改导航栏项，避免书源管理返回时图标宽度重算导致重复抖动。
             if navigation.transitionCoordinator == nil {
@@ -525,6 +563,7 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
             #else
             installBodyBackPan(in: navigation)
             #endif
+            updateEdgeBackDismiss(in: navigation)
         }
 
         private func install(on gesture: UIGestureRecognizer, isContentGesture: Bool) {
@@ -575,7 +614,105 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
             bodyBackPan = nil
         }
 
+        /// 模态根页（无导航栈或栈底唯一页）无法走系统 pop：挂载左缘手势并随 `allowsBack` 启停。
+        private func edgeBackHostController(in navigation: UINavigationController? = nil) -> UIViewController? {
+            if let navigation = navigation ?? visibleNavigationController {
+                guard navigation.viewControllers.count <= 1 else { return nil }
+                return navigation.topViewController
+            }
+            guard navigationController == nil, viewIfLoaded?.window != nil else { return nil }
+            var current: UIViewController = self
+            while let parent = current.parent { current = parent }
+            return current
+        }
+
+        private func updateEdgeBackDismiss(in navigation: UINavigationController?) {
+            guard onEdgeBackDismiss != nil,
+                  let host = edgeBackHostController(in: navigation),
+                  let hostView = host.viewIfLoaded else {
+                removeEdgeBackDismiss()
+                return
+            }
+            if let existing = edgeBackPan {
+                if existing.view !== hostView {
+                    existing.view?.removeGestureRecognizer(existing)
+                    hostView.addGestureRecognizer(existing)
+                }
+                if existing.isEnabled != allowsBack { existing.isEnabled = allowsBack }
+                if allowsBack { Self.applyEdgeBackPriority(in: hostView, edge: existing) }
+                return
+            }
+            let edge = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgeBackDismiss(_:)))
+            edge.edges = .left
+            edge.maximumNumberOfTouches = 1
+            edge.cancelsTouchesInView = true
+            edge.delegate = self
+            edge.isEnabled = allowsBack
+            hostView.addGestureRecognizer(edge)
+            Self.applyEdgeBackPriority(in: hostView, edge: edge)
+            edgeBackPan = edge
+        }
+
+        private func removeEdgeBackDismiss() {
+            guard let edge = edgeBackPan else { return }
+            edge.view?.removeGestureRecognizer(edge)
+            edgeBackPan = nil
+        }
+
+        private static func applyEdgeBackPriority(in root: UIView, edge: UIScreenEdgePanGestureRecognizer) {
+            if let scroll = root as? UIScrollView {
+                scroll.panGestureRecognizer.require(toFail: edge)
+            }
+            for child in root.subviews {
+                applyEdgeBackPriority(in: child, edge: edge)
+            }
+        }
+
+        func clearBackSwipeProgress() {
+            updateBackSwipeProgress(nil)
+        }
+
+        private func updateBackSwipeProgress(_ progress: NavigationBackSwipeProgress?) {
+            guard lastReportedBackSwipeProgress != progress else { return }
+            lastReportedBackSwipeProgress = progress
+            onBackSwipeProgress?(progress)
+        }
+
+        @objc private func handleEdgeBackDismiss(_ edge: UIScreenEdgePanGestureRecognizer) {
+            guard allowsBack, let view = edge.view else {
+                updateBackSwipeProgress(nil)
+                return
+            }
+            let translation = edge.translation(in: view)
+            let velocity = edge.velocity(in: view)
+            let horizontalDominant = translation.x > abs(translation.y) * 1.2
+            switch edge.state {
+            case .began, .changed:
+                let dx = max(0, translation.x)
+                let progress = min(dx / 56, 1)
+                let isArmed = horizontalDominant && (dx >= 56 || (dx >= 28 && velocity.x >= 400))
+                updateBackSwipeProgress(NavigationBackSwipeProgress(progress: progress, isArmed: isArmed))
+            case .ended:
+                updateBackSwipeProgress(nil)
+                let reached = translation.x >= 56 || (translation.x >= 28 && velocity.x >= 400)
+                guard reached, horizontalDominant else { return }
+                onEdgeBackDismiss?()
+            case .cancelled, .failed:
+                updateBackSwipeProgress(nil)
+            default:
+                break
+            }
+        }
+
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if let edge = edgeBackPan, gestureRecognizer === edge {
+                guard allowsBack, onEdgeBackDismiss != nil,
+                      let host = edgeBackHostController(),
+                      host.presentedViewController == nil,
+                      let view = edge.view else { return false }
+                let velocity = edge.velocity(in: view)
+                return velocity.x > 0 && abs(velocity.x) > abs(velocity.y) * 1.2
+            }
             guard let pan = bodyBackPan, gestureRecognizer === pan, let body = pan.view,
                   let navigation = visibleNavigationController, allowsBack,
                   canPerformFullScreenBack(in: navigation) else { return false }
@@ -598,7 +735,7 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            otherGestureRecognizer.view is UIScrollView
+            gestureRecognizer === bodyBackPan && otherGestureRecognizer.view is UIScrollView
         }
 
         // 只在确认为返回手势后拦截点击，普通点按、长按和纵向滚动不经过这里。
@@ -645,8 +782,10 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
         }
 
         func restoreDelegate() {
+            clearBackSwipeProgress()
             endBackSwipe()
             removeBodyBackPan()
+            removeEdgeBackDismiss()
             for installation in installations {
                 guard let gesture = installation.gesture else { continue }
                 gesture.removeTarget(self, action: #selector(observeInteractivePop(_:)))
@@ -659,6 +798,24 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
 
         @objc private func observeInteractivePop(_ gesture: UIPanGestureRecognizer) {
             trackBackSwipe(gesture)
+            if onBackSwipeProgress != nil {
+                switch gesture.state {
+                case .began, .changed:
+                    if let view = gesture.view {
+                        let translation = gesture.translation(in: view)
+                        let velocity = gesture.velocity(in: view)
+                        let dx = max(0, translation.x)
+                        let threshold = max(view.bounds.width * 0.5, 56)
+                        let progress = min(dx / threshold, 1)
+                        let isArmed = dx >= threshold || (dx >= 28 && velocity.x >= 400)
+                        updateBackSwipeProgress(NavigationBackSwipeProgress(progress: progress, isArmed: isArmed))
+                    }
+                case .ended, .cancelled, .failed:
+                    updateBackSwipeProgress(nil)
+                default:
+                    break
+                }
+            }
             switch gesture.state {
             case .began:
                 // UIKit may update topViewController before delivering .began;
