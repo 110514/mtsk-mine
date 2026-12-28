@@ -1,8 +1,70 @@
 import CoreGraphics
+import UIKit
 import XCTest
 @testable import mtsk
 
 final class BookshelfDrawerPolicyTests: XCTestCase {
+    @MainActor
+    func testDockRemainsHiddenWhenOpenDrawerContentRefreshesOrRebinds() {
+        let drawer = HomeDrawerMotionController()
+        let visibility = drawer.dockVisibility
+        let bar = UITabBar()
+        visibility.attach(bar)
+        visibility.setDrawerProgress(1)
+        // 模拟书架异步刷新和 TabView 结构变化后的重新绑定。
+        visibility.attach(bar)
+        XCTAssertEqual(bar.alpha, 0)
+        XCTAssertFalse(bar.isUserInteractionEnabled)
+        XCTAssertTrue(bar.accessibilityElementsHidden)
+
+        let replacement = UITabBar()
+        visibility.attach(replacement)
+        XCTAssertEqual(replacement.alpha, 0)
+        XCTAssertFalse(replacement.isUserInteractionEnabled)
+        XCTAssertTrue(replacement.accessibilityElementsHidden)
+        visibility.setDrawerProgress(0.4)
+        visibility.attach(replacement)
+        XCTAssertEqual(replacement.alpha, 0.6, accuracy: 0.001)
+        visibility.setDrawerProgress(0)
+        XCTAssertEqual(replacement.alpha, 1)
+        XCTAssertTrue(replacement.isUserInteractionEnabled)
+        XCTAssertFalse(replacement.accessibilityElementsHidden)
+
+        visibility.setDrawerProgress(1)
+        visibility.setRouteVisible(false, animated: false)
+        visibility.setDrawerProgress(0)
+        visibility.attach(replacement)
+        XCTAssertEqual(replacement.alpha, 0)
+        XCTAssertFalse(replacement.isUserInteractionEnabled)
+        XCTAssertTrue(replacement.accessibilityElementsHidden)
+        visibility.setRouteVisible(true, animated: false)
+        XCTAssertEqual(replacement.alpha, 1)
+    }
+
+    @MainActor
+    func testDelayedAutoResumeRequiresSettledDrawerAtCompletion() async {
+        let drawer = HomeDrawerMotionController()
+        let busyPhases: [HomeDrawerMotionController.Phase] = [
+            .dragging, .animating(open: true), .open, .animating(open: false)
+        ]
+        for phase in busyPhases {
+            drawer.setPhase(.closed)
+            XCTAssertTrue(drawer.isSettledClosed)
+            // 查询由空闲态发起，主线程在查询完成前收到抽屉手势或动画事件。
+            let delayedResult = Task { @MainActor in
+                AutoResumeLastReadingPolicy.shouldResume(
+                    isEnabled: true, isUITesting: false, hasPendingExternalNavigation: false,
+                    hasActiveRoute: !drawer.isSettledClosed
+                )
+            }
+            drawer.setPhase(phase)
+            let mayResume = await delayedResult.value
+            XCTAssertFalse(mayResume)
+        }
+        drawer.setPhase(.closed)
+        XCTAssertTrue(drawer.isSettledClosed)
+    }
+
     func testProgressFollowsOffsetRatioWithinMenuWidth() {
         XCTAssertEqual(BookshelfDrawerPolicy.progress(offset: 0, menuWidth: 200), 0)
         XCTAssertEqual(BookshelfDrawerPolicy.progress(offset: 100, menuWidth: 200), 0.5, accuracy: 0.0001)

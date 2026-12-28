@@ -51,6 +51,8 @@
 
 首页抽屉与推挤页面：抽屉表面材质只在 [DrawerSidebar](../mtsk/Presentation/Root/DrawerSidebar.swift) 的 `drawerSurfaceBackground(_:)` 按主题声明（经典实底、纸墨墨色渐变、灯下 / 夜阑液态玻璃）；手势、推挤缩放、显式 `shadowPath` 边影与 `UITabBar.alpha` 同帧弹簧过渡统一由 [HomeDrawerContainer](../mtsk/Presentation/Root/BookshelfHorizontalDrag.swift) 在 UIKit 渲染层驱动。推挤阴影仅覆主页右侧与底边（不向局部 `x < 0` 投影），避免投影垫在玻璃抽屉右缘下方透出黑色接缝线；抽屉下方保持固定的纸面 / 山水底图，不要在抽屉内部加不透明遮罩去盖接缝。
 
+首页底栏由 [HomeDockVisibility](../mtsk/Presentation/DesignSystem/HomeDock.swift) 合成路由可见性和抽屉进度，统一更新透明度、触控与无障碍状态。标签页刷新或重建时只绑定当前底栏。冷启动续读在启动和异步返回时均检查抽屉已完全收起，拖动和关闭动画期间不得进入阅读页。
+
 ### 阅读器翻页与辅助功能
 
 阅读器的轻点和原生翻页手势由 [MTSKReadPageContainer](../mtsk/Presentation/Reader/Engine/MTSKReadPageContainer.swift) 协调。系统开启减弱动态效果时，容器会关闭原生翻页拖动并接入无动画替代手势。验证时分别检查轻点动画设置、系统开关和实际拖动。以下是需要实测的交互与视觉目标。

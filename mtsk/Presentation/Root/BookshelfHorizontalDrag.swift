@@ -27,7 +27,15 @@ extension View {
 /// 拖动过程中的 60/120Hz 偏移完全留在 UIKit 渲染层，避免逐帧触发 `RootView.body` 重算。
 @MainActor
 final class HomeDrawerMotionController: ObservableObject {
-    private(set) var isOpen = false
+    enum Phase: Equatable {
+        case closed, dragging, animating(open: Bool), open
+    }
+
+    let dockVisibility = HomeDockVisibility()
+    private(set) var phase: Phase = .closed
+    var isSettledClosed: Bool { phase == .closed }
+    var isOpen: Bool { phase == .open || phase == .animating(open: true) }
+
     /// 仅在手势起点查询，滚动刷新时不触发首页重绘。
     var reservedSwipeFrames: [CGRect] = []
     fileprivate weak var host: HomeDrawerContainerController?
@@ -36,8 +44,8 @@ final class HomeDrawerMotionController: ObservableObject {
         host?.setDrawerOpen(false, animated: animated)
     }
 
-    fileprivate func syncOpenState(_ open: Bool) {
-        isOpen = open
+    func setPhase(_ phase: Phase) {
+        self.phase = phase
     }
 }
 
@@ -48,7 +56,7 @@ struct HomeDrawerConfiguration: Equatable {
     let isStandaloneLegacy: Bool
     let isEditingBookshelf: Bool
     let isAtRootRoute: Bool
-    let managesTabBarFade: Bool
+    let isDockRouteVisible: Bool
     let usesModernWidth: Bool
     let usesPushEffect: Bool
     let reduceMotion: Bool
@@ -196,7 +204,6 @@ final class HomeDrawerContainerViewController<Backdrop: View, Drawer: View, Cont
     private var dragStartOffset: CGFloat = 0
     private var menuWidth: CGFloat = 320
     private var lastLayoutBounds: CGRect = .zero
-    private weak var cachedTabBar: UITabBar?
     private var resignActiveObserver: NSObjectProtocol?
 
     init(
@@ -236,7 +243,9 @@ final class HomeDrawerContainerViewController<Backdrop: View, Drawer: View, Cont
         view.backgroundColor = .clear
         controller.host = self
         // 新建容器（含非悬浮栏主题重建）始终从干净关闭态起跑，避免继承旧容器的残留开合标志。
-        controller.syncOpenState(false)
+        controller.setPhase(.closed)
+        controller.dockVisibility.setDrawerProgress(0)
+        controller.dockVisibility.setRouteVisible(configuration.isDockRouteVisible, animated: false)
 
         installChildHost(backdropHost, in: view)
         installChildHost(drawerHost, in: view)
@@ -320,6 +329,7 @@ final class HomeDrawerContainerViewController<Backdrop: View, Drawer: View, Cont
         let previous = self.configuration
         self.configuration = configuration
         self.callbacks = callbacks
+        controller.dockVisibility.setRouteVisible(configuration.isDockRouteVisible, animated: isViewLoaded)
 
         backdropHost.rootView = backdrop
         drawerHost.rootView = drawer
@@ -329,7 +339,7 @@ final class HomeDrawerContainerViewController<Backdrop: View, Drawer: View, Cont
 
         // 进入编辑态或推入二级路由时，若抽屉仍打开或处于动画途中，立即静默收起避免残影和误触锁死。
         if (configuration.isEditingBookshelf || !configuration.isAtRootRoute),
-           (currentOffset > 0.5 || controller.isOpen || activeAnimator != nil) {
+           !controller.isSettledClosed {
             setDrawerOpen(false, animated: false)
         }
 
@@ -349,7 +359,7 @@ final class HomeDrawerContainerViewController<Backdrop: View, Drawer: View, Cont
 
     func setDrawerOpen(_ open: Bool, animated: Bool) {
         guard isViewLoaded else {
-            controller.syncOpenState(open)
+            controller.setPhase(open ? .open : .closed)
             return
         }
         if view.bounds.width > 0 {
@@ -371,7 +381,7 @@ final class HomeDrawerContainerViewController<Backdrop: View, Drawer: View, Cont
         currentOffset = open ? menuWidth : 0
         applyVisualState(offset: currentOffset, isSettled: true)
         syncInteractiveAccessibility(isOpen: open)
-        controller.syncOpenState(open)
+        controller.setPhase(open ? .open : .closed)
     }
 
     // MARK: - Layout & Visuals
@@ -446,9 +456,7 @@ final class HomeDrawerContainerViewController<Backdrop: View, Drawer: View, Cont
             contentShadowView.alpha = 0
         }
 
-        if configuration.managesTabBarFade, let tabBar = resolveTabBar() {
-            tabBar.applyHomeDockFade(1 - progress)
-        }
+        controller.dockVisibility.setDrawerProgress(progress)
     }
 
     private func syncInteractiveAccessibility(isOpen: Bool) {
@@ -456,23 +464,6 @@ final class HomeDrawerContainerViewController<Backdrop: View, Drawer: View, Cont
         contentDismissTapView.isAccessibilityElement = isOpen
         contentHost.view.isUserInteractionEnabled = !isOpen
         drawerHost.view.accessibilityElementsHidden = !isOpen
-    }
-
-    private func resolveTabBar() -> UITabBar? {
-        if let cached = cachedTabBar, cached.window != nil {
-            return cached
-        }
-        let found = Self.findTabBar(in: contentHost.view)
-        cachedTabBar = found
-        return found
-    }
-
-    private static func findTabBar(in root: UIView) -> UITabBar? {
-        if let tabBar = root as? UITabBar { return tabBar }
-        for subview in root.subviews {
-            if let found = findTabBar(in: subview) { return found }
-        }
-        return nil
     }
 
     private static func hasActiveChildPresentation(in viewController: UIViewController) -> Bool {
@@ -511,7 +502,7 @@ final class HomeDrawerContainerViewController<Backdrop: View, Drawer: View, Cont
         if interruptedMode == .legacyDiscoverDismiss {
             callbacks.onLegacyDiscoverDragEnded(0, 0, view.bounds.width, true)
         }
-        guard activeAnimator != nil || (currentOffset > 0.5 && currentOffset < menuWidth - 0.5) else {
+        guard interruptedMode == .drawer || activeAnimator != nil || (currentOffset > 0.5 && currentOffset < menuWidth - 0.5) else {
             return
         }
         settleImmediately(open: liveContentOffset() >= menuWidth * 0.5)
@@ -560,6 +551,7 @@ final class HomeDrawerContainerViewController<Backdrop: View, Drawer: View, Cont
             BookshelfSwipeGate.isDrawerDragging = true
             switch mode {
             case .drawer:
+                controller.setPhase(.dragging)
                 stopRunningAnimator(keepCurrentPosition: true)
                 dragStartOffset = currentOffset
                 drawerHost.view.isHidden = false
@@ -640,7 +632,7 @@ final class HomeDrawerContainerViewController<Backdrop: View, Drawer: View, Cont
         if abs(clampedTarget - startOffset) < 0.5 {
             currentOffset = clampedTarget
             applyVisualState(offset: clampedTarget, isSettled: true)
-            controller.syncOpenState(targetOpen)
+            controller.setPhase(targetOpen ? .open : .closed)
             return
         }
 
@@ -681,12 +673,12 @@ final class HomeDrawerContainerViewController<Backdrop: View, Drawer: View, Cont
             self.currentOffset = clampedTarget
             self.applyVisualState(offset: clampedTarget, isSettled: true)
             self.syncInteractiveAccessibility(isOpen: targetOpen)
-            self.controller.syncOpenState(targetOpen)
+            self.controller.setPhase(targetOpen ? .open : .closed)
         }
 
         activeAnimator = animator
+        controller.setPhase(.animating(open: targetOpen))
         animator.startAnimation()
-        controller.syncOpenState(targetOpen)
     }
 
     // MARK: - UIGestureRecognizerDelegate

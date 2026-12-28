@@ -328,13 +328,6 @@ struct RootView: View {
         homeDockEnabled && !isBookshelfEditing
     }
 
-    /// 0 = 完全隐去，1 = 完全显示。进入子路由时渐隐，返回首页时渐显；抽屉拖动期的透明渐变由 UIKit 容器同帧驱动。
-    private var homeDockBarFade: CGFloat {
-        guard homeDockEnabled, !isBookshelfEditing else { return 0 }
-        if navigationCoordinator.route != nil || !navigationCoordinator.path.isEmpty { return 0 }
-        return 1
-    }
-
     private var visibleHomeModes: [HomeMode] { [.bookshelf, .discover] }
     /// 书架删除先确认：移出会连带删掉阅读进度、书签和自定义封面，没有撤销。
     @State private var pendingBookshelfDeletion: BookshelfItemViewData?
@@ -592,7 +585,7 @@ struct RootView: View {
             isStandaloneLegacy: isStandaloneLegacy,
             isEditingBookshelf: isBookshelfEditing,
             isAtRootRoute: isAtRootNavigationRoute,
-            managesTabBarFade: isHomeDockChromeVisible && isAtRootNavigationRoute,
+            isDockRouteVisible: isHomeDockChromeVisible && isAtRootNavigationRoute,
             usesModernWidth: AppSkinLayout.active.rootDrawer.isInk,
             usesPushEffect: AppSkinLayout.active.drawerPush.isInk,
             reduceMotion: reduceMotion,
@@ -1297,8 +1290,7 @@ struct RootView: View {
                 mode: $homeMode,
                 items: visibleHomeDockItems,
                 barVisible: isHomeDockChromeVisible,
-                barFade: homeDockBarFade,
-                barFadeFollowsGesture: false,
+                dockVisibility: drawerController.dockVisibility,
                 themeIdentity: skinStore.renderIdentity,
                 onSearch: { presentSearch() },
                 importActions: homeImportActions
@@ -2508,7 +2500,7 @@ struct RootView: View {
             || queuedExternalLayoutTrial != nil
             || pendingExternalLayoutTrial != nil
             || sourceLibraryViewModel.isExternalImportPreviewPending
-        let hasActiveRoute = homeMode != .bookshelf || drawerController.isOpen
+        let hasActiveRoute = homeMode != .bookshelf || !drawerController.isSettledClosed
             || !navigationCoordinator.path.isEmpty
             || navigationCoordinator.route != nil
             || historyLocalReader != nil
@@ -2554,7 +2546,7 @@ struct RootView: View {
                 return
             }
 
-            let stillIdle = homeMode == .bookshelf && !drawerController.isOpen
+            let stillIdle = homeMode == .bookshelf && drawerController.isSettledClosed
                 && navigationCoordinator.path.isEmpty
                 && navigationCoordinator.route == nil
                 && historyLocalReader == nil
@@ -2580,7 +2572,7 @@ struct RootView: View {
             case .online(let entry):
                 let item = await container.fetchBookshelfUseCase.itemForResuming(entry)
                 guard !Task.isCancelled,
-                      homeMode == .bookshelf, !drawerController.isOpen,
+                      homeMode == .bookshelf, drawerController.isSettledClosed,
                       navigationCoordinator.path.isEmpty,
                       navigationCoordinator.route == nil,
                       historyLocalReader == nil,
