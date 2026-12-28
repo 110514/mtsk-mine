@@ -2564,7 +2564,9 @@ final class LegadoRuleAnalyzer {
         executionContext: LegadoJavaExecutionContext = .analyzeRule,
         useSharedJSLibRealm: Bool = true,
         refreshTocURL: ((String, String, [String: String]) -> String?)? = nil,
-        javaGetResponse: (([String: String]) throws -> [String: Any])? = nil
+        javaGetResponse: (([String: String]) throws -> [String: Any])? = nil,
+        javaWebSocket: ((String) throws -> String)? = nil,
+        javaSetResponseBase64: ((String, String?) throws -> Void)? = nil
     ) throws -> Any {
         let prepared = prepareLegadoEvaluation(
             script: rawScript,
@@ -2734,6 +2736,8 @@ final class LegadoRuleAnalyzer {
                     try self.evaluateSourceLogin(from: params)
                 },
                 javaGetResponse: javaGetResponse,
+                javaWebSocket: javaWebSocket,
+                javaSetResponseBase64: javaSetResponseBase64,
                 batchContext: params.extras["batchContext"] as? BatchContentContext
             ),
             useSharedJSLibRealm: useSharedJSLibRealm
@@ -2770,7 +2774,7 @@ final class LegadoRuleAnalyzer {
     /// `source.login` wrapper puts back the globals this evaluation rebinds.
     /// The stored loginUrl is used: Rhino's NativeBaseSource ignores a rule
     /// assigning `source.loginUrl`.
-    func evaluateSourceLogin(from params: LegadoRuntimeParams) throws {
+    func evaluateSourceLogin(from params: LegadoRuntimeParams, formResult: [String: String]? = nil) throws {
         guard let loginJs = try Self.androidLoginJs(params.source.loginUrl),
               !loginJs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return
@@ -2817,7 +2821,7 @@ final class LegadoRuleAnalyzer {
         )
         _ = try evaluateLegadoJS(
             script: script,
-            result: nil,
+            result: formResult,
             params: loginParams,
             executionContext: .baseSource
         )

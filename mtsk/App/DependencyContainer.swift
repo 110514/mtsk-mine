@@ -719,10 +719,17 @@ final class DependencyContainer: ObservableObject {
         )
         self.fetchSearchHistoryUseCase = FetchSearchHistoryUseCase()
         self.saveSearchHistoryUseCase = SaveSearchHistoryUseCase()
+        let migrationDatabase = database
         self.sanitizeReadingDataUseCase = SanitizeReadingDataUseCase(
             cacheRepository: cacheRepository,
             progressRepository: progressRepository,
-            logger: logger
+            logger: logger,
+            isCacheSanitizeCompleted: {
+                (try? await migrationDatabase.hasAppliedMigration(SanitizeReadingDataUseCase.cacheSanitizeMigrationID)) ?? false
+            },
+            markCacheSanitizeCompleted: {
+                try? await migrationDatabase.markMigrationApplied(SanitizeReadingDataUseCase.cacheSanitizeMigrationID)
+            }
         )
         // Heavy objects (JSRuntime, WebViewRunner, SourceActionRunner, network UseCases)
         // are lazy — initialized on first access when user navigates to discover/search/reader.
