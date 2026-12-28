@@ -2,7 +2,8 @@ import Foundation
 import Testing
 @testable import mtsk
 
-/// R0 行为基线（会话层）：锁定会话编排的外部可观察行为，不改变任何生产代码。
+/// R0 行为基线（会话层）：锁定会话编排的外部可观察行为，不改变任何生产行为
+/// （生产文件仅新增 `#if DEBUG` 的测试观测点，用于确定性等待在途任务完成，Release 不编译）。
 /// 对应《实施方案》第 6 节的 T02（会话层 0/0/1）、T04（切音色保当前句 / 暂停不出声 / 迟到结果不入队）、
 /// T05（暂停后停止不得再次同步旧听书位置）、T06（下一章正文就绪即切章、迟到预取不播出）、
 /// T09（同标识强制重配、同值倍速不重建系统语音）。
@@ -202,46 +203,6 @@ struct ReadAloudSessionBaselineTests {
         Issue.record("等待超时：\(description)")
     }
 
-    /// 让 MainActor 上已排队的回调（例如迟到结果触发的入队/播放）先执行完。
-    @MainActor
-    private func drainMainActorQueue() async {
-        for _ in 0..<2 {
-            await Task { @MainActor in }.value
-        }
-    }
-
-    // 生产代码未暴露合成/预取任务句柄；测试内只读反射获取当前任务句柄，
-    // 用于确定性等待迟到结果处理完毕，不修改生产代码、也不作为被测行为断言。
-    private func reflectedRawValue(_ object: Any, label: String) -> Any? {
-        for child in Mirror(reflecting: object).children where child.label == label {
-            return child.value
-        }
-        return nil
-    }
-
-    private func reflectedOptionalTask(_ object: Any, label: String) -> Task<Void, Never>? {
-        guard let raw = reflectedRawValue(object, label: label) else { return nil }
-        if let task = raw as? Task<Void, Never> { return task }
-        let mirror = Mirror(reflecting: raw)
-        if mirror.displayStyle == .optional, let some = mirror.children.first?.value as? Task<Void, Never> {
-            return some
-        }
-        return nil
-    }
-
-    private func reflectedPrefetchTasks(of coordinator: ReadAloudCoordinator) -> [Task<Void, Never>] {
-        guard let raw = reflectedRawValue(coordinator, label: "prefetchTasks") else { return [] }
-        var tasks: [Task<Void, Never>] = []
-        for dictChild in Mirror(reflecting: raw).children {
-            for tupleChild in Mirror(reflecting: dictChild.value).children {
-                for entryChild in Mirror(reflecting: tupleChild.value).children where entryChild.label == "task" {
-                    if let task = entryChild.value as? Task<Void, Never> { tasks.append(task) }
-                }
-            }
-        }
-        return tasks
-    }
-
     @MainActor
     private func playedSources(_ controller: RecordingPlaybackController) -> [RecordingPlaybackController.PlayedSource] {
         controller.events.compactMap { event in
@@ -405,7 +366,8 @@ struct ReadAloudSessionBaselineTests {
             return count == 1
         }
         #expect(harness.session.phase == .preparing)
-        let oldVoiceTask = try #require(reflectedOptionalTask(harness.session, label: "synthesisTask"))
+        // 通过会话层 DEBUG 观测点取得当前在途合成任务的完成句柄（不反射私有存储）。
+        let oldVoiceTask = try #require(harness.session.debugCurrentSynthesisTask())
 
         // 旧音色尚未返回时切回系统语音：系统语音立即接替播放。
         let eventsBeforeSystemSwitch = harness.controller.events.count
@@ -413,10 +375,10 @@ struct ReadAloudSessionBaselineTests {
         await waitUntil("切回系统语音后起播") { harness.session.phase == .playing }
 
         // 放行迟到的音色 B 结果，并等待旧合成任务真正处理完毕后再断言：
+        // 合成任务在主线程隔离域内创建，任务完成即保证迟到结果的处理（含入队/播放）已全部执行完；
         // 从切换点起不得出现旧音色的音频播放，也不得把任何旧音频放入 .syncQueue。
         await gate.open()
         await oldVoiceTask.value
-        await drainMainActorQueue()
         let eventsAfterSwitch = Array(harness.controller.events.dropFirst(eventsBeforeSystemSwitch))
         let audioPlaysAfterSwitch = eventsAfterSwitch.filter { event in
             if case .play(let source, _, _) = event { return self.isAudioPlay(source) }
@@ -556,10 +518,9 @@ struct ReadAloudSessionBaselineTests {
             let count = await gate.waitingCount
             return count == 1
         }
-        let coordinatorRaw = try #require(reflectedRawValue(harness.session, label: "coordinator"))
-        let coordinator = try #require(coordinatorRaw as? ReadAloudCoordinator)
-        let heldPrefetchTasks = reflectedPrefetchTasks(of: coordinator)
-        #expect(!heldPrefetchTasks.isEmpty)
+        // 通过会话层 DEBUG 观测点快照当前在途预取任务的完成句柄（经 actor 隔离访问，不反射私有存储）。
+        let heldPrefetchHandles = await harness.session.debugPrefetchCompletionHandles()
+        #expect(!heldPrefetchHandles.isEmpty)
 
         // 预取未完成时跳到第一章：丢弃下一章预取并取消在途合成。
         harness.session.jumpToChapter(index: 0)
@@ -569,12 +530,11 @@ struct ReadAloudSessionBaselineTests {
         let eventsBeforeLateResult = harness.controller.events.count
         let currentSegmentIDs = Set(harness.session.segments.map(\.id))
 
-        // 放行迟到的下一章预取结果，并等待预取任务真正处理完毕后再断言。
+        // 放行迟到的下一章预取结果，并等待这些预取任务真正处理完毕（含主线程就绪回调）后再断言。
         await gate.open()
-        for task in heldPrefetchTasks {
-            await task.value
+        for handle in heldPrefetchHandles {
+            await handle.waitForCompletion()
         }
-        await drainMainActorQueue()
         #expect(harness.session.currentChapterIndex == 0)
         #expect(harness.session.phase == .playing)
         #expect(provider.requests.filter { $0.text.contains(nextChapterMarker) }.count == 1)
