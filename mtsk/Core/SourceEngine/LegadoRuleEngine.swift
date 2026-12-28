@@ -2565,6 +2565,7 @@ final class LegadoRuleAnalyzer {
         useSharedJSLibRealm: Bool = true,
         refreshTocURL: ((String, String, [String: String]) -> String?)? = nil,
         javaGetResponse: (([String: String]) throws -> [String: Any])? = nil,
+        javaWebSocket: ((String) throws -> String)? = nil,
         javaSetResponseBase64: ((String, String?) throws -> Void)? = nil
     ) throws -> Any {
         let prepared = prepareLegadoEvaluation(
@@ -2735,6 +2736,7 @@ final class LegadoRuleAnalyzer {
                     try self.evaluateSourceLogin(from: params)
                 },
                 javaGetResponse: javaGetResponse,
+                javaWebSocket: javaWebSocket,
                 javaSetResponseBase64: javaSetResponseBase64,
                 batchContext: params.extras["batchContext"] as? BatchContentContext
             ),

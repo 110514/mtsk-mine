@@ -882,6 +882,21 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
             }
             return __ttsWrapOkHttpResponse(__wrapLegadoResponse(rawRetry));
           };
+          java.webSocket = function(request) {
+            var raw = (typeof request === "string") ? request : JSON.stringify(request);
+            var text = _nativeJavaWebSocket(String(raw === undefined || raw === null ? "" : raw));
+            var res = null;
+            try { res = JSON.parse(String(text)); } catch (_) {}
+            if (!res || typeof res !== "object") {
+              throw new Error("java.webSocket 返回无效结果");
+            }
+            if (!res.ok) {
+              var err = new Error(res.error ? String(res.error) : "java.webSocket 失败");
+              if (res.status !== undefined && res.status !== null) err.status = Number(res.status);
+              throw err;
+            }
+            return res;
+          };
         }
         \(Self.stripLeadingJSAnnotation(checkScript))
         """
@@ -917,6 +932,9 @@ final class HTTPTTSProvider: TTSProvider, @unchecked Sendable {
                     retryCapture.response = httpResp
                     retryCapture.data = data
                     return self.makeJSResponsePayload(httpResponse: httpResp, data: data)
+                },
+                javaWebSocket: { requestJSON in
+                    TTSWebSocketBridge.performSync(requestJSON: requestJSON, urlSession: session)
                 },
                 javaSetResponseBase64: { base64, contentType in
                     // Last call wins, matching Android where the setter
