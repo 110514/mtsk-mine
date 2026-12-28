@@ -729,6 +729,8 @@ private struct ReaderSettingsPage: View {
                 .pickerStyle(.menu)
                 Button("字体管理") { appearanceManagerMode = .fonts }
                     .accessibilityIdentifier("reader.settings.manageFonts")
+                Button("自定义背景与 XMS 主题") { appearanceManagerMode = .backgrounds }
+                    .accessibilityIdentifier("reader.settings.manageBackgrounds")
                 Button {
                     openTypographyEditor()
                 } label: {

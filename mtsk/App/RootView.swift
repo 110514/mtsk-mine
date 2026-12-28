@@ -3285,6 +3285,9 @@ struct RootView: View {
             guard report.failedCount == 0 else {
                 throw ReaderError.invalidSource("UI test reading fixture import failed")
             }
+            if let library = ReaderAppearanceLibrary.xmsTestLibrary, library.themes.isEmpty {
+                _ = try await library.addTheme(title: "XMS 测试主题", imageData: nil)
+            }
             if ProcessInfo.processInfo.arguments.contains("-ui-test-widget-trial") {
                 try await C15ReadingFlowFixture.seedWidgetTrial(repository: container.progressRepository)
             }
