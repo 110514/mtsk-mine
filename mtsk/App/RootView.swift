@@ -478,7 +478,10 @@ struct RootView: View {
                 sourceRepository: container.sourceRepository,
                 fetchChapterListUseCase: container.fetchChapterListUseCase,
                 progressRepository: container.progressRepository,
-                localBookLibrary: container.localBookLibrary
+                localBookLibrary: container.localBookLibrary,
+                bookmarkRepository: container.bookmarkRepository,
+                annotationRepository: container.bookAnnotationRepository,
+                categoryRepository: container.bookCategoryRepository
             )
         )
         _homeMeViewModel = StateObject(
@@ -1409,7 +1412,7 @@ struct RootView: View {
                     }
                     .clipped()
                     .animation(
-                        slidesDiscover ? AppMotion.navigation(reduceMotion: reduceMotion) : nil,
+                        slidesDiscover ? AppMotion.navigation(reduceMotion: false) : nil,
                         value: isShowingDiscover
                     )
                 } else {
