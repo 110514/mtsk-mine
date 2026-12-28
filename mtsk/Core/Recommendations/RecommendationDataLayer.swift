@@ -251,6 +251,61 @@ enum RecommendationFeedFreshness {
     }
 }
 
+/// 召回期源集守卫（审核回归锁定）：管线启动时记录召回所用源集指纹，
+/// 收尾重新核对当前源集——只有同一集合、且当前代次未被取代/取消，
+/// 才确认本轮结果新鲜。召回期间新增/停用书源（搜索任务已完成目标源
+/// 选取、结果只覆盖旧集合）时不把旧结果标记为新集合新鲜，调用方清
+/// 指纹与完成时间，下次进页补刷把新源纳入；任一端读取失败（未知）
+/// 同样不确认新鲜，不凭猜测短路。
+struct RecommendationRecallSourceSetGuard: Equatable {
+    enum Decision: Equatable {
+        case confirmed
+        case sourceSetChanged
+        case unverifiable
+        case superseded
+    }
+
+    /// 召回开始时的源集指纹；开始时读取失败为 nil（未知，不确认新鲜）。
+    let startFingerprint: String?
+
+    init(validSourceIDs: Set<String>?) {
+        startFingerprint = validSourceIDs.map {
+            RecommendationSourceSetFingerprint.make(sourceIDs: $0)
+        }
+    }
+
+    /// 召回开始：读当前启用源集并记录指纹（只读本地书源表）。
+    static func begin(repository: any SourceRepositoryProtocol) async -> Self {
+        Self(validSourceIDs: await Self.validSourceIDs(repository: repository))
+    }
+
+    /// 召回收尾核对：代次被取代/已取消直接判 superseded 不再读表；
+    /// 当前源集与开始一致才 confirmed。currentSourceCount 供调用方
+    /// 更新已知源数（空源集清快照等既有逻辑），读取失败为 nil。
+    func finish(
+        repository: any SourceRepositoryProtocol,
+        isCurrentGeneration: Bool,
+        isCancelled: Bool
+    ) async -> (decision: Decision, currentSourceCount: Int?) {
+        guard isCurrentGeneration, !isCancelled else { return (.superseded, nil) }
+        let currentIDs = await Self.validSourceIDs(repository: repository)
+        guard let startFingerprint, let currentIDs else {
+            return (.unverifiable, currentIDs?.count)
+        }
+        let currentFingerprint = RecommendationSourceSetFingerprint.make(sourceIDs: currentIDs)
+        return (
+            currentFingerprint == startFingerprint ? .confirmed : .sourceSetChanged,
+            currentIDs.count
+        )
+    }
+
+    private static func validSourceIDs(
+        repository: any SourceRepositoryProtocol
+    ) async -> Set<String>? {
+        (try? await repository.fetchSearchCandidates()).map { Set($0.map(\.alias)) }
+    }
+}
+
 // MARK: - 推荐搜索结果短缓存
 
 /// 关键词 + 书源粒度的搜索结果缓存（仅推荐管线使用，见 SearchBooksUseCase 的

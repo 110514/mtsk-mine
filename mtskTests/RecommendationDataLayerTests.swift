@@ -768,6 +768,63 @@ final class RecommendationDataLayerTests: XCTestCase {
         XCTAssertEqual(decoded.sourceSetFingerprint, fingerprint)
     }
 
+    /// 审核回归（可控仓库，非纯 decision 表）：召回开始只有 A，召回
+    /// 期间新增 B，收尾不得把 A 的结果确认为 A+B 新鲜——判定源集
+    /// 变化，调用方清指纹后下次进页校验触发补刷，B 不被新鲜期挡住。
+    /// 源集未变才确认；读取失败/代次被取代/取消一律不确认。
+    func testRecallSourceSetGuardDetectsSourceAddedDuringRecall() async {
+        let repository = ControllableSourceRepository(aliases: ["a"])
+        let recallGuard = await RecommendationRecallSourceSetGuard.begin(repository: repository)
+        XCTAssertEqual(
+            recallGuard.startFingerprint,
+            RecommendationSourceSetFingerprint.make(sourceIDs: ["a"]))
+
+        // 召回期间用户新增 B（搜索任务已按 A 完成目标源选取）。
+        await repository.add(alias: "b")
+        let changed = await recallGuard.finish(
+            repository: repository, isCurrentGeneration: true, isCancelled: false)
+        XCTAssertEqual(changed.decision, .sourceSetChanged)
+        XCTAssertEqual(changed.currentSourceCount, 2)
+        // 调用方清指纹落快照后，下次进页校验判源集变化补刷。
+        XCTAssertEqual(
+            RecommendationFeedFreshness.decision(
+                feedSourceIDs: ["a"], validSourceIDs: ["a", "b"],
+                savedFingerprint: nil,
+                currentFingerprint: RecommendationSourceSetFingerprint.make(sourceIDs: ["a", "b"])),
+            .sourceSetChanged)
+
+        // 源集未变：确认新鲜（正常路径）。
+        let steadyRepository = ControllableSourceRepository(aliases: ["a", "b"])
+        let steadyGuard = await RecommendationRecallSourceSetGuard.begin(
+            repository: steadyRepository)
+        let confirmed = await steadyGuard.finish(
+            repository: steadyRepository, isCurrentGeneration: true, isCancelled: false)
+        XCTAssertEqual(confirmed.decision, .confirmed)
+        XCTAssertEqual(confirmed.currentSourceCount, 2)
+
+        // 收尾读取失败：未知不确认新鲜。
+        await steadyRepository.setFetchFails(true)
+        let unverifiable = await steadyGuard.finish(
+            repository: steadyRepository, isCurrentGeneration: true, isCancelled: false)
+        XCTAssertEqual(unverifiable.decision, .unverifiable)
+        XCTAssertNil(unverifiable.currentSourceCount)
+
+        // 开始读取失败同样未知；代次被取代/取消直接不确认。
+        let unknownGuard = await RecommendationRecallSourceSetGuard.begin(
+            repository: steadyRepository)
+        XCTAssertNil(unknownGuard.startFingerprint)
+        await steadyRepository.setFetchFails(false)
+        let unknown = await unknownGuard.finish(
+            repository: steadyRepository, isCurrentGeneration: true, isCancelled: false)
+        XCTAssertEqual(unknown.decision, .unverifiable)
+        let superseded = await steadyGuard.finish(
+            repository: steadyRepository, isCurrentGeneration: false, isCancelled: false)
+        XCTAssertEqual(superseded.decision, .superseded)
+        let cancelled = await steadyGuard.finish(
+            repository: steadyRepository, isCurrentGeneration: true, isCancelled: true)
+        XCTAssertEqual(cancelled.decision, .superseded)
+    }
+
     func testCacheTTLJitterDeterministicBoundedAndSpread() {
         let base: TimeInterval = 600
         var values: Set<Int> = []
@@ -818,4 +875,36 @@ final class RecommendationDataLayerTests: XCTestCase {
             lastAttemptAt: nil, network: .wifiOrWired, now: now)
         XCTAssertEqual(decision, .prefetch, "未来快照时间不算太新")
     }
+}
+
+/// 可控书源仓库替身：测试中途增源/模拟读取失败，复现召回期间源集变化。
+private actor ControllableSourceRepository: SourceRepositoryProtocol {
+    private var aliases: [String]
+    private var fetchFails = false
+
+    init(aliases: [String]) { self.aliases = aliases }
+
+    func add(alias: String) { aliases.append(alias) }
+    func setFetchFails(_ fails: Bool) { fetchFails = fails }
+
+    func fetchSearchCandidates() async throws -> [SearchSourceCandidate] {
+        if fetchFails { throw ReaderError.storageFailure("controllable fetch failure") }
+        return aliases.map { alias in
+            SearchSourceCandidate(
+                rowID: alias, alias: alias, name: alias,
+                bookSourceUrl: "https://\(alias).example.test", group: nil,
+                sourceType: "text", weight: 0, usesWebViewForSearch: false,
+                searchActionID: "searchBook", ruleEngine: nil
+            )
+        }
+    }
+
+    func upsert(_ storedSource: StoredSource) async throws -> Bool { true }
+    func fetchAll() async throws -> [StoredSource] { [] }
+    func fetchEnabled() async throws -> [StoredSource] { [] }
+    func fetchEnabledForExecution() async throws -> [StoredSource] { [] }
+    func fetchSource(alias: String) async throws -> StoredSource? { nil }
+    func resolveExecutionSource(alias: String) async throws -> StoredSource? { nil }
+    func disableSource(_ alias: String) async throws {}
+    func deleteSource(_ alias: String) async throws {}
 }

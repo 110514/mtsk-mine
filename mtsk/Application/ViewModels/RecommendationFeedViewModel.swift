@@ -631,6 +631,15 @@ final class RecommendationFeedViewModel: ObservableObject {
         // 候选池修剪：只保留当前展示的条目作兜底，避免刷新/换一批跨轮累积无界增长。
         pruneCandidatesToFeed()
 
+        // 召回开始记录所用源集指纹（榜单/关键词路启动前，只读本地表）：
+        // 中间流式快照绑定开始集合，收尾再核对当前集合——召回期间新增
+        // 书源时旧结果不被标记为新集合新鲜（见 RecommendationRecallSourceSetGuard）。
+        let recallSourceSetGuard = await RecommendationRecallSourceSetGuard.begin(
+            repository: sourceRepository
+        )
+        guard id == runID, !Task.isCancelled else { return }
+        feedSourceSetFingerprint = recallSourceSetGuard.startFingerprint
+
         // explore 榜单召回与关键词路并行：复用发现页入口解析 + bookWorld 链路，
         // 限流选源/截止时间见 RecommendationRankingRecall；结果在补充路之后并入
         // 热门通道（50/30/20 配额不变），管线取消时结构化并发一并取消。
@@ -713,14 +722,27 @@ final class RecommendationFeedViewModel: ObservableObject {
 
         guard id == runID else { return }
         showingSnapshot = false
-        // 管线完成时绑定当前源集指纹；空 feed 不确认新鲜（无有效源时
-        // 显示空态，新增源后下次进页立即补刷，不等新鲜期）。
-        if let validIDs = try? await sourceRepository.fetchSearchCandidates() {
-            let ids = Set(validIDs.map(\.alias))
-            lastKnownValidSourceCount = ids.count
-            feedSourceSetFingerprint = RecommendationSourceSetFingerprint.make(sourceIDs: ids)
-        }
+        // 收尾核对源集：只有与召回开始同一集合、且本代次未被取代/取消，
+        // 才确认新鲜并把指纹写进快照。召回期间新增/停用书源或任一端
+        // 读取失败时结果照常展示，但清指纹与完成时间——下次进页校验判
+        // 源集变化补刷，新源不被新鲜期挡住。空 feed 同样不确认新鲜
+        // （无有效源时显示空态，新增源后下次进页立即补刷）。
+        let confirmation = await recallSourceSetGuard.finish(
+            repository: sourceRepository,
+            isCurrentGeneration: id == runID,
+            isCancelled: Task.isCancelled
+        )
         guard id == runID, !Task.isCancelled else { return }
+        if let currentSourceCount = confirmation.currentSourceCount {
+            lastKnownValidSourceCount = currentSourceCount
+        }
+        logger.log("[recommend] recall source-set confirm decision=\(confirmation.decision) feed=\(feed.count) sources=\(confirmation.currentSourceCount ?? -1)", category: "diagnostic")
+        switch confirmation.decision {
+        case .confirmed:
+            feedSourceSetFingerprint = recallSourceSetGuard.startFingerprint
+        case .sourceSetChanged, .unverifiable, .superseded:
+            feedSourceSetFingerprint = nil
+        }
         saveFeedSnapshot()
         logFeedSnapshot(tag: "final")
         if feed.isEmpty {
@@ -728,8 +750,10 @@ final class RecommendationFeedViewModel: ObservableObject {
             if lastKnownValidSourceCount == 0 {
                 RecommendationFeedSnapshotStore.clear()
             }
-        } else {
+        } else if confirmation.decision == .confirmed {
             lastPipelineCompletedAt = Date()
+        } else {
+            lastPipelineCompletedAt = nil
         }
     }
 
