@@ -479,17 +479,17 @@ struct RootView: View {
         _recommendationViewModel = StateObject(
             wrappedValue: RecommendationFeedViewModel(
                 searchBooksUseCase: container.searchBooksUseCase,
+                fetchBookDetailUseCase: container.fetchBookDetailUseCase,
                 fetchSearchHistoryUseCase: container.fetchSearchHistoryUseCase,
                 readingStatsRepository: container.readingStatsRepository,
                 logger: container.logger,
                 sourceRepository: container.sourceRepository,
+                fetchChapterListUseCase: container.fetchChapterListUseCase,
                 progressRepository: container.progressRepository,
                 localBookLibrary: container.localBookLibrary,
                 bookmarkRepository: container.bookmarkRepository,
                 annotationRepository: container.bookAnnotationRepository,
-                categoryRepository: container.bookCategoryRepository,
-                fetchSourceBookWorldUseCase: container.fetchSourceBookWorldUseCase,
-                discoverEntryResolver: container.discoverEntryResolver
+                categoryRepository: container.bookCategoryRepository
             )
         )
         _homeMeViewModel = StateObject(
@@ -934,11 +934,6 @@ struct RootView: View {
         Button("确定", role: .cancel) { localBookLibrary.errorMessage = nil }
     } message: { Text(localBookLibrary.errorMessage ?? "") }
     .task {
-        // 推荐空闲预取：ViewModel 内延迟并按保守条件判定（授权/间隔/Wi-Fi），
-        // 这里只负责启动后挂一次；UI 测试不发预取请求。
-        if !isUITesting {
-            recommendationViewModel.scheduleIdlePrefetch()
-        }
         await localBookLibrary.load()
         #if DEBUG
         if isUITesting && ProcessInfo.processInfo.arguments.contains("-ui-test-local-reading-fixture") {
