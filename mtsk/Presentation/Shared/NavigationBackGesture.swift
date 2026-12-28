@@ -66,6 +66,7 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
     /// 系统返回手势就收不到触摸。这里把栏占的安全区退回给页面，并让触摸穿过栏落到页面自己的顶栏上。
     var keepsInvisibleBar = false
     var prefersHiddenBar = false
+    var isNavigationRoot = false
     var fullScreenBack: FullScreenBackAction? = nil
     var onEdgeBackDismiss: (() -> Void)? = nil
     /// 返回手势实时拖动进度（`nil` 表示手势未在进行或已结束），供阅读器复用统一手势提示胶囊。
@@ -96,6 +97,7 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
         controller.interactiveClose = interactiveClose
         controller.keepsInvisibleBar = keepsInvisibleBar
         controller.prefersHiddenBar = prefersHiddenBar
+        controller.isNavigationRoot = isNavigationRoot
         controller.fullScreenBack = fullScreenBack
         controller.onEdgeBackDismiss = onEdgeBackDismiss
         controller.onBackSwipeProgress = onBackSwipeProgress
@@ -109,6 +111,7 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
         controller.interactiveClose = interactiveClose
         controller.keepsInvisibleBar = keepsInvisibleBar
         controller.prefersHiddenBar = prefersHiddenBar
+        controller.isNavigationRoot = isNavigationRoot
         controller.fullScreenBack = fullScreenBack
         controller.onEdgeBackDismiss = onEdgeBackDismiss
         controller.onBackSwipeProgress = onBackSwipeProgress
@@ -136,6 +139,7 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
         private var isInAppearanceCycle = false
         var keepsInvisibleBar = false
         var prefersHiddenBar = false
+        var isNavigationRoot = false
         private var suppressesVisibleBar: Bool { keepsInvisibleBar || prefersHiddenBar }
         var fullScreenBack: FullScreenBackAction?
         var onEdgeBackDismiss: (() -> Void)?
@@ -313,34 +317,40 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
                     let baselineTop = originalAdditionalTop ?? 0
                     let bar = navigation.navigationBar
                     let barHeight = navigation.isNavigationBarHidden ? 0 : bar.bounds.height
-                    // UIKit clamps safeAreaInsets at zero. When our negative
-                    // compensation clamped the page's top inset to zero (for
-                    // example when a modal sheet or status-bar transition
-                    // strips the status-bar inset), temporarily restore the
-                    // baseline so UIKit exposes the true uncompensated inset.
-                    if page.view.safeAreaInsets.top <= 0, insets.top < 0 {
-                        insets.top = 0
-                        page.additionalSafeAreaInsets = insets
-                        page.view.layoutIfNeeded()
-                    }
-                    let pageMinYInWindow = max(0, page.view.convert(page.view.bounds, to: window).minY - window.bounds.minY)
-                    let physicalTop = max(0, effectiveWindowTop - pageMinYInWindow)
-                    let systemSafeAreaTop = page.view.safeAreaInsets.top - insets.top
-                    let compensation: CGFloat
-                    if systemSafeAreaTop <= 0 {
-                        compensation = 0
+                    if isNavigationRoot {
+                        // 首页根页始终占满屏幕且会随抽屉缩放 transform 改变窗口坐标，
+                        // 直接按系统导航栏自身高度退回安全区，不受抽屉缩放影响。
+                        target = baselineTop - barHeight
                     } else {
-                        // When a modal sheet or transient status-bar update strips the
-                        // status-bar inset from `page.view` while `page.view` still sits
-                        // at the top of the window (`systemSafeAreaTop == barHeight`),
-                        // keep the physical status-bar clearance instead of subtracting
-                        // `barHeight` and collapsing `page.view.safeAreaInsets.top` to 0.
-                        let maxPositiveCompensation = (!navigation.isNavigationBarHidden && pageMinYInWindow < effectiveWindowTop)
-                            ? max(0, physicalTop - barHeight)
-                            : 0
-                        compensation = max(-barHeight, min(maxPositiveCompensation, physicalTop - systemSafeAreaTop))
+                        // UIKit clamps safeAreaInsets at zero. When our negative
+                        // compensation clamped the page's top inset to zero (for
+                        // example when a modal sheet or status-bar transition
+                        // strips the status-bar inset), temporarily restore the
+                        // baseline so UIKit exposes the true uncompensated inset.
+                        if page.view.safeAreaInsets.top <= 0, insets.top < 0 {
+                            insets.top = 0
+                            page.additionalSafeAreaInsets = insets
+                            page.view.layoutIfNeeded()
+                        }
+                        let pageMinYInWindow = max(0, page.view.convert(page.view.bounds, to: window).minY - window.bounds.minY)
+                        let physicalTop = max(0, effectiveWindowTop - pageMinYInWindow)
+                        let systemSafeAreaTop = page.view.safeAreaInsets.top - insets.top
+                        let compensation: CGFloat
+                        if systemSafeAreaTop <= 0 {
+                            compensation = 0
+                        } else {
+                            // When a modal sheet or transient status-bar update strips the
+                            // status-bar inset from `page.view` while `page.view` still sits
+                            // at the top of the window (`systemSafeAreaTop == barHeight`),
+                            // keep the physical status-bar clearance instead of subtracting
+                            // `barHeight` and collapsing `page.view.safeAreaInsets.top` to 0.
+                            let maxPositiveCompensation = (!navigation.isNavigationBarHidden && pageMinYInWindow < effectiveWindowTop)
+                                ? max(0, physicalTop - barHeight)
+                                : 0
+                            compensation = max(-barHeight, min(maxPositiveCompensation, physicalTop - systemSafeAreaTop))
+                        }
+                        target = baselineTop + compensation
                     }
-                    target = baselineTop + compensation
                 }
                 if let target, abs(insets.top - target) > 0.5 {
                     insets.top = target
@@ -466,21 +476,59 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
             originalAdditionalTop = nil
         }
 
-        /// 离开时不立刻把栏变回来：等转场结束，没有别的页面认领（例如推入的页面没有这套处理）才恢复。
+        /// 离开时不立刻把栏变回来：
+        /// - 栈底真隐藏栏根页（`!keepsInvisibleBar`，如书架）或首页保活透明栏根页（`isNavigationRoot`）推入新页时，
+        ///   必须在目标页 `viewWillAppear` 与系统推入动画启动前同步归还导航栏，避免与 UIKit 推入转场打架导致整栏闪动；
+        ///   若目标页是透明栏页，其 `viewWillAppear` 会在同一 RunLoop 周期内立刻重新认领并置透明。
+        /// - 透明栏二级页（`keepsInvisibleBar == true && !isNavigationRoot`）支持可取消的交互侧滑返回，仍随转场协调器恢复并在取消时回退。
         private func releaseBar() {
             guard let navigation = navigationController,
                   Self.barOwners.object(forKey: navigation) === self else { return }
-            let restore = { [weak self, weak navigation] in
-                // 返回手势中途取消时本页又回到栈顶，栏保持透明。
-                guard let self, let navigation, Self.barOwners.object(forKey: navigation) === self,
-                      navigation.topViewController !== self.pageController(in: navigation) else { return }
-                Self.barOwners.removeObject(forKey: navigation)
-                Self.setBar(of: navigation, visible: true, alongsideTransition: false)
+            let topIsSelf = navigation.topViewController === pageController(in: navigation)
+            if (!keepsInvisibleBar || isNavigationRoot), !topIsSelf {
+                UIView.performWithoutAnimation {
+                    Self.barOwners.removeObject(forKey: navigation)
+                    Self.setBar(of: navigation, visible: true, alongsideTransition: false)
+                }
+                return
             }
             if let coordinator = navigation.transitionCoordinator {
-                coordinator.animate(alongsideTransition: { _ in restore() }) { _ in restore() }
+                coordinator.animate(alongsideTransition: { [weak self, weak navigation] _ in
+                    guard let self, let navigation,
+                          Self.barOwners.object(forKey: navigation) === self,
+                          navigation.topViewController !== self.pageController(in: navigation) else { return }
+                    let bar = navigation.navigationBar
+                    if bar.layer.isHidden {
+                        UIView.performWithoutAnimation {
+                            bar.alpha = 0
+                            Self.setSnapshotBarHidden(false, in: navigation)
+                        }
+                    }
+                    bar.isUserInteractionEnabled = true
+                    bar.accessibilityElementsHidden = false
+                    bar.alpha = 1
+                }) { [weak self, weak navigation] context in
+                    guard let self, let navigation,
+                          Self.barOwners.object(forKey: navigation) === self else { return }
+                    if context.isCancelled || navigation.topViewController === self.pageController(in: navigation) {
+                        Self.setBar(of: navigation, visible: false, alongsideTransition: false)
+                        if self.prefersHiddenBar && navigation.isNavigationBarHidden {
+                            Self.setSnapshotBarHidden(true, in: navigation)
+                        }
+                        self.observeBarRestyling(in: navigation)
+                    } else {
+                        Self.barOwners.removeObject(forKey: navigation)
+                        Self.setBar(of: navigation, visible: true, alongsideTransition: false)
+                    }
+                }
             } else {
-                DispatchQueue.main.async { restore() }
+                DispatchQueue.main.async { [weak self, weak navigation] in
+                    guard let self, let navigation,
+                          Self.barOwners.object(forKey: navigation) === self,
+                          navigation.topViewController !== self.pageController(in: navigation) else { return }
+                    Self.barOwners.removeObject(forKey: navigation)
+                    Self.setBar(of: navigation, visible: true, alongsideTransition: false)
+                }
             }
         }
 
@@ -527,9 +575,11 @@ struct NavigationBackGesture: UIViewControllerRepresentable {
         override func viewDidDisappear(_ animated: Bool) {
             super.viewDidDisappear(animated)
             restoreDelegate()
-            // Covered pages must not retain compensation calculated for the
-            // previous status-bar mode. Recompute when this page returns.
-            restoreInsets()
+            // 首页根页在栈内始终维持透明栏占位，保留 `-barHeight` 避免返回侧滑窥视时顶部安全区重排跳动；
+            // 若在被覆盖期间发生旋转，重新出现时 `viewWillAppear -> applyInvisibleBar` 会按新栏高刷新。
+            if !isNavigationRoot {
+                restoreInsets()
+            }
         }
 
         func installIfVisible() {

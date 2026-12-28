@@ -387,8 +387,6 @@ struct RootView: View {
     @State private var showsSourceQRScanner = false
     @State private var pendingScannedSourceText: String?
     @State private var hasActiveBookshelfPresentation = false
-    @State private var showsWiFiTransfer = false
-    @State private var showsLANReading = false
     @State private var allowsLANReading = true
     @State private var lanReadingPaywallFeature: PremiumFeature?
     @State private var lanReadingAccessTask: Task<Void, Never>?
@@ -738,7 +736,7 @@ struct RootView: View {
                                     ScreenCutoutTopInsetCache.syncFromKeyWindow()
                                 }
                             }
-                            .hidesNavigationBarCompat(isNavigationRoot: true)
+                            .hidesNavigationBarCompat(isNavigationRoot: true, keepsInvisibleBarOnRoot: true)
                             .onChangeCompat(of: checkJobs.display) { display in
                                 // 进度条默认隐藏：检测跑完只提示一下，两秒后自动消失（toast 自带）。
                                 if let summary = display.completionSummary {
@@ -773,6 +771,13 @@ struct RootView: View {
                     makeReadingHistoryView()
                 case .cloudBackup:
                     CloudBackupPage(viewModel: makeMeViewModel(), localLibrary: localBookLibrary)
+                case .lanReading:
+                    LANReadingSheet(container: container)
+                case .wifiTransfer:
+                    LocalWiFiTransferSheet(
+                        initialTab: .book,
+                        localLibrary: localBookLibrary
+                    )
                 case .announcement:
                     AnnouncementPage()
                 case .about:
@@ -890,7 +895,7 @@ struct RootView: View {
         ),
         onUnlocked: { unlocked in
             if unlocked == .lanReading {
-                showsLANReading = true
+                navigationCoordinator.present(.lanReading)
             }
         }
     )
@@ -919,15 +924,6 @@ struct RootView: View {
                 case .failure(let error): appState.showToast(String(localized: "文件选择失败：\(error.localizedDescription)"))
                 }
             }, onCancel: { showsDocumentImport = false })
-    }
-    .fullScreenCover(isPresented: $showsLANReading) {
-        LANReadingSheet(container: container)
-    }
-    .sheet(isPresented: $showsWiFiTransfer) {
-        LocalWiFiTransferSheet(
-            initialTab: .book,
-            localLibrary: localBookLibrary
-        )
     }
     .sheet(isPresented: $showsSourceQRScanner, onDismiss: handleDismissedSourceQRScanner) {
         SourceQRCodeScannerSheet { scannedText in
@@ -1889,7 +1885,7 @@ struct RootView: View {
             onImportDocument: { showsDocumentImport = true },
             onScanSourceQRCode: { showsSourceQRScanner = true },
             onImportSourceFromClipboard: { importSourceFromClipboardFromHome() },
-            onWiFiTransfer: { showsWiFiTransfer = true },
+            onWiFiTransfer: { navigationCoordinator.present(.wifiTransfer) },
             onLANReading: { openLANReading() },
             showsLANProBadge: !allowsLANReading
         )
@@ -1938,8 +1934,6 @@ struct RootView: View {
             && discoverDetailBook == nil
             && !readAloudSession.isFullPlayerPresented
             && !audioBookSession.isFullPlayerPresented
-            && !showsLANReading
-            && !showsWiFiTransfer
             && !showsSourceQRScanner
             && !showsDocumentImport
             && pendingExternalBackup == nil
@@ -2016,7 +2010,7 @@ struct RootView: View {
         lanReadingAccessTask?.cancel()
         let gate = container.premiumGate
         if gate.allows(.lanReading) {
-            showsLANReading = true
+            navigationCoordinator.present(.lanReading)
             return
         }
         if gate.resolvedAccess(to: .lanReading) == false {
@@ -2027,7 +2021,7 @@ struct RootView: View {
             defer { lanReadingAccessTask = nil }
             do {
                 try await gate.requireResolved(.lanReading)
-                showsLANReading = true
+                navigationCoordinator.present(.lanReading)
             } catch is CancellationError {
                 return
             } catch let required as PremiumRequiredError {
@@ -2198,7 +2192,18 @@ struct RootView: View {
     }
 
     private func handleDrawerItem(_ item: DrawerMenuItem) {
-        closeDrawer(animated: true)
+        let staysOnHomeRoot: Bool
+        switch item {
+        case .recommend, .defaultShelf, .customShelf:
+            staysOnHomeRoot = true
+        case .settings:
+            staysOnHomeRoot = homeDockEnabled && visibleHomeDockItems.contains(.settings)
+        case .lanReading:
+            staysOnHomeRoot = !container.premiumGate.allows(.lanReading)
+        default:
+            staysOnHomeRoot = false
+        }
+        closeDrawer(animated: staysOnHomeRoot)
         switch item {
         case .recommend:
             homeModeBeforeRecommend = homeMode
@@ -2233,7 +2238,7 @@ struct RootView: View {
         case .lanReading:
             openLANReading()
         case .wifiTransfer:
-            showsWiFiTransfer = true
+            navigationCoordinator.present(.wifiTransfer)
         case .readingStats:
             navigationCoordinator.present(.readingStats)
         case .cacheManagement:
@@ -2245,7 +2250,7 @@ struct RootView: View {
 
     /// 编辑侧滑菜单：关闭抽屉后推入独立页面，返回或完成后回到书架。
     private func handleDrawerEdit() {
-        closeDrawer(animated: true)
+        closeDrawer(animated: false)
         navigationCoordinator.present(.drawerMenuEditor)
     }
 
@@ -4048,15 +4053,18 @@ extension View {
         onInterceptedBack: (() -> Void)? = nil,
         interactiveClose: BookInteractiveCloseAction? = nil,
         isNavigationRoot: Bool = false,
+        keepsInvisibleBarOnRoot: Bool = false,
         fullScreenBack: FullScreenBackAction? = nil,
         onEdgeBackDismiss: (() -> Void)? = nil,
         onBackSwipeProgress: ((NavigationBackSwipeProgress?) -> Void)? = nil,
         backButtonAccessibilityIdentifier: String? = nil
     ) -> some View {
-        // 栈底页没有可返回的地方，照旧真隐藏：它的安全区会随首页内容自己变，透明栏的高度校正跟不住。
+        // 模态弹窗根页（`isNavigationRoot && !keepsInvisibleBarOnRoot`）照旧真隐藏。
+        // 首页根栈（`keepsInvisibleBarOnRoot == true`）在 iOS 26+ 保持导航栏挂载（全透明不接触摸、固定退回栏高），
+        // 使一级 → 二级推入与二级 → 三级同走 `isNavigationBarHidden: false → false`，避免 iOS 27 重建顶栏引起整栏闪动。
         // compiler(>=6.2)：scrollEdgeEffectHidden 是 iOS 26 新 API，旧版 Xcode 应急出包时走下面的分支。
         #if compiler(>=6.2)
-        if #available(iOS 26.0, *), hidden, !isNavigationRoot {
+        if #available(iOS 26.0, *), hidden, (!isNavigationRoot || keepsInvisibleBarOnRoot) {
             // iOS 26 起栏一隐藏（或藏掉返回键），系统返回手势（边缘与正文左侧）就收不到触摸，左滑返回整页失效。
             // 栏和返回键都留着但看不见：NavigationBackGesture 把栏调成全透明、不接触摸，并把栏占的高度退回给页面。
             toolbar(.visible, for: .navigationBar)
@@ -4066,6 +4074,7 @@ extension View {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
                                           interactiveClose: interactiveClose, keepsInvisibleBar: true,
                                           prefersHiddenBar: hidden,
+                                          isNavigationRoot: isNavigationRoot,
                                           fullScreenBack: fullScreenBack,
                                           onEdgeBackDismiss: onEdgeBackDismiss,
                                           onBackSwipeProgress: onBackSwipeProgress,
@@ -4076,6 +4085,7 @@ extension View {
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
                                           interactiveClose: interactiveClose, prefersHiddenBar: hidden,
+                                          isNavigationRoot: isNavigationRoot,
                                           fullScreenBack: fullScreenBack,
                                           onEdgeBackDismiss: onEdgeBackDismiss,
                                           onBackSwipeProgress: onBackSwipeProgress,
@@ -4086,6 +4096,7 @@ extension View {
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
                                           interactiveClose: interactiveClose, prefersHiddenBar: hidden,
+                                          isNavigationRoot: isNavigationRoot,
                                           fullScreenBack: fullScreenBack,
                                           onEdgeBackDismiss: onEdgeBackDismiss,
                                           onBackSwipeProgress: onBackSwipeProgress,
@@ -4098,6 +4109,7 @@ extension View {
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
                                           interactiveClose: interactiveClose, prefersHiddenBar: hidden,
+                                          isNavigationRoot: isNavigationRoot,
                                           fullScreenBack: fullScreenBack,
                                           onEdgeBackDismiss: onEdgeBackDismiss,
                                           onBackSwipeProgress: onBackSwipeProgress,
@@ -4108,6 +4120,7 @@ extension View {
                 .background {
                     navigationBackGesture(isEnabled: allowsBackGesture, onInterceptedBack: onInterceptedBack,
                                           interactiveClose: interactiveClose, prefersHiddenBar: hidden,
+                                          isNavigationRoot: isNavigationRoot,
                                           fullScreenBack: fullScreenBack,
                                           onEdgeBackDismiss: onEdgeBackDismiss,
                                           onBackSwipeProgress: onBackSwipeProgress,
@@ -4121,6 +4134,7 @@ extension View {
     private func navigationBackGesture(isEnabled: Bool, onInterceptedBack: (() -> Void)?,
                                        interactiveClose: BookInteractiveCloseAction?, keepsInvisibleBar: Bool = false,
                                        prefersHiddenBar: Bool = false,
+                                       isNavigationRoot: Bool = false,
                                        fullScreenBack: FullScreenBackAction? = nil,
                                        onEdgeBackDismiss: (() -> Void)? = nil,
                                        onBackSwipeProgress: ((NavigationBackSwipeProgress?) -> Void)? = nil,
@@ -4129,6 +4143,7 @@ extension View {
         NavigationBackGesture(isEnabled: isEnabled, onInterceptedBack: onInterceptedBack,
                               interactiveClose: interactiveClose, keepsInvisibleBar: keepsInvisibleBar,
                               prefersHiddenBar: prefersHiddenBar,
+                              isNavigationRoot: isNavigationRoot,
                               fullScreenBack: fullScreenBack,
                               onEdgeBackDismiss: onEdgeBackDismiss,
                               onBackSwipeProgress: onBackSwipeProgress,
