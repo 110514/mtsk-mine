@@ -302,10 +302,191 @@ final class SourceReadingWorkflowTests: XCTestCase {
 
     #if DEBUG
     @MainActor
+    func testJSParagraphFixtureSharesChapterContextAndLoadsOnDemand() async throws {
+        try await withSource(payload: C15ReadingFlowFixture.jsParagraphSource) { container, source in
+            let runner = container.jsSourceAwareRunner
+            let provider = try XCTUnwrap(runner.paragraphProvider(source.normalized))
+            let book = ["bookUrl":"https://c15-reading-flow.example/book"]
+            let (chapters, _) = try await runner.runChapterList(source: source.normalized,
+                inputURL: "https://c15-reading-flow.example/toc", book: book, runPreUpdateJs: true)
+            let first = try XCTUnwrap(chapters.first)
+            let chapter = ParagraphReviewChapter(url: first.url, title: first.title, index: first.index,
+                                                book: book, variables: first.ruleVariables)
+            let counts = try await provider.counts(for: chapter)
+            XCTAssertEqual(counts, [.init(index: -1, count: 1, data: "chapter"), .init(index: 0, count: 2, data: "a:b")])
+            let entry = ReaderParagraphSelection.summary(context: provider, chapter: chapter, count: try XCTUnwrap(counts.last))
+            let paragraph = entry.mark.paragraph
+            XCTAssertEqual(paragraph.data, "a:b")
+            let firstPage = try await provider.reviews(for: chapter, paragraph: paragraph, text: "", page: 1)
+            XCTAssertTrue(firstPage.hasMore)
+            let review = try XCTUnwrap(firstPage.items.first)
+            XCTAssertEqual(review.detail, "窗前有雨")
+            XCTAssertTrue(provider.canExpand(review))
+            let replies = try await provider.replies(to: review, chapter: chapter, paragraph: paragraph, text: "")
+            XCTAssertEqual(replies.first?.detail, "也听见屋檐下的雨了")
+            let secondPage = try await provider.reviews(for: chapter, paragraph: paragraph, text: "", page: 2)
+            XCTAssertEqual(secondPage.items.first?.detail, "第二页短评")
+            XCTAssertFalse(secondPage.hasMore)
+            let (title, _) = try await container.fetchChapterContentUseCase.executeReviews(
+                sourceID: source.alias, chapterURL: first.url, title: first.title, book: book, chapterVariables: first.ruleVariables
+            )
+            XCTAssertEqual(title.map(\.content), ["整章的短评"])
+        }
+    }
+
+    @MainActor
     func testNativeXBSFixture() async throws {
         try await verifySource(C15ReadingFlowFixture.sourceJSON, keyword: "C15", expected: "第一章正文")
     }
     #endif
+
+    private static let reviewScript = #"""
+    var config = {bookSourceUrl:"https://reviews.example", bookSourceName:"段评测试"};
+    function search() { return []; }
+    function getChapters() { return []; }
+    function getContent() { return "第一段\n第二段"; }
+    function getReviewSummary(chapter, book) {
+        if (chapter.title !== "第一章" || book.origin !== config.bookSourceUrl) throw Error("wrong context");
+        return [{paraIndex:-1,count:7,paraData:"chapter-key"}, {paraIndex:2,count:3,paraData:"second"}];
+    }
+    function getReviewDetail(chapter, book, paraIndex, paraData, page) {
+        if (paraIndex !== -1 || paraData !== "chapter-key" || page !== 1) throw Error("wrong arguments");
+        return {items:[{id:"42",avatar:"../a.png",content:{text:"整章短评",time:"昨天"}}]};
+    }
+    """#
+
+    @MainActor
+    func testBodyOnlySummaryDoesNotFetchEveryParagraph() async throws {
+        let script = Self.reviewScript.components(separatedBy: "function getReviewSummary")[0] + """
+        function getReviewSummary() { return [{paraIndex:1,count:3},{paraIndex:5,count:2}]; }
+        function getReviewDetail() { throw Error("eager detail"); }
+        """
+        try await withSource(payload: script) { container, source in
+            let (items, report) = try await container.fetchChapterContentUseCase.executeReviews(
+                sourceID: source.alias, chapterURL: "https://reviews.example/c"
+            )
+            XCTAssertTrue(items.isEmpty)
+            XCTAssertTrue(report.success)
+        }
+    }
+
+    @MainActor
+    func testStandaloneJSChapterReviewActuallyExecutesSummaryAndDetail() async throws {
+        try await withSource(payload: Self.reviewScript) { container, source in
+            let (reviews, report) = try await container.fetchChapterContentUseCase.executeReviews(
+                sourceID: source.alias, chapterURL: "https://reviews.example/c/1", title: "第一章"
+            )
+            XCTAssertEqual(reviews.map(\.content), ["整章短评"])
+            XCTAssertEqual(reviews.first?.avatarURL, "https://reviews.example/a.png")
+            XCTAssertEqual(reviews.first?.postTime, "昨天")
+            XCTAssertTrue(report.success)
+            XCTAssertEqual(report.runtimeEngine, "legado-js")
+        }
+    }
+
+    @MainActor
+    func testReviewScopesAreIsolatedAndNestedRepliesKeepOrder() async throws {
+        let script = Self.reviewScript.components(separatedBy: "function getReviewSummary")[0] + #"""
+        function getReviewSummary(chapter,book) {
+            var key = chapter.getVariable("tag");
+            if(!key || book.name !== "短篇" || Number(chapter.index)!==5) throw Error("missing state");
+            chapter.putVariable("tag","modified");
+            return [{paraIndex:0,count:99},{paraIndex:1,count:0},{paraIndex:2,count:1},
+                    {paraIndex:"2",count:5,paraData:key},{paraIndex:"999999999999999999999",count:9},
+                    {paraIndex:7,count:true},{paraIndex:-1,count:1}];
+        }
+        function getReviewDetail(chapter, book, i, key, page) {
+            if (chapter.getVariable("tag") !== key || i!==2) throw Error("scope collision");
+            return JSON.stringify({items:[
+              {id:"A",name:"松",content:JSON.stringify({text:key,img:"/p.png",audio:"//cdn.example/v.mp3",
+               likeCount:5,replyCount:3}),replies:[{id:"r",content:"一",replies:[{id:"rr",content:"二"}]}]},
+              {id:"B",content:{text:"无链接",img:"javascript:void(0)",audio:"file:///invalid"}},
+              {id:"C",content:{img:"/other.png"}}
+            ]});
+        }
+        function getReviewReplies(c,b,i,key,id,page) {
+            if(id!=="A" || i!==2 || c.getVariable("tag")!==key || page!==1) throw Error("arguments");
+            return {items:[{id:"r",content:"一"},{id:"rrr",content:"三"}]};
+        }
+        """#
+        try await withSource(payload: script) { container, source in
+            let provider = try XCTUnwrap(container.jsSourceAwareRunner.paragraphProvider(source.normalized))
+            let url = "https://reviews.example/c/1"
+            let key = "https://reviews.example::chapter::" + url
+            let runtime = container.javaScriptRuntime
+            runtime.replaceLegadoVariables(sourceKey: key, values: ["tag": "正文"])
+            defer { runtime.resetLegadoVariableScope(sourceKey: key) }
+            let token = "key  '\" %@page \\ \n  "
+            let chapter = ParagraphReviewChapter(url: url, title: "一", index: 5,
+                book: ["bookName":"短篇","bookUrl":"https://reviews.example/b"], variables: ["tag":token])
+            let counts = try await provider.counts(for: chapter)
+            XCTAssertEqual(counts, [.init(index: -1, count: 1), .init(index: 1, count: 5, data: token)])
+            let second = try XCTUnwrap(counts.last)
+            let page = try await provider.reviews(for: chapter, paragraph: second, text: "", page: 1)
+            XCTAssertEqual(page.items.count, 3)
+            let item = try XCTUnwrap(page.items.first)
+            XCTAssertEqual(item.detail, token.trimmingCharacters(in: .whitespacesAndNewlines))
+            XCTAssertEqual(item.score, "5")
+            XCTAssertEqual(item.imageURL?.absoluteString, "https://reviews.example/p.png")
+            XCTAssertEqual(item.audioURL?.absoluteString, "https://cdn.example/v.mp3")
+            XCTAssertNil(page.items.dropFirst().first?.imageURL)
+            XCTAssertNil(page.items.dropFirst().first?.audioURL)
+            XCTAssertEqual(page.items.last?.imageURL?.absoluteString, "https://reviews.example/other.png")
+            XCTAssertEqual(item.replies.compactMap(\.detail), ["一","二"])
+            let replies = try await provider.replies(to: item, chapter: chapter, paragraph: second, text: "")
+            XCTAssertEqual(replies.compactMap(\.detail), ["一","二","三"])
+            XCTAssertEqual(runtime.legadoVariableSnapshot(sourceKey: key), ["tag": "正文"])
+        }
+    }
+
+    @MainActor
+    func testJSMissingAndMalformedReviewsAreNotReportedAsSuccessfulEmptyResponses() async throws {
+        let plain = Self.reviewScript.components(separatedBy: "function getReviewSummary")[0]
+        try await withSource(payload: plain) { container, source in
+            XCTAssertNil(container.jsSourceAwareRunner.paragraphProvider(source.normalized))
+            let (_, report) = try await container.jsSourceAwareRunner.runChapterReviews(
+                source: source.normalized, chapterURL: "https://reviews.example/c", title: nil, nextChapterURL: nil
+            )
+            XCTAssertFalse(report.success)
+        }
+        let script = plain + """
+        function getReviewSummary() { return [{paraIndex:-1,count:1}]; }
+        function getReviewDetail(c,b,i,data) { if (data!=="-1") throw Error("missing fallback"); return {items:[{}]}; }
+        """
+        try await withSource(payload: script) { container, source in
+            do {
+                _ = try await container.fetchChapterContentUseCase.executeReviews(
+                    sourceID: source.alias, chapterURL: "https://reviews.example/c"
+                )
+                XCTFail("非空但无法展示的列表应报告解析错误")
+            } catch ReaderError.parserFailure(let reason) {
+                XCTAssertTrue(reason.contains("getReviewDetail"))
+            }
+        }
+    }
+
+    @MainActor
+    func testStandaloneJSComicArrayResolvesRelativePagesAndPerPageHeaders() async throws {
+        let script = #"""
+        var config = {bookSourceUrl:"https://jscomic.example",bookSourceName:"漫画样例",bookSourceType:2};
+        function search() {return [];}
+        function getChapters() {return [];}
+        function getContent() {
+          return ["/page1.jpg",{url:"./page2.jpg?sig=A%2FB",headers:{Referer:"https://jscomic.example/"}}];
+        }
+        """#
+        try await withSource(payload: script) { container, source in
+            let url = "https://jscomic.example/book/chapter"
+            let (content, report) = try await container.jsSourceAwareRunner.runChapterContent(
+                source: source.normalized, inputURL: url, maxPageCount: 1, nextChapterURL: nil,
+                chapterTitle: "第一话", book: [:]
+            )
+            XCTAssertTrue(SourceChapterResponse.isReadable(content, report: report, chapterURL: url, expectedKind: "comic"))
+            let pages = try ComicImageListExtractor.extract(from: content.rawContent, chapterURL: url).get()
+            XCTAssertEqual(pages.map(\.resolvedURL), ["https://jscomic.example/page1.jpg","https://jscomic.example/book/page2.jpg?sig=A%2FB"])
+            XCTAssertTrue(pages.last?.originalReference.contains("Referer") == true)
+        }
+    }
 
     @MainActor
     func testStandaloneJSFixture() async throws {
@@ -330,15 +511,28 @@ final class SourceReadingWorkflowTests: XCTestCase {
 
     @MainActor
     func testLegadoJSONFixture() async throws {
+        try await verifyJSONFixture(usingJavaScriptObjects: false)
+    }
+
+    @MainActor
+    func testLegadoJavaScriptObjectFixture() async throws {
+        try await verifyJSONFixture(usingJavaScriptObjects: true)
+    }
+
+    @MainActor
+    private func verifyJSONFixture(usingJavaScriptObjects: Bool) async throws {
         func url(_ object: Any) throws -> String {
             "data:application/json;base64," + (try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])).base64EncodedString()
         }
         let text = "第一章正文 " + String(repeating: "长街尽头，传来几声悠远的钟声。", count: 16)
         let chapter = try url(["body": text])
-        let toc = try url(["items": [["title": "第一章", "link": chapter]]])
+        let entry = ["title": "第一章", "link": chapter]
+        let toc = usingJavaScriptObjects
+            ? try url(["items": [["meta": entry]]])
+            : try url(["items": [entry]])
         let detail = try url(["title": "样例", "toc": toc])
         let search = try url(["items": [["title": "样例", "link": detail]]])
-        let rule: [String: Any] = [
+        var rule: [String: Any] = [
             "bookSourceName": "离线阅读样例", "bookSourceUrl": "https://legado-workflow.example",
             "searchUrl": search, "enabled": true,
             "ruleSearch": ["bookList": "$.items", "name": "$.title", "bookUrl": "$.link"],
@@ -346,6 +540,20 @@ final class SourceReadingWorkflowTests: XCTestCase {
             "ruleToc": ["chapterList": "$.items", "chapterName": "$.title", "chapterUrl": "$.link"],
             "ruleContent": ["content": "$.body"]
         ]
+        if usingJavaScriptObjects {
+            rule["ruleSearch"] = ["bookList": "@js:JSON.parse(result).items", "name": "$.title",
+                                  "bookUrl": "@js:result.link"]
+            // No fallback title/link keys. A chapter-scoped value produced
+            // by the JS item rule must survive through the reader request.
+            rule["ruleToc"] = [
+                "chapterList": "@js:JSON.parse(result).items",
+                "chapterName": "@js:java.put('fixtureTitle', result.meta.title); result.meta.title",
+                "chapterUrl": "@json:$.meta.link"
+            ]
+            rule["ruleContent"] = [
+                "content": "@js:java.get('fixtureTitle') == '第一章' ? java.getString('$.body', JSON.parse(result)) : ''"
+            ]
+        }
         let payload = try JSONSerialization.data(withJSONObject: [rule], options: [.sortedKeys])
         try await verifySource(String(decoding: payload, as: UTF8.self), keyword: "样例", expected: "第一章正文")
     }

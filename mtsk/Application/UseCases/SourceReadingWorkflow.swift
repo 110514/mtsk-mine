@@ -157,11 +157,14 @@ struct SourceReadingWorkflow {
         return context.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
-    func reviews(source: StoredSource, request: SourceChapterRequest) async throws
+    func reviews(source: StoredSource, request: SourceChapterRequest, chapterIndex: Int = 0) async throws
         -> ([LegadoChapterReviewItem], SourceRunReport) {
         try Task.checkCancellation()
-        return try await runner.runChapterReviews(source: source.normalized, chapterURL: request.url,
-                                                  title: request.title, nextChapterURL: request.next)
+        let chapter = ParagraphReviewChapter(url: request.url, title: request.title ?? "", index: chapterIndex,
+                                             book: request.book, variables: request.variables, nextChapterURL: request.next)
+        let result = try await runner.runChapterReviews(source: source.normalized, chapter: chapter)
+        try Task.checkCancellation()
+        return result
     }
 
     func chapter(source: StoredSource, request: SourceChapterRequest, sourceID: String,
@@ -263,17 +266,26 @@ struct SourceChapterResponse {
         _ content: ChapterContentModel,
         report: SourceRunReport? = nil,
         chapterURL: String,
-        expectedKind: String
+        expectedKind: String,
+        nativeXBS: Bool = false
     ) -> Bool {
-        switch BookContentModeDetector.normalizedReadingKind(fromString: expectedKind) {
+        let kind = BookContentModeDetector.normalizedReadingKind(fromString: expectedKind)
+        switch kind {
         case .audio, .video:
-            let url = URL(string: content.cleanContent.trimmingCharacters(in: .whitespacesAndNewlines))
-            return ["http", "https"].contains(url?.scheme?.lowercased() ?? "") && url?.host?.isEmpty == false
+            // 与播放器使用相同的地址、选项与相对路径语义，检测时不发起播放请求。
+            let syntax: XBSMediaContent.Syntax = nativeXBS && kind == .video ? .nativeXBS : .extended
+            let raw = content.rawContent.isEmpty ? content.cleanContent : content.rawContent
+            let candidates = kind == .audio ? [raw, content.cleanContent] : [raw]
+            return candidates.contains { value in
+                guard let item = XBSMediaContent.video(from: value, host: content.finalURL ?? chapterURL,
+                                                       syntax: syntax) else { return false }
+                return XBSMediaContent.playableURL(item.url) != nil
+            }
         case .comic:
             if case .success(let images) = ComicImageListExtractor.extract(
                 from: content.rawContent, chapterURL: content.finalURL ?? chapterURL
             ) {
-                return !images.isEmpty
+                return images.contains { $0.originalReference != XBSMediaContent.unavailableComicReference }
             }
             return false
         default:
@@ -294,7 +306,7 @@ struct SourceChapterResponse {
                 if case .success(let images) = ComicImageListExtractor.extract(
                     from: content.rawContent, chapterURL: content.finalURL ?? chapterURL
                 ) {
-                    return !images.isEmpty
+                    return images.contains { $0.originalReference != XBSMediaContent.unavailableComicReference }
                 }
                 return false
             case .text, .file:

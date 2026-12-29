@@ -500,6 +500,8 @@ protocol SourceActionRunning {
         chapterTitle: String?,
         book: [String: String]
     ) async throws -> (ChapterContentModel, SourceRunReport)
+    func runChapterReviews(source: NormalizedBookSource, chapter: ParagraphReviewChapter)
+        async throws -> ([LegadoChapterReviewItem], SourceRunReport)
     func runChapterReviews(
         source: NormalizedBookSource,
         chapterURL: String,
@@ -633,6 +635,12 @@ extension SourceActionRunning {
             chapterTitle: nil,
             book: [:]
         )
+    }
+
+    func runChapterReviews(source: NormalizedBookSource, chapter: ParagraphReviewChapter)
+        async throws -> ([LegadoChapterReviewItem], SourceRunReport) {
+        try await runChapterReviews(source: source, chapterURL: chapter.url, title: chapter.title,
+                                    nextChapterURL: chapter.nextChapterURL)
     }
 
     func runChapterReviews(

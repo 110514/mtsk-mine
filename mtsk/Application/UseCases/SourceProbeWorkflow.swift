@@ -94,7 +94,8 @@ extension SourceReadingWorkflow {
         }
         try checkProbeStatus(response.report)
         let readable = SourceChapterResponse.isReadable(response.content, report: response.report,
-                                                       chapterURL: response.url, expectedKind: kind)
+                                                       chapterURL: response.url, expectedKind: kind,
+                                                       nativeXBS: source.format == .xiangse)
         return (response, readable)
     }
 }
