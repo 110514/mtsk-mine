@@ -3578,12 +3578,7 @@ final class ReaderStore: ObservableObject {
             "name": title,
             "title": title
         ]
-        if let chapterBase = Self.trimmedNonEmptyString(chapter.baseUrl) ?? Self.trimmedNonEmptyString(chapter.detailUrl) {
-            context["chapterBaseUrl"] = chapterBase
-        }
-        if let chapterBookUrl = chapter.contentCacheBookURL(fallback: bookURL) {
-            context["bookUrl"] = chapterBookUrl
-        }
+        chapter.applyChapterURLs(to: &context, fallback: bookURL)
         if let author = Self.trimmedNonEmptyString(overrideBookAuthor) ?? Self.trimmedNonEmptyString(bookAuthor) {
             context["author"] = author
         }
