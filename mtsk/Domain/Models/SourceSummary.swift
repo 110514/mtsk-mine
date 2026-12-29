@@ -10,6 +10,9 @@ struct SourceSummary: Identifiable, Equatable, Sendable {
     let group: String?
     var isEnabled: Bool
     let weight: Int
+    /// 手动排序值（`sources.custom_order` 列，升序）。旧数据/未排序为 0，
+    /// 展示层以权重降序、名称升序兜底，保持升级前显示不变。
+    var customOrder: Int
     let importedAt: Date
     let updatedAt: Date
     let metadata: Metadata
@@ -61,21 +64,23 @@ struct SourceSummary: Identifiable, Equatable, Sendable {
         }
     }
 
-    init(_ stored: StoredSource) {
+    init(_ stored: StoredSource, customOrder: Int = 0) {
         self.init(alias: stored.alias, name: stored.source.sourceName, sourceURL: stored.source.sourceUrl,
                   group: stored.source.sourceGroup?.trimmingCharacters(in: .whitespacesAndNewlines),
                   isEnabled: stored.normalized.isEnabled, weight: stored.normalized.weight,
+                  customOrder: customOrder,
                   importedAt: stored.importedAt, updatedAt: stored.updatedAt, metadata: Metadata(stored))
     }
 
     init(alias: String, name: String, sourceURL: String, group: String?, isEnabled: Bool,
-         weight: Int, importedAt: Date, updatedAt: Date, metadata: Metadata) {
+         weight: Int, customOrder: Int = 0, importedAt: Date, updatedAt: Date, metadata: Metadata) {
         self.alias = alias
         self.name = name
         self.sourceURL = sourceURL
         self.group = group?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.isEnabled = isEnabled
         self.weight = weight
+        self.customOrder = customOrder
         self.importedAt = importedAt
         self.updatedAt = updatedAt
         self.metadata = metadata
