@@ -275,6 +275,10 @@ final class DependencyContainer: ObservableObject {
                 self?.sourceScriptToastCenter.post(request)
             }
         }
+        // 前台已有登录弹窗时禁止脚本同步验证强抢顶层 VC 呈现。
+        runtime.canPresentVerificationBrowser = { [weak self] in
+            self?.sourceAuthCoordinator.isPrompting != true
+        }
         return runtime
     }()
 
