@@ -64,7 +64,13 @@ struct SourceSummary: Identifiable, Equatable, Sendable {
         }
     }
 
-    init(_ stored: StoredSource, customOrder: Int = 0) {
+    /// 单参数重载必须保留：`customOrder` 若写成默认参数，`map(SourceSummary.init)`
+    /// 这类函数引用只会得到 `(StoredSource, Int) -> SourceSummary`，无法匹配 `(StoredSource) -> SourceSummary`。
+    init(_ stored: StoredSource) {
+        self.init(stored, customOrder: 0)
+    }
+
+    init(_ stored: StoredSource, customOrder: Int) {
         self.init(alias: stored.alias, name: stored.source.sourceName, sourceURL: stored.source.sourceUrl,
                   group: stored.source.sourceGroup?.trimmingCharacters(in: .whitespacesAndNewlines),
                   isEnabled: stored.normalized.isEnabled, weight: stored.normalized.weight,
