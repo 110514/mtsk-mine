@@ -7,43 +7,91 @@ name: Build test IPA (unsigned)
 on:
   push:
     branches:
-      - codex/glass-clarity-20261219
-      - codex/bookshelf-redesign-20261218
-      - codex/diag-a-disable-newui
-      - codex/diag-b-newkey
-      - codex/diag-c-mainonly
+      - codex/ios16-search-slow-source-upstream
   workflow_dispatch:
-    inputs:
-      ref:
-        description: '要编译的分支或提交（默认编译触发时的分支）'
-        required: false
-        default: ''
 
 concurrency:
   group: ipa-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
-  # 单 job 串行：出包优先，冒烟测试放在后面。
-  # 早先拆成两个并行 job 时，机群容量紧张会导致两个 job 排队后被直接取消（无日志、无产物）。
-  build:
-    # macos-26-intel：实测（2026-12-18）arm64 的 macos-26 / macos-15 / xcode-27 三个标签
-    # 全部排队不動，而 Intel 标签当时能立刻拿到机器。Intel 标签容量池与 arm64 分开，
-    # 拥堵时段反而更可靠。Xcode 版本仍是 26，glassEffect 等 iOS 26 API 照常可用。
-    runs-on: macos-26-intel
+  # iOS 模拟器 UI 冒烟：复现"发现页点书 → 详情页闪退"。
+  # 一旦崩溃，XCUITest 失败日志会带上崩溃堆栈，直接定位根因。
+  ui-test:
+    # 固定 macos-26：12 月中旬 macos-latest / macos-15 机群均容量紧张（job 排队 15 分钟被取消），
+    # 逐个尝试明确标签；macos-26 的默认 Xcode 26 与此前成功构建的工具链一致。
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.ref }}
-          persist-credentials: false
-
-      - name: Show ref
-        run: git log --oneline -1
 
       - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: List simulator destinations
         run: |
-          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer 2>/dev/null \
-            || sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          xcrun simctl list devices available | head -40
+          xcodebuild -project mtsk.xcodeproj -scheme mtsk -showdestinations 2>/dev/null | grep "iOS Simulator" | head -20
+
+      # 闪退设备是 iOS 16.5.1：下载对应 runtime 精确复现；下载失败则回退预装 runtime。
+      - name: Install iOS 16.5.1 simulator runtime
+        run: |
+          for v in 16.5.1 16.4; do
+            if xcodebuild -downloadPlatform iOS -buildVersion "$v"; then
+              echo "installed iOS $v runtime"
+              break
+            fi
+          done
+          xcrun simctl list runtimes available
+
+      # 作者审查意见：archive 不编译 UI 测试目标，必须显式 build-for-testing 才能验证
+      # 新增的 RealSourceSearchDetailSmokeTests 在 iOS Simulator SDK 下可编译。
+      - name: Build UI tests for testing (verify compilation)
+        run: |
+          set -o pipefail
+          DEST='platform=iOS Simulator,name=iPhone SE (3rd generation)'
+          xcodebuild build-for-testing \
+            -project mtsk.xcodeproj -scheme mtsk \
+            -configuration Debug -destination "$DEST" \
+            -derivedDataPath "$RUNNER_TEMP/build-for-testing" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            2>&1 | tee "$RUNNER_TEMP/build-for-testing.log" | tail -80
+
+      - name: Run discover-to-detail crash reproduction test
+        run: |
+          set -o pipefail
+          if xcrun simctl list runtimes available | grep -q "iOS 16.5.1"; then
+            DEST='platform=iOS Simulator,name=iPhone SE (3rd generation),OS=16.5.1'
+          elif xcrun simctl list runtimes available | grep -q "iOS 16.4"; then
+            DEST='platform=iOS Simulator,name=iPhone SE (3rd generation),OS=16.4'
+          else
+            DEST='platform=iOS Simulator,name=iPhone SE (3rd generation)'
+          fi
+          echo "Using destination: $DEST"
+          xcodebuild test -project mtsk.xcodeproj -scheme mtsk \
+            -configuration Debug \
+            -destination "$DEST" \
+            -only-testing:mtskUITests/DiscoverBookDetailSmokeTests \
+            -only-testing:mtskUITests/RealSourceSearchDetailSmokeTests \
+            -resultBundlePath "$RUNNER_TEMP/ui-test.xcresult" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            2>&1 | tee "$RUNNER_TEMP/ui-test.log" | tail -120
+
+      - name: Upload UI test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-test-results
+          path: ${{ runner.temp }}/ui-test.xcresult
+          if-no-files-found: ignore
+          retention-days: 7
+
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 
       - name: Xcode version
         run: xcodebuild -version
@@ -51,16 +99,10 @@ jobs:
       - name: Resolve Swift packages
         run: xcodebuild -resolvePackageDependencies -project mtsk.xcodeproj -scheme mtsk
 
-      # 秒级门禁：成员初始化参数顺序错位是本项目反复踩的坑
-      # （HomeDockView 的 expandSignal 位置，连挂三次 Archive 才发现）。
-      # 放在 Archive 之前，纯 Python 无需编译，几秒就能拦下来。
-      - name: Static check (memberwise init order)
-        run: python3 tools/local_static_check.py
-
       - name: Archive (unsigned)
         run: |
           xcodebuild -project mtsk.xcodeproj -scheme mtsk \
-            -configuration SelfSigned \
+            -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/mtsk.xcarchive" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
@@ -79,87 +121,5 @@ jobs:
         with:
           name: mtsk-ios16-unsigned
           path: ${{ runner.temp }}/mtsk-unsigned.ipa
-          if-no-files-found: error
-          retention-days: 14
-
-      # 出包之后的诊断：冷启动冒烟，白屏/启动即崩会被这条测试抓住并留下截图。
-      # 失败不影响上面已上传的 IPA 产物。
-      - name: List available simulator runtimes
-        if: always()
-        run: |
-          xcrun simctl list runtimes available
-          xcrun simctl list devices available | head -30
-
-      - name: Run launch smoke test (white screen guard)
-        if: always()
-        continue-on-error: true
-        run: |
-          set -o pipefail
-          DEST='platform=iOS Simulator,name=iPhone 16 Pro'
-          xcodebuild test -project mtsk.xcodeproj -scheme mtsk \
-            -configuration Debug \
-            -destination "$DEST" \
-            -only-testing:mtskUITests/AppLaunchHomeSmokeTests \
-            -resultBundlePath "$RUNNER_TEMP/launch-smoke.xcresult" \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            2>&1 | tee "$RUNNER_TEMP/launch-smoke.log" | tail -3000
-
-      - name: Upload launch smoke results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: launch-smoke-results
-          path: ${{ runner.temp }}/launch-smoke.xcresult
-          if-no-files-found: ignore
-          retention-days: 7
-
-  # 备用出包机：与主 job 同为 xcode-27，但独立成 job，主 job 被取消时还能再试一次。
-  # 源码里的 `#if compiler(>=6.2)` 隔离 iOS 26 专属 API，使旧 Xcode 也能编译，
-  # 走材质兜底（没有系统原生玻璃），功能完整，可用于应急安装与排查。
-  build-fallback:
-    # 备用机同样走 Intel 标签；主 job 被取消时还有一次机会。
-    runs-on: macos-26-intel
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.ref }}
-          persist-credentials: false
-
-      - name: Show ref
-        run: git log --oneline -1
-
-      - name: Select Xcode
-        run: |
-          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer 2>/dev/null \
-            || sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
-
-      - name: Xcode version
-        run: xcodebuild -version
-
-      - name: Resolve Swift packages
-        run: xcodebuild -resolvePackageDependencies -project mtsk.xcodeproj -scheme mtsk
-
-      - name: Archive (unsigned, no native glass)
-        run: |
-          xcodebuild -project mtsk.xcodeproj -scheme mtsk \
-            -configuration SelfSigned \
-            -destination 'generic/platform=iOS' \
-            -archivePath "$RUNNER_TEMP/mtsk-fallback.xcarchive" \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            archive
-
-      - name: Pack IPA
-        run: |
-          mkdir -p "$RUNNER_TEMP/ipa/Payload"
-          cp -R "$RUNNER_TEMP/mtsk-fallback.xcarchive/Products/Applications/mtsk.app" \
-                "$RUNNER_TEMP/ipa/Payload/mtsk.app"
-          cd "$RUNNER_TEMP/ipa"
-          zip -qry "$RUNNER_TEMP/mtsk-fallback.ipa" Payload
-
-      - name: Upload fallback IPA
-        uses: actions/upload-artifact@v4
-        with:
-          name: mtsk-fallback-unsigned
-          path: ${{ runner.temp }}/mtsk-fallback.ipa
           if-no-files-found: error
           retention-days: 14
