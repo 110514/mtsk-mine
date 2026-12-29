@@ -43,37 +43,68 @@ struct ReaderStatusBarSettings: View {
     @AppStorage("r_statusBarStatus") private var storedMode = 0
     @AppStorage(ReaderStatusBarVisibility.defaultsKey) private var storedVisibility = -1
 
+    private var currentVisibility: ReaderStatusBarVisibility {
+        ReaderStatusBarVisibility.stored(storedVisibility, legacyMode: .stored(storedMode))
+    }
+
     var body: some View {
-        AppSegmentedControl(
+        labeledSegmentedRow(
+            title: String(localized: "顶部系统状态栏"),
+            caption: String(localized: "控制阅读时顶部时间、信号与电量的显示方式。"),
             options: ReaderStatusBarVisibility.allCases.map { ($0, $0.title) },
             selection: Binding(
-                get: { ReaderStatusBarVisibility.stored(storedVisibility, legacyMode: .stored(storedMode)) },
+                get: { currentVisibility },
                 set: { storedVisibility = $0.rawValue }
             ),
-            style: segmentedStyle,
-            height: 32,
             accessibilityIdentifier: "reader.systemStatusBar.visibility"
         )
-        AppSegmentedControl(
-            options: [
-                (ReaderStatusBarMode.automatic.rawValue, String(localized: "随背景")),
-                (ReaderStatusBarMode.light.rawValue, String(localized: "白色")),
-                (ReaderStatusBarMode.dark.rawValue, String(localized: "黑色"))
-            ],
-            selection: Binding(
-                get: { storedMode == 1 || storedMode == 3 ? storedMode : ReaderStatusBarMode.automatic.rawValue },
-                set: { value in
-                    // Materialize legacy visibility before changing the old color/visibility value.
-                    if ReaderStatusBarVisibility(rawValue: storedVisibility) == nil {
-                        storedVisibility = ReaderStatusBarVisibility.stored(storedVisibility, legacyMode: .stored(storedMode)).rawValue
+
+        if currentVisibility != .hidden {
+            labeledSegmentedRow(
+                title: String(localized: "状态栏文字颜色"),
+                caption: String(localized: "随背景会自动适配黑字或白字；使用自定义背景图时可手动固定颜色。"),
+                options: [
+                    (ReaderStatusBarMode.automatic.rawValue, String(localized: "随背景")),
+                    (ReaderStatusBarMode.light.rawValue, String(localized: "白色")),
+                    (ReaderStatusBarMode.dark.rawValue, String(localized: "黑色"))
+                ],
+                selection: Binding(
+                    get: { storedMode == 1 || storedMode == 3 ? storedMode : ReaderStatusBarMode.automatic.rawValue },
+                    set: { value in
+                        // Materialize legacy visibility before changing the old color/visibility value.
+                        if ReaderStatusBarVisibility(rawValue: storedVisibility) == nil {
+                            storedVisibility = currentVisibility.rawValue
+                        }
+                        storedMode = value
                     }
-                    storedMode = value
-                }
-            ),
-            style: segmentedStyle,
-            height: 32,
-            accessibilityIdentifier: "reader.systemStatusBar.mode"
-        )
+                ),
+                accessibilityIdentifier: "reader.systemStatusBar.mode"
+            )
+        }
+    }
+
+    private func labeledSegmentedRow<Value: Hashable>(
+        title: String,
+        caption: String,
+        options: [(value: Value, title: String)],
+        selection: Binding<Value>,
+        accessibilityIdentifier: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .foregroundStyle(.primary)
+            AppSegmentedControl(
+                options: options,
+                selection: selection,
+                style: segmentedStyle,
+                height: 32,
+                accessibilityIdentifier: accessibilityIdentifier
+            )
+            Text(caption)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
     }
 }
 

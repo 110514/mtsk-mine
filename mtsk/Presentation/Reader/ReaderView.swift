@@ -326,6 +326,7 @@ private struct ReaderScreen: View {
     @State private var legadoContentSource: LegadoBookSource?
     @State private var isOpeningSourceReviews = false
     @State private var showsBookReviews = false
+    @State private var bookDetailPresentation: SearchBookItem?
     @State private var showsReviewSources = false
     @State private var readerDisplayKey = ""
     /// 繁简转换开启时的相邻章候选（异步转换后缓存）。键是「模式 + 候选 id」，id 已含正文指纹。
@@ -476,6 +477,14 @@ private struct ReaderScreen: View {
     }
 
     private var activePanel: ReaderPanel? { panelState.active }
+    private enum ReaderToolsAnchor {
+        case top
+        case bottom
+    }
+
+    @State private var toolsAnchor: ReaderToolsAnchor = .top
+    @State private var previewingThemeSlotDark: Bool? = nil
+
     private var renderedPanel: ReaderPanel? { panelState.rendered }
     private var isRenderedPanelVisible: Bool { panelState.isVisible }
 
@@ -660,19 +669,20 @@ private struct ReaderScreen: View {
 
     var body: some View {
         readerDialogs
-            .premiumPaywallSheet(feature: $wallpaperPaywallFeature)
+            .premiumPaywallSheet(feature: $wallpaperPaywallFeature) { feature in
+                if feature == .readerBookAppearance {
+                    setReaderPerBookAppearanceEnabled(true)
+                }
+            }
             .background(
                 Color.clear
-                    .sheet(item: $typographyEditorSession) { editor in
+                    .fullScreenCover(item: $typographyEditorSession) { editor in
                         ReaderUnifiedTypographyEditorView(
                             preferences: readerPreferences,
                             presetStore: .shared,
                             appearance: appearance,
                             previewContext: editor.context,
                             forceStandardScope: false,
-                            bookID: viewModel.bookID,
-                            allowsDialogueHighlight: allowsDialogueHighlight,
-                            showDialogueHighlight: true,
                             onDidCommit: { _ in
                                 restoreAnchorAfterTypographyCommit(
                                     chapterID: editor.anchorChapterID,
@@ -684,7 +694,13 @@ private struct ReaderScreen: View {
                     }
             )
             .onReceive(PremiumGate.observedAccess(for: .dialogueHighlight)) { allowsDialogueHighlight = $0 }
-            .task(id: bookAppearanceScope) { readerPreferences.bindBookAppearance(to: bookAppearanceScope) }
+            .onReceive(PremiumGate.observedAccess(for: .readerBookAppearance)) { _ in
+                readerPreferences.migrateEnabledGlobalAppearanceToStandardIfNeeded(using: appearance)
+            }
+            .task(id: bookAppearanceScope) {
+                readerPreferences.bindBookAppearance(to: bookAppearanceScope)
+                readerPreferences.migrateEnabledGlobalAppearanceToStandardIfNeeded(using: appearance)
+            }
             .onChangeCompat(of: readerSystemColorScheme) { _ in
                 readerPreferences.clearSessionAppearanceOverride()
             }
@@ -812,6 +828,7 @@ private struct ReaderScreen: View {
             .zIndex(6)
 
             let showsPanelBackdrop = renderedPanel != nil && renderedPanel != .catalog
+            let isFloatingTopPopover = renderedPanel == .tools && usesTopToolsPopover
             Group {
                 if let panel = renderedPanel, showsPanelBackdrop {
                     ReaderDimmedBackdrop(
@@ -822,11 +839,11 @@ private struct ReaderScreen: View {
                 }
             }
             .animation(readerChromeAnimation, value: showsPanelBackdrop && isRenderedPanelVisible)
-            .zIndex(renderedPanel == .tutorial ? 22 : 7)
+            .zIndex(renderedPanel == .tutorial || isFloatingTopPopover ? 22 : 7)
 
             if let renderedPanel {
                 activePanelOverlay
-                    .zIndex(renderedPanel == .catalog || renderedPanel == .tutorial ? 25 : 8)
+                    .zIndex(renderedPanel == .catalog || renderedPanel == .tutorial || isFloatingTopPopover ? 25 : 8)
             }
 
             // 错误页上点「换源 / 目录」会打开面板；面板打开期间或目录跳转等待/失败页在场时让出整屏错误页，
@@ -993,6 +1010,39 @@ private struct ReaderScreen: View {
                     .preferredColorScheme(readerPreferredColorScheme)
             }
         }
+        .sheet(item: $bookDetailPresentation) { item in
+            CompatibleNavigationRoot {
+                BookDetailView(
+                    viewModel: BookDetailViewModel(
+                        item: item,
+                        searchBooksUseCase: container.searchBooksUseCase,
+                        fetchBookDetailUseCase: container.fetchBookDetailUseCase,
+                        fetchChapterListUseCase: container.fetchChapterListUseCase,
+                        fetchChapterContentUseCase: container.fetchChapterContentUseCase,
+                        saveReadingProgressUseCase: container.saveReadingProgressUseCase,
+                        progressRepository: container.progressRepository,
+                        bookExtraRepository: container.bookExtraRepository,
+                        removeBookFromBookshelfUseCase: container.removeBookFromBookshelfUseCase,
+                        sourceRepository: container.sourceRepository,
+                        switchBookSourceUseCase: container.switchBookSourceUseCase,
+                        commitPreparedSourceSwitchUseCase: container.commitPreparedSourceSwitchUseCase,
+                        preferredBookID: viewModel.bookID,
+                        appLogger: container.logger,
+                        comicProgressRepository: container.comicReadingProgressRepository
+                    ),
+                    allowsRootFullScreenBack: true,
+                    presentsReadersFullScreen: true,
+                    onResumeReading: { chapter in
+                        bookDetailPresentation = nil
+                        if let chapter {
+                            jumpFromCatalogOverlay(chapter)
+                        }
+                    }
+                )
+            }
+            .appContainerEnvironment(container)
+            .environmentObject(authCoordinator)
+        }
         .listeningSetup($listeningRequest)
         .sheet(isPresented: $isShowingTTSConfigSheet) {
             CompatibleNavigationRoot {
@@ -1062,8 +1112,13 @@ private struct ReaderScreen: View {
         }
         .hidesNavigationBarCompat(allowsBackGesture: false)
         .readerScopedColorScheme(readerPreferredColorScheme)
-        .readerSystemStatusBar(isExiting: didRequestReaderExit, followsSystemAppearance: autoDarkMode,
-                               menuVisible: isReaderChromeVisible, backgroundColor: readerBackgroundColor)
+        .readerSystemStatusBar(
+            isExiting: didRequestReaderExit,
+            followsSystemAppearance: autoDarkMode,
+            menuVisible: isReaderChromeVisible,
+            backgroundColor: isReaderChromeVisible ? ReadingChromeStyle.background : readerBackgroundColor,
+            resolvedColorScheme: readerPreferredColorScheme
+        )
         .readerPersistentOverlaysHidden(autoHideHomeIndicator && barsHidden)
     }
 
@@ -1742,6 +1797,7 @@ private struct ReaderScreen: View {
         let bottomHeight = readerSafeAreaBottomInset + readerBottomBarLayout.height
         let showsFloatingActions = !barsHidden && activePanel == nil && catalogJumpPhase == nil
         let barsYield = barsHidden || activePanel == .catalog || renderedPanel == .catalog || catalogJumpPhase != nil
+        let bottomBarYield = barsYield || usesSingleLayerSettingsDrawer(for: activePanel) || usesSingleLayerSettingsDrawer(for: renderedPanel)
         // Before the first page is rendered there is no visible text or center-tap
         // surface to reveal chrome. Keep a quiet exit on the reading background while loading.
         let isRendererReady = (viewModel.content.map { isDisplayedContentReady(for: $0) } ?? false) && !isAwaitingFirstPageRender
@@ -1792,7 +1848,7 @@ private struct ReaderScreen: View {
 
             bottomOverlay
                 .frame(height: bottomHeight, alignment: .bottom)
-                .readerChromeBarVisibility(!barsYield, hiddenOffset: bottomHeight, reduceMotion: reduceMotion, animation: readerChromeAnimation)
+                .readerChromeBarVisibility(!bottomBarYield, hiddenOffset: bottomHeight, reduceMotion: reduceMotion, animation: readerChromeAnimation)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
         .overlay(alignment: .bottomTrailing) {
@@ -1854,7 +1910,7 @@ private struct ReaderScreen: View {
             horizontalInsets: viewportSafeAreaInsets,
             onBack: { exitReader(reason: "backButton") },
             onBookmark: toggleBookmark,
-            onMore: { openPanel(.tools) }
+            onMore: { toggleToolsPanel(from: .top) }
         )
         .padding(.top, readerSafeAreaTopInset)
         .frame(height: readerSafeAreaTopInset + ReadingChromeStyle.topBarHeight, alignment: .bottom)
@@ -2039,6 +2095,7 @@ private struct ReaderScreen: View {
         case .refresh: return false
         case .autoRead: return autoReadSession.phase.isAdvancing || autoReadSession.phase == .paused
         case .search: return false
+        case .dialogueHighlight: return activePanel == .dialogueHighlight
         }
     }
 
@@ -2049,7 +2106,7 @@ private struct ReaderScreen: View {
         case .settings: togglePanel(.settings)
         case .sourceSwitch: togglePanel(.sourceSwitch)
         case .pageTurn: togglePanel(.paging)
-        case .more: togglePanel(.tools)
+        case .more: toggleToolsPanel(from: .bottom)
         case .refresh:
             closeActivePanel()
             Task { _ = await viewModel.reload() }
@@ -2058,6 +2115,8 @@ private struct ReaderScreen: View {
         case .search:
             closeActivePanel()
             showsBookSearch = true
+        case .dialogueHighlight:
+            togglePanel(.dialogueHighlight)
         }
     }
 
@@ -2104,7 +2163,7 @@ private struct ReaderScreen: View {
 
     private func readerBackdropOpacity(for panel: ReaderPanel) -> Double {
         switch panel {
-        case .settings, .paging, .fonts, .theme, .interaction, .tools, .sourceSwitch, .speech, .cache, .reviews:
+        case .settings, .paging, .fonts, .theme, .interaction, .tools, .sourceSwitch, .speech, .cache, .reviews, .dialogueHighlight:
             return 0.10
         case .catalog:
             return 0.28
@@ -2277,6 +2336,7 @@ private struct ReaderScreen: View {
             || showsSelectionMenuEditor
             || showsBookFanjianDialog
             || showsBookReviews
+            || bookDetailPresentation != nil
             || paragraphSelection != nil
             || showsReviewSources
             || pendingPaymentPayload != nil
@@ -2312,11 +2372,10 @@ private struct ReaderScreen: View {
                 }
             case .tutorial:
                 tutorialPanelOverlay
-            case .settings, .paging, .theme, .interaction, .tools, .speech, .cache, .reviews, .fonts, .sourceSwitch:
+            case .tools where usesTopToolsPopover:
+                topToolsPopoverOverlay
+            case .settings, .paging, .theme, .interaction, .tools, .speech, .cache, .reviews, .fonts, .sourceSwitch, .dialogueHighlight:
                 toolbarExtensionOverlay(for: renderedPanel)
-            default:
-                // .catalog/.tutorial are handled by dedicated branches above.
-                EmptyView()
             }
         }
     }
@@ -2407,9 +2466,40 @@ private struct ReaderScreen: View {
         .accessibilityHidden(!isRenderedPanelVisible)
     }
 
+    private var usesTopToolsPopover: Bool {
+        toolsAnchor == .top
+    }
+
+    private var topToolsPopoverOverlay: some View {
+        let topOffset = readerSafeAreaTopInset + ReadingChromeStyle.topBarHeight + 6
+        return readerToolsToolbarPanel(style: .inkPopover)
+            .environment(\.colorScheme, readerTheme.isDark ? .dark : .light)
+            .offset(y: isRenderedPanelVisible || reduceMotion ? 0 : -8)
+            .opacity(isRenderedPanelVisible ? 1 : 0)
+            .animation(readerChromeAnimation, value: isRenderedPanelVisible)
+            .padding(.top, topOffset)
+            .padding(.bottom, readerSafeAreaBottomInset + 8)
+            .padding(.trailing, viewportSafeAreaInsets.trailing + 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            .ignoresSafeArea()
+            .allowsHitTesting(isRenderedPanelVisible)
+            .accessibilityHidden(!isRenderedPanelVisible)
+    }
+
+    /// 设置抽屉和底部「更多」展开时共用底部空间。
+    private func usesSingleLayerSettingsDrawer(for panel: ReaderPanel?) -> Bool {
+        guard let panel else { return false }
+        if panel == .tools {
+            return toolsAnchor == .bottom
+        }
+        return panel == .settings || panel == .fonts || panel == .theme || panel == .paging || panel == .interaction || panel == .dialogueHighlight
+    }
+
+
     /// One shell for every secondary route. Only the content region scrolls;
     /// the complete foreground chrome and home indicator are reserved once.
     private func toolbarExtensionOverlay(for panel: ReaderPanel) -> some View {
+        let singleLayer = usesSingleLayerSettingsDrawer(for: panel)
         let hidesGhostToolbar = panel == .sourceSwitch && barsHidden
         return ReaderPanelShell(
             title: panel.title,
@@ -2425,8 +2515,10 @@ private struct ReaderScreen: View {
             reduceMotion: reduceMotion,
             horizontalInsets: viewportSafeAreaInsets,
             safeBottomInset: readerSafeAreaBottomInset,
-            toolbarHeight: hidesGhostToolbar ? 0 : readerPanelAnchorHeight,
-            bottomOffset: hidesGhostToolbar ? readerSafeAreaBottomInset : readerToolbarPanelBottomOffset
+            toolbarHeight: (singleLayer || hidesGhostToolbar) ? 0 : readerPanelAnchorHeight,
+            bottomOffset: singleLayer ? 0 : (hidesGhostToolbar ? readerSafeAreaBottomInset : readerToolbarPanelBottomOffset),
+            showsHeader: panel != .settings,
+            includesSafeBottomPadding: singleLayer
         ) {
             toolbarExtensionPanelContent(for: panel)
                 .id(panel.id)
@@ -2478,14 +2570,18 @@ private struct ReaderScreen: View {
             ReaderThemePanel(
                 appearance: appearance,
                 preferences: readerPreferences,
-                isDark: readerTheme.isDark,
-                scopeNotice: readerPreferences.activeEditingScopeNotice,
-                onSelectColorTheme: selectReaderColorTheme,
-                onSelectWallpaper: selectReaderWallpaper,
-                onSelectMode: { mode in
-                    wallpaperActionTask?.cancel()
-                    readerPreferences.setAppearanceMode(mode)
+                isDark: actualReaderTheme.isDark,
+                scopeNotice: readerPreferences.isGlobalAppearanceEnabled ? readerPreferences.activeEditingScopeLabel : nil,
+                onSelectColorTheme: { theme, targetIsDark in
+                    selectReaderColorTheme(theme, targetIsDark: targetIsDark)
                 },
+                onSelectWallpaper: { wallpaper, targetIsDark in
+                    selectReaderWallpaper(wallpaper, targetIsDark: targetIsDark)
+                },
+                onTogglePerBookAppearance: readerPreferences.isBookAppearanceAvailable ? { enabled in
+                    setReaderPerBookAppearanceEnabled(enabled)
+                } : nil,
+                onPreviewSlotChange: { previewingThemeSlotDark = $0 },
                 onError: { message in
                     Task { await showToast(message) }
                 },
@@ -2494,16 +2590,18 @@ private struct ReaderScreen: View {
         case .interaction:
             readerInteractionToolbarPanel
         case .tools:
-            readerToolsToolbarPanel
+            readerToolsToolbarPanel(style: .inkDrawer)
         case .speech:
             readerSpeechToolbarPanel
         case .cache:
             readerCacheToolbarPanel
         case .reviews:
             readerReviewsToolbarPanel
+        case .dialogueHighlight:
+            readerDialogueHighlightPanel
         case .sourceSwitch:
             sourceSwitchPanelContent.padding(18)
-        default:
+        case .catalog, .tutorial:
             EmptyView()
         }
     }
@@ -2531,9 +2629,11 @@ private struct ReaderScreen: View {
             return 132
         case .reviews:
             return 286
+        case .dialogueHighlight:
+            return 360
         case .sourceSwitch:
             return viewModel.availableSources.isEmpty ? 206 : 360
-        default:
+        case .catalog, .tutorial:
             return 268
         }
     }
@@ -2541,14 +2641,11 @@ private struct ReaderScreen: View {
     private var readerSettingsPanel: some View {
         ReaderQuickSettingsPanel(
             fontSize: preferenceBinding(\.fontSize),
-            fontWeight: preferenceBinding(\.fontWeight),
-            horizontalPadding: preferenceBinding(\.horizontalPadding),
-            lineSpacing: preferenceBinding(\.lineSpacing),
-            wordSpacing: preferenceBinding(\.wordSpacing),
-            paragraphSpacing: preferenceBinding(\.paragraphSpacing),
+
             brightness: brightnessController.displayedBrightness,
             followsSystemBrightness: brightnessController.followsSystemBrightness,
             selectedTheme: readerTheme,
+            selectedThemeIndex: resolvedReaderAppearance.activeBackgroundStorageIndex,
             themeChoices: readerQuickThemeChoices,
             onThemeSelect: { choice in
                 if choice.opensThemePanel {
@@ -2572,7 +2669,20 @@ private struct ReaderScreen: View {
             onBrightnessChange: { brightnessController.setManualBrightness($0) },
             onFollowsSystemBrightnessChange: { brightnessController.setFollowsSystemBrightness($0) },
             isBookAppearanceEnabled: readerPreferences.isBookAppearanceEnabled,
-            editingScopeNotice: readerPreferences.activeEditingScopeNotice
+            editingScopeNotice: readerPreferences.isBookAppearanceEnabled ? readerPreferences.activeEditingScopeLabel : nil,
+            currentFontTitle: ReaderSettingsSummary.fontTitle(for: readerFontName, in: appearance.fontOptions),
+            appearanceMode: readerPreferences.activeAppearanceMode,
+            allowsFollowSystemAppearance: true,
+            onSelectAppearanceMode: { mode in
+                wallpaperActionTask?.cancel()
+                readerPreferences.setAppearanceMode(mode)
+            },
+            typesetStyle: readerPreferences.typesetStyle,
+            onSelectTypesetStyle: { readerPreferences.typesetStyle = $0 },
+            layoutSummary: ReaderSettingsSummary.typesetSummary(for: readerPreferences.typesetStyle),
+            pagingSummary: ReaderSettingsSummary.pagingTitle(for: readerPreferences.turnPageType),
+            gestureSummary: ReaderSettingsSummary.gestureSummary(),
+            onClose: closeActivePanel
         )
     }
 
@@ -2592,7 +2702,7 @@ private struct ReaderScreen: View {
     }
 
 
-    private var readerToolsToolbarPanel: some View {
+    private func readerToolsToolbarPanel(style: ReaderToolsPresentationStyle) -> some View {
         ReaderToolsToolbarPanel(
             canStartAutoRead: canStartAutoRead,
             onAutoRead: startAutoRead,
@@ -2610,6 +2720,8 @@ private struct ReaderScreen: View {
                 showsContentFilter = true
             },
             onFanjian: { showsBookFanjianDialog = true },
+            onDialogueHighlight: { openPanel(.dialogueHighlight) },
+            onOpenBookDetail: openBookDetail,
             onExportTXT: { exportBook(format: .txt) },
             onExportEPUB: { exportBook(format: .epub) },
             onDiagnostics: { copyDiagnosticsToPasteboard() },
@@ -2617,7 +2729,50 @@ private struct ReaderScreen: View {
             onAddToBookshelf: saveToBookshelf,
             isPersistedBookshelfEntry: viewModel.isPersistedBookshelfEntry,
             isAddingToBookshelf: viewModel.isAddingToBookshelf,
-            isSwitchingSource: viewModel.isSwitchingSource
+            isSwitchingSource: viewModel.isSwitchingSource,
+            fanjianSummary: ReaderChineseConversionMode(rawValue: effectiveFanjianMode)?.title,
+            dialogueHighlightStatus: readerPreferences.effectiveDialogueHighlight(
+                for: viewModel.bookID,
+                allowed: allowsDialogueHighlight
+            ),
+            allowsDialogueHighlight: allowsDialogueHighlight,
+            presentationStyle: style,
+            onDismiss: style == .inkPopover ? closeActivePanel : nil
+        )
+    }
+
+    private var readerDialogueHighlightPanel: some View {
+        ReaderDialogueHighlightDrawerContent(
+            preferences: readerPreferences,
+            bookID: viewModel.bookID,
+            theme: readerTheme,
+            allowsDialogueHighlight: allowsDialogueHighlight
+        )
+    }
+
+    private func openBookDetail() {
+        closeActivePanel()
+        let detailURL = viewModel.readerActionBookURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !detailURL.isEmpty else {
+            Task { await showToast("当前书籍缺少详情地址") }
+            return
+        }
+        let sourceID = viewModel.currentChapter.sourceID
+        bookDetailPresentation = SearchBookItem(
+            sourceID: sourceID,
+            sourceName: sourceID,
+            sourceType: nil,
+            weight: 0,
+            bookName: viewModel.bookTitle,
+            author: viewModel.bookAuthor,
+            detailUrl: detailURL,
+            url: detailURL,
+            cover: viewModel.bookCoverURL,
+            desc: nil,
+            category: nil,
+            status: nil,
+            lastChapterTitle: nil,
+            wordCount: nil
         )
     }
 
@@ -2697,6 +2852,22 @@ private struct ReaderScreen: View {
     }
 
 
+    private func cacheToolbarButton(title: String, identifier: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: AppSpacing.xSmall) {
+                Image(systemName: "square.and.arrow.down")
+                    .appChromeFont(size: 22, weight: .light)
+                Text(title)
+                    .appChromeFont(size: 15, weight: .medium)
+            }
+            .foregroundStyle(ReadingChromeStyle.onChrome(0.64))
+            .frame(maxWidth: .infinity, minHeight: 64)
+        }
+        .buttonStyle(ReaderToolbarButtonStyle())
+        .disabled(chapterCacheTask != nil)
+        .accessibilityIdentifier(identifier)
+    }
+
     private var readerCacheToolbarPanel: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
@@ -2771,7 +2942,7 @@ private struct ReaderScreen: View {
                 ReaderToolbarTextButton(title: "段评来源", isSelected: false) { showsReviewSources = true }
                 ReaderSettingsVerticalDivider()
                 ReaderToolbarTextButton(title: "更多", isSelected: false) {
-                    openPanel(.tools)
+                    toggleToolsPanel(from: .bottom)
                 }
             }
             .padding(.horizontal, 18)
@@ -2888,23 +3059,6 @@ private struct ReaderScreen: View {
                 .fill(ReadingChromeStyle.hairline)
         )
     }
-
-    private func cacheToolbarButton(title: String, identifier: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: AppSpacing.xSmall) {
-                Image(systemName: "square.and.arrow.down")
-                    .appChromeFont(size: 22, weight: .light)
-                Text(title)
-                    .appChromeFont(size: 15, weight: .medium)
-            }
-            .foregroundStyle(ReadingChromeStyle.onChrome(0.64))
-            .frame(maxWidth: .infinity, minHeight: 64)
-        }
-        .buttonStyle(ReaderToolbarButtonStyle())
-        .disabled(chapterCacheTask != nil)
-        .accessibilityIdentifier(identifier)
-    }
-
 
     private var currentCatalogChapterID: String? {
         CatalogReadingPosition.chapterID(
@@ -3992,15 +4146,15 @@ private struct ReaderScreen: View {
         [
             ReaderTutorialStep(
                 title: "中间轻触显示工具栏",
-                message: "轻触正文中间显示或收起工具栏，展开时可点左上角返回，或直接右滑退出。正文四向滑动可在「设置 → 交互」中自定义。"
+                message: "轻触正文中间显示或收起工具栏，展开时可点左上角返回，或直接右滑退出。正文四向滑动可在「设置 → 手势」中自定义。"
             ),
             ReaderTutorialStep(
                 title: "底部入口只做真实动作",
-                message: "目录、缓存、设置、换源都在底部直达。右上角的更多里可以刷新正文、全文搜索和复制诊断，手势与点击区域可在设置→交互中调整。"
+                message: "目录、缓存、设置、换源都在底部直达。右上角的更多里可以刷新正文、全文搜索和查看书籍详情，点击与滑动可在「设置 → 手势」中调整。"
             ),
             ReaderTutorialStep(
-                title: "出错后还能继续读",
-                message: "如果章节、目录或换章失败，阅读器会尽量保留当前可读正文，并给出重试正文、重试目录、打开目录、复制诊断等下一步操作。"
+                title: "长按正文选字与划线",
+                message: "开启「长按选字」后，长按正文即可复制、划线、写笔记、净化或搜词；工具条按钮与顺序均可在「设置 → 手势 → 选字工具」中自定义。"
             )
         ]
     }
@@ -4013,28 +4167,47 @@ private struct ReaderScreen: View {
         fontName = option.fontName
     }
 
-    private var readerTheme: ReaderThemeOption {
+    private var actualReaderTheme: ReaderThemeOption {
         appearance.readingTheme(for: readerPreferences, systemScheme: effectiveReaderColorScheme)
     }
 
+    private var readerTheme: ReaderThemeOption {
+        resolvedReaderAppearance.option
+    }
+
     private func selectReaderTheme(_ theme: ReaderThemeOption) {
-        // 兼容入口：按索引归类到「纯色配色主题」或「壁纸」，两者都不改明暗模式。
-        if let palette = appearance.colorTheme(forAnyBrightness: theme.storageIndex), palette.isDark == theme.isDark {
-            selectReaderColorTheme(palette)
-        } else if let wallpaper = appearance.wallpapers.first(where: { $0.storageIndex == theme.storageIndex }) {
-            selectReaderWallpaper(wallpaper)
+        // 兼容入口：按索引归类到「壁纸（纸张/图片）」或「纯色配色主题」，两者都不改明暗模式，仅写入当前明暗槽位。
+        if let wallpaper = appearance.wallpapers.first(where: { $0.storageIndex == theme.storageIndex }) {
+            selectReaderWallpaper(wallpaper, targetIsDark: actualReaderTheme.isDark)
+        } else if let palette = appearance.colorTheme(forAnyBrightness: theme.storageIndex) {
+            selectReaderColorTheme(palette, targetIsDark: actualReaderTheme.isDark)
         }
     }
 
-    private func selectReaderColorTheme(_ theme: ReaderColorTheme) {
+    private func selectReaderColorTheme(_ theme: ReaderColorTheme, targetIsDark: Bool? = nil) {
         performWallpaperAction {
-            _ = try await appearance.selectColorTheme(theme, for: readerPreferences, systemScheme: effectiveReaderColorScheme)
+            _ = try await appearance.selectColorTheme(
+                theme,
+                for: readerPreferences,
+                systemScheme: effectiveReaderColorScheme,
+                targetIsDark: targetIsDark
+            )
         }
     }
 
-    private func selectReaderWallpaper(_ wallpaper: ReaderWallpaper) {
+    private func selectReaderWallpaper(_ wallpaper: ReaderWallpaper, targetIsDark: Bool? = nil) {
         performWallpaperAction {
-            _ = try await appearance.selectWallpaper(wallpaper, for: readerPreferences)
+            _ = try await appearance.selectWallpaper(
+                wallpaper,
+                for: readerPreferences,
+                targetIsDark: targetIsDark
+            )
+        }
+    }
+
+    private func setReaderPerBookAppearanceEnabled(_ enabled: Bool) {
+        performWallpaperAction {
+            try await readerPreferences.setPerBookAppearanceEnabled(enabled, using: appearance)
         }
     }
 
@@ -4053,11 +4226,15 @@ private struct ReaderScreen: View {
         appearance.toggleNight(for: readerPreferences, current: readerTheme, followsSystem: true)
     }
 
+    private var resolvedReaderAppearance: ReaderResolvedAppearance {
+        if let previewDark = previewingThemeSlotDark {
+            return appearance.resolvedAppearance(for: readerPreferences.activeAppearanceSelection, isDark: previewDark)
+        }
+        return appearance.readingAppearance(for: readerPreferences, systemScheme: effectiveReaderColorScheme)
+    }
+
     private var readerQuickThemeChoices: [ReaderQuickThemeChoice] {
-        ReaderQuickThemeChoice.shortcuts(
-            current: readerTheme,
-            available: appearance.paletteOptions(for: readerTheme.isDark)
-        )
+        appearance.quickBackgroundChoices(for: resolvedReaderAppearance)
     }
 
     private var readerFontName: String {
@@ -5491,11 +5668,6 @@ private struct ReaderScreen: View {
         let sourceKey = payload.source.cookiePartitionKey
         let sourceName = payload.source.normalized.sourceName
 
-        // 对标 Android SourceVerificationHelp.clearResult()
-        if !sourceKey.isEmpty {
-            SourceVerificationHelp.shared.clearResult(sourceKey: sourceKey)
-        }
-
         // 使用与验证码相同的 SourceBrowserViewController，但标记为支付场景
         let vc = SourceBrowserViewController(
             url: urlString,
@@ -5525,7 +5697,7 @@ private struct ReaderScreen: View {
                     return SourceBrowserHTTPResult(body: "", headers: [:], statusCode: nil, finalURL: rawURL)
                 }
             },
-            completion: { result, action in
+            completion: { _, action in
                 Task { @MainActor in
                     switch action {
                     case .confirm:
@@ -5535,13 +5707,6 @@ private struct ReaderScreen: View {
                         break
                     default:
                         break
-                    }
-                    // 通过 SourceVerificationHelp 唤醒可能的等待线程
-                    if !sourceKey.isEmpty {
-                        if let r = result {
-                            SourceVerificationHelp.shared.setResult(sourceKey: sourceKey, result: r)
-                        }
-                        SourceVerificationHelp.shared.checkResult(sourceKey: sourceKey)
                     }
                 }
             }
@@ -5889,6 +6054,15 @@ private struct ReaderScreen: View {
         }
     }
 
+    private func toggleToolsPanel(from anchor: ReaderToolsAnchor) {
+        if activePanel == .tools, toolsAnchor == anchor {
+            closeActivePanel()
+        } else {
+            toolsAnchor = anchor
+            openPanel(.tools)
+        }
+    }
+
     private func togglePanel(_ panel: ReaderPanel) {
         if activePanel == panel {
             closeActivePanel()
@@ -5898,6 +6072,7 @@ private struct ReaderScreen: View {
     }
 
     private func closeActivePanel() {
+        previewingThemeSlotDark = nil
         let closingPanel = activePanel ?? renderedPanel
         if closingPanel == .catalog {
             closeCatalogToReading()
