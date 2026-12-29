@@ -1828,7 +1828,9 @@ struct LocalBookReaderView: View {
             ? .constant(rollback?.visiblePageCount ?? visiblePageCount)
             : $visiblePageCount
         return ReaderRendererHost(
-            bookID: LocalBookReadAloudSource.bookID(for: book), chapterID: localChapterID(index),
+            bookID: LocalBookReadAloudSource.bookID(for: book),
+            environment: container.environment,
+            chapterID: localChapterID(index),
             chapterIndex: index, chapterURL: content.path, chapterSourceID: "local",
             bookTitle: book.title, chapterTitle: chapterTitle(at: index),
             text: filtered.text,

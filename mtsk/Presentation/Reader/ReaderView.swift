@@ -1485,6 +1485,7 @@ private struct ReaderScreen: View {
                             && (renderedOffset > 0 || sublineRestore.lineOffsetFraction != nil || sublineRestore.chapterHeaderOffset != nil))
                     ReaderRendererHost(
                         bookID: viewModel.bookID,
+                        environment: container.environment,
                         chapterID: viewModel.currentChapter.id,
                         chapterIndex: viewModel.chapterIndex,
                         chapterURL: viewModel.currentChapter.url,

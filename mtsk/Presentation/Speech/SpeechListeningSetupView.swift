@@ -527,6 +527,7 @@ struct SpeechListeningSetupView: View {
         SpeechRoleEditor(
             role: edit.role,
             isNarrator: edit.id == book.narrator.id,
+            environment: container.environment,
             fallback: profile,
             sample: book.annotations.first { $0.roleID == edit.id }?.text,
             onInlineClose: { editing = nil }
@@ -670,7 +671,7 @@ struct SpeechListeningSetupView: View {
             ?? String(localized: "你好，我是\(role.name)。这是我的声音。")
         let start = {
             auditioningRoleID = role.id
-            audition.start(profile: target, text: sample)
+            audition.start(profile: target, text: sample, environment: container.environment)
         }
         if CloudTTSConsentStore.shared.isGranted(for: target) {
             start()
