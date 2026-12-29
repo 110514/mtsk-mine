@@ -9,9 +9,82 @@ struct AppTopBarTitleView: View {
             .accessibilityAddTraits(.isHeader)
             .font(AppTypography.topBarTitle)
             .foregroundStyle(InkPaper.primaryText)
-            .lineLimit(1)
-            .minimumScaleFactor(0.78)
+            .lineLimit(2)
+            .multilineTextAlignment(.center)
+            .minimumScaleFactor(0.9)
             .allowsTightening(true)
+    }
+}
+
+/// Resolves leading/trailing insets for `AppTopBar`'s center slot.
+/// Keeps true horizontal bar-centering whenever the symmetric span fits comfortably,
+/// and falls back to exact per-side safe insets when asymmetric actions would otherwise
+/// squeeze the center slot (e.g. a 3-segment Picker on a compact iPhone width).
+struct AppTopBarCenterInsets: Equatable, Sendable {
+    let leading: CGFloat
+    let trailing: CGFloat
+
+    static func resolve(
+        barWidth: CGFloat,
+        leadingWidth: CGFloat,
+        trailingWidth: CGFloat,
+        gap: CGFloat = AppSpacing.topBarActionGap,
+        minimumSymmetricCenterWidth: CGFloat = 180
+    ) -> AppTopBarCenterInsets {
+        let leftInset = leadingWidth > 0 ? leadingWidth + gap : 0
+        let rightInset = trailingWidth > 0 ? trailingWidth + gap : 0
+        let symmetricInset = max(leftInset, rightInset)
+        guard barWidth > 0 else {
+            return AppTopBarCenterInsets(leading: symmetricInset, trailing: symmetricInset)
+        }
+        let symmetricWidth = max(0, barWidth - symmetricInset * 2)
+        let asymmetricWidth = max(0, barWidth - leftInset - rightInset)
+        if symmetricWidth < minimumSymmetricCenterWidth && asymmetricWidth > symmetricWidth + 1 {
+            return AppTopBarCenterInsets(leading: leftInset, trailing: rightInset)
+        }
+        return AppTopBarCenterInsets(leading: symmetricInset, trailing: symmetricInset)
+    }
+}
+
+/// 只负责布局，不决定按钮外观与操作。页面和阅读器面板共用同一套边缘测量与居中逻辑。
+struct AppBarSlots<Leading: View, Center: View, Trailing: View>: View {
+    let leading: Leading
+    let center: Center
+    let trailing: Trailing
+    var gap: CGFloat = AppSpacing.topBarActionGap
+    var minimumSymmetricCenterWidth: CGFloat = 180
+
+    @State private var barWidth: CGFloat = 0
+    @State private var leadingWidth: CGFloat = 0
+    @State private var trailingWidth: CGFloat = 0
+
+    var body: some View {
+        let centerInsets = AppTopBarCenterInsets.resolve(
+            barWidth: barWidth,
+            leadingWidth: leadingWidth,
+            trailingWidth: trailingWidth,
+            gap: gap,
+            minimumSymmetricCenterWidth: minimumSymmetricCenterWidth
+        )
+        // 中间的分段选择器或多行标题也参与高度计算，避免顶栏侵入下方内容。
+        ZStack {
+            HStack(spacing: gap) {
+                leading
+                    .background(SideWidthReader<LeadingWidthKey>())
+                Spacer(minLength: 0)
+                trailing
+                    .background(SideWidthReader<TrailingWidthKey>())
+            }
+            .background(SideWidthReader<BarWidthKey>())
+
+            center
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.leading, centerInsets.leading)
+                .padding(.trailing, centerInsets.trailing)
+        }
+        .onPreferenceChange(BarWidthKey.self) { barWidth = $0 }
+        .onPreferenceChange(LeadingWidthKey.self) { leadingWidth = $0 }
+        .onPreferenceChange(TrailingWidthKey.self) { trailingWidth = $0 }
     }
 }
 
@@ -27,9 +100,6 @@ struct AppTopBar<Leading: View, Center: View, Trailing: View>: View {
     private let trailing: Trailing
     private let showsDivider: Bool
     private let background: Color
-
-    @State private var leadingWidth: CGFloat = 0
-    @State private var trailingWidth: CGFloat = 0
 
     init(
         showsDivider: Bool = true,
@@ -109,19 +179,7 @@ struct AppTopBar<Leading: View, Center: View, Trailing: View>: View {
     }
 
     var body: some View {
-        HStack(spacing: AppSpacing.topBarActionGap) {
-            leading
-                .background(SideWidthReader<LeadingWidthKey>())
-            Spacer(minLength: 0)
-            trailing
-                .background(SideWidthReader<TrailingWidthKey>())
-        }
-        .overlay(alignment: .center) {
-            center
-                .padding(.horizontal, max(leadingWidth, trailingWidth) + AppSpacing.topBarActionGap)
-        }
-        .onPreferenceChange(LeadingWidthKey.self) { leadingWidth = $0 }
-        .onPreferenceChange(TrailingWidthKey.self) { trailingWidth = $0 }
+        AppBarSlots(leading: leading, center: center, trailing: trailing)
         .frame(minHeight: AppControlMetrics.topBarMinimumHeight)
         .padding(.horizontal, AppSpacing.topBarHorizontal)
         .padding(.top, AppSpacing.topBarTop)
@@ -189,15 +247,18 @@ struct AppTopBarIconButton: View {
             Image(systemName: systemImage)
                 .font(font)
                 .foregroundStyle(tint)
-                .frame(
-                    minWidth: AppControlMetrics.minimumTouchTarget,
-                    minHeight: AppControlMetrics.minimumTouchTarget
-                )
-                .contentShape(Rectangle())
+                .appControlTarget()
         }
         .buttonStyle(AppPressableButtonStyle())
         .accessibilityLabel(accessibilityLabel)
         .optionalAccessibilityIdentifier(accessibilityIdentifier)
+    }
+}
+
+private struct BarWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 

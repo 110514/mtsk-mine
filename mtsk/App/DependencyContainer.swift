@@ -43,16 +43,23 @@ final class DependencyContainer: ObservableObject {
             },
             syncReadingProgress: { [weak self] entry in
                 guard let self else { return }
-                try await self.syncReadingProgressFromReadAloudUseCase.execute(entry)
+                if LocalBookReadAloudSource.isLocalBookID(entry.bookID) {
+                    await self.syncLocalReadingProgressFromReadAloudUseCase.execute(entry)
+                } else {
+                    try await self.syncReadingProgressFromReadAloudUseCase.execute(entry)
+                }
             }
         )
     }
+
+    private lazy var syncLocalReadingProgressFromReadAloudUseCase = SyncLocalReadingProgressFromReadAloudUseCase(library: localBookLibrary)
 
     let comicManifestRepository: SQLiteComicManifestRepository
     let comicReadingProgressRepository: SQLiteComicReadingProgressRepository
     let bookExtraRepository: SQLiteBookExtraRepository
     let bookmarkRepository: SQLiteBookmarkRepository
     let bookAnnotationRepository: SQLiteBookAnnotationRepository
+    let bookCategoryRepository: SQLiteBookCategoryRepository
     /// 阅读统计 PR2：按天累加阅读秒数，供「阅读统计」页读取。
     let readingStatsRepository: SQLiteReadingStatsRepository
     var backupBookDataStore: BackupBookDataStore {
@@ -74,25 +81,69 @@ final class DependencyContainer: ObservableObject {
     /// 启动时由 `mtskApp` 开始监听已验证交易。
     lazy var entitlementStore: EntitlementStore = {
         let config = LifetimeEntitlementCacheConfiguration.resolve()
+        let installationID = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first.flatMap { LifetimeEntitlementCache.installationIdentifier(in: $0) }
         let recordStore = KeychainLifetimeEntitlementRecordStore(service: config.keychainService)
+        let snapshotStore = KeychainLifetimeEntitlementRecordStore(
+            service: config.keychainService, account: EntitlementSnapshotCache.keychainAccount
+        )
         return EntitlementStore(
             client: StoreKitPremiumClient(), logger: logger,
-            lifetimeCache: LifetimeEntitlementCache(store: recordStore, environment: config.environment, logger: logger)
+            lifetimeCache: LifetimeEntitlementCache(store: recordStore, environment: config.environment, installationID: installationID, logger: logger),
+            snapshotCache: EntitlementSnapshotCache(store: snapshotStore, environment: config.environment, logger: logger)
         )
     }()
+    /// 设置页和抽屉共用的开源贡献快照，仅在打开关于页时载入。
+    lazy var contributorStore = ContributorStore()
     /// 付费功能判断；Pro 入口隐藏时不加锁。
     lazy var premiumGate = PremiumGate(entitlements: entitlementStore)
     lazy var localBookLibrary = LocalBookLibrary()
-    lazy var iCloudBackupController: ICloudBackupController = {
-        let viewModel = MeViewModel(
-            sourceRepository: sourceRepository, cacheRepository: cacheRepository,
-            progressRepository: progressRepository, coverStore: coverStore,
-            fetchSearchHistoryUseCase: fetchSearchHistoryUseCase, saveSearchHistoryUseCase: saveSearchHistoryUseCase,
-            fetchBookDetailUseCase: fetchBookDetailUseCase, fetchChapterListUseCase: fetchChapterListUseCase,
-            fetchChapterContentUseCase: fetchChapterContentUseCase, appLogger: logger, bookDataStore: backupBookDataStore,
+    /// 局域网网页阅读服务由 App 容器持有：退出手机分享页后仍可继续保活，App 终止时再停止。
+    private var lanReadingServiceStorage: LANReadingService?
+    var lanReadingService: LANReadingService {
+        if let existing = lanReadingServiceStorage { return existing }
+        let service = LANReadingService(
+            library: localBookLibrary,
+            makeOnlineReading: { [weak self] in
+                guard let self else { return nil }
+                return LANOnlineReading(
+                    cache: self.cacheRepository,
+                    progress: self.progressRepository,
+                    fetchList: self.fetchChapterListUseCase,
+                    fetchContent: self.fetchChapterContentUseCase
+                )
+            },
             premiumGate: premiumGate
         )
-        return ICloudBackupController(library: localBookLibrary, gate: premiumGate, makeViewModel: { viewModel })
+        lanReadingServiceStorage = service
+        return service
+    }
+
+    /// App 即将终止时主动关闭局域网服务；未打开过该页面时无需创建服务。
+    func stopLANReadingIfNeeded() {
+        lanReadingServiceStorage?.stop()
+    }
+    lazy var iCloudBackupController: ICloudBackupController = {
+        // 延迟在真正执行备份/恢复时才构造协调器与旧版恢复所需的 MeViewModel，避免冷启动注册后台任务时提前拉起全部仓储。
+        ICloudBackupController(
+            library: localBookLibrary,
+            gate: premiumGate,
+            makeViewModel: { [weak self] in
+                guard let self else { return nil }
+                return MeViewModel(
+                    sourceRepository: self.sourceRepository, cacheRepository: self.cacheRepository,
+                    progressRepository: self.progressRepository, coverStore: self.coverStore,
+                    fetchSearchHistoryUseCase: self.fetchSearchHistoryUseCase, saveSearchHistoryUseCase: self.saveSearchHistoryUseCase,
+                    fetchBookDetailUseCase: self.fetchBookDetailUseCase, fetchChapterListUseCase: self.fetchChapterListUseCase,
+                    fetchChapterContentUseCase: self.fetchChapterContentUseCase, appLogger: self.logger, bookDataStore: self.backupBookDataStore,
+                    premiumGate: self.premiumGate
+                )
+            },
+            makeCoordinator: { [weak self] in
+                guard let self else { return nil }
+                return self.makeLocalBackupCoordinator(localLibrary: self.localBookLibrary)
+            }
+        )
     }()
     // MARK: - Eager (lightweight, needed for bookshelf display)
 
@@ -147,7 +198,9 @@ final class DependencyContainer: ObservableObject {
             progressRepository: progressRepository,
             removeBookFromBookshelfUseCase: removeBookFromBookshelfUseCase,
             commitPreparedSourceSwitchUseCase: commitPreparedSourceSwitchUseCase,
-            bookExtraRepository: bookExtraRepository
+            bookExtraRepository: bookExtraRepository,
+            sourceRepository: sourceRepository,
+            appLogger: logger
         )
     }
 
@@ -586,6 +639,7 @@ final class DependencyContainer: ObservableObject {
     init(
         environment: AppEnvironment = .current,
         databaseFilename: String = "mtsk.sqlite",
+        coverStore: CoverStore = CoverStore(),
         cookieManager: CookieManager = .shared,
         readingWidgets: ReadingWidgetPublisher? = nil,
         onReadingDataChange: (@MainActor @Sendable () -> Void)? = nil
@@ -597,7 +651,7 @@ final class DependencyContainer: ObservableObject {
         PerfTrace.install { line in perfLogger.logRuntime(line, category: "diagnostic", level: .info) }
         PerfTrace.markOnce("coldStart.containerBegin")
         self.database = Database(filename: databaseFilename)
-        self.coverStore = CoverStore()
+        self.coverStore = coverStore
         let contentFileStore = ChapterContentFileStore()
         self.sourceRepository = SQLiteSourceRepository(database: database, fileStore: contentFileStore)
         // 全量解码过的书源会留着复用（见 `SQLiteSourceRepository.cachedAll`，SE 上约 70 MB），
@@ -625,6 +679,7 @@ final class DependencyContainer: ObservableObject {
         self.bookExtraRepository = SQLiteBookExtraRepository(database: database)
         self.bookmarkRepository = SQLiteBookmarkRepository(database: database)
         self.bookAnnotationRepository = SQLiteBookAnnotationRepository(database: database, didSave: onReadingDataChange)
+        self.bookCategoryRepository = SQLiteBookCategoryRepository(database: database)
         self.readingStatsRepository = SQLiteReadingStatsRepository(database: database)
         self.bookshelfRemovalRepository = SQLiteBookshelfRemovalRepository(database: database)
         self.sourceSwitchMigrationRepository = SQLiteSourceSwitchMigrationRepository(database: database)
@@ -664,10 +719,17 @@ final class DependencyContainer: ObservableObject {
         )
         self.fetchSearchHistoryUseCase = FetchSearchHistoryUseCase()
         self.saveSearchHistoryUseCase = SaveSearchHistoryUseCase()
+        let migrationDatabase = database
         self.sanitizeReadingDataUseCase = SanitizeReadingDataUseCase(
             cacheRepository: cacheRepository,
             progressRepository: progressRepository,
-            logger: logger
+            logger: logger,
+            isCacheSanitizeCompleted: {
+                (try? await migrationDatabase.hasAppliedMigration(SanitizeReadingDataUseCase.cacheSanitizeMigrationID)) ?? false
+            },
+            markCacheSanitizeCompleted: {
+                try? await migrationDatabase.markMigrationApplied(SanitizeReadingDataUseCase.cacheSanitizeMigrationID)
+            }
         )
         // Heavy objects (JSRuntime, WebViewRunner, SourceActionRunner, network UseCases)
         // are lazy — initialized on first access when user navigates to discover/search/reader.
@@ -716,21 +778,25 @@ final class DependencyContainer: ObservableObject {
         let targetURL = webViewRequest.url.trimmingCharacters(in: .whitespacesAndNewlines)
         let script = webViewRequest.js.trimmingCharacters(in: .whitespacesAndNewlines)
         let html = webViewRequest.html.trimmingCharacters(in: .whitespacesAndNewlines)
+        var headers = webViewRequest.headers
+        if !headers.keys.contains(where: { $0.caseInsensitiveCompare(CookieManager.cookieJarHeader) == .orderedSame }) {
+            headers[CookieManager.cookieJarHeader] = "1"
+        }
         return RequestDescriptor(
             url: targetURL,
             method: .get,
-            headers: [CookieManager.cookieJarHeader: "1"],
+            headers: headers,
             queryItems: [:],
             bodyParams: [:],
             bodyData: nil,
-            forbidCookie: false,
+            forbidCookie: webViewRequest.forbidCookie,
             forbidCache: false,
             cacheTime: nil,
             sourceRegex: webViewRequest.sourceRegex,
             useWebView: true,
             webViewHTML: html.isEmpty ? nil : html,
             webViewJs: script.isEmpty ? "document.documentElement.outerHTML" : script,
-            webViewJsDelay: 0,
+            webViewJsDelay: webViewRequest.jsDelay,
             webViewSkipUrls: [],
             webViewSkipUrlsUnless: [],
             webViewFinishOnCommit: false,

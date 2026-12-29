@@ -29,20 +29,25 @@ struct SearchView<Detail: View>: View {
     let currentSourceID: String?
     let initialQuery: String?
     let initialScope: SearchScope?
+    /// iOS 16.0–16.3 专用：栈根路由 push 详情（见 SearchDetailPush 注释）。
+    var pushDetailLegacy: ((SearchBookItem) -> Void)? = nil
     @State private var appliedInitialRoute = false
     @State private var currentSource: SourceSummary?
     @State private var hasNoEnabledSources = false
     @State private var selectedOriginsBook: SearchBookItem?
     @State private var diagnosticReport: SourceRunReport?
     @State private var activeDetailItem: SearchBookItem?
+    @Namespace private var detailZoomNamespace
 
     init(viewModel: SearchViewModel, currentSourceID: String? = nil, initialQuery: String? = nil, initialScope: SearchScope? = nil,
-         detailFactory: @escaping (SearchBookItem) -> Detail) {
+         detailFactory: @escaping (SearchBookItem) -> Detail,
+         pushDetailLegacy: ((SearchBookItem) -> Void)? = nil) {
         self.viewModel = viewModel
         self.currentSourceID = currentSourceID
         self.initialQuery = initialQuery
         self.initialScope = initialScope
         self.detailFactory = detailFactory
+        self.pushDetailLegacy = pushDetailLegacy
     }
 
     var body: some View {
@@ -80,7 +85,7 @@ struct SearchView<Detail: View>: View {
                         historyContent
                     } else if !viewModel.results.isEmpty || viewModel.canLoadNextPage || viewModel.isLoadingNextPage {
                         resultsList
-                    } else if !viewModel.isSearching, !trimmedKeyword.isEmpty {
+                    } else if !viewModel.isSearching, !trimmedKeyword.isEmpty, submittedKeyword == trimmedKeyword, !showsRelatedWords {
                         if let suggestion = viewModel.emptySuggestion {
                             AppPageStateView(
                                 kind: .empty,
@@ -103,21 +108,27 @@ struct SearchView<Detail: View>: View {
                                 systemImage: "magnifyingglass",
                                 actionTitle: String(localized: "重新搜索"),
                                 action: {
-                                    startSearch()
+                                    startSearch(immediately: true)
                                 },
                                 surfaceStyle: .card
                             )
                             .padding(.horizontal, AppSpacing.standard)
                             .padding(.top, 18)
                         }
-                    } else if !viewModel.isSearching {
-                        historyContent
+                    } else if !viewModel.isSearching, trimmedKeyword.isEmpty {
+                        idleContent
                     }
                 }
                 .padding(.bottom, AppSpacing.extraLarge)
             }
         }
-        .compatibleNavigationDestination(item: $activeDetailItem, destination: detailFactory)
+        .modifier(SearchDetailPush(
+            item: $activeDetailItem,
+            detailFactory: detailFactory,
+            pushDetailLegacy: pushDetailLegacy,
+            zoomNamespace: detailZoomNamespace,
+            zoomID: \.searchResultID
+        ))
         .background((InkPaper.pageCanvas).ignoresSafeArea())
         .hidesNavigationBarCompat()
         .sheet(item: $selectedOriginsBook, onDismiss: {
@@ -190,13 +201,20 @@ struct SearchView<Detail: View>: View {
         }
         .onAppear {
             guard activeDetailItem == nil, selectedOriginsBook == nil else { return }
-            let didRefreshSourceTypeFilter = viewModel.refreshSourceTypeFilterPreference()
-            if didRefreshSourceTypeFilter {
+            let didRefreshFilters = viewModel.refreshFilterPreferences()
+            if didRefreshFilters {
                 if !trimmedKeyword.isEmpty {
                     startSearch()
                 }
             } else {
                 viewModel.resumeSessionFromPause()
+            }
+        }
+        .onChangeCompat(of: showSearchRel) { enabled in
+            if !enabled {
+                relatedWordTask?.cancel()
+                relatedWordTask = nil
+                relatedWords = []
             }
         }
         .onChangeCompat(of: scenePhase) { phase in
@@ -214,6 +232,8 @@ struct SearchView<Detail: View>: View {
             focusTask = nil
             historyTask?.cancel()
             historyTask = nil
+            relatedWordTask?.cancel()
+            relatedWordTask = nil
             cancelDebounceTask()
 
             // 仅在彻底离开搜索功能（既非推入详情页，亦非弹出书源选择面板）时销毁会话
@@ -372,7 +392,7 @@ struct SearchView<Detail: View>: View {
                 textFieldAccessibilityIdentifier: "search.keyword.field",
                 clearAccessibilityLabel: String(localized: "清空搜索关键词"),
                 onSubmit: {
-                    startSearch()
+                    startSearch(immediately: true)
                 },
                 onClear: {
                     localKeyword = ""
@@ -385,7 +405,7 @@ struct SearchView<Detail: View>: View {
             .onChangeCompat(of: localKeyword) { newValue in
                 scheduleRelatedWords(for: newValue)
                 if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   !viewModel.results.isEmpty || viewModel.errorMessage != nil {
+                   !viewModel.results.isEmpty || viewModel.errorMessage != nil || !viewModel.keyword.isEmpty || viewModel.emptySuggestion != nil {
                     viewModel.keyword = ""
                     viewModel.clearTransientSearchState()
                     scheduleHistoryLoad(delayNanoseconds: 120_000_000)
@@ -455,41 +475,44 @@ struct SearchView<Detail: View>: View {
         }
     }
 
-    private var historyContent: some View {
-        VStack(alignment: .leading, spacing: AppSpacing.large) {
-            if showSearchHistory, !viewModel.histories.isEmpty {
-                VStack(alignment: .leading, spacing: AppSpacing.compact) {
-                    HStack {
-                        Text("搜索历史")
-                            .appFont(size: 17, weight: .semibold)
-                        Spacer()
-                        Button("清空") {
-                            viewModel.clearHistories()
-                        }
-                        .appFont(size: 15)
-                        .foregroundStyle(.secondary)
-                    }
+    private var hasVisibleHistory: Bool {
+        showSearchHistory && !viewModel.histories.isEmpty
+    }
 
-                    FlexibleTagLayout(tags: viewModel.histories.map(\.keyword)) { keyword in
-                        keywordChip(keyword)
-                    }
-                }
+    @ViewBuilder
+    private var idleContent: some View {
+        if hasVisibleHistory {
+            historyContent
+        } else if !hasNoEnabledSources {
+            Text(showSearchHistory ? String(localized: "暂无搜索历史，输入书名或作者开始搜索") : String(localized: "输入书名或作者开始搜索"))
+                .appFont(size: 13.5)
+                .foregroundStyle(InkPaper.secondaryStyle)
                 .padding(.horizontal, AppSpacing.standard)
                 .padding(.top, AppSpacing.standard)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("search.idle.hint")
+        }
+    }
+
+    private var historyContent: some View {
+        VStack(alignment: .leading, spacing: AppSpacing.compact) {
+            HStack {
+                Text("搜索历史")
+                    .appFont(size: 17, weight: .semibold)
+                Spacer()
+                Button("清空") {
+                    viewModel.clearHistories()
+                }
+                .appFont(size: 15)
+                .foregroundStyle(.secondary)
             }
 
-            if showSearchRel, viewModel.histories.isEmpty, !viewModel.hotKeywords.isEmpty {
-                VStack(alignment: .leading, spacing: AppSpacing.compact) {
-                    Text("搜索推荐")
-                        .appFont(size: 17, weight: .semibold)
-
-                    FlexibleTagLayout(tags: viewModel.hotKeywords) { keyword in
-                        keywordChip(keyword)
-                    }
-                }
-                .padding(.horizontal, AppSpacing.standard)
+            FlexibleTagLayout(tags: viewModel.histories.map(\.keyword)) { keyword in
+                keywordChip(keyword)
             }
         }
+        .padding(.horizontal, AppSpacing.standard)
+        .padding(.top, showsRelatedWords ? 0 : AppSpacing.standard)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -530,32 +553,71 @@ struct SearchView<Detail: View>: View {
 
     /// 输入框聚焦、有历史、当前没在搜索时，内容区让位给历史列表。
     private var showsHistoryWhileEditing: Bool {
-        isKeywordFocused && showSearchHistory && !viewModel.histories.isEmpty && !viewModel.isSearching
+        isKeywordFocused && hasVisibleHistory && !viewModel.isSearching
     }
 
-    /// 历史/推荐词标签。`padding`、`background` 必须在 Button 的 label 里面：写在 Button
+    /// 历史/联想词标签。`padding`、`background` 必须在 Button 的 label 里面：写在 Button
     /// 外面时，只有文字本身是点击区域，点胶囊的空白处没反应。
     private func keywordChip(_ keyword: String) -> some View {
-        Button {
+        let isInk = AppSkinLayout.active.searchScope.isInk
+        return Button {
             isKeywordFocused = false
             localKeyword = keyword
             viewModel.keyword = keyword
-            startSearch()
+            startSearch(immediately: true)
         } label: {
             Text(keyword)
-                .appFont(size: 14)
-                .foregroundStyle(.primary)
-                .padding(.horizontal, AppSpacing.compact)
-                .padding(.vertical, 6)
-                .background(Color(.systemGray5))
-                .clipShape(Capsule())
-                .contentShape(Capsule())
+                .appFont(size: 13.5)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .foregroundStyle(isInk ? InkPaper.ink : Color.primary)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 7)
+                .frame(minWidth: 44, minHeight: 32)
+                .background {
+                    if isInk {
+                        Capsule(style: .continuous).fill(InkPaper.fill)
+                    } else {
+                        Capsule(style: .continuous)
+                            .fill(AppPalette.searchFieldBackground)
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .stroke(AppPalette.hairline, lineWidth: 0.5)
+                            )
+                    }
+                }
+                .contentShape(Capsule(style: .continuous))
         }
+        .buttonStyle(AppPressableButtonStyle())
+    }
+
+    /// 详情和选择书源是同级操作，避免详情按钮吞掉来源手势和 VoiceOver 焦点。
+    private func originsButton(for item: SearchBookItem) -> some View {
+        Button {
+            selectedOriginsBook = item
+        } label: {
+            HStack(spacing: AppSpacing.small) {
+                Image(systemName: "square.stack")
+                Text("来自 \(item.originCount) 个源")
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.forward")
+                    .imageScale(.small)
+            }
+            .appFont(size: 13, weight: .medium)
+            .foregroundStyle(InkPaper.accent)
+            .appControlTarget()
+        }
+        .buttonStyle(AppRowHighlightButtonStyle())
+        .padding(.leading, AppBookFeedRow.dividerLeadingInset)
+        .padding(.trailing, AppSpacing.standard)
+        .accessibilityLabel(Text("来自 \(item.originCount) 个书源"))
+        .accessibilityHint("查看全部来源")
+        .accessibilityIdentifier("search.origins.\(item.bookName)")
     }
 
     private var resultsList: some View {
         LazyVStack(spacing: 0) {
-            LazyVGrid(columns: AppWideLayout.bookRowColumns, spacing: 0) {
+            AppBookFeedGrid {
                 ForEach(viewModel.results, id: \.searchResultID) { item in
                     VStack(spacing: 0) {
                         Button {
@@ -565,15 +627,16 @@ struct SearchView<Detail: View>: View {
                                 item: item,
                                 showsSourceName: !viewModel.isScopedToSource,
                                 isInBookshelf: viewModel.isInBookshelf(item),
-                                showsDescription: true,
-                                loadsCover: !viewModel.isSearching,
-                                onSelectOrigins: { originItem in
-                                    selectedOriginsBook = originItem
-                                }
+                                showsOriginCount: false
                             )
+                            .appZoomSource(id: item.searchResultID, in: detailZoomNamespace)
                         }
                         .buttonStyle(AppRowHighlightButtonStyle())
                         .accessibilityIdentifier("search.result.\(item.bookName)")
+
+                        if item.originCount > 1 {
+                            originsButton(for: item)
+                        }
 
                         if item.id != viewModel.results.last?.id {
                             Divider()
@@ -676,7 +739,11 @@ struct SearchView<Detail: View>: View {
         localKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func startSearch() {
+    private var submittedKeyword: String {
+        viewModel.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func startSearch(immediately: Bool = false) {
         viewModel.keyword = localKeyword
         relatedWordTask?.cancel()
         relatedWords = []
@@ -686,15 +753,17 @@ struct SearchView<Detail: View>: View {
         isKeywordFocused = false
         viewModel.cancelSearch()
         searchTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            if !immediately {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
             guard !Task.isCancelled else { return }
             guard generation == searchGeneration else { return }
-            await performSearch()
+            await performSearch(force: immediately)
         }
     }
 
-    private func performSearch() async {
-        await viewModel.search()
+    private func performSearch(force: Bool) async {
+        await viewModel.search(force: force)
     }
 
     private func cancelDebounceTask() {
@@ -822,6 +891,7 @@ private struct SearchOriginsSheet<Detail: View>: View {
     let detailFactory: (SearchBookItem) -> Detail
     @State private var candidates: [SearchBookItem]
     @State private var selectedCandidate: SearchBookItem?
+    @Namespace private var detailZoomNamespace
 
     init(
         book: SearchBookItem,
@@ -930,6 +1000,7 @@ private struct SearchOriginsSheet<Detail: View>: View {
                                 Spacer()
                             }
                             .padding(.vertical, AppSpacing.xSmall)
+                            .appZoomSource(id: candidate.stableID, in: detailZoomNamespace)
                         }
                         .buttonStyle(AppRowHighlightButtonStyle())
                         .contextMenu {
@@ -949,7 +1020,12 @@ private struct SearchOriginsSheet<Detail: View>: View {
                     Text("可选书源来源（共 \(candidates.count) 个）")
                 }
             }
-            .compatibleNavigationDestination(item: $selectedCandidate, destination: detailFactory)
+            .modifier(SearchDetailPush(
+                item: $selectedCandidate,
+                detailFactory: detailFactory,
+                zoomNamespace: detailZoomNamespace,
+                zoomID: \.stableID
+            ))
             .listStyle(.insetGrouped)
             .navigationTitle("选择书源")
             .navigationBarTitleDisplayMode(.inline)
@@ -964,20 +1040,133 @@ private struct SearchOriginsSheet<Detail: View>: View {
     }
 }
 
+/// iOS 16 的搜索结果页是「根页面 push 出来的页面」。在这个页面里再挂一个
+/// `navigationDestination(isPresented:)`，iOS 16 上会出现绑定已置位但详情不 push
+/// 的情况——表现就是搜索结果出来了，点书没反应。
+///
+/// 三条通路：
+/// - iOS 17+：`navigationDestination(item:)`，嵌套 push 可靠。
+/// - iOS 16.0–16.x：嵌套 `navigationDestination(isPresented:)` 在 16.0–16.3 不 push（原 bug），
+///   而在 `NavigationStack` 内挂 `NavigationLink(isActive:)` 会在进入详情约 1 秒后闪退
+///   （NavigationStack 官方不支持与遗留 NavigationLink 混用）。这两个都不能用，
+///   改走栈根路由 `pushDetailLegacy`（与书架/发现页开书同一通路，`NavigationStack(path:)`
+///   数组驱动在 iOS 16 上可靠）。
+/// - iOS 15：UINavigationController 环境，仓库 iOS 15 分支一直用的
+///   `NavigationLink(isActive:)` 隐藏链接是可靠路径，保持不变。
+private struct SearchDetailPush<Detail: View>: ViewModifier {
+    @Binding var item: SearchBookItem?
+    let detailFactory: (SearchBookItem) -> Detail
+    var pushDetailLegacy: ((SearchBookItem) -> Void)? = nil
+    let zoomNamespace: Namespace.ID
+    let zoomID: KeyPath<SearchBookItem, String>
+
+    private func destination(_ value: SearchBookItem) -> some View {
+        detailFactory(value)
+            .appZoomDestination(id: value[keyPath: zoomID], in: zoomNamespace)
+    }
+
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content.navigationDestination(item: $item) { value in
+                destination(value)
+            }
+        } else if let pushDetailLegacy, #available(iOS 16.0, *) {
+            content.onChange(of: item) { newValue in
+                guard let value = newValue else { return }
+                // 清掉本地状态，避免返回搜索页时重复触发；push 由栈根路由完成。
+                item = nil
+                pushDetailLegacy(value)
+            }
+        } else {
+            content.background(
+                NavigationLink(
+                    destination: Group {
+                        if let value = item {
+                            destination(value)
+                        } else {
+                            EmptyView()
+                        }
+                    },
+                    isActive: Binding(
+                        get: { item != nil },
+                        set: { active in
+                            if !active { item = nil }
+                        }
+                    )
+                ) {
+                    EmptyView()
+                }
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .allowsHitTesting(false)
+            )
+        }
+    }
+}
+
 private struct FlexibleTagLayout<Content: View>: View {
     let tags: [String]
     let content: (String) -> Content
 
     var body: some View {
-        LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 72, maximum: 156), spacing: 8, alignment: .leading)],
-            alignment: .leading,
-            spacing: 8
-        ) {
-            ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
-                content(tag)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        if #available(iOS 16.0, *) {
+            WrappingTagLayout {
+                ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
+                    content(tag)
+                }
+            }
+        } else {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 84, maximum: 180), spacing: 8, alignment: .leading)],
+                alignment: .leading,
+                spacing: 10
+            ) {
+                ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
+                    content(tag)
+                }
             }
         }
+    }
+}
+
+@available(iOS 16.0, *)
+private struct WrappingTagLayout: Layout {
+    var spacing: CGFloat = 8
+    var lineSpacing: CGFloat = 10
+
+    @discardableResult
+    private func layout(
+        maxWidth: CGFloat?,
+        origin: CGPoint = .zero,
+        subviews: Subviews,
+        place: Bool
+    ) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let limit = maxWidth.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let itemProposal = limit.map { ProposedViewSize(width: $0, height: nil) } ?? .unspecified
+        var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, usedW: CGFloat = 0
+        for subview in subviews {
+            let measured = subview.sizeThatFits(itemProposal)
+            let size = CGSize(width: limit.map { min(measured.width, $0) } ?? measured.width, height: measured.height)
+            if x > 0, let limit, x + spacing + size.width > limit {
+                x = 0; y += rowH + lineSpacing; rowH = 0
+            }
+            let itemX = x > 0 ? x + spacing : 0
+            if place {
+                subview.place(at: CGPoint(x: origin.x + itemX, y: origin.y + y), anchor: .topLeading, proposal: ProposedViewSize(size))
+            }
+            x = itemX + size.width
+            rowH = max(rowH, size.height)
+            usedW = max(usedW, x)
+        }
+        return CGSize(width: limit ?? usedW, height: y + rowH)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        layout(maxWidth: proposal.width, subviews: subviews, place: false)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        layout(maxWidth: bounds.width, origin: bounds.origin, subviews: subviews, place: true)
     }
 }

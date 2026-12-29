@@ -1,13 +1,11 @@
 import SwiftUI
 import UIKit
-import CoreText
-import Combine
 
 // 「灯下」：封面即画面，山水作底。
 //
 // 首页、发现、详情整页铺一层淡水墨山水；继续阅读、推荐和详情顶部直接用书的封面铺满，
-// 底部压暗放白色宋体书名和陶土色按钮；其余书一律是完整的彩色封面，没有封面的生成布面书。
-// 书名与标题用宋体，控件用苹方；唯一强调色是陶土色。正文有七种可换的纸张。
+// 底部压暗放白色系统字体（中文为苹方）书名和陶土色按钮；其余书一律是完整的彩色封面，没有封面的生成布面书。
+// 书名与标题用系统字体，通过字号、字重和字距区分层级；唯一强调色是陶土色。正文有七种可换的纸张。
 //
 // 组件族全部是 `.dengxia` 变体：`isInk` 对它也为真，所以还没单独设计的组件沿用纸墨结构，
 // 只取灯下的色板；单独设计过的组件用 `isDengxia` 分支。Pro 专属（`PremiumFeature.premiumThemes`）。
@@ -20,6 +18,7 @@ extension AppTheme {
     static let dengxia = AppTheme(
         id: dengxiaID, title: String(localized: "灯下"), base: .refined,
         palette: .dengxia, layout: .dengxia, behavior: .dengxia, tokens: .dengxia,
+        presentationDefaults: .dengxia,
         requiredFeature: .premiumThemes
     )
 }
@@ -34,7 +33,6 @@ enum DengxiaRaw {
     static let inkTertiary: (UInt32, UInt32) = (0x87867F, 0x75736C)
     static let accent: (UInt32, UInt32) = (0xD97757, 0xE0875F)
     static let danger: (UInt32, UInt32) = (0xB3382A, 0xE2705D)
-    static let drawer: (UInt32, UInt32) = (0xF1EFE8, 0x191816)
 
     static func ui(_ pair: (UInt32, UInt32), alpha: CGFloat = 1) -> UIColor {
         InkPaper.dynamicUI(light: pair.0, lightAlpha: alpha, dark: pair.1, darkAlpha: alpha)
@@ -52,9 +50,10 @@ extension AppSkinPalette {
             .inkAccent: .ui(r.ui(r.accent)), .inkAccentSoft: .ui(InkPaper.dynamicUI(
                 light: r.accent.0, lightAlpha: 0.10, dark: r.accent.1, darkAlpha: 0.18)),
             .inkDanger: .ui(r.ui(r.danger)),
-            .inkDrawerTop: .ui(r.ui(r.drawer)), .inkDrawerBottom: .ui(r.ui(r.drawer)),
-            .inkDrawerCard: .ui(r.ui(r.ink, alpha: 0.05)), .inkDrawerHairline: .ui(r.ui(r.ink, alpha: 0.08)),
-            .inkDrawerText: .ui(r.ui(r.ink)),
+            // 侧滑菜单（抽屉色板）与新版默认（纸墨）一致：墨色渐变底、6% 暖白卡片、5% 白描边、7% 白分隔线、暖白文字。
+            .inkDrawerTop: .color(InkPaperRaw.drawerTop), .inkDrawerBottom: .color(InkPaperRaw.drawerBottom),
+            .inkDrawerCard: .color(InkPaperRaw.drawerCard), .inkDrawerStroke: .color(InkPaperRaw.drawerStroke),
+            .inkDrawerHairline: .color(InkPaperRaw.drawerHairline), .inkDrawerText: .color(InkPaperRaw.drawerText),
             .inkChromeForeground: .ui(r.ui(r.ink)), .inkChromePaperBar: .ui(r.ui(r.canvas)),
             .inkChromeGlassTint: .ui(r.ui(r.surface, alpha: 0.94)), .inkChromeWell: .ui(r.ui(r.fill)),
             .inkChromeRim: .ui(r.ui(r.ink, alpha: 0.09)),
@@ -95,7 +94,6 @@ extension AppSkinTokens {
         t.navigation = .timingCurve(0.32, 0.72, 0, 1, duration: 0.36)
         t.interactiveNavigation = .interactiveSpring(response: 0.36, damping: 0.95, blend: 0.04)
         t.panel = .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.3)
-        t.drawer = .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.32)
         return t
     }()
 }
@@ -103,8 +101,8 @@ extension AppSkinTokens {
 extension AppSkinBehavior {
     static let dengxia: AppSkinBehavior = {
         var b = refined
-        // 从书里回来时书架要立刻可读，不逐个浮入。
-        b.staggeredShelfAppear = false
+        // 书架首次出现时与纸墨一样逐行浮入；从书里回来时 hasRevealedRows 已置位，不再重播。
+        b.staggeredShelfAppear = true
         return b
     }()
 }
@@ -116,81 +114,17 @@ extension AppSkinLayout {
         listSurface: .dengxia, hairlineSeparator: .dengxia, drawerPush: .dengxia,
         rootDrawer: .dengxia, homeHeader: .dengxia, drawerSidebar: .dengxia, shelfList: .dengxia,
         shelfCover: .dengxia, shelfPlaceholder: .dengxia, localShelf: .dengxia, discoverTabs: .dengxia,
-        discoverCategory: .dengxia, searchScope: .dengxia, searchFooter: .dengxia, bookDetail: .dengxia,
+        searchScope: .dengxia, searchFooter: .dengxia, bookDetail: .dengxia,
         catalog: .dengxia, sourceSwitchPage: .dengxia, siteManager: .dengxia,
         readerBars: .dengxia, readerTutorial: .dengxia, readerFontDrawer: .dengxia, readerSettings: .dengxia,
         readerChrome: .dengxia
     )
 }
 
-// MARK: - 宋体
+// MARK: - 标题字体
 
-/// 灯下的书名 / 标题用宋体。iOS 不自带中文衬线字体，华文宋体是苹果的可下载系统字体：
-/// 第一次用灯下时在后台下载，下好之前用苹方。下载失败（离线、无空间）不重试，下次启动再试。
-@MainActor
-final class DengxiaSerif: ObservableObject {
-    static let shared = DengxiaSerif()
-
-    /// 可下载的宋体，按偏好排序。
-    nonisolated static let candidates = ["STSongti-SC-Regular", "STSong"]
-    nonisolated static let boldCandidates = ["STSongti-SC-Bold", "STSongti-SC-Black"]
-
-    @Published private(set) var regularName: String?
-    @Published private(set) var boldName: String?
-    private var requested = false
-
-    /// 上次下载到的字体文件。系统可下载字体每次启动都要重新登记一次；异步登记赶不上冷启动时
-    /// 阅读器预排的首章，所以记下文件位置，下次启动同步登记（失败就退回异步下载）。
-    private static let fontPathsKey = "dengxia.serifFontPaths"
-
-    private init() {
-        for path in UserDefaults.standard.stringArray(forKey: Self.fontPathsKey) ?? [] {
-            let url = URL(fileURLWithPath: path) as CFURL
-            CTFontManagerRegisterFontsForURL(url, .process, nil)
-        }
-        regularName = Self.candidates.first { UIFont(name: $0, size: 12) != nil }
-        boldName = Self.boldCandidates.first { UIFont(name: $0, size: 12) != nil }
-    }
-
-    /// 灯下启用时调用；已经有了就什么也不做。
-    func prepare() {
-        guard !requested, regularName == nil || boldName == nil else { return }
-        requested = true
-        let names = (regularName == nil ? Self.candidates : []) + (boldName == nil ? Self.boldCandidates : [])
-        let descriptors = names.map {
-            CTFontDescriptorCreateWithAttributes([kCTFontNameAttribute: $0] as CFDictionary)
-        } as CFArray
-        CTFontDescriptorMatchFontDescriptorsWithProgressHandler(descriptors, nil) { state, _ in
-            if state == .didFinish {
-                Task { @MainActor in DengxiaSerif.shared.refresh() }
-            }
-            return true
-        }
-    }
-
-    private func refresh() {
-        regularName = Self.candidates.first { UIFont(name: $0, size: 12) != nil }
-        boldName = Self.boldCandidates.first { UIFont(name: $0, size: 12) != nil } ?? regularName
-        let paths = Set([regularName, boldName].compactMap { name -> String? in
-            guard let name, let font = UIFont(name: name, size: 12) else { return nil }
-            return (CTFontCopyAttribute(font as CTFont, kCTFontURLAttribute) as? URL)?.path
-        })
-        if !paths.isEmpty {
-            UserDefaults.standard.set(paths.sorted(), forKey: Self.fontPathsKey)
-        }
-    }
-
-    func fontName(bold: Bool) -> String? { bold ? (boldName ?? regularName) : regularName }
-
-    /// 不经主线程的查询（阅读器排版在后台线程）：已安装的宋体名。
-    nonisolated static func installedName(bold: Bool) -> String? {
-        let names = bold ? boldCandidates + candidates : candidates
-        return names.first { UIFont(name: $0, size: 12) != nil }
-    }
-}
-
-private struct DengxiaSerifFontModifier: ViewModifier {
-    @ObservedObject private var serif = DengxiaSerif.shared
+/// 灯下的书名 / 标题使用系统字体（中文由系统落到苹方），不下载或登记额外字体。
+private struct DengxiaTitleFontModifier: ViewModifier {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let size: CGFloat
     let bold: Bool
@@ -198,23 +132,19 @@ private struct DengxiaSerifFontModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let scaled = AppScaledFont.scaledSize(size, dynamicTypeSize: dynamicTypeSize, cap: cap)
-        if let name = serif.fontName(bold: bold) {
-            content.font(.custom(name, fixedSize: scaled))
-        } else {
-            content.font(.system(size: scaled, weight: bold ? .semibold : .regular))
-        }
+        content.font(.system(size: scaled, weight: bold ? .semibold : .regular))
     }
 }
 
 extension View {
-    /// 灯下的宋体文字（书名、标题、简介）；宋体还没下载好时用苹方。随系统字号放大。
-    func dengxiaSerif(size: CGFloat, bold: Bool = false) -> some View {
-        modifier(DengxiaSerifFontModifier(size: size, bold: bold, cap: AppScaledFont.contentCap))
+    /// 灯下的标题文字（书名、标题、简介），中文使用系统苹方。随系统字号放大。
+    func dengxiaTitle(size: CGFloat, bold: Bool = false) -> some View {
+        modifier(DengxiaTitleFontModifier(size: size, bold: bold, cap: AppScaledFont.contentCap))
     }
 
-    /// 阅读器外框等固定高度区域的宋体。
-    func dengxiaChromeSerif(size: CGFloat, bold: Bool = false) -> some View {
-        modifier(DengxiaSerifFontModifier(size: size, bold: bold, cap: AppScaledFont.chromeCap))
+    /// 阅读器外框等固定高度区域的灯下标题。
+    func dengxiaChromeTitle(size: CGFloat, bold: Bool = false) -> some View {
+        modifier(DengxiaTitleFontModifier(size: size, bold: bold, cap: AppScaledFont.chromeCap))
     }
 }
 
@@ -228,25 +158,6 @@ enum Dengxia {
     static let gutter: CGFloat = 22
     /// 进度条：陶土色细线。
     static let progressHeight: CGFloat = 2
-}
-
-/// 分区标题：小号字距放宽的灰字，下面一条发丝线。
-struct DengxiaSectionLabel: View {
-    let title: String
-    var trailing: String? = nil
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(title).kerning(1.2).appFont(size: 12, weight: .medium)
-                .foregroundStyle(InkPaper.inkSecondary)
-            Spacer(minLength: 8)
-            if let trailing {
-                Text(trailing).appFont(size: 12).foregroundStyle(InkPaper.inkTertiary)
-            }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isHeader)
-    }
 }
 
 /// 陶土色细进度线。

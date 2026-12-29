@@ -1,17 +1,15 @@
 import SwiftUI
 
-/// 一个组件族用哪种结构：经典（香色）、纸墨，或内置的灯下 / 黑洞。
+/// 一个组件族用哪种结构：经典（香色）、纸墨，或内置的灯下 / 夜阑。
 ///
 /// 灯下建立在纸墨结构之上：`isInk` 对它也为真，没有单独设计的组件沿用纸墨分支；
-/// 单独设计过的组件再判断 `isDengxia` / `isBlackHole`。这两个变体仅供内置主题使用，
-/// 主题清单不接受（见 `ThemeManifest`）。
+/// 单独设计过的组件再判断 `isDengxia`。V2 可用的变体由 ThemeManifest 按组件族登记。
 enum AppSkinVariant: String, Sendable, Equatable {
-    case classic, ink, dengxia, blackHole, yelan
+    case classic, ink, dengxia, yelan
 
     var isInk: Bool { self != .classic }
     var isDengxia: Bool { self == .dengxia }
-    var isBlackHole: Bool { self == .blackHole }
-    /// 主题清单可以写的取值。
+    /// V1 清单也能使用的基础变体。
     var isPublic: Bool { self == .classic || self == .ink }
 }
 
@@ -36,7 +34,7 @@ struct AppSkinLayout: Equatable, Sendable {
     var listSurface: AppSkinVariant
     /// 占位分隔视图画成淡发丝线（`inkHairlineIfRefined`）。
     var hairlineSeparator: AppSkinVariant
-    /// 抽屉拉出时书架页后退缩小、圆角浮起（`InkDrawerPushEffect`）。
+    /// 抽屉拉出时书架页后退缩小、圆角浮起（由 `HomeDrawerContainer` 的 UIKit 层执行）。
     var drawerPush: AppSkinVariant
 
     // MARK: 页面
@@ -56,8 +54,6 @@ struct AppSkinLayout: Equatable, Sendable {
     var localShelf: AppSkinVariant
     /// 发现页顶部分类标签。
     var discoverTabs: AppSkinVariant
-    /// 发现页分类流（选中态字重与胶囊）。
-    var discoverCategory: AppSkinVariant
     /// 搜索范围 / 结果筛选芯片。
     var searchScope: AppSkinVariant
     /// 搜索分页页脚。
@@ -89,7 +85,7 @@ struct AppSkinLayout: Equatable, Sendable {
         listSurface: .classic, hairlineSeparator: .classic, drawerPush: .classic,
         rootDrawer: .classic, homeHeader: .classic, drawerSidebar: .classic, shelfList: .classic,
         shelfCover: .classic, shelfPlaceholder: .classic, localShelf: .classic, discoverTabs: .classic,
-        discoverCategory: .classic, searchScope: .classic, searchFooter: .classic, bookDetail: .classic,
+        searchScope: .classic, searchFooter: .classic, bookDetail: .classic,
         catalog: .classic, sourceSwitchPage: .classic, siteManager: .classic,
         readerBars: .classic, readerTutorial: .classic, readerFontDrawer: .classic, readerSettings: .classic, readerChrome: .classic
     )
@@ -100,7 +96,7 @@ struct AppSkinLayout: Equatable, Sendable {
         listSurface: .ink, hairlineSeparator: .ink, drawerPush: .ink,
         rootDrawer: .ink, homeHeader: .ink, drawerSidebar: .ink, shelfList: .ink,
         shelfCover: .ink, shelfPlaceholder: .ink, localShelf: .ink, discoverTabs: .ink,
-        discoverCategory: .ink, searchScope: .ink, searchFooter: .ink, bookDetail: .ink,
+        searchScope: .ink, searchFooter: .ink, bookDetail: .ink,
         catalog: .ink, sourceSwitchPage: .ink, siteManager: .ink,
         readerBars: .ink, readerTutorial: .ink, readerFontDrawer: .ink, readerSettings: .ink, readerChrome: .ink
     )
@@ -127,7 +123,6 @@ struct AppSkinLayout: Equatable, Sendable {
         "shelfPlaceholder": \.shelfPlaceholder,
         "localShelf": \.localShelf,
         "discoverTabs": \.discoverTabs,
-        "discoverCategory": \.discoverCategory,
         "searchScope": \.searchScope,
         "searchFooter": \.searchFooter,
         "bookDetail": \.bookDetail,

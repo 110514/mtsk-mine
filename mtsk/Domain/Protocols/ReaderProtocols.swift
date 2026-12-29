@@ -13,14 +13,20 @@ protocol SourceRepositoryProtocol: Sendable {
     /// share one atomic guard; a stale check must never reinsert or overwrite a source.
     func commitSourceCheck(source: StoredSource, group: String?, disable: Bool) async throws -> Bool
     func fetchSummaries() async throws -> [SourceSummary]
+    /// 书源总数（仅 `COUNT(*)`，不解码任何规则或摘要 JSON）。
+    func fetchSourceCount() async throws -> Int
     /// 搜索调度用的轻量候选（启用的源，顺序同 `fetchEnabled`），不带完整规则。
     func fetchSearchCandidates() async throws -> [SearchSourceCandidate]
     /// 某个候选真正要搜时才取完整规则；规则已解不出来返回 nil。
     func loadSearchSource(_ candidate: SearchSourceCandidate) async throws -> StoredSource?
+    /// 仅筛选并解码同主机下已启用的原生香色源，避免登录弹窗触发全库解码。
+    func fetchEnabledNativeXBSSources(matchingHost host: String) async throws -> [StoredSource]
     func fetchAll() async throws -> [StoredSource]
     func fetchEnabled() async throws -> [StoredSource]
     func fetchEnabledForExecution() async throws -> [StoredSource]
     func fetchSourceType(alias: String) async throws -> String?
+    /// 批量读取多个书源的默认类型，保持与 `fetchSourceType(alias:)` 相同的精确优先顺序。
+    func fetchSourceTypes(aliases: Set<String>) async throws -> [String: String]
     func fetchSource(alias: String) async throws -> StoredSource?
     func fetchSource(bookSourceUrl: String) async throws -> StoredSource?
     func resolveExecutionSource(alias: String) async throws -> StoredSource?
@@ -29,11 +35,15 @@ protocol SourceRepositoryProtocol: Sendable {
     /// 禁用书源（对标 Android menu_disable_source）
     /// 将 enable 设为 0，下次 fetchEnabled 不会返回该书源
     func disableSource(_ alias: String) async throws
+    /// 仅按主键 id 精确禁用单个书源，避免同 URL 多别名书源被连带修改。
+    func disableSourceByID(_ id: String) async throws
     /// Explicit state change; production repositories must update their authoritative flag.
     func setSourceEnabled(_ alias: String, enabled: Bool) async throws
     /// 删除书源（对标 Android menu_delete_source）
     /// 从 sources 表中完全移除该记录
     func deleteSource(_ alias: String) async throws
+    /// 仅按主键 id 精确删除单个书源，避免同 URL 多别名书源被连带删除。
+    func deleteSourceByID(_ id: String) async throws
     /// 批量删除：生产实现在一个事务里完成，避免逐条提交（每条一次落盘 + 一次全表扫描）。
     func deleteSources(_ aliases: [String]) async throws
 }
@@ -50,8 +60,26 @@ extension SourceRepositoryProtocol {
         try await fetchSource(alias: alias)?.normalized.sourceType
     }
 
+    func fetchSourceTypes(aliases: Set<String>) async throws -> [String: String] {
+        var result: [String: String] = [:]
+        for alias in aliases where !alias.isEmpty {
+            if let sourceType = try await fetchSourceType(alias: alias) {
+                result[alias] = sourceType
+            }
+        }
+        return result
+    }
+
     func fetchSummaries() async throws -> [SourceSummary] {
         try await fetchAll().map(SourceSummary.init)
+    }
+
+    func fetchSourceCount() async throws -> Int {
+        try await fetchSummaries().count
+    }
+
+    func fetchEnabledNativeXBSSources(matchingHost host: String) async throws -> [StoredSource] {
+        try await fetchEnabled()
     }
 
     func fetchSearchCandidates() async throws -> [SearchSourceCandidate] {
@@ -73,6 +101,14 @@ extension SourceRepositoryProtocol {
         for alias in aliases { try await deleteSource(alias) }
     }
 
+    func disableSourceByID(_ id: String) async throws {
+        try await disableSource(id)
+    }
+
+    func deleteSourceByID(_ id: String) async throws {
+        try await deleteSource(id)
+    }
+
     func setSourceEnabled(_ alias: String, enabled: Bool) async throws {
         guard !enabled else {
             throw ReaderError.storageFailure("当前书源仓库不支持重新启用")
@@ -89,6 +125,11 @@ extension SourceRepositoryProtocol {
             $0.source.sourceUrl.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
         }
     }
+}
+
+struct ChapterListTimestampKey: Hashable, Sendable {
+    let sourceID: String
+    let chapterListURL: String
 }
 
 protocol CacheRepositoryProtocol: Sendable {
@@ -110,6 +151,8 @@ protocol CacheRepositoryProtocol: Sendable {
     func saveBookshelfCatalogSummary(_ summary: BookshelfCatalogSummary) async throws
     /// 该目录地址对应缓存行（规范 id 与旧 id 可能各有一行）的抓取时间，秒，1970 起；没有行为空。只读一列，不解码目录。
     func chapterListFetchedAt(sourceID: String, chapterListURL: String) async throws -> [Double]
+    /// 批量读取多组目录缓存的抓取时间，减少书架加载时的逐书查询。
+    func chapterListFetchedAtBatch(_ keys: [ChapterListTimestampKey]) async throws -> [ChapterListTimestampKey: [Double]]
     /// 该目录地址缓存行里存的目录页 HTML，选行规则与 `fetchChapterList` 相同。只读一列，不解码目录：
     /// 取正文时只要这一列，书山一份目录的 JSON 约 2 MB，SE 上整份解码要一两秒。
     func chapterListTocHtml(sourceID: String, chapterListURL: String) async throws -> String?
@@ -142,6 +185,14 @@ extension CacheRepositoryProtocol {
         []
     }
 
+    func chapterListFetchedAtBatch(_ keys: [ChapterListTimestampKey]) async throws -> [ChapterListTimestampKey: [Double]] {
+        var result: [ChapterListTimestampKey: [Double]] = [:]
+        for key in Set(keys) {
+            result[key] = try await chapterListFetchedAt(sourceID: key.sourceID, chapterListURL: key.chapterListURL)
+        }
+        return result
+    }
+
     func chapterListTocHtml(sourceID: String, chapterListURL: String) async throws -> String? {
         try await fetchChapterList(sourceID: sourceID, chapterListURL: chapterListURL)?.tocHtml
     }
@@ -166,12 +217,39 @@ struct BookshelfProgressSnapshot: Sendable {
     let entry: ReadingProgressEntry
     let comic: ComicPosition?
     let groupID: String?
+    let customTitle: String?
+    let customCover: String?
+    let stopUpdate: Bool
+    let totalChapterNum: Int
+    /// 联表查询顺带取得的目录摘要；`hasJoinedCatalogSummary` 为 true 且值为 nil 时表示摘要表确实无此行。
+    let catalogSummary: BookshelfCatalogSummary?
+    let hasJoinedCatalogSummary: Bool
 
-    init(entry: ReadingProgressEntry, comic: ComicPosition?, groupID: String? = nil) {
+    init(
+        entry: ReadingProgressEntry,
+        comic: ComicPosition?,
+        extra: BookExtraEntry? = nil,
+        catalogSummary: BookshelfCatalogSummary? = nil,
+        hasJoinedCatalogSummary: Bool = false
+    ) {
         self.entry = entry
         self.comic = comic
-        self.groupID = groupID
+        groupID = extra?.groupID
+        customTitle = extra?.customTitle
+        customCover = extra?.customCover
+        stopUpdate = extra?.stopUpdate ?? false
+        totalChapterNum = extra?.totalChapterNum ?? 0
+        self.catalogSummary = catalogSummary
+        self.hasJoinedCatalogSummary = hasJoinedCatalogSummary
     }
+}
+
+/// 搜索页「已在书架」标记用的极轻投影，只读身份字段，不碰封面、目录摘要与书源表。
+struct BookshelfIdentityRecord: Equatable, Sendable {
+    let bookID: String
+    let title: String
+    let originalTitle: String?
+    let author: String
 }
 
 protocol ProgressRepositoryProtocol: Sendable {
@@ -179,6 +257,10 @@ protocol ProgressRepositoryProtocol: Sendable {
     func fetchAll(limit: Int) async throws -> [ReadingProgressEntry]
     func fetchBookshelf(limit: Int) async throws -> [ReadingProgressEntry]
     func fetchBookshelfProgress(limit: Int) async throws -> [BookshelfProgressSnapshot]
+    /// 读取单本在架书籍的完整快照（供单书增量刷新使用）。
+    func fetchBookshelfProgress(bookID: String) async throws -> BookshelfProgressSnapshot?
+    /// 读取全部在架书籍的轻量身份投影（供搜索页「已在书架」标记使用）。
+    func fetchBookshelfIdentityRecords() async throws -> [BookshelfIdentityRecord]
     func save(_ entry: ReadingProgressEntry) async throws
     func saveToBookshelf(_ entry: ReadingProgressEntry, groupID: String?) async throws
     /// 覆盖写：即使本地记录更新也换成 `entry`（恢复备份时用户选择以备份为准）。
@@ -186,6 +268,15 @@ protocol ProgressRepositoryProtocol: Sendable {
     func remove(bookID: String) async throws
     func count() async throws -> Int
     func countBookshelf() async throws -> Int
+    /// 仅返回所有已存在记录的 `bookID` 集合（供选择性恢复关联校验，避免解码整表定位字段）。
+    func fetchAllBookIDs() async throws -> Set<String>
+}
+
+extension ProgressRepositoryProtocol {
+    func fetchAllBookIDs() async throws -> Set<String> {
+        let limit = max(50_000, try await count())
+        return Set(try await fetchAll(limit: limit).map(\.bookID))
+    }
 }
 
 protocol ReadingHistoryRepositoryProtocol: ProgressRepositoryProtocol {
@@ -210,6 +301,23 @@ extension ProgressRepositoryProtocol {
         try await fetchBookshelf(limit: limit).map { BookshelfProgressSnapshot(entry: $0, comic: nil) }
     }
 
+    func fetchBookshelfProgress(bookID: String) async throws -> BookshelfProgressSnapshot? {
+        guard let entry = try await fetch(bookID: bookID), entry.isInBookshelf else { return nil }
+        return BookshelfProgressSnapshot(entry: entry, comic: nil)
+    }
+
+    func fetchBookshelfIdentityRecords() async throws -> [BookshelfIdentityRecord] {
+        try await fetchBookshelfProgress(limit: 10_000).map { snapshot in
+            let fallbackTitle = snapshot.entry.bookTitle.isEmpty ? "未命名书籍" : snapshot.entry.bookTitle
+            return BookshelfIdentityRecord(
+                bookID: snapshot.entry.bookID,
+                title: snapshot.customTitle ?? fallbackTitle,
+                originalTitle: snapshot.entry.bookTitle,
+                author: snapshot.entry.author.isEmpty ? "未知作者" : snapshot.entry.author
+            )
+        }
+    }
+
     func countBookshelf() async throws -> Int {
         try await fetchBookshelf(limit: 10_000).count
     }
@@ -227,6 +335,8 @@ protocol BookExtraRepositoryProtocol: Sendable {
     /// Move selected books still on the shelf, returning the IDs that were moved.
     func setGroupID(_ groupID: String?, shelfBookIDs: [String]) async throws -> Set<String>
     func clearGroupID(_ groupID: String) async throws
+    /// 检查指定自定义封面文件名是否仍被任一 `book_extra` 记录引用（O(1) 存在性查询）。
+    func isCustomCoverReferenced(_ fileName: String) async throws -> Bool
 }
 
 extension BookExtraRepositoryProtocol {
@@ -253,6 +363,10 @@ extension BookExtraRepositoryProtocol {
         for entry in try await fetchAll() where entry.groupID == groupID {
             try await setGroupID(nil, bookID: entry.bookID)
         }
+    }
+
+    func isCustomCoverReferenced(_ fileName: String) async throws -> Bool {
+        try await fetchAll().contains(where: { $0.customCover == fileName })
     }
 }
 
@@ -282,6 +396,7 @@ protocol ComicManifestRepositoryProtocol: Sendable {
 /// 漫画阅读位置仓储（manga PR-5）：页序号独立存放，不复用文字 locator 列。
 protocol ComicReadingProgressRepositoryProtocol: Sendable {
     func fetch(bookID: String) async throws -> ComicReaderLocator?
+    func fetchAll() async throws -> [ComicReaderLocator]
     /// 原子双写漫画位置与公共书架进度。
     ///
     /// 协议只暴露原子写入：两份进度分属两张表，任何「先写一张、再写另一张」的实现
@@ -294,8 +409,6 @@ protocol ComicReadingProgressRepositoryProtocol: Sendable {
     func remove(bookID: String) async throws
 }
 
-
-
 /// Removes every record whose lifecycle is owned by a bookshelf entry.
 /// Chapter caches are intentionally excluded because their schema is keyed by
 /// source/chapter URL and the same cached response may be shared by another entry.
@@ -305,13 +418,33 @@ protocol BookshelfRemovalRepositoryProtocol: Sendable {
 
 protocol BookmarkRepositoryProtocol: Sendable {
     func fetch(bookID: String) async throws -> [BookmarkEntry]
+    func fetchAll() async throws -> [BookmarkEntry]
+    /// 删除一本书的全部书签；删除本地书时与笔记、听书进度一起清理。
+    func removeBook(bookID: String) async throws
+    /// 本章任意位置是否有书签（章节级判断，不区分页码）。
     func exists(bookID: String, chapterURL: String) async throws -> Bool
     func save(_ entry: BookmarkEntry) async throws
+    /// 删除本章任意位置的书签。
     func remove(bookID: String, chapterURL: String) async throws
+    /// 只针对「具体第几页」的判断：书签是按页存的，同一章翻到别的页不该显示已收藏。
+    func exists(bookID: String, chapterURL: String, pageIndex: Int) async throws -> Bool
+    /// 只删除落在这一页、且锚点就是该偏移的那条书签。
+    func remove(bookID: String, chapterURL: String, pageIndex: Int, utf16Offset: Int) async throws
+    /// 按内容坐标删除：同章的其它书签不受影响。
+    func remove(bookID: String, chapterURL: String, utf16Offset: Int) async throws
+}
+
+/// 本地分类缓存：键为归一化书名+作者，供推荐画像免候选池反查；无记录时回退反查。
+protocol BookCategoryRepositoryProtocol: Sendable {
+    func fetchAll() async throws -> [String: String]
+    func save(bookKey: String, category: String) async throws
+    /// 一键清除画像时同步清空本地分类缓存。
+    func clearAll() async throws
 }
 
 protocol BookAnnotationRepositoryProtocol: Sendable {
     func fetch(bookID: String) async throws -> [BookAnnotationEntry]
+    func fetchAll() async throws -> [BookAnnotationEntry]
     func fetch(bookID: String, chapterURL: String, chapterID: String) async throws -> [BookAnnotationEntry]
     func save(_ entry: BookAnnotationEntry) async throws
     func remove(id: String) async throws
@@ -370,6 +503,17 @@ protocol SourceActionRunning {
     ) async throws -> ([LegadoChapterReviewItem], SourceRunReport)
 }
 
+/// Optional capability for runners that accept an explicit XBS keyword prefilter toggle
+/// via normal parameters (needed on iOS 16 where TaskLocal.withValue is avoided).
+protocol SearchKeywordPrefilterConfigurable {
+    func runSearch(
+        source: NormalizedBookSource,
+        keyword: String,
+        page: Int,
+        usesXBSKeywordPrefilter: Bool
+    ) async throws -> ([SearchBookItem], SourceRunReport)
+}
+
 /// Optional capability for runners that carry Android BookChapter variables
 /// from TOC parsing into the subsequent Content evaluation. Keeping this as a
 /// secondary protocol preserves existing test doubles and legacy runners.
@@ -424,6 +568,23 @@ extension SourceActionRunning {
             chapterTitle: chapterTitle,
             book: book
         )
+    }
+
+    func runSearch(
+        source: NormalizedBookSource,
+        keyword: String,
+        page: Int,
+        usesXBSKeywordPrefilter: Bool
+    ) async throws -> ([SearchBookItem], SourceRunReport) {
+        if let configurable = self as? SearchKeywordPrefilterConfigurable {
+            return try await configurable.runSearch(
+                source: source,
+                keyword: keyword,
+                page: page,
+                usesXBSKeywordPrefilter: usesXBSKeywordPrefilter
+            )
+        }
+        return try await runSearch(source: source, keyword: keyword, page: page)
     }
 
     func runSearch(source: NormalizedBookSource, keyword: String) async throws -> ([SearchBookItem], SourceRunReport) {

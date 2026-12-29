@@ -539,6 +539,29 @@ enum LegadoSourceAdapter {
         return inner.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// 「数据」标签入口：去空白、跳过无效项，相同统计键只保留第一条。
+    static func discoverDataMetrics(_ raw: [LegadoDiscoverDataItem]?) -> [LegadoDiscoverDataItem] {
+        var seenKeys = Set<String>()
+        var items: [LegadoDiscoverDataItem] = []
+        for item in raw ?? [] {
+            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = item.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            let url = item.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty, !key.isEmpty, !url.isEmpty, seenKeys.insert(key).inserted else { continue }
+            let note = item.note?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let limit = item.candidateLimit.flatMap { $0 > 0 ? $0 : nil }
+            items.append(LegadoDiscoverDataItem(
+                title: title,
+                key: key,
+                url: url,
+                localSort: item.localSort == true ? true : nil,
+                candidateLimit: item.localSort == true ? limit : nil,
+                note: note?.isEmpty == false ? note : nil
+            ))
+        }
+        return items
+    }
+
     static func parseExploreKinds(exploreURL: String) -> [LegadoExploreKind]? {
         let trimmed = exploreURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isLegadoExploreJavaScript(trimmed) else {
@@ -890,142 +913,6 @@ enum LegadoSourceAdapter {
         return lowered.hasPrefix("@js:") || lowered.hasPrefix("<js>")
     }
 
-    private static func makeKeywordSearchBookWorldAction(
-        legado: LegadoBookSource,
-        searchRule: LegadoSearchRule?,
-        headers: [String: String]?
-    ) -> [String: SourceAction]? {
-        guard let searchURL = legado.searchUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !searchURL.isEmpty else {
-            return nil
-        }
-        guard let searchRule else {
-            return nil
-        }
-        let action = SourceAction(
-            actionID: "bookWorld",
-            parserID: "Legado",
-            host: legado.bookSourceUrl,
-            httpHeaders: headers,
-            validConfig: nil,
-            responseFormatType: inferResponseFormat(listRule: searchRule.bookList, fieldRules: [
-                searchRule.name,
-                searchRule.author,
-                searchRule.intro,
-                searchRule.kind,
-                searchRule.lastChapter,
-                searchRule.bookUrl,
-                searchRule.coverUrl,
-                searchRule.wordCount
-            ]),
-            responseDecryptType: nil,
-            jsParser: nil,
-            requestInfo: searchURL,
-            list: searchRule.bookList,
-            bookName: searchRule.name,
-            title: searchRule.name,
-            detailUrl: searchRule.bookUrl,
-            url: searchRule.bookUrl,
-            author: searchRule.author,
-            cover: searchRule.coverUrl,
-            desc: searchRule.intro,
-            cat: searchRule.kind,
-            status: nil,
-            lastChapterTitle: searchRule.lastChapter,
-            updateTime: searchRule.updateTime,
-            chapterListUrl: nil,
-            content: nil,
-            nextPageUrl: nil,
-            moreKeys: mergingMoreKeys(
-                [
-                    "legadoBookWorldMode": .string("searchKeyword"),
-                    "requestFilters": .string(keywordDiscoverFilters())
-                ],
-                [("wordCount", searchRule.wordCount)]
-            )
-        )
-        return ["分类": action]
-    }
-
-    private static func makeCommonPatternBookWorldActions(
-        legado: LegadoBookSource,
-        searchRule: LegadoSearchRule?,
-        headers: [String: String]?
-    ) -> [String: SourceAction]? {
-        guard let searchRule else { return nil }
-        guard shouldUseBQG5CategoryPattern(sourceURL: legado.bookSourceUrl) else { return nil }
-
-        let entries: [(title: String, url: String)] = [
-            ("玄幻", "/sort/1_{{page}}/"),
-            ("修真", "/sort/2_{{page}}/"),
-            ("都市", "/sort/3_{{page}}/"),
-            ("历史", "/sort/4_{{page}}/"),
-            ("游戏", "/sort/5_{{page}}/"),
-            ("科幻", "/sort/6_{{page}}/"),
-            ("其他", "/sort/7_{{page}}/"),
-            ("排行", "/top/")
-        ]
-
-        var actions: [String: SourceAction] = [:]
-        for entry in entries {
-            actions[entry.title] = SourceAction(
-                actionID: "bookWorld",
-                parserID: "Legado",
-                host: legado.bookSourceUrl,
-                httpHeaders: headers,
-                validConfig: nil,
-                responseFormatType: inferResponseFormat(listRule: searchRule.bookList, fieldRules: [
-                    searchRule.name,
-                    searchRule.author,
-                    searchRule.intro,
-                    searchRule.kind,
-                    searchRule.lastChapter,
-                    searchRule.bookUrl,
-                    searchRule.coverUrl,
-                    searchRule.wordCount
-                ]),
-                responseDecryptType: nil,
-                jsParser: nil,
-                requestInfo: entry.url,
-                list: searchRule.bookList,
-                bookName: searchRule.name,
-                title: searchRule.name,
-                detailUrl: searchRule.bookUrl,
-                url: searchRule.bookUrl,
-                author: searchRule.author,
-                cover: searchRule.coverUrl,
-                desc: searchRule.intro,
-                cat: searchRule.kind,
-                status: nil,
-                lastChapterTitle: searchRule.lastChapter,
-                updateTime: searchRule.updateTime,
-                chapterListUrl: nil,
-                content: nil,
-                nextPageUrl: nil,
-                moreKeys: mergingMoreKeys(
-                    ["legadoDisplayName": .string(entry.title)],
-                    [("wordCount", searchRule.wordCount)]
-                )
-            )
-        }
-        return actions
-    }
-
-    private static func shouldUseBQG5CategoryPattern(sourceURL: String) -> Bool {
-        guard let host = URL(string: sourceURL)?.host?.lowercased() else {
-            return sourceURL.lowercased().contains("bqg5.com")
-        }
-        return host == "bqg5.com" || host.hasSuffix(".bqg5.com")
-    }
-
-    private static func keywordDiscoverFilters() -> String {
-        let keywords = [
-            "玄幻", "奇幻", "武侠", "仙侠", "都市", "历史", "军事", "游戏", "体育",
-            "科幻", "悬疑", "灵异", "言情", "现言", "古言", "穿越", "重生", "总裁",
-            "青春", "耽美", "轻小说"
-        ]
-        return (["keyword"] + keywords.map { "\($0)::\($0)" }).joined(separator: "\n")
-    }
-
     private static func legadoContentMoreKeys(_ contentRule: LegadoContentRule?, reviewRule: LegadoReviewRule?) -> [String: SourceScalar]? {
         var keys: [String: SourceScalar] = [:]
         if let sourceRegex = contentRule?.sourceRegex?.trimmingCharacters(in: .whitespacesAndNewlines), !sourceRegex.isEmpty {
@@ -1347,26 +1234,46 @@ actor DiscoverEntryResolver {
         failures[source.alias] = nil
         menus[source.alias] = menuItems
 
-        guard let baseAction = baseBookWorldAction(for: source, legado: legado), !kinds.isEmpty else {
+        let dataMetrics = LegadoSourceAdapter.discoverDataMetrics(legado.discoverData)
+        guard let baseAction = baseBookWorldAction(for: source, legado: legado),
+              !(kinds.isEmpty && dataMetrics.isEmpty) else {
             failures[source.alias] = notices.isEmpty
                 ? "书源没有返回可用的发现分类，请检查登录状态、线路或书源规则。"
                 : "书源提示：\(notices.joined(separator: "；"))"
-            let reason = kinds.isEmpty ? "noKinds" : "noBaseAction"
+            let reason = kinds.isEmpty && dataMetrics.isEmpty ? "noKinds" : "noBaseAction"
             let notice = notices.first.map { " notice=\(String($0.prefix(80)))" } ?? ""
-            logger?.logRuntime("[discover.resolve] source=\(source.alias) kinds=\(kinds.count) usable=false reason=\(reason) notices=\(notices.count)\(notice)", category: "source", level: .warning)
+            logger?.logRuntime("[discover.resolve] source=\(source.alias) kinds=\(kinds.count) data=\(dataMetrics.count) usable=false reason=\(reason) notices=\(notices.count)\(notice)", category: "source", level: .warning)
             return []
         }
 
         var nameCounter: [String: Int] = [:]
-        let resolved = kinds.flatMap { kind -> [ResolvedDiscoverEntry] in
+        var resolved = kinds.flatMap { kind -> [ResolvedDiscoverEntry] in
             let actionKey = uniqueActionKey(for: kind.title, counter: &nameCounter)
             let action = actionOverride(from: baseAction, requestInfo: kind.url, displayName: kind.title)
             let entries = DiscoverFilterParser.entries(actionKey: actionKey, action: action)
             return entries.map { ResolvedDiscoverEntry(entry: $0, action: action) }
         }
+        for metric in dataMetrics {
+            let actionKey = uniqueActionKey(for: "data.\(metric.key)", counter: &nameCounter)
+            let action = actionOverride(from: baseAction, requestInfo: metric.url, displayName: metric.title)
+            let entry = DiscoverFilterEntry(
+                id: "data|\(metric.key)|\(metric.title)",
+                label: metric.title,
+                actionKey: actionKey,
+                filterKey: nil,
+                filterValue: nil,
+                group: .data,
+                additionalFilters: [:],
+                metricKey: metric.key,
+                localSort: metric.localSort,
+                candidateLimit: metric.candidateLimit,
+                metricNote: metric.note
+            )
+            resolved.append(ResolvedDiscoverEntry(entry: entry, action: action))
+        }
 
         if !isDynamic { cache[cacheKey] = CachedExploreMenu(kinds: kinds, items: menuItems) }
-        logger?.logRuntime("[discover.resolve] source=\(source.alias) kinds=\(kinds.count) entries=\(resolved.count)", category: "source")
+        logger?.logRuntime("[discover.resolve] source=\(source.alias) kinds=\(kinds.count) data=\(dataMetrics.count) entries=\(resolved.count)", category: "source")
         return resolved
     }
 

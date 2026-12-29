@@ -15,18 +15,25 @@ struct LocalBook: Codable, Identifiable, Equatable, Sendable {
         let title: String
         var sourceUTF16Offset: Int? = nil
         var txtByteRange: TXTByteRange? = nil
+        var volumeTitle: String? = nil
         var id: String { path }
     }
     let id: String
     var title: String
-    let author: String
+    var author: String
     let format: Format
     var chapters: [Chapter]
     var navigation: [Chapter]
     var txtChapterPattern: String? = nil
     var txtChapterTitleReplacement: String? = nil
+    var txtEncodingName: String? = nil
+    var txtCatalogVersion: Int? = nil
+    var epubCatalogVersion: Int? = nil
     let coverPath: String?
     var customCoverPath: String? = nil
+    var introduction: String? = nil
+    /// 从其他书源匹配到的分类/标签，和本地文件自身的格式分开保存。
+    var tags: [String]? = nil
     var effectiveCoverPath: String? { customCoverPath ?? coverPath }
     let importedAt: Date
     var chapterIndex: Int = 0
@@ -40,6 +47,41 @@ struct LocalBook: Codable, Identifiable, Equatable, Sendable {
     var pendingArchiveRestore: Bool? = nil
     /// Custom bookshelf group ID; nil or missing in legacy libraries means the default shelf.
     var groupID: String? = nil
+    /// 单书繁简转换：nil 跟随全局，0 保持原文，1 强制简体，2 强制繁体（与在线阅读器同一规则）。
+    var fanjianMode: Int? = nil
+
+    /// 全书进度（0…1）：所在章 + 章内进度，按总章数折算。
+    ///
+    /// 书架与阅读器页脚必须共用这一份算法，否则同一本书两处会显示不同的百分比。
+    /// 此前书架只拿 `progression`（章内比例）当全书百分比，于是读到后面章节的书
+    /// 仍显示小块百分比、停在第一章首页时恒为 0%。TXT 书尤其明显：整本被切成大量
+    /// 短章，章内 `progression` 始终很小。
+    ///
+    /// - Parameters:
+    ///   - chapterCount: 总章数；未知或不大于 0 时退化为章内进度。
+    ///   - chapterProgression: 章内进度 0…1；0…1 之外的值会被夹紧。
+    ///   - chapter: 所在章序号；nil 表示用书上已存的 `chapterIndex`。
+    func wholeBookProgress(chapterCount: Int, chapterProgression: Double, chapter: Int? = nil) -> Double {
+        let progress = Self.clampUnit(chapterProgression)
+        guard chapterCount > 0 else { return progress }
+        let index = min(max(chapter ?? chapterIndex, 0), chapterCount - 1)
+        return min(max((Double(index) + progress) / Double(chapterCount), 0), 1)
+    }
+
+    /// 已存进度折算成的全书进度；页数类（PDF）没有章内比例，按页码算。
+    var storedWholeBookProgress: Double {
+        if format == .pdf {
+            let pages = max(chapters.count, 0)
+            guard pages > 1 else { return 0 }
+            return min(max(Double(chapterIndex) / Double(pages - 1), 0), 1)
+        }
+        return wholeBookProgress(chapterCount: chapters.count, chapterProgression: progression)
+    }
+
+    static func clampUnit(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return min(max(value, 0), 1)
+    }
 
     var catalogEntries: [Chapter] {
         guard !navigation.isEmpty else { return chapters }
@@ -59,8 +101,17 @@ struct LocalBook: Codable, Identifiable, Equatable, Sendable {
         var nextMissing = 0
         for link in navigation {
             if let index = readingIndices[LocalBookFiles.documentPath(link.path)] {
+                let bridgedVolume: String? = {
+                    guard let current = link.volumeTitle, !current.isEmpty,
+                          entries.last?.volumeTitle == current else { return nil }
+                    return current
+                }()
                 while nextMissing < missing.count, missing[nextMissing].offset < index {
-                    entries.append(missing[nextMissing].element)
+                    var item = missing[nextMissing].element
+                    if item.volumeTitle == nil, let bridgedVolume {
+                        item.volumeTitle = bridgedVolume
+                    }
+                    entries.append(item)
                     nextMissing += 1
                 }
             }
@@ -159,6 +210,19 @@ struct LocalEPUBResumePosition {
 /// transient iCloud provider URL or an absolute app-container UUID.
 enum LocalBookFiles {
     static let txtChapterStorageName = "chapters.bin"
+    private static let storedPathAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "%#?"))
+    private static let storedFragmentAllowed = CharacterSet.urlFragmentAllowed.subtracting(CharacterSet(charactersIn: "%#"))
+    private static let externalSchemeRegex = try? NSRegularExpression(pattern: #"^[a-zA-Z][a-zA-Z0-9+.-]*:"#)
+
+    struct ResolvedResource {
+        /// Canonical percent-encoded relative path inside `root` (with optional `#fragment`),
+        /// safe to pass directly to `LocalBookFiles.resource(_:in:)`.
+        let storedPath: String
+        /// Unencoded filesystem-relative path inside `root` (without `#fragment`).
+        let relativePath: String
+        let fragment: String?
+        let url: URL
+    }
 
     static var root: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -173,10 +237,117 @@ enum LocalBookFiles {
 
     static func documentPath(_ path: String) -> Substring { path.prefix { $0 != "#" } }
 
+    static func encodeRelativePath(_ relativePath: String) -> String {
+        relativePath.addingPercentEncoding(withAllowedCharacters: storedPathAllowed) ?? relativePath
+    }
+
+    private static func encodeFragment(_ rawFragment: String) -> String {
+        let decoded = rawFragment.removingPercentEncoding ?? rawFragment
+        return decoded.addingPercentEncoding(withAllowedCharacters: storedFragmentAllowed) ?? rawFragment
+    }
+
+    /// Resolves a local relative href (tolerating `\`, unescaped spaces, literal `%`, double-encoding,
+    /// and optional case-insensitive lookup) within `root`.
+    /// - Throws `LocalBookImportError.invalid` if the href escapes `root`.
+    /// - Returns `nil` for external URIs, empty hrefs, or missing regular files.
+    static func resolveHref(
+        _ href: String,
+        relativeTo baseDirectory: URL,
+        documentFile: URL? = nil,
+        in root: URL,
+        caseInsensitiveLookup: ((String) -> String?)? = nil
+    ) throws -> ResolvedResource? {
+        let cleaned = href
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+
+        let hashIndex = cleaned.firstIndex(of: "#")
+        let beforeHash = hashIndex.map { String(cleaned[..<$0]) } ?? cleaned
+        let rawFragment = hashIndex.flatMap { idx -> String? in
+            let rest = String(cleaned[cleaned.index(after: idx)...])
+            return rest.isEmpty ? nil : rest
+        }
+        let decodedFragment = rawFragment.map { $0.removingPercentEncoding ?? $0 }
+        let fragmentSuffix = rawFragment.map { "#" + encodeFragment($0) } ?? ""
+
+        let normalizedRoot = root.standardizedFileURL.resolvingSymlinksInPath()
+        let rootPrefix = normalizedRoot.path + "/"
+        func makeResolved(relative: String, url: URL) -> ResolvedResource {
+            ResolvedResource(
+                storedPath: encodeRelativePath(relative) + fragmentSuffix,
+                relativePath: relative,
+                fragment: decodedFragment,
+                url: url
+            )
+        }
+
+        if beforeHash.isEmpty {
+            guard let documentFile, rawFragment != nil else { return nil }
+            let resolvedDoc = documentFile.standardizedFileURL.resolvingSymlinksInPath()
+            guard resolvedDoc.path.hasPrefix(rootPrefix),
+                  (try? resolvedDoc.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                return nil
+            }
+            let relative = String(resolvedDoc.path.dropFirst(rootPrefix.count))
+            return relative.isEmpty ? nil : makeResolved(relative: relative, url: resolvedDoc)
+        }
+
+        if let regex = externalSchemeRegex,
+           regex.firstMatch(in: beforeHash, options: [], range: NSRange(beforeHash.startIndex..., in: beforeHash)) != nil {
+            return nil
+        }
+
+        let queryIndex = beforeHash.firstIndex(of: "?")
+        let rawPath = queryIndex.map { String(beforeHash[..<$0]) } ?? beforeHash
+        guard !rawPath.isEmpty else { return nil }
+        guard !rawPath.hasPrefix("/") else {
+            throw LocalBookImportError.invalid("书籍资源超出本书目录。")
+        }
+
+        var candidates: [String] = []
+        let onceDecoded = rawPath.removingPercentEncoding
+        for value in [onceDecoded, rawPath, onceDecoded?.removingPercentEncoding] {
+            if let value, !value.isEmpty, !candidates.contains(value) { candidates.append(value) }
+        }
+
+        let baseDir = baseDirectory.standardizedFileURL.resolvingSymlinksInPath()
+            .appendingPathComponent("", isDirectory: true)
+        var inRootRelativeCandidates: [String] = []
+
+        for candidate in candidates {
+            guard !candidate.hasPrefix("/") else {
+                throw LocalBookImportError.invalid("书籍资源超出本书目录。")
+            }
+            let resolvedURL = URL(fileURLWithPath: candidate, relativeTo: baseDir)
+                .standardizedFileURL
+                .resolvingSymlinksInPath()
+            guard resolvedURL.path.hasPrefix(rootPrefix) else {
+                throw LocalBookImportError.invalid("书籍资源超出本书目录。")
+            }
+            let relative = String(resolvedURL.path.dropFirst(rootPrefix.count))
+            guard !relative.isEmpty else { continue }
+            if (try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                return makeResolved(relative: relative, url: resolvedURL)
+            }
+            inRootRelativeCandidates.append(relative)
+        }
+
+        if let caseInsensitiveLookup {
+            for relative in inRootRelativeCandidates {
+                if let actualRelative = caseInsensitiveLookup(relative.lowercased()) {
+                    let validated = try resource(normalizedRoot.appendingPathComponent(actualRelative), in: normalizedRoot)
+                    return makeResolved(relative: actualRelative, url: validated)
+                }
+            }
+        }
+        return nil
+    }
+
     /// Resolves a stored spelling for comparisons. Use resource(_:in:) before reading a file.
     static func relativeURL(_ path: String, in root: URL) throws -> URL {
         guard !path.hasPrefix("/"), !path.contains("\\"),
-              let escaped = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.union(CharacterSet(charactersIn: "#%?"))) ,
+              let escaped = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.union(CharacterSet(charactersIn: "#%?"))),
               let url = URL(string: escaped, relativeTo: root.appendingPathComponent("", isDirectory: true))?.absoluteURL,
               url.isFileURL else { throw LocalBookImportError.invalid("书籍资源路径无效。") }
         return url

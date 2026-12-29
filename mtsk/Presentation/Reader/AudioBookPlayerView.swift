@@ -13,7 +13,6 @@ struct AudioBookPlayerView: View {
     @ObservedObject var viewModel: AudioBookPlayerViewModel
     @State private var isChapterListPresented = false
     @State private var isChapterListReversed = false
-    @State private var chapterListSegment = 0
     @State private var chapterListSearchText = ""
     @State private var bookshelfSaveError: String?
     @State private var authUnavailableMessage: String?
@@ -38,7 +37,16 @@ struct AudioBookPlayerView: View {
                     Text(viewModel.bookTitle)
                         .appChromeFont(size: 22, weight: .semibold)
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .multilineTextAlignment(.center)
+                        .modifier(AppTitleSafeRange(
+                            text: viewModel.bookTitle,
+                            designSize: 22,
+                            weight: .semibold,
+                            dynamicTypeCap: AppScaledFont.chromeCap,
+                            preferredLines: 1,
+                            scaleFloor: 0.75,
+                            maxLines: 3
+                        ))
                     if let author = viewModel.bookAuthor, !author.isEmpty {
                         Text(author)
                             .appChromeFont(size: 15)
@@ -120,11 +128,10 @@ struct AudioBookPlayerView: View {
                 Button {
                     viewModel.setSleepTimer(item.option)
                 } label: {
-                    if viewModel.sleepTimerOption == item.option {
-                        Label(item.title, systemImage: "checkmark")
-                    } else {
-                        Text(item.title)
-                    }
+                    Label(
+                        item.title,
+                        systemImage: viewModel.sleepTimerOption == item.option ? "checkmark.circle.fill" : "circle"
+                    )
                 }
             }
             Button("取消", role: .cancel) {}
@@ -153,15 +160,16 @@ struct AudioBookPlayerView: View {
     }
 
     private func requestAuthLogin(reason: String) {
-        SourceAuthRecoveryLauncher.requestLoginAndResume(
+        let ticket = viewModel.makeAuthRecoveryTicket()
+        SourceAuthRecoveryLauncher.requestLoginAndResumeOutcome(
             sourceID: viewModel.currentChapter.sourceID,
             reason: reason,
             kind: .retryAudioPlayback,
             bookID: viewModel.bookID,
             chapterID: viewModel.currentChapter.id,
-            container: container,
+            dependencies: container.sourceAuthRecoveryDependencies,
             onUnavailable: { authUnavailableMessage = $0 },
-            resume: { await viewModel.retryAfterAuthentication() }
+            resume: { await viewModel.retryAfterAuthentication(ticket: ticket) }
         )
     }
 
@@ -224,6 +232,7 @@ struct AudioBookPlayerView: View {
 
     private var coverPlaceholder: some View {
         AppBookCoverView(sourceID: viewModel.currentChapter.sourceID, coverURL: viewModel.bookCoverURL,
+                         localPath: viewModel.bookCoverLocalPath,
                          title: viewModel.bookTitle, sourceType: "audio",
                          preset: .custom(width: 160, height: 160, cornerRadius: AppRadius.large))
             .accessibilityIdentifier("audio.cover")
@@ -265,14 +274,10 @@ struct AudioBookPlayerView: View {
         HStack(spacing: 0) {
             Menu {
                 ForEach(Self.speeds, id: \.self) { rate in
-                    Button {
+                    Toggle(isOn: .radio(isOn: ListeningSpeed.matches(Double(viewModel.playbackRate), rate)) {
                         viewModel.setRate(Float(rate))
-                    } label: {
-                        if ListeningSpeed.matches(Double(viewModel.playbackRate), rate) {
-                            Label(ListeningToolbar.speedTitle(rate), systemImage: "checkmark")
-                        } else {
-                            Text(ListeningToolbar.speedTitle(rate))
-                        }
+                    }) {
+                        Text(ListeningToolbar.speedTitle(rate))
                     }
                 }
             } label: {
@@ -300,7 +305,6 @@ struct AudioBookPlayerView: View {
 
             toolbarButton(symbol: "list.bullet", title: "目录", active: false) {
                 chapterListSearchText = ""
-                chapterListSegment = 0
                 isChapterListPresented = true
             }
             .accessibilityLabel("章节目录")
@@ -312,14 +316,26 @@ struct AudioBookPlayerView: View {
     private var skipMenu: some View {
         Menu {
             Menu("跳过片头：\(Int(viewModel.skipIntroSeconds)) 秒") {
-                ForEach([0, 5, 10, 15, 30, 60, 90], id: \.self) { seconds in
+                Button("当前位置设为片头结束") {
+                    viewModel.setIntroFromCurrentPosition()
+                }
+                .disabled(!viewModel.canSetSkipFromCurrentPosition)
+                .accessibilityIdentifier("audio.skip.intro.currentPosition")
+                Divider()
+                ForEach(Self.skipPresets, id: \.self) { seconds in
                     Button("\(seconds) 秒") {
                         viewModel.setSkipTimes(intro: Double(seconds), outro: viewModel.skipOutroSeconds)
                     }
                 }
             }
             Menu("跳过片尾：\(Int(viewModel.skipOutroSeconds)) 秒") {
-                ForEach([0, 5, 10, 15, 30, 60, 90], id: \.self) { seconds in
+                Button("当前位置设为片尾开始") {
+                    viewModel.setOutroFromCurrentPosition()
+                }
+                .disabled(!viewModel.canSetSkipFromCurrentPosition)
+                .accessibilityIdentifier("audio.skip.outro.currentPosition")
+                Divider()
+                ForEach(Self.skipPresets, id: \.self) { seconds in
                     Button("\(seconds) 秒") {
                         viewModel.setSkipTimes(intro: viewModel.skipIntroSeconds, outro: Double(seconds))
                     }
@@ -344,6 +360,9 @@ struct AudioBookPlayerView: View {
         .buttonStyle(.plain)
     }
 
+    /// 原有固定预设保持不变；「从当前位置」入口放在各自二级菜单的首行。
+    private static let skipPresets = [0, 5, 10, 15, 30, 60, 90]
+
     /// 有声书没有「当前句」，不提供「播完当前句」。
     private static let timerOptions: [(option: ReadAloudSleepTimerOption, title: String)] = [
         (.minutes15, "15 分钟"),
@@ -358,7 +377,6 @@ struct AudioBookPlayerView: View {
             viewModel: viewModel,
             isPresented: $isChapterListPresented,
             isReversed: $isChapterListReversed,
-            selectedSegment: $chapterListSegment,
             searchText: $chapterListSearchText
         )
     }
@@ -368,12 +386,10 @@ struct AudioBookChapterListSheet: View {
     @ObservedObject var viewModel: AudioBookPlayerViewModel
     @Binding var isPresented: Bool
     @Binding var isReversed: Bool
-    @Binding var selectedSegment: Int
     @Binding var searchText: String
 
     var body: some View {
         CatalogPageView(
-            bookTitle: viewModel.bookTitle,
             chapters: viewModel.chapters,
             currentChapterID: viewModel.resolvedCurrentChapterID,
             cachedChapterIDs: [],
@@ -381,9 +397,8 @@ struct AudioBookChapterListSheet: View {
             showsBookmarks: false,
             isLoading: viewModel.isLoadingChapters && viewModel.chapters.count <= 1,
             errorMessage: nil,
-            continuationTitle: nil,
             isReversed: $isReversed,
-            selectedSegment: $selectedSegment,
+            selectedSegment: .constant(0),
             searchText: $searchText,
             onClose: { isPresented = false },
             onSelectChapter: { chapter in

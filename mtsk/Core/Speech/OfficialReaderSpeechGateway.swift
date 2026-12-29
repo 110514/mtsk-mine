@@ -145,10 +145,7 @@ enum OfficialReaderSpeechError: LocalizedError, Equatable {
 actor OfficialReaderSpeechGateway {
     enum Operation: String { case roles, tts }
     static let persistedConfigKey = "com.mtsk.speech.official_config.website.v1"
-    static let shared = OfficialReaderSpeechGateway(
-        credentialStore: KeychainCredentialStore.shared,
-        configDefaults: .standard
-    )
+    static let shared = OfficialReaderSpeechGateway()
 
     private let loadConfig: @Sendable () async throws -> OfficialReaderSpeechConfig
     private let loadAccess: @Sendable () async throws -> OfficialReaderSpeechAccess

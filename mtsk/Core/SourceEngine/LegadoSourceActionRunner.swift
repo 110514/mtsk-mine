@@ -113,7 +113,17 @@ enum LegadoContentPostProcessor {
         return output
     }
 
-    static func accessWallKind(in text: String) -> LegadoAccessWallKind? {
+    /// 长正文不能只凭「登录后 / 付费章节」等词判墙：剧情叙述里也会出现。
+    /// 低于此长度仍按原规则拦截；达到后只认独立成句的祈使提示
+    /// （如长预览尾部的「请登录后继续阅读」），判墙后由调用方抛错保留
+    /// 登录/购买入口，且该预览不会作为完整章节缓存。
+    static let accessWallLongContentThreshold = 500
+
+    static func accessWallKind(in text: String, readableContent: String? = nil) -> LegadoAccessWallKind? {
+        if let readableContent,
+           readableCharacterCount(in: readableContent) >= accessWallLongContentThreshold {
+            return longContentAccessWallKind(in: readableContent)
+        }
         let compact = text
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
@@ -144,6 +154,88 @@ enum LegadoContentPostProcessor {
             return .payment
         }
         return nil
+    }
+
+    /// 长正文里区分叙述词与真实提示：只看独立成段/成句的短句，
+    /// 且须带祈使或条件语义（请/需要/才能/继续阅读等）。
+    /// 「下次登录后存活」这类叙述句不命中；预览尾部的
+    /// 「请登录后继续阅读」「请购买本章后继续阅读」命中。
+    private static func longContentAccessWallKind(in readableContent: String) -> LegadoAccessWallKind? {
+        let segments = promptSegments(in: readableContent)
+        let loginPatterns = [
+            "请登录",
+            "需要登录",
+            "登录后才能",
+            "登录后可继续",
+            "登录后继续",
+            "登录后阅读",
+            "登录后查看",
+            "登录后解锁",
+            "loginrequired",
+            "pleaselogin",
+            "signinrequired",
+            "signintocontinue",
+            "signintoread"
+        ]
+        if segments.contains(where: { segment in
+            loginPatterns.contains(where: { segment.contains($0) })
+        }) {
+            return .login
+        }
+        let payPatterns = [
+            "请购买",
+            "购买本章后",
+            "购买后继续",
+            "购买后阅读",
+            "请订阅",
+            "订阅本章后",
+            "订阅后继续",
+            "订阅后阅读",
+            "付费章节请",
+            "vip章节请",
+            "请付费",
+            "pleasesubscribe",
+            "subscribetocontinue",
+            "subscribetoread"
+        ]
+        if segments.contains(where: { segment in
+            payPatterns.contains(where: { segment.contains($0) })
+        }) {
+            return .payment
+        }
+        return nil
+    }
+
+    /// 把可读正文切成段落/句子并压成无空白小写，只保留短句：
+    /// 真实提示是独立短句，叙述长句里偶然带词不参与判定。
+    private static func promptSegments(in readableContent: String) -> [String] {
+        let withBreaks = readableContent
+            .replacingOccurrences(
+                of: "(?i)<br[^>]*>|</p>|</div>",
+                with: "\n",
+                options: .regularExpression
+            )
+            .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        return withBreaks
+            .components(separatedBy: CharacterSet(charactersIn: "\n。！？!?；;"))
+            .map {
+                $0.replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
+                    .lowercased()
+            }
+            .filter { !$0.isEmpty && $0.count <= 120 }
+    }
+
+    /// 只数读者能看到的字：去掉标签（含图片 data URI 等属性）和空白，
+    /// 避免评论卡的 SVG 数据把短墙面撑成长正文。
+    static func readableCharacterCount(in text: String) -> Int {
+        let withoutTags = text.replacingOccurrences(
+            of: "<[^>]+>",
+            with: "",
+            options: .regularExpression
+        )
+        return withoutTags
+            .replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
+            .count
     }
 
     private static func replacementEntity(for token: String) -> String? {
@@ -466,6 +558,12 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
             }
             let resolvedDetailRequestURL = detailRequestURL.isEmpty ? response.finalURL : detailRequestURL
             let detailResolution = detailURLResolution(from: resolvedDetailRequestURL, baseURL: response.finalURL)
+            // 搜索结果的请求选项要留存：书架/历史只用去掉选项的展示地址重新拉详情。
+            await DetailRequestURLStore.shared.record(
+                sourceID: source.alias,
+                detailURL: detailResolution.displayURL,
+                requestURL: detailResolution.requestURL
+            )
             let cover = searchBookCover(rule.coverUrl, baseURL: response.finalURL, node: node, params: itemParams, analyzer: tools.ruleAnalyzer, state: itemState)
             let infoHtml = normalizedChapterURLMatchText(response.finalURL) == normalizedChapterURLMatchText(detailResolution.displayURL)
                 ? response.text
@@ -481,7 +579,8 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                 await BookRuntimeKindStore.shared.record(
                     sourceType: itemKind,
                     sourceID: source.alias,
-                    urls: [detailResolution.displayURL, detailResolution.requestURL]
+                    urls: [detailResolution.displayURL, detailResolution.requestURL],
+                    sourceDefaultType: source.sourceType
                 )
             }
             items.append(SearchBookItem(
@@ -495,7 +594,7 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                 detailRequestUrl: detailResolution.requestURL,
                 url: detailResolution.displayURL,
                 cover: cover,
-                desc: optionalSearchField(rule.intro, node: node, params: itemParams, analyzer: tools.ruleAnalyzer, state: itemState, transform: LegadoHtmlFormatter.format),
+                desc: optionalSearchField(rule.intro, node: node, params: itemParams, analyzer: tools.ruleAnalyzer, state: itemState, transform: { LegadoBookHelpFormatter.intro($0) }),
                 category: optionalSearchListField(rule.kind, node: node, params: itemParams, analyzer: tools.ruleAnalyzer, state: itemState),
                 status: nil,
                 lastChapterTitle: optionalSearchField(rule.lastChapter, node: node, params: itemParams, analyzer: tools.ruleAnalyzer, state: itemState),
@@ -631,6 +730,7 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
         let shushanV6 = ShushanLoginProfile.isV6(legado)
         let qingtian = QingtianLoginProfile.matches(source: legado)
         var pendingRuntimeKinds: [(kind: String, urls: [String])] = []
+        var pendingDetailRequestURLs: [(displayURL: String, requestURL: String)] = []
         let items = try nodes.enumerated().compactMap { nodeIndex, node -> SearchBookItem? in
             let itemSession = bookRuleSession(
                 node: node,
@@ -671,6 +771,9 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                 detailRequestURL = parsedDetailRequestURL
             }
             let detailResolution = detailURLResolution(from: detailRequestURL, baseURL: response.finalURL)
+            if let requestURL = detailResolution.requestURL {
+                pendingDetailRequestURLs.append((detailResolution.displayURL, requestURL))
+            }
             let itemKind = BookRuntimeKindStore.searchResultType(
                 bookType: itemParams.modelObjects.book.value(forKey: "type"),
                 shushanV6: shushanV6,
@@ -698,7 +801,7 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                     analyzer: tools.ruleAnalyzer,
                     state: itemState
                 ),
-                desc: optionalSearchField(rule.intro, node: node, params: itemParams, analyzer: tools.ruleAnalyzer, state: itemState, transform: LegadoHtmlFormatter.format),
+                desc: optionalSearchField(rule.intro, node: node, params: itemParams, analyzer: tools.ruleAnalyzer, state: itemState, transform: { LegadoBookHelpFormatter.intro($0) }),
                 category: optionalSearchListField(rule.kind, node: node, params: itemParams, analyzer: tools.ruleAnalyzer, state: itemState),
                 status: nil,
                 lastChapterTitle: optionalSearchField(rule.lastChapter, node: node, params: itemParams, analyzer: tools.ruleAnalyzer, state: itemState),
@@ -712,7 +815,15 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
             await BookRuntimeKindStore.shared.record(
                 sourceType: entry.kind,
                 sourceID: source.alias,
-                urls: entry.urls
+                urls: entry.urls,
+                sourceDefaultType: source.sourceType
+            )
+        }
+        for entry in pendingDetailRequestURLs {
+            await DetailRequestURLStore.shared.record(
+                sourceID: source.alias,
+                detailURL: entry.displayURL,
+                requestURL: entry.requestURL
             )
         }
         let ruleSource = usesRuleExplore ? "ruleExplore" : "bookWorldAction"
@@ -835,7 +946,8 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
             analyzer: tools.ruleAnalyzer,
             initialBook: book
         )
-        if let kind = BookRuntimeKindStore.sourceType(
+        if !Self.skipsDetailRuntimeCaching,
+           let kind = BookRuntimeKindStore.sourceType(
             fromBookType: detailParams.modelObjects.book.value(forKey: "type"),
             shushanV6: ShushanLoginProfile.isV6(legado),
             qingtian: QingtianLoginProfile.matches(source: legado)
@@ -843,10 +955,11 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
             await BookRuntimeKindStore.shared.record(
                 sourceType: kind,
                 sourceID: source.alias,
-                urls: [inputURL, response.finalURL, detail.url, detail.chapterListUrl]
+                urls: [inputURL, response.finalURL, detail.url, detail.chapterListUrl],
+                sourceDefaultType: source.sourceType
             )
         }
-        if let cachedHtml = detail.tocHtml ?? detail.infoHtml {
+        if !Self.skipsDetailRuntimeCaching, let cachedHtml = detail.tocHtml ?? detail.infoHtml {
             await ChapterListHTMLRuntimeStore.shared.store(
                 cachedHtml,
                 sourceID: source.alias,
@@ -877,7 +990,9 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
     /// 设置后，目录解析在拿到这么多章后立即收手（不翻页），用于“先读当前章”的懒加载入口。
     /// 用 TaskLocal 传递，避免改动 SourceActionRunning 协议及其所有实现。
     @TaskLocal static var catalogHeadLimit: Int?
-    @TaskLocal static var catalogProgress: ReaderCatalogSessionStore.Publish?
+    /// 发现页「数据」只读取详情统计时置为 true：不把详情响应写进目录/类型运行时缓存。
+    @TaskLocal static var skipsDetailRuntimeCaching = false
+    @TaskLocal static var catalogProgress: ReaderCatalogSessionStore.ProgressChannel?
 
     static func isReverseToc(_ book: [String: String]) -> Bool {
         book["reverseToc"]?.lowercased() == "true" || book["reverseToc"] == "1"
@@ -913,11 +1028,11 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
         )
         // Final title formatting and reverse ordering require the complete list.
         // Keep their evaluation order intact; only stable prefixes are exposed.
-        let publishesStablePrefix = Self.catalogProgress != nil
+        let progressChannel = Self.catalogProgress
+        let publishesStablePrefix = progressChannel != nil
             && (rule.formatJs?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
             && LegadoChapterListOrderPipeline.preservesRawOrder(
                 listRule: rule.chapterList, reverseToc: Self.isReverseToc(book))
-        var lastPrefixPublish = ProcessInfo.processInfo.systemUptime
         let rootBookContext = chapterListBookContext(book, inputURL: inputURL, pageURL: inputURL)
         let rootContext = LegadoRuntimeContext(
             source: legado,
@@ -1089,7 +1204,8 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                     await BookRuntimeKindStore.shared.record(
                         sourceType: kind,
                         sourceID: source.alias,
-                        urls: [inputURL, rootBookContext["bookUrl"], rootBookContext["url"]]
+                        urls: [inputURL, rootBookContext["bookUrl"], rootBookContext["url"]],
+                        sourceDefaultType: source.sourceType
                     )
                     trace.mark("catalogKindRecordFinished")
                 }
@@ -1141,13 +1257,11 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                     guard let chapter = chapterForExpansion else {
                         continue
                     }
-                    if publishesStablePrefix,
-                       chapters.count <= 12 || ProcessInfo.processInfo.systemUptime - lastPrefixPublish >= 0.15 {
-                        let prefix = LegadoChapterListOrderPipeline.finalizeChapters(
-                            chapters, listRule: rule.chapterList, reverseToc: Self.isReverseToc(rootBookContext))
-                        await Self.catalogProgress?(prefix)
-                        lastPrefixPublish = ProcessInfo.processInfo.systemUptime
-                        await Task.yield()
+                    if publishesStablePrefix, let progressChannel {
+                        await progressChannel.publishIfNeeded(chapterCount: chapters.count) {
+                            LegadoChapterListOrderPipeline.finalizeChapters(
+                                chapters, listRule: rule.chapterList, reverseToc: Self.isReverseToc(rootBookContext))
+                        }
                     }
                     if let headLimit, chapters.count >= headLimit, !chapter.isVolume,
                        LegadoChapterListOrderPipeline.preservesRawOrder(
@@ -1756,9 +1870,10 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
             }
             var payload = jsonContentPayloadIfNeeded(content)
             #if canImport(UIKit)
-            if NativeCommentSourceProfile.preservesNativeComments(for: legado) {
-                payload = ReaderInlineMedia.preservingNativeComments(in: payload)
-            }
+            payload = ReaderInlineMedia.preservingNativeComments(
+                in: payload,
+                includeInteractiveImages: NativeCommentSourceProfile.preservesNativeComments(for: legado)
+            )
             #endif
             let formattedContent = LegadoHtmlFormatter.formatKeepImg(payload, redirectURLString: response.finalURL)
             let unescapedContent = LegadoContentPostProcessor.html4UnescapedIfNeeded(formattedContent)
@@ -1970,7 +2085,7 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
         requestBuilder: LegadoRequestBuilder
     ) async -> ReaderError? {
         let combined = "\(cleanContent)\n\(rawContent)"
-        guard let kind = LegadoContentPostProcessor.accessWallKind(in: combined) else {
+        guard let kind = LegadoContentPostProcessor.accessWallKind(in: combined, readableContent: cleanContent) else {
             return nil
         }
         let actionBaseURL = finalURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? finalURL! : inputURL
@@ -2756,9 +2871,10 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                     }
                     var payload = self.jsonContentPayloadIfNeeded(content)
                     #if canImport(UIKit)
-                    if NativeCommentSourceProfile.preservesNativeComments(for: source) {
-                        payload = ReaderInlineMedia.preservingNativeComments(in: payload)
-                    }
+                    payload = ReaderInlineMedia.preservingNativeComments(
+                        in: payload,
+                        includeInteractiveImages: NativeCommentSourceProfile.preservesNativeComments(for: source)
+                    )
                     #endif
                     let formattedContent = LegadoHtmlFormatter.formatKeepImg(payload, redirectURLString: response.finalURL)
                     let unescapedContent = LegadoContentPostProcessor.html4UnescapedIfNeeded(formattedContent)
@@ -3498,7 +3614,7 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
         }
 
         var chapters: [ChapterItem] = []
-        var lastPrefixPublish = ProcessInfo.processInfo.systemUptime
+        let progressChannel = Self.catalogProgress
         var pageURL = volumeURL
         var page = 1
         var finalResponseURL: String?
@@ -3600,14 +3716,12 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
                 guard let chapter = chapterForExpansion else {
                     continue
                 }
-                if let progressBase,
-                   chapters.count <= 12 || ProcessInfo.processInfo.systemUptime - lastPrefixPublish >= 0.15 {
-                    let prefix = LegadoChapterListOrderPipeline.finalizeChapters(
-                        progressBase + chapters, listRule: rule.chapterList,
-                        reverseToc: Self.isReverseToc(runtimeContext.runtimeParams.book))
-                    await Self.catalogProgress?(prefix)
-                    lastPrefixPublish = ProcessInfo.processInfo.systemUptime
-                    await Task.yield()
+                if let progressBase, let progressChannel {
+                    await progressChannel.publishIfNeeded(chapterCount: progressBase.count + chapters.count) {
+                        LegadoChapterListOrderPipeline.finalizeChapters(
+                            progressBase + chapters, listRule: rule.chapterList,
+                            reverseToc: Self.isReverseToc(runtimeContext.runtimeParams.book))
+                    }
                 }
                 guard chapter.isVolume,
                       let nestedURL = nestedExpansionURL,
@@ -3802,7 +3916,7 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
         let intro = retainedBookInfoValue(
             field: "intro",
             previous: previousIntro,
-            transform: { LegadoHtmlFormatter.format($0) }
+            transform: { LegadoBookHelpFormatter.intro($0) }
         ) {
             // BookInfo calls Android getString with its default HTML4
             // unescape=true before HtmlFormatter. Do not change the generic
@@ -3830,6 +3944,13 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
             ).joined(separator: ",")
         }
         let rawDetailRequestURL = detailRequestURL(from: params.book, fallback: inputURL)
+        let statistics = evaluatedDetailStatistics(
+            rules: rule.statisticsRules,
+            node: root,
+            params: params,
+            analyzer: analyzer,
+            state: ruleState
+        )
         return BookDetailModel(
             sourceID: source.alias,
             sourceName: source.sourceName,
@@ -3846,8 +3967,29 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
             chapterListUrl: tocURL.isEmpty ? inputURL : tocURL,
             url: response.finalURL,
             infoHtml: responseText,
-            tocHtml: (tocURL.isEmpty || tocURL == inputURL || tocURL == rawDetailRequestURL) && !responseText.isEmpty ? responseText : nil
+            tocHtml: (tocURL.isEmpty || tocURL == inputURL || tocURL == rawDetailRequestURL) && !responseText.isEmpty ? responseText : nil,
+            statistics: statistics
         )
+    }
+
+    /// 求值 `ruleBookInfo.statistics` 中的统计规则：单项规则失败不影响其他项和详情本体。
+    private func evaluatedDetailStatistics(
+        rules: [String: String],
+        node: LegadoRuleNode,
+        params: LegadoRuntimeParams,
+        analyzer: LegadoRuleAnalyzer,
+        state: LegadoRuleEvaluationState
+    ) -> [String: String]? {
+        guard !rules.isEmpty else { return nil }
+        var statistics: [String: String] = [:]
+        for (key, rule) in rules {
+            guard let raw = try? analyzer.string(rule: rule, node: node, params: params, state: state) else { continue }
+            let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty {
+                statistics[key] = value
+            }
+        }
+        return statistics.isEmpty ? nil : statistics
     }
 
     /// Parse an already materialized Book.infoHtml while the caller still
@@ -4895,14 +5037,6 @@ struct LegadoSourceActionRunner: LegadoChapterRuleVariableCarrying, BatchContent
         return values
     }
 
-    private func queryItemsContext(_ items: [URLQueryItem]) -> [String: String] {
-        var values: [String: String] = [:]
-        for item in items {
-            addContextValue(item.value ?? "", for: item.name, into: &values)
-        }
-        return values
-    }
-
     private func stringContext(from dictionary: [String: Any]) -> [String: String] {
         var values: [String: String] = [:]
         for (key, value) in dictionary {
@@ -5316,39 +5450,37 @@ struct ChapterListOrderNormalizer {
     private static let leadingCatalogOrdinalRegex = try! NSRegularExpression(pattern: #"^\s*(\d{1,7})\s*[\.、,，]\s*"#)
     private static let urlChapterRegex = try! NSRegularExpression(pattern: #"/(\d+)(?:_\d+)?\.(?:html|htm)(?:\?|$)"#)
 
-    static func normalize(_ items: [ChapterItem]) -> [ChapterItem] {
-        let relocated = relocateLeadingLatestBlockIfNeeded(items)
-        let ordered = normalizeDescendingOrderIfNeeded(relocated)
-        return reindexed(ordered)
+    /// 通用书源只校正整表倒序，保留其余章节的原始索引。
+    static func normalizeDescendingOnly(_ items: [ChapterItem]) -> [ChapterItem] {
+        guard items.count >= 5, isDescending(chapterKeys(in: items), count: items.count) else { return items }
+        return reindexed(Array(items.reversed()))
     }
 
-    private static func relocateLeadingLatestBlockIfNeeded(_ items: [ChapterItem]) -> [ChapterItem] {
-        guard items.count >= 5 else { return items }
-
-        if let formalStartIndex = earlyFormalCatalogStartIndex(in: items) {
-            let leadingLatest = Array(items.prefix(formalStartIndex))
-            let formalCatalog = Array(items.dropFirst(formalStartIndex))
-            return formalCatalog + chronologicalLatestBlock(leadingLatest)
+    static func normalize(_ items: [ChapterItem]) -> [ChapterItem] {
+        guard items.count >= 5 else { return reindexed(items) }
+        let start: Int
+        if let earlyStart = earlyFormalCatalogStartIndex(in: items) {
+            start = earlyStart
+        } else {
+            let keys = chapterKeys(in: items)
+            guard let formalStart = formalCatalogStart(in: keys, count: items.count) else {
+                return reindexed(isDescending(keys, count: items.count) ? Array(items.reversed()) : items)
+            }
+            start = formalStart
         }
+        let latest = chronologicalLatestBlock(Array(items.prefix(start)))
+        let relocated = Array(items.dropFirst(start)) + latest
+        return reindexed(normalizeDescendingOnly(relocated))
+    }
 
-        let keyed = chapterKeys(in: items)
-        guard keyed.count >= max(5, items.count / 3) else { return items }
-
-        let bestRun = longestAscendingRun(in: keyed)
-        guard bestRun.length >= max(4, keyed.count / 2) else { return items }
-
-        let runFirstNumber = keyed[bestRun.start].number
-        let runFirstItemIndex = keyed[bestRun.start].index
-        guard runFirstItemIndex > 0, runFirstNumber <= 3 else { return items }
-        guard runFirstItemIndex <= max(12, items.count / 3) else { return items }
-
-        let prefix = keyed[..<bestRun.start]
-        let hasLatestPrefix = prefix.contains { $0.number >= runFirstNumber + 20 }
-        guard hasLatestPrefix else { return items }
-
-        let leadingLatest = Array(items.prefix(runFirstItemIndex))
-        let formalCatalog = Array(items.dropFirst(runFirstItemIndex))
-        return formalCatalog + chronologicalLatestBlock(leadingLatest)
+    private static func formalCatalogStart(in keyed: [(index: Int, number: Int)], count: Int) -> Int? {
+        guard keyed.count >= max(5, count / 3) else { return nil }
+        let run = longestAscendingRun(in: keyed)
+        let first = keyed[run.start]
+        guard run.length >= max(4, keyed.count / 2),
+              first.index > 0, first.number <= 3, first.index <= max(12, count / 3),
+              keyed[..<run.start].contains(where: { $0.number >= first.number + 20 }) else { return nil }
+        return first.index
     }
 
     private static func earlyFormalCatalogStartIndex(in items: [ChapterItem]) -> Int? {
@@ -5372,7 +5504,8 @@ struct ChapterListOrderNormalizer {
         }
 
         var length = 1
-        for index in (startIndex + 1) ..< items.count {
+        // 调用方只需确认最多四章连续递增。
+        for index in (startIndex + 1) ..< min(startIndex + 4, items.count) {
             guard let current = catalogSequenceNumber(for: items[index]) else { break }
             guard current > previous, current - previous <= 3 else { break }
             length += 1
@@ -5381,12 +5514,8 @@ struct ChapterListOrderNormalizer {
         return length
     }
 
-    private static func normalizeDescendingOrderIfNeeded(_ items: [ChapterItem]) -> [ChapterItem] {
-        guard items.count >= 5 else { return items }
-
-        let keyed = chapterKeys(in: items)
-        guard keyed.count >= max(4, items.count / 3) else { return items }
-
+    private static func isDescending(_ keyed: [(index: Int, number: Int)], count: Int) -> Bool {
+        guard keyed.count >= max(4, count / 3) else { return false }
         var ascending = 0
         var descending = 0
         for index in 1 ..< keyed.count {
@@ -5399,8 +5528,7 @@ struct ChapterListOrderNormalizer {
             }
         }
 
-        guard descending >= max(3, ascending * 2) else { return items }
-        return Array(items.reversed())
+        return descending >= max(3, ascending * 2)
     }
 
     private static func chapterKeys(in items: [ChapterItem]) -> [(index: Int, number: Int)] {
@@ -5413,59 +5541,19 @@ struct ChapterListOrderNormalizer {
     private static func longestAscendingRun(
         in keyed: [(index: Int, number: Int)]
     ) -> (start: Int, length: Int) {
-        var bestStart = 0
-        var bestLength = keyed.isEmpty ? 0 : 1
-        var currentStart = 0
-        var currentLength = keyed.isEmpty ? 0 : 1
-
-        for index in 1 ..< keyed.count {
-            let previous = keyed[index - 1].number
-            let current = keyed[index].number
-            if current > previous, current - previous <= 3 {
-                currentLength += 1
-            } else {
-                if isBetterAscendingRun(
-                    currentStart: currentStart,
-                    currentLength: currentLength,
-                    bestStart: bestStart,
-                    bestLength: bestLength,
-                    keyed: keyed
-                ) {
-                    bestStart = currentStart
-                    bestLength = currentLength
-                }
-                currentStart = index
-                currentLength = 1
+        var best = (start: 0, length: 0)
+        var start = 0
+        for end in keyed.indices {
+            if end > 0 {
+                let delta = keyed[end].number - keyed[end - 1].number
+                if !(1...3).contains(delta) { start = end }
+            }
+            let length = end - start + 1
+            if length > best.length || (length == best.length && keyed[start].number < keyed[best.start].number) {
+                best = (start, length)
             }
         }
-
-        if isBetterAscendingRun(
-            currentStart: currentStart,
-            currentLength: currentLength,
-            bestStart: bestStart,
-            bestLength: bestLength,
-            keyed: keyed
-        ) {
-            bestStart = currentStart
-            bestLength = currentLength
-        }
-        return (bestStart, bestLength)
-    }
-
-    private static func isBetterAscendingRun(
-        currentStart: Int,
-        currentLength: Int,
-        bestStart: Int,
-        bestLength: Int,
-        keyed: [(index: Int, number: Int)]
-    ) -> Bool {
-        if currentLength > bestLength {
-            return true
-        }
-        guard currentLength == bestLength else {
-            return false
-        }
-        return keyed[currentStart].number < keyed[bestStart].number
+        return best
     }
 
     private static func chapterSortKey(for item: ChapterItem) -> Int? {
@@ -5473,7 +5561,7 @@ struct ChapterListOrderNormalizer {
     }
 
     private static func catalogSequenceNumber(for item: ChapterItem) -> Int? {
-        leadingCatalogOrdinal(in: item.title) ?? chapterNumberFromTitle(item.title) ?? chapterNumberFromURL(item.url)
+        leadingCatalogOrdinal(in: item.title) ?? chapterSortKey(for: item)
     }
 
     private static func leadingCatalogOrdinal(in rawTitle: String) -> Int? {
@@ -5514,6 +5602,8 @@ struct ChapterListOrderNormalizer {
         return nil
     }
 
+    private static let chapterQueryKeys: Set<String> = ["chapterid", "chapter_id", "cid", "chapter", "readid", "id"]
+
     private static func chapterNumberFromURL(_ rawURL: String) -> Int? {
         let lower = rawURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return nil }
@@ -5525,8 +5615,7 @@ struct ChapterListOrderNormalizer {
         }
 
         guard let components = URLComponents(string: lower) else { return nil }
-        let queryKeys = Set(["chapterid", "chapter_id", "cid", "chapter", "readid", "id"])
-        for item in components.queryItems ?? [] where queryKeys.contains(item.name.lowercased()) {
+        for item in components.queryItems ?? [] where chapterQueryKeys.contains(item.name.lowercased()) {
             guard let value = item.value, let number = Int(value), number > 0 else { continue }
             return number
         }
@@ -5534,23 +5623,25 @@ struct ChapterListOrderNormalizer {
     }
 
     private static func chronologicalLatestBlock(_ items: [ChapterItem]) -> [ChapterItem] {
-        let urlNumbers = items.compactMap { chapterNumberFromURL($0.url) }
-        guard urlNumbers.count == items.count, Set(urlNumbers).count == items.count else {
-            return Array(items.reversed())
+        var numbered: [(number: Int, item: ChapterItem)] = []
+        var seen = Set<Int>()
+        for item in items {
+            guard let number = chapterNumberFromURL(item.url), seen.insert(number).inserted else {
+                return Array(items.reversed())
+            }
+            numbered.append((number, item))
         }
-        return items.sorted {
-            (chapterNumberFromURL($0.url) ?? 0) < (chapterNumberFromURL($1.url) ?? 0)
-        }
+        return numbered.sorted { $0.number < $1.number }.map(\.item)
     }
 
-    private static func chineseNumeralValue(_ text: String) -> Int? {
-        let digits: [Character: Int] = [
-            "零": 0, "〇": 0,
-            "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
-            "五": 5, "六": 6, "七": 7, "八": 8, "九": 9
-        ]
-        let units: [Character: Int] = ["十": 10, "百": 100, "千": 1_000]
+    private static let digits: [Character: Int] = [
+        "零": 0, "〇": 0,
+        "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+        "五": 5, "六": 6, "七": 7, "八": 8, "九": 9
+    ]
+    private static let units: [Character: Int] = ["十": 10, "百": 100, "千": 1_000]
 
+    private static func chineseNumeralValue(_ text: String) -> Int? {
         var total = 0
         var section = 0
         var number = 0
@@ -5584,8 +5675,9 @@ struct ChapterListOrderNormalizer {
         return total + section + number
     }
 
-    private static func reindexed(_ items: [ChapterItem]) -> [ChapterItem] {
-        items.enumerated().map { index, item in
+    static func reindexed(_ items: [ChapterItem]) -> [ChapterItem] {
+        guard items.indices.contains(where: { items[$0].index != $0 }) else { return items }
+        return items.enumerated().map { index, item in
             ChapterItem(
                 sourceID: item.sourceID,
                 title: item.title,
@@ -5654,19 +5746,6 @@ struct LegadoChapterListOrderPipeline {
             deduplicated.reverse()
         }
 
-        return deduplicated.enumerated().map { index, item in
-            ChapterItem(
-                sourceID: item.sourceID,
-                title: item.title,
-                url: item.url,
-                baseUrl: item.baseUrl,
-                detailUrl: item.detailUrl,
-                bookUrl: item.bookUrl,
-                index: index,
-                isVolume: item.isVolume,
-                updateTime: item.updateTime,
-                ruleVariables: item.ruleVariables
-            )
-        }
+        return ChapterListOrderNormalizer.reindexed(deduplicated)
     }
 }

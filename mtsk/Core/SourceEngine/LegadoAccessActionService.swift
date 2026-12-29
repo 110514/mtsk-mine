@@ -119,16 +119,23 @@ struct LegadoLoginUIRow: Decodable, Hashable, Identifiable, Sendable {
         self.type = decodedType.isBlank ? "text" : decodedType
         self.action = try container.decodeIfPresent(String.self, forKey: .action)
         self.style = try container.decodeIfPresent(LegadoLoginUIStyle.self, forKey: .style)
-        if let text = try? container.decodeIfPresent(String.self, forKey: .defaultValue) {
-            self.defaultValue = text
-        } else if let number = try? container.decodeIfPresent(Double.self, forKey: .defaultValue) {
-            self.defaultValue = number == number.rounded() ? String(Int(number)) : String(number)
-        } else if let flag = try? container.decodeIfPresent(Bool.self, forKey: .defaultValue) {
-            self.defaultValue = flag ? "true" : "false"
-        } else {
-            self.defaultValue = nil
+        self.defaultValue = (try? container.decodeIfPresent(SourceScalar.self, forKey: .defaultValue))
+            .flatMap(Self.optionText)
+        self.chars = ((try? container.decodeIfPresent([SourceScalar].self, forKey: .chars)) ?? [])
+            .compactMap(Self.optionText)
+    }
+
+    private static func optionText(_ scalar: SourceScalar) -> String? {
+        switch scalar {
+        case .string, .int, .double, .bool: return scalar.stringValue
+        case .array, .object, .null: return nil
         }
-        self.chars = ((try? container.decodeIfPresent([String].self, forKey: .chars)) ?? nil) ?? []
+    }
+
+    var isButton: Bool { type.lowercased() == "button" }
+
+    var isSelect: Bool {
+        ["select", "toggle"].contains(type.lowercased()) && !chars.isEmpty
     }
 
     /// 输入类行（非按钮 / 占位说明）才有可编辑的值。
@@ -519,6 +526,17 @@ struct LegadoAccessActionService {
             return nil
         }
         return absoluteURLIfPossible(text)
+    }
+
+    /// 语音包 loginUi 动作（如选音色）通过 `source.put` 写入的源级变量快照。
+    /// 调用方（HTTPTTSProvider）据此把变量持久化回语音包凭据。
+    func legadoSourceVariables(for sourceKey: String) -> [String: String] {
+        javaScriptRuntime.legadoVariableSnapshot(sourceKey: sourceKey)
+    }
+
+    /// 把已持久化的源级变量灌回共享 runtime，供下一次 loginUi 动作读取（如当前选中的 preset/style）。
+    func replaceLegadoSourceVariables(_ values: [String: String], for sourceKey: String) {
+        javaScriptRuntime.replaceLegadoVariables(sourceKey: sourceKey, values: values)
     }
 
     /// Only these known sources' explicit account submission enters the login
@@ -923,6 +941,45 @@ struct LegadoAccessActionService {
         return """
         (function (sourceApi) {
         \(Self.resultMapHelpersPrelude)
+        return eval(\(try JSSourceEngine.jsonLiteral(program)));
+        }).call(this, source)
+        """
+    }
+
+    /// 把 loginUrl 的登录脚本与某个 loginUi 动作（如 `p1()`）拼成可直接交给
+    /// `evaluateLegadoJS` 的脚本，供 HTTPTTSProvider 在不持有共享 service 实例时
+    /// 执行预设音色动作。loginUrl 是 URL 或空时返回 nil。
+    static func loginActionEvaluationScript(
+        loginUrl: String?,
+        action: String,
+        isJsSource: Bool
+    ) throws -> String? {
+        let trimmedAction = action.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAction.isEmpty,
+              let raw = loginUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        let lowered = raw.lowercased()
+        let body: String
+        if lowered.hasPrefix("@js:") {
+            body = String(raw.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if lowered.hasPrefix("<js>") {
+            guard let close = raw.range(of: "</js>", options: .caseInsensitive) else { return nil }
+            body = String(raw[raw.index(raw.startIndex, offsetBy: 4)..<close.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if lowered.hasPrefix("http://") || lowered.hasPrefix("https://") {
+            return nil
+        } else {
+            body = raw
+        }
+        guard !body.isEmpty else { return nil }
+        let script = body + "\n" + trimmedAction
+        guard isJsSource else {
+            return insertingResultMapHelpers(into: script)
+        }
+        let program = JSRuntime.legadoConstAdaptedScript(script)
+        return """
+        (function (sourceApi) {
+        \(resultMapHelpersPrelude)
         return eval(\(try JSSourceEngine.jsonLiteral(program)));
         }).call(this, source)
         """
@@ -1406,7 +1463,8 @@ struct LegadoAccessActionService {
         guard !trimmed.isEmpty,
               let url = URL(string: trimmed),
               let host = url.host, !host.isEmpty,
-              url.scheme == "http" || url.scheme == "https" else {
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
             return nil
         }
         return url

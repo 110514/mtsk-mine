@@ -59,6 +59,35 @@ struct ComicChapterDescriptor: Sendable, Equatable {
     }
 }
 
+extension ComicChapterDescriptor {
+    /// 通用章节条目 → 漫画章节描述；`bookURL` / `tocURL` 为条目缺省时的回退地址。
+    init(chapter: ChapterItem, bookURL: String?, tocURL: String?) {
+        self.init(
+            index: chapter.index,
+            id: chapter.id,
+            url: chapter.url,
+            title: chapter.title,
+            bookURL: chapter.bookUrl ?? bookURL,
+            tocURL: chapter.baseUrl ?? chapter.detailUrl ?? tocURL,
+            ruleVariables: chapter.ruleVariables
+        )
+    }
+
+    /// 漫画章节描述 → 通用章节条目（复用 CatalogPageView 的目录页）。
+    func chapterItem(sourceID: String, fallbackBookURL: String?) -> ChapterItem {
+        ChapterItem(
+            sourceID: sourceID,
+            title: title,
+            url: url,
+            baseUrl: tocURL,
+            detailUrl: tocURL,
+            bookUrl: bookURL ?? fallbackBookURL,
+            index: index,
+            ruleVariables: ruleVariables
+        )
+    }
+}
+
 /// 图片源包：构造管线请求所需的书源侧信息。
 /// legadoSource 为空表示非 Legado 系书源：跳过脚本解码（按原文直接加载）。
 struct ComicImageSourceBundle: Sendable {
@@ -132,6 +161,9 @@ final class ComicReaderViewModel: ObservableObject {
     @Published var mode: ComicReadingMode = .scroll
     @Published private(set) var bufferRevision: Int = 0
     @Published var programmaticNavigationTarget: ComicNavigationTarget?
+    /// 浮在页面上的文字（底栏缓存状态行）用亮字还是暗字：由引擎按状态行背后的实际纸色上报，
+    /// 页面没铺到那一带时退回漫画底色。默认亮字，与深色 chrome 一致。
+    @Published private(set) var statusTextIsLight = true
 
     var onProgressUpdate: ((ComicReaderLocator) -> Void)?
 
@@ -165,6 +197,42 @@ final class ComicReaderViewModel: ObservableObject {
     private var retainedScrollChapters: Set<Int> = []
     /// 目录位置范围（不是章节编号）。保留一次反向跨章所需的邻章，避免交界处反复裁剪。
     private var scrollBufferRange: Range<Int>?
+    private var actualReadingGate = ActualReadingSessionGate()
+
+    var canRecordActualReadingProgressSave: Bool {
+        actualReadingGate.canRecordProgressSave(source: .actualReading)
+    }
+
+    func activateActualReadingSessionIfNeeded() {
+        guard !actualReadingGate.isActive else { return }
+        actualReadingGate.reset(active: true)
+    }
+
+    func invalidateActualReadingSession() {
+        actualReadingGate.invalidate()
+    }
+
+    /// 仅当当前可见目标页已真实显示非空漫画图片时确认「实际阅读」并立即记录。
+    @discardableResult
+    func confirmDisplayedImage(chapterIndex: Int, pageIndex: Int, eventTime: Date = Date()) -> Bool {
+        guard chapterIndex == currentChapterIndex,
+              pageIndex == currentPageIndex,
+              let manifest = manifests[chapterIndex] else { return false }
+        let wasConfirmed = actualReadingGate.hasConfirmedActualReading
+        guard let confirmedTime = actualReadingGate.confirmActualReading(eventTime: eventTime) else { return false }
+        LastActualReadingStore.shared.record(
+            bookID: manifest.bookID,
+            sourceID: manifest.sourceID,
+            mediaKind: "comic",
+            isLocal: false,
+            lastReadAt: confirmedTime,
+            source: .actualReading
+        )
+        if !wasConfirmed {
+            publishProgress()
+        }
+        return true
+    }
 
     init(
         chapters: [ComicChapterDescriptor],
@@ -246,13 +314,19 @@ final class ComicReaderViewModel: ObservableObject {
 
     /// 首屏加载：当前章节 + 按设置预取相邻章节。
     func loadInitial(startPage: Int = 0, startProgress: Float = 0.0) async {
-        await moveToChapter(currentChapterIndex, page: startPage, progressInPage: startProgress)
+        _ = await moveToChapter(currentChapterIndex, page: startPage, progressInPage: startProgress)
     }
 
     /// 跳章（目录/上一章/下一章）：保证目标在缓冲内，越界返回 false。
     @discardableResult
     func moveToChapter(_ index: Int, page: Int = 0, progressInPage: Float = 0.0) async -> Bool {
         guard descriptor(at: index) != nil, !Task.isCancelled else { return false }
+        // 同章跳页（拖动进度条）是位置变化，不是章节加载：整章流程会重置滚动缓冲、
+        // 重建分页容器，缓存好并已上屏的页面也得重新排一遍，看着就是从白屏重新加载。
+        if index == currentChapterIndex, manifests[index] != nil {
+            jumpWithinChapter(page: page, progressInPage: progressInPage)
+            return true
+        }
         let requestID = UUID()
         pendingNavigation = (requestID, index)
         isLoadingChapter = true
@@ -298,6 +372,41 @@ final class ComicReaderViewModel: ObservableObject {
         logger?.log("[ComicNavigation] success id=\(requestID) chapter=\(index) page=\(currentPageIndex)",
                     category: .reader, storeInMemory: false)
         return true
+    }
+
+    /// 章节内跳页（拖动进度条）：只改阅读位置并下发一次定位。
+    /// 不走整章流程，免得把章节标成加载中、重置滚动缓冲、对相邻章重发预取。
+    private func jumpWithinChapter(page: Int, progressInPage: Float = 0.0) {
+        guard let manifest = manifests[currentChapterIndex] else { return }
+        let target = min(max(page, 0), max(manifest.pages.count - 1, 0))
+        // 页码被钳制即换了图，页内比例归零（与整章导航同一条规则）。
+        let clamped = target == page ? max(0, min(1, progressInPage)) : 0
+        // 拖动进度条每个像素都回调一次：位置没变就不再下发定位。
+        guard target != currentPageIndex || abs(clamped - self.progressInPage) > 0.0005 else { return }
+        // 这次定位晚于在途跳章，代表用户要留在当前章：先废止旧请求，
+        // 否则它加载完仍凭自己的 requestID 通过校验，把这次位置和进度覆盖掉。
+        cancelPendingNavigation()
+        currentPageIndex = target
+        self.progressInPage = clamped
+        programmaticNavigationTarget = ComicNavigationTarget(
+            chapterIndex: currentChapterIndex,
+            pageIndex: target,
+            progressInPage: clamped
+        )
+        publishProgress()
+    }
+
+    /// 废止在途跳章请求：它是「最新导航」的唯一凭据，清掉后旧请求回来不再命中校验。
+    /// 已发出的章节请求不取消 —— 共享任务可能仍被预取使用，清单进缓冲无害。
+    private func cancelPendingNavigation() {
+        guard let pending = pendingNavigation else { return }
+        pendingNavigation = nil
+        isLoadingChapter = false
+        logger?.log(
+            "[ComicNavigation] superseded id=\(pending.id) target=\(pending.chapterIndex) by in-chapter jump at \(currentChapterIndex)",
+            category: .reader,
+            storeInMemory: false
+        )
     }
 
     @discardableResult
@@ -358,6 +467,26 @@ final class ComicReaderViewModel: ObservableObject {
         return Array(orderedIndices[range])
     }
 
+    /// 桥接层判定「窗口内容是否需要重建」的签名：清单修订 / 页数或加载态变化时改变。
+    func windowContentSignature(_ indices: [Int], tracksLoadState: Bool) -> String {
+        indices.map { index in
+            if let manifest = manifests[index] {
+                return "\(index):\(manifest.revision):\(manifest.pages.count)"
+            }
+            return tracksLoadState ? "\(index):\(chapterLoadState(at: index))" : "\(index):none"
+        }.joined(separator: "|")
+    }
+
+    /// 窗口内已就绪章节的线性页表（单页引擎装配用）。
+    func bufferedPages(in indices: [Int]) -> [(chapterIndex: Int, page: ComicPage)] {
+        var pages: [(chapterIndex: Int, page: ComicPage)] = []
+        for index in indices {
+            guard let manifest = manifests[index] else { continue }
+            pages += manifest.pages.map { (index, $0) }
+        }
+        return pages
+    }
+
     private func defaultScrollBufferRange(around chapterIndex: Int) -> Range<Int>? {
         guard let position = orderedIndices.firstIndex(of: chapterIndex) else { return nil }
         let end = min(orderedIndices.count, max(0, position - 1) + 3)
@@ -380,14 +509,6 @@ final class ComicReaderViewModel: ObservableObject {
         } else {
             scrollBufferRange = required.lowerBound..<min(orderedIndices.count, required.lowerBound + 4)
         }
-    }
-
-    /// 连续滚动到缓冲边缘只补清单；可见图片决定进度，不触发跳章定位。
-    func loadAdjacentChapter(forward: Bool) async {
-        guard let position = orderedIndices.firstIndex(of: currentChapterIndex) else { return }
-        let adjacent = position + (forward ? 1 : -1)
-        guard orderedIndices.indices.contains(adjacent) else { return }
-        await ensureChapter(orderedIndices[adjacent])
     }
 
     /// Loading a scroll boundary never changes the reading position or skips a chapter.
@@ -493,7 +614,7 @@ final class ComicReaderViewModel: ObservableObject {
             chapterID: manifest.chapterID,
             pageIndex: page.pageIndex,
             chapterRevision: manifest.revision,
-            scriptSalt: (manifest.decodeRule ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            scriptSalt: manifest.decodePlan.salt,
             authScope: source.authScope
         )
         return try await loadImage(chapterIndex: chapterIndex, page: page, maxPixelDimension: maxPixelDimension, priority: .userInitiated)
@@ -646,6 +767,14 @@ final class ComicReaderViewModel: ObservableObject {
         }
         // 下一章清单就绪后补前几页图片（可见屏优先由容器行覆盖）。
         prefetchNextChapterImages()
+    }
+
+    /// 引擎上报底栏状态行背后的明暗；值没变就不发布，滚动时不会反复重算视图。
+    func reportStatusBackdrop(isDark: Bool) {
+        // 背后偏暗 → 文字用亮色；状态行没有底色，只能靠文字与页面对比。
+        let textIsLight = isDark
+        guard textIsLight != statusTextIsLight else { return }
+        statusTextIsLight = textIsLight
     }
 
     private func publishProgress() {

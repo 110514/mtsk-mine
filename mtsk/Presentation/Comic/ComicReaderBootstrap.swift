@@ -59,12 +59,7 @@ extension ComicLaunchContext {
             sourceID: item.sourceID, bookURL: item.detailURL,
             tocURL: item.cachedChapterListURL,
             chapters: (item.cachedChapters ?? []).filter { !$0.isVolume }.map {
-                ComicChapterDescriptor(
-                    index: $0.index, id: $0.id, url: $0.url, title: $0.title,
-                    bookURL: $0.bookUrl ?? item.detailURL,
-                    tocURL: $0.baseUrl ?? $0.detailUrl ?? item.cachedChapterListURL,
-                    ruleVariables: $0.ruleVariables
-                )
+                ComicChapterDescriptor(chapter: $0, bookURL: item.detailURL, tocURL: item.cachedChapterListURL)
             }
         )
     }
@@ -110,10 +105,12 @@ struct ComicReaderBootstrapView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.bookCloseAction) private var bookCloseAction
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var settings = ComicReaderSettings()
     @State private var viewModel: ComicReaderViewModel?
     @State private var autosave: ComicProgressAutosave?
+    @State private var readingSession = ReadingSessionCoordinator(mediaType: .comic)
+    @State private var isComicReaderVisible = false
     @State private var startPage: Int = 0
     /// 实际用于阅读的目录：书架入口先读取持久化目录，其余入口优先使用装配层快照。
     @State private var chapters: [ComicChapterDescriptor] = []
@@ -121,7 +118,13 @@ struct ComicReaderBootstrapView: View {
     @State private var downloadText: String?
     @State private var downloadTask: Task<Void, Never>?
     @State private var downloadPollTask: Task<Void, Never>?
+    /// 缓存完成文案的自动收尾（到点清空，避免提示常驻）。
+    @State private var downloadStatusDismissTask: Task<Void, Never>?
     @State private var isCatalogPresented = false
+    /// 全屏目录转场会话（与在线/本地阅读器共用 `ReaderCatalogSwipeDismissContainer` 状态机）。
+    @State private var catalogSession = ReaderCatalogTransitionSession()
+    @State private var catalogCloseToken = 0
+    @State private var isCatalogInteractiveDismissing = false
     @State private var catalogNavigationTask: Task<Void, Never>?
     @State private var catalogNavigationError: String?
     /// 会话代次：换源开始时递增，旧代次的异步续体与进度上报一律丢弃，
@@ -136,6 +139,9 @@ struct ComicReaderBootstrapView: View {
     @State private var sourceToastScopeKey: String?
     /// 书架状态未查清前按「已在书架」处理，避免误弹试看退出提示。
     @State private var isInBookshelf = true
+
+    /// 缓存结束提示的停留时长（完成 / 中断 / 已取消 / 章节未就绪）。
+    private static let downloadResultDisplayDuration: TimeInterval = 3
 
     var bookshelfItem: BookshelfItemViewData?
     var onOpenCatalog: (() -> Void)?
@@ -154,6 +160,7 @@ struct ComicReaderBootstrapView: View {
                     bookTitle: context.title,
                     sessionSourceID: context.sourceID,
                     downloadProgressText: downloadText,
+                    isCatalogPresented: isCatalogPresented,
                     onOpenCatalog: {
                         if let onOpenCatalog {
                             onOpenCatalog()
@@ -176,7 +183,7 @@ struct ComicReaderBootstrapView: View {
                             kind: .reloadComicChapter,
                             bookID: context.bookID,
                             chapterID: viewModel.descriptor(at: viewModel.currentChapterIndex)?.id,
-                            container: container,
+                            dependencies: container.sourceAuthRecoveryDependencies,
                             onUnavailable: { authUnavailableMessage = $0 },
                             resume: { await viewModel.retryCurrentChapter() }
                         )
@@ -191,19 +198,31 @@ struct ComicReaderBootstrapView: View {
                 )
                 .overlay {
                     if isCatalogPresented {
-                        ComicCatalogPanel(
-                            chapters: chapters,
-                            sourceID: context.sourceID,
-                            bookURL: context.bookURL,
-                            bookTitle: context.title,
-                            currentChapterIndex: viewModel.currentChapterIndex,
-                            onSelectChapter: { index in
-                                selectCatalogChapter(index, in: viewModel)
+                        ReaderCatalogSwipeDismissContainer(
+                            session: $catalogSession,
+                            isInteractiveDismissing: $isCatalogInteractiveDismissing,
+                            isGesturePaused: isCatalogGesturePaused,
+                            paperColor: InkPaper.pageCanvas,
+                            onInteractiveDismissCommit: { _ in
+                                commitInteractiveCatalogDismissToReading()
                             },
-                            onRequestSourceSwitch: { requestSourceSwitch() },
-                            onClose: dismissCatalog
-                        )
-                        .transition(.appMove(edge: .leading))
+                            onExitCompleted: completeCatalogExit
+                        ) {
+                            ComicCatalogPanel(
+                                chapters: chapters,
+                                sourceID: context.sourceID,
+                                bookURL: context.bookURL,
+                                currentChapterIndex: viewModel.currentChapterIndex,
+                                onSelectChapter: { index in
+                                    selectCatalogChapter(index, in: viewModel)
+                                },
+                                onRequestSourceSwitch: { requestSourceSwitch() },
+                                onClose: { dismissCatalog() },
+                                isInteractiveDismissing: isCatalogInteractiveDismissing
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                        .appContainerEnvironment(container)
                     }
                 }
                 .alert("切换章节失败", isPresented: Binding(
@@ -214,9 +233,18 @@ struct ComicReaderBootstrapView: View {
                 } message: {
                     Text(catalogNavigationError ?? "章节暂时无法打开，请重试。")
                 }
+                .onAppear {
+                    isComicReaderVisible = true
+                    viewModel.activateActualReadingSessionIfNeeded()
+                    syncComicReadingSession()
+                }
                 .onDisappear {
+                    isComicReaderVisible = false
+                    viewModel.invalidateActualReadingSession()
+                    readingSession.end()
                     catalogNavigationTask?.cancel()
                     catalogNavigationTask = nil
+                    dismissCatalogImmediately()
                     // 退出阅读落盘最新位置（幂等：无排队时为空操作）。
                     // 离线下载独立于页面生命周期，继续在后台完成；只停掉进度轮询。
                     // 已冻结/已换代的旧 session 不再落盘，防止旧 bookID 写回书架。
@@ -229,8 +257,8 @@ struct ComicReaderBootstrapView: View {
                         if let pendingAutosave {
                             let ok = await pendingAutosave.flush()
                             await MainActor.run {
-                                // 与文字阅读器一致：阅读期间落盘不打扰书架，退出排空后统一刷新一次。
-                                NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+                                // 与文字阅读器一致：阅读期间落盘不打扰书架，退出排空后统一通知一次。
+                                BookshelfChangeEvent.post(.progressUpdated(bookID: exitBookID))
                                 if !ok {
                                     container.logger.log(
                                         "[ComicAutosave] Flush failed on exit for book=\(exitBookID)",
@@ -245,10 +273,13 @@ struct ComicReaderBootstrapView: View {
                     downloadPollTask = nil
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                    readingSession.pause()
                     // 退后台立即落盘：防抖 1.5 s 未到点时 App 可能被系统清掉，最后几页进度会丢。
                     // 小说阅读器在同一时机落盘；已冻结/已换代的 session 不写。
                     guard !isSessionFrozen, let pendingAutosave = autosave else { return }
-                    Task { _ = await pendingAutosave.flush() }
+                    AppBackgroundTaskLease.run(name: "mtsk.comic.flush") {
+                        _ = await pendingAutosave.flush()
+                    }
                 }
             } else if let loadFailure {
                 AppPageStateView(
@@ -267,7 +298,7 @@ struct ComicReaderBootstrapView: View {
                             reason: loadFailure.message ?? loadFailure.title,
                             kind: .reloadComicChapter,
                             bookID: context.bookID,
-                            container: container,
+                            dependencies: container.sourceAuthRecoveryDependencies,
                             onUnavailable: { authUnavailableMessage = $0 },
                             resume: { await retryCatalogAfterAuthentication() }
                         )
@@ -280,17 +311,23 @@ struct ComicReaderBootstrapView: View {
         }
         .onAppear {
             // 换源取消返回时解冻，旧 session 继续上报；新 context 走 onChange 重建。
-            if viewModel != nil {
+            if let viewModel {
                 isSessionFrozen = false
+                viewModel.activateActualReadingSessionIfNeeded()
+                syncComicReadingSession()
             }
+        }
+        .onChangeCompat(of: scenePhase) { newPhase in
+            syncComicReadingSession(phase: newPhase)
         }
         .onChangeCompat(of: context.bookID) { _ in
             // 换源成功：旧 VM/autosave 全部丢弃，新 session 按新 context 重建。
             // 重建交给稳定宿主的 .task(id: sessionGeneration)，
             // 不再另起 Task —— 两次同代次 bootstrap 会竞争发布 VM。
-            catalogNavigationTask?.cancel()
-            catalogNavigationTask = nil
-            catalogNavigationError = nil
+            isComicReaderVisible = false
+            viewModel?.invalidateActualReadingSession()
+            readingSession.end()
+            dismissCatalogImmediately()
             viewModel = nil
             autosave = nil
             chapters = []
@@ -303,6 +340,9 @@ struct ComicReaderBootstrapView: View {
             await refreshSourceToastScope(for: context.sourceID)
         }
         .onDisappear {
+            isComicReaderVisible = false
+            viewModel?.invalidateActualReadingSession()
+            readingSession.end()
             endSourceToastScope()
         }
         .alert("进度保存失败", isPresented: $isSwitchPrepareFailed) {
@@ -328,20 +368,60 @@ struct ComicReaderBootstrapView: View {
         return viewModel != nil && loadFailure == nil
     }
 
-    private func presentCatalog() {
-        AppHaptics.light()
-        withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) {
-            isCatalogPresented = true
-        }
+    private var isCatalogGesturePaused: Bool {
+        catalogNavigationError != nil || isSwitchPrepareFailed || authUnavailableMessage != nil
     }
 
-    private func dismissCatalog() {
+    /// 取消在途选章导航并清掉失败提示。
+    private func cancelCatalogNavigation() {
         catalogNavigationTask?.cancel()
         catalogNavigationTask = nil
         catalogNavigationError = nil
-        withAnimation(AppMotion.panel(reduceMotion: reduceMotion)) {
-            isCatalogPresented = false
+    }
+
+    private func presentCatalog() {
+        AppHaptics.light()
+        catalogNavigationError = nil
+        isCatalogInteractiveDismissing = false
+        let direction = ReaderCatalogDismissDirectionPreference.resolved()
+        catalogSession.beginOpen(direction: direction)
+        isCatalogPresented = true
+    }
+
+    /// 程序化退出（返回按钮、选章成功）：由统一目录转场会话驱动退场动画，完成后卸载。
+    private func dismissCatalog(intent: ReaderCatalogExitIntent = .returnToCurrent) {
+        cancelCatalogNavigation()
+        guard isCatalogPresented else { return }
+        catalogCloseToken += 1
+        _ = catalogSession.beginExit(intent: intent, closeToken: catalogCloseToken)
+    }
+
+    /// 目录即将被外部页面替换或阅读页关闭时立即收起，不等退场动画回调。
+    private func dismissCatalogImmediately() {
+        cancelCatalogNavigation()
+        catalogSession.invalidate()
+        isCatalogInteractiveDismissing = false
+        isCatalogPresented = false
+    }
+
+    /// 跟手拖动松手并达到退出阈值：返回本次退场令牌，转场容器据此播放退出动画。
+    private func commitInteractiveCatalogDismissToReading() -> Int? {
+        cancelCatalogNavigation()
+        guard isCatalogPresented else { return nil }
+        catalogCloseToken += 1
+        guard catalogSession.beginExit(intent: .returnToCurrent, closeToken: catalogCloseToken) else {
+            return nil
         }
+        return catalogCloseToken
+    }
+
+    private func completeCatalogExit(sessionID: Int, closeToken: Int, endpoint: ReaderCatalogTransitionEndpoint) {
+        guard catalogSession.completeExit(
+            sessionID: sessionID,
+            closeToken: closeToken,
+            endpoint: endpoint
+        ) != nil else { return }
+        isCatalogPresented = false
     }
 
     private func selectCatalogChapter(_ index: Int, in session: ComicReaderViewModel) {
@@ -353,7 +433,7 @@ struct ComicReaderBootstrapView: View {
             guard !Task.isCancelled, generation == sessionGeneration, !isSessionFrozen else { return }
             catalogNavigationTask = nil
             if success {
-                dismissCatalog()
+                dismissCatalog(intent: .selectTarget)
             } else {
                 catalogNavigationError = session.chapterErrorMessage ?? "章节暂时无法打开，请重试。"
             }
@@ -495,13 +575,17 @@ struct ComicReaderBootstrapView: View {
             },
             imagePipeline: container.comicImagePipeline,
             settings: settings,
-            logger: container.logger,
-            onProgressUpdate: { [gen] locator in
-                // 旧代次或冻结中的上报直接丢弃：换源后旧 session 不得再写库。
-                guard gen == sessionGeneration, !isSessionFrozen else { return }
-                autosave.report(locator)
-            }
+            logger: container.logger
         )
+        vm.onProgressUpdate = { [gen, weak vm] locator in
+            // 旧代次、冻结中或尚未呈现真实漫画图片时不上报，
+            // 避免 SaveComicProgressUseCase 在未确认前抢占最近实际阅读记录。
+            guard gen == sessionGeneration,
+                  !isSessionFrozen,
+                  let vm,
+                  vm.canRecordActualReadingProgressSave else { return }
+            autosave.report(locator)
+        }
         guard gen == sessionGeneration else { return }
         self.autosave = autosave
         startPage = start.pageIndex
@@ -548,10 +632,12 @@ struct ComicReaderBootstrapView: View {
             guard await prepareForSourceSwitch() else {
                 isSessionFrozen = false
                 isSwitchPrepareFailed = true
+                viewModel?.activateActualReadingSessionIfNeeded()
+                syncComicReadingSession()
                 return
             }
             if isCatalogPresented {
-                dismissCatalog()
+                dismissCatalogImmediately()
             }
             onRequestSourceSwitch?()
         }
@@ -564,6 +650,8 @@ struct ComicReaderBootstrapView: View {
     /// - Returns: 旧进度是否全部落盘（false = 不允许进入换源）。
     private func prepareForSourceSwitch() async -> Bool {
         isSessionFrozen = true
+        viewModel?.invalidateActualReadingSession()
+        readingSession.pause()
         guard let pending = autosave else { return true }
         let flushed = await pending.flush()
         if !flushed {
@@ -583,13 +671,9 @@ struct ComicReaderBootstrapView: View {
             .filter { !$0.isVolume }
             .map {
                 ComicChapterDescriptor(
-                    index: $0.index,
-                    id: $0.id,
-                    url: $0.url,
-                    title: $0.title,
-                    bookURL: $0.bookUrl ?? prepared.targetDetailURL,
-                    tocURL: $0.baseUrl ?? $0.detailUrl,
-                    ruleVariables: $0.ruleVariables
+                    chapter: $0,
+                    bookURL: prepared.targetDetailURL,
+                    tocURL: prepared.targetChapterListURL
                 )
             }
         return ComicLaunchContext(
@@ -628,22 +712,22 @@ struct ComicReaderBootstrapView: View {
         guard let vm = viewModel,
               let manifest = vm.currentManifest,
               let bundle = vm.sourceBundle(chapterIndex: vm.currentChapterIndex) else {
-            downloadText = "当前章节尚未加载完成"
+            showDownloadResult("当前章节尚未加载完成")
             return
         }
         downloadTask?.cancel()
-        downloadText = "正在缓存 \(manifest.title)…"
+        showDownloadStatus("正在缓存 \(manifest.title)…")
         downloadTask = Task { @MainActor in
             await container.comicOfflineManager.downloadChapter(manifest: manifest, bundle: bundle)
             guard !Task.isCancelled else { return }
             if await container.comicOfflineManager.isChapterComplete(manifest: manifest, bundle: bundle) {
-                downloadText = "本章已缓存完成"
+                showDownloadResult("本章已缓存完成")
             } else if let progress = await container.comicOfflineManager.progress(
                 bookID: manifest.bookID, chapterIndex: manifest.chapterIndex
             ), progress.failed > 0 {
-                downloadText = "缓存中断：\(progress.done)/\(progress.total)，\(progress.failed) 张失败可重试"
+                showDownloadResult("缓存中断：\(progress.done)/\(progress.total)，\(progress.failed) 张失败可重试")
             } else {
-                downloadText = nil
+                showDownloadStatus(nil)
             }
         }
         // 进度轮询（下载任务独立运行，此处只刷新文案；页面退出时取消轮询，下载继续）。
@@ -657,7 +741,7 @@ struct ComicReaderBootstrapView: View {
                 if let progress = await container.comicOfflineManager.progress(
                     bookID: bookID, chapterIndex: chapterIndex
                 ), await container.comicOfflineManager.isRunning(bookID: bookID, chapterIndex: chapterIndex) {
-                    downloadText = "正在缓存 \(progress.done)/\(progress.total)"
+                    showDownloadStatus("正在缓存 \(progress.done)/\(progress.total)")
                 } else {
                     return
                 }
@@ -673,7 +757,7 @@ struct ComicReaderBootstrapView: View {
         let chapterIndex = manifest.chapterIndex
         Task { @MainActor in
             await container.comicOfflineManager.cancelChapter(bookID: bookID, chapterIndex: chapterIndex)
-            downloadText = "已取消缓存"
+            showDownloadResult("已取消缓存")
         }
     }
 
@@ -682,15 +766,55 @@ struct ComicReaderBootstrapView: View {
               let manifest = vm.currentManifest,
               let bundle = vm.sourceBundle(chapterIndex: vm.currentChapterIndex) else { return }
         downloadTask?.cancel()
-        downloadText = "正在重试失败项…"
+        showDownloadStatus("正在重试失败项…")
         downloadTask = Task { @MainActor in
             await container.comicOfflineManager.retryFailed(manifest: manifest, bundle: bundle)
             if await container.comicOfflineManager.isChapterComplete(manifest: manifest, bundle: bundle) {
-                downloadText = "本章已缓存完成"
+                showDownloadResult("本章已缓存完成")
             } else {
-                downloadText = nil
+                showDownloadStatus(nil)
             }
         }
+    }
+
+    /// 进行中的缓存状态（进度、重试中）：常驻到下一次状态覆盖，下载没结束提示就先没了反而看不懂。
+    private func showDownloadStatus(_ text: String?) {
+        setDownloadStatus(text, dismissAfter: nil)
+    }
+
+    /// 缓存结束的提示（完成 / 中断 / 已取消 / 章节未就绪）：写完即计时，到时自动收掉。
+    /// 计时挂在装配层状态上，和底栏是否收起无关——菜单没弹出时也在走，
+    /// 再弹出时不会看到早就过期的提示。
+    private func showDownloadResult(_ text: String) {
+        setDownloadStatus(text, dismissAfter: Self.downloadResultDisplayDuration)
+    }
+
+    private func setDownloadStatus(_ text: String?, dismissAfter seconds: TimeInterval?) {
+        downloadStatusDismissTask?.cancel()
+        downloadStatusDismissTask = nil
+        downloadText = text
+        guard let text, let seconds else { return }
+        downloadStatusDismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            // 期间被别的状态改写（重新缓存、取消）就不动它。
+            guard !Task.isCancelled, downloadText == text else { return }
+            downloadText = nil
+        }
+    }
+
+    private func syncComicReadingSession(phase: ScenePhase? = nil) {
+        let effectivePhase = phase ?? scenePhase
+        let canTrack = ReadingSessionPolicy.canTrack(
+            isSceneActive: effectivePhase == .active,
+            isViewVisible: isComicReaderVisible && !isSessionFrozen,
+            hasBlockingError: loadFailure != nil,
+            hasReadableContent: viewModel != nil
+        )
+        readingSession.sync(
+            bookID: context.bookID,
+            bookTitle: context.title,
+            canTrack: canTrack
+        )
     }
 }
 

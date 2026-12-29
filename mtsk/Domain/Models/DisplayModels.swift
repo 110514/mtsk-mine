@@ -7,7 +7,7 @@
 
 import Foundation
 
-struct SearchBookItem: Codable, Hashable, Identifiable {
+struct SearchBookItem: Codable, Hashable, Identifiable, Sendable {
     var id: String { "\(sourceID)::\(detailUrl)" }
     var stableID: String { id }
     /// A merged result represents a title/author, independent of the source
@@ -246,8 +246,13 @@ struct BookshelfItemViewData: Codable, Hashable, Identifiable {
     /// 摘要取自的缓存行版本（地址 + 抓取时间）。重载时只有版本相同才沿用已补上的完整目录。
     var cachedCatalogRevision: String? = nil
     var groupID: String? = nil
+    /// 整书阅读进度（0…1），由阅读位置和章数折算；仅用于可定制的列表百分比字段。
+    var storedWholeBookProgress: Double? = nil
 
     var id: String { bookID }
+
+    /// 阅读模式自动识别查缓存时用的 URL 候选：详情地址 + 已缓存的目录地址（书架打开、续读卡、历史共用）。
+    var readingModeLookupURLs: [String?] { [detailURL, cachedChapterListURL] }
 
     mutating func attachCachedChapters(_ chapters: [ChapterItem]) {
         cachedChapters = chapters
@@ -306,7 +311,7 @@ struct SearchHistoryItem: Codable, Hashable, Identifiable, Sendable {
     var id: String { keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 }
 
-struct BookDetailModel: Codable, Hashable {
+struct BookDetailModel: Codable, Hashable, Sendable {
     let sourceID: String
     let sourceName: String
     let title: String
@@ -322,6 +327,8 @@ struct BookDetailModel: Codable, Hashable {
     let url: String?
     let infoHtml: String?
     let tocHtml: String?
+    /// 书源 `ruleBookInfo.statistics` 解析出的详情统计（如 likes / total_views）；旧详情或源没有该规则时为 nil。
+    let statistics: [String: String]?
 
     init(
         sourceID: String,
@@ -338,7 +345,8 @@ struct BookDetailModel: Codable, Hashable {
         chapterListUrl: String? = nil,
         url: String? = nil,
         infoHtml: String? = nil,
-        tocHtml: String? = nil
+        tocHtml: String? = nil,
+        statistics: [String: String]? = nil
     ) {
         self.sourceID = sourceID
         self.sourceName = sourceName
@@ -355,10 +363,83 @@ struct BookDetailModel: Codable, Hashable {
         self.url = url
         self.infoHtml = infoHtml
         self.tocHtml = tocHtml
+        self.statistics = statistics
     }
 
     var displayTitle: String {
         bookName ?? title
+    }
+
+    /// 书架详情缓存用的精简快照：去掉体积较大的原始 HTML，联网后会重新补全。
+    var displaySnapshot: BookDetailModel {
+        // 简介限制在 2 万字以内，避免个别书源的长简介把缓存和备份撑大。
+        let cachedDesc = desc.map { $0.count > 20_000 ? String($0.prefix(20_000)) : $0 }
+        return BookDetailModel(
+            sourceID: sourceID,
+            sourceName: sourceName,
+            title: title,
+            bookName: bookName,
+            author: author,
+            cover: cover,
+            desc: cachedDesc,
+            category: category,
+            status: status,
+            lastChapterTitle: lastChapterTitle,
+            updateTime: updateTime,
+            chapterListUrl: chapterListUrl,
+            url: url,
+            infoHtml: nil,
+            tocHtml: nil,
+            statistics: statistics
+        )
+    }
+
+    /// 展示时用用户保存的简介覆盖书源简介；原始详情仍用于缓存和换源。
+    func replacingDescription(_ description: String?) -> BookDetailModel {
+        BookDetailModel(
+            sourceID: sourceID,
+            sourceName: sourceName,
+            title: title,
+            bookName: bookName,
+            author: author,
+            cover: cover,
+            desc: description,
+            category: category,
+            status: status,
+            lastChapterTitle: lastChapterTitle,
+            updateTime: updateTime,
+            chapterListUrl: chapterListUrl,
+            url: url,
+            infoHtml: infoHtml,
+            tocHtml: tocHtml,
+            statistics: statistics
+        )
+    }
+
+    /// 沿用列表已显示的封面地址：同一个书源下，发现/搜索列表已经显示了封面时，
+    /// 详情接口即便返回另一个地址（聚合源常见：签名参数、CDN 主机或尺寸不同）也不再切换，
+    /// 直接命中已缓存/正在显示的那张图，避免进入详情页后再次加载封面。
+    func keepingListCover(_ listCover: String?, sourceID listSourceID: String) -> BookDetailModel {
+        let trimmed = listCover?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard sourceID == listSourceID, !trimmed.isEmpty, cover != trimmed else { return self }
+        return BookDetailModel(
+            sourceID: sourceID,
+            sourceName: sourceName,
+            title: title,
+            bookName: bookName,
+            author: author,
+            cover: trimmed,
+            desc: desc,
+            category: category,
+            status: status,
+            lastChapterTitle: lastChapterTitle,
+            updateTime: updateTime,
+            chapterListUrl: chapterListUrl,
+            url: url,
+            infoHtml: infoHtml,
+            tocHtml: tocHtml,
+            statistics: statistics
+        )
     }
 
     /// 用发现/搜索页的条目补详情接口没给出的字段：空串、空白与 nil 一样视为缺失。
@@ -387,7 +468,8 @@ struct BookDetailModel: Codable, Hashable {
             chapterListUrl: pick(chapterListUrl, item.detailUrl),
             url: pick(url, pick(item.url, item.detailUrl)),
             infoHtml: infoHtml,
-            tocHtml: tocHtml
+            tocHtml: tocHtml,
+            statistics: statistics
         )
     }
 }
@@ -412,6 +494,8 @@ struct ChapterItem: Codable, Hashable, Identifiable, Sendable {
     let bookUrl: String?
     let index: Int
     let isVolume: Bool
+    /// Optional parent volume/part title (e.g. EPUB nested TOC or TXT volume container).
+    let volumeTitle: String?
     /// Display text returned by the source's per-chapter TOC rule.
     let updateTime: String?
     /// Android BookChapter.variableMap carried by a chapter from TOC parsing
@@ -429,7 +513,8 @@ struct ChapterItem: Codable, Hashable, Identifiable, Sendable {
         index: Int,
         isVolume: Bool = false,
         updateTime: String? = nil,
-        ruleVariables: [String: String] = [:]
+        ruleVariables: [String: String] = [:],
+        volumeTitle: String? = nil
     ) {
         self.sourceID = sourceID
         self.title = title
@@ -439,6 +524,7 @@ struct ChapterItem: Codable, Hashable, Identifiable, Sendable {
         self.bookUrl = bookUrl
         self.index = index
         self.isVolume = isVolume
+        self.volumeTitle = volumeTitle
         self.updateTime = updateTime
         self.ruleVariables = ruleVariables
     }
@@ -456,7 +542,8 @@ struct ChapterItem: Codable, Hashable, Identifiable, Sendable {
             index: index,
             isVolume: isVolume,
             updateTime: updateTime,
-            ruleVariables: variables
+            ruleVariables: variables,
+            volumeTitle: volumeTitle
         )
     }
 
@@ -469,6 +556,7 @@ struct ChapterItem: Codable, Hashable, Identifiable, Sendable {
         case bookUrl
         case index
         case isVolume
+        case volumeTitle
         case updateTime
         case ruleVariables
     }
@@ -485,6 +573,7 @@ struct ChapterItem: Codable, Hashable, Identifiable, Sendable {
         bookUrl = try container.decodeIfPresent(String.self, forKey: .bookUrl)
         index = try container.decode(Int.self, forKey: .index)
         isVolume = try container.decodeIfPresent(Bool.self, forKey: .isVolume) ?? false
+        volumeTitle = try container.decodeIfPresent(String.self, forKey: .volumeTitle)
         updateTime = try container.decodeIfPresent(String.self, forKey: .updateTime)
         ruleVariables = try container.decodeIfPresent([String: String].self, forKey: .ruleVariables) ?? [:]
     }

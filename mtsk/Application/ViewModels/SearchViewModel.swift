@@ -48,6 +48,11 @@ enum SearchEmptySuggestion: Equatable, Identifiable {
 
 @MainActor
 final class SearchViewModel: ObservableObject {
+    enum SessionMode: Equatable {
+        case standard
+        case temporaryAuthor
+    }
+
     @Published var keyword = ""
     @Published var scope: SearchScope = .all
     @Published var sourceTypeFilter: SearchSourceTypeFilter = .all
@@ -98,6 +103,8 @@ final class SearchViewModel: ObservableObject {
     }
     /// 对标安卓 bookshelf: MutableSet<String> — 存储书架匹配键（name-author / name / detailUrl）
     @Published private(set) var bookshelfKeys: Set<String> = []
+    /// 与 bookshelfKeys 的书名键对应的繁简归一集合（不含 URL），仅在比较时使用，不混进 bookshelfKeys。
+    private var canonicalBookshelfKeys: Set<String> = []
     /// 对标安卓空结果自动扩范围建议
     @Published private(set) var emptySuggestion: SearchEmptySuggestion?
     /// Latest session diagnostic line (mirrored to the log): session, scope,
@@ -121,6 +128,8 @@ final class SearchViewModel: ObservableObject {
     private let saveSearchHistoryUseCase: SaveSearchHistoryUseCase
     private let userDefaults: UserDefaults
     private let logger: AppLogger
+    private let sessionMode: SessionMode
+    private var persistsFilterPreferences: Bool { sessionMode == .standard }
     private var currentPage = 1
     // Progress and final responses are snapshots of one page, not the whole session.
     private var rawItemsByPage: [Int: [SearchBookItem]] = [:]
@@ -154,20 +163,29 @@ final class SearchViewModel: ObservableObject {
         fetchSearchHistoryUseCase: FetchSearchHistoryUseCase,
         saveSearchHistoryUseCase: SaveSearchHistoryUseCase,
         userDefaults: UserDefaults = .standard,
-        logger: AppLogger
+        logger: AppLogger,
+        sessionMode: SessionMode = .standard
     ) {
         self.searchBooksUseCase = searchBooksUseCase
         self.fetchSearchHistoryUseCase = fetchSearchHistoryUseCase
         self.saveSearchHistoryUseCase = saveSearchHistoryUseCase
         self.userDefaults = userDefaults
         self.logger = logger
-        sourceTypeFilter = SearchSourceTypeFilter.fromPersistedValue(
-            userDefaults.string(forKey: StorageKey.sourceTypeFilter)
-        )
-        resultFilterMode = SearchResultFilterMode.fromPersistedValue(
-            userDefaults.string(forKey: StorageKey.resultFilterMode)
-        )
-        scope = sourceTypeFilter == .all ? .all : .type(sourceTypeFilter)
+        self.sessionMode = sessionMode
+        switch sessionMode {
+        case .standard:
+            sourceTypeFilter = SearchSourceTypeFilter.fromPersistedValue(
+                userDefaults.string(forKey: StorageKey.sourceTypeFilter)
+            )
+            resultFilterMode = SearchResultFilterMode.fromPersistedValue(
+                userDefaults.string(forKey: StorageKey.resultFilterMode)
+            )
+            scope = sourceTypeFilter == .all ? .all : .type(sourceTypeFilter)
+        case .temporaryAuthor:
+            sourceTypeFilter = .all
+            resultFilterMode = .authorContains
+            scope = .all
+        }
         updateSessionState()
     }
 
@@ -233,7 +251,8 @@ final class SearchViewModel: ObservableObject {
                 scope: context.scope,
                 resultFilter: context.resultFilterMode,
                 page: 1,
-                observer: SearchProgressSessionObserver(owner: self, sessionID: sessionID, operationID: operationID)
+                observer: SearchProgressSessionObserver(owner: self, sessionID: sessionID, operationID: operationID),
+                publishFirstNonemptyImmediately: true
             )
             guard isCurrentSearchOperation(sessionID, operationID: operationID) else { return }
             clearProgressThrottle()
@@ -373,7 +392,9 @@ final class SearchViewModel: ObservableObject {
 
     func setSourceTypeFilter(_ filter: SearchSourceTypeFilter) {
         sourceTypeFilter = filter
-        userDefaults.set(filter.rawValue, forKey: StorageKey.sourceTypeFilter)
+        if persistsFilterPreferences {
+            userDefaults.set(filter.rawValue, forKey: StorageKey.sourceTypeFilter)
+        }
         if filter == .all {
             scope = .all
         } else {
@@ -384,12 +405,15 @@ final class SearchViewModel: ObservableObject {
 
     func setResultFilterMode(_ mode: SearchResultFilterMode) {
         resultFilterMode = mode
-        userDefaults.set(mode.rawValue, forKey: StorageKey.resultFilterMode)
+        if persistsFilterPreferences {
+            userDefaults.set(mode.rawValue, forKey: StorageKey.resultFilterMode)
+        }
         updateSessionState()
     }
 
     @discardableResult
     func refreshSourceTypeFilterPreference() -> Bool {
+        guard persistsFilterPreferences else { return false }
         let preferredFilter = SearchSourceTypeFilter.fromPersistedValue(
             userDefaults.string(forKey: StorageKey.sourceTypeFilter)
         )
@@ -405,6 +429,25 @@ final class SearchViewModel: ObservableObject {
         return true
     }
 
+    @discardableResult
+    func refreshResultFilterModePreference() -> Bool {
+        guard persistsFilterPreferences else { return false }
+        let preferredMode = SearchResultFilterMode.fromPersistedValue(
+            userDefaults.string(forKey: StorageKey.resultFilterMode)
+        )
+        guard preferredMode != resultFilterMode else { return false }
+        resultFilterMode = preferredMode
+        updateSessionState()
+        return true
+    }
+
+    @discardableResult
+    func refreshFilterPreferences() -> Bool {
+        let didRefreshSourceType = refreshSourceTypeFilterPreference()
+        let didRefreshResultFilter = refreshResultFilterModePreference()
+        return didRefreshSourceType || didRefreshResultFilter
+    }
+
     func setScope(_ newScope: SearchScope) {
         scope = newScope
         switch newScope {
@@ -413,12 +456,16 @@ final class SearchViewModel: ObservableObject {
             preferredSourceName = sourceName
         case .type(let filter):
             sourceTypeFilter = filter
-            userDefaults.set(filter.rawValue, forKey: StorageKey.sourceTypeFilter)
+            if persistsFilterPreferences {
+                userDefaults.set(filter.rawValue, forKey: StorageKey.sourceTypeFilter)
+            }
             preferredSourceAlias = nil
             preferredSourceName = nil
         case .all:
             sourceTypeFilter = .all
-            userDefaults.set(SearchSourceTypeFilter.all.rawValue, forKey: StorageKey.sourceTypeFilter)
+            if persistsFilterPreferences {
+                userDefaults.set(SearchSourceTypeFilter.all.rawValue, forKey: StorageKey.sourceTypeFilter)
+            }
             preferredSourceAlias = nil
             preferredSourceName = nil
         case .group:
@@ -439,6 +486,7 @@ final class SearchViewModel: ObservableObject {
     func prepareForPresentation(sourceID: String, sourceName: String) {
         cancelSearch()
         setScope(.single(sourceID: sourceID, sourceName: sourceName))
+        refreshFilterPreferences()
         clearTransientSearchState()
     }
 
@@ -446,12 +494,15 @@ final class SearchViewModel: ObservableObject {
         cancelSearch()
         if let source {
             setScope(.single(sourceID: source.alias, sourceName: source.source.sourceName))
-        } else {
+        } else if persistsFilterPreferences {
             let preferredFilter = SearchSourceTypeFilter.fromPersistedValue(
                 userDefaults.string(forKey: StorageKey.sourceTypeFilter)
             )
             setScope(preferredFilter == .all ? .all : .type(preferredFilter))
+        } else {
+            setScope(.all)
         }
+        refreshFilterPreferences()
         clearTransientSearchState()
     }
 
@@ -697,11 +748,12 @@ final class SearchViewModel: ObservableObject {
 
     /// 获取多来源书籍的原始候选条目列表
     func originCandidates(for item: SearchBookItem) -> [SearchBookItem] {
-        let targetName = item.bookName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let targetAuthor = (item.author ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // 书名/作者按繁简归一后比较：合并后的条目可能来自简体源和繁体源。
+        let targetName = TextMatchNormalizer.canonical(item.bookName)
+        let targetAuthor = TextMatchNormalizer.canonical(item.author ?? "")
         let candidates = rawItems.filter {
-            $0.bookName.trimmingCharacters(in: .whitespacesAndNewlines) == targetName
-                && ($0.author ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == targetAuthor
+            TextMatchNormalizer.canonical($0.bookName) == targetName
+                && TextMatchNormalizer.canonical($0.author ?? "") == targetAuthor
         }
         if candidates.isEmpty {
             return [item]
@@ -727,38 +779,66 @@ final class SearchViewModel: ObservableObject {
         return String(localized: "输入书名或作者")
     }
 
-    var hotKeywords: [String] {
-        var seen = Set<String>()
-        var values: [String] = []
-        for item in histories {
-            let trimmed = item.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, !seen.contains(trimmed) else { continue }
-            seen.insert(trimmed)
-            values.append(trimmed)
-            if values.count >= 8 {
-                break
-            }
-        }
-        return values
-    }
-
     // MARK: - Bookshelf Status（对标安卓 SearchViewModel.isInBookShelf / bookshelf set）
 
     /// 从书架数据更新匹配键集合（对标安卓 init 块：bookDao.flowAll → bookshelf keys）
     func updateBookshelfKeys(from books: [BookshelfItemViewData]) {
         var keys = Set<String>()
+        var canonicalKeys = Set<String>()
         for book in books {
-            let author = book.author.trimmingCharacters(in: .whitespacesAndNewlines)
-            // 用户改过书名后，搜索结果里的原书名仍要能识别为“已在书架”。
-            for title in Set([book.title, book.originalTitle ?? book.title]) {
-                keys.insert(author.isEmpty || author == "未知作者" ? title : "\(title)-\(author)")
-                keys.insert(title)
-            }
-            if let url = book.detailURL, !url.isEmpty {
-                keys.insert(url)
-            }
+            Self.insertBookshelfKeys(
+                title: book.title,
+                originalTitle: book.originalTitle,
+                author: book.author,
+                detailURL: book.detailURL,
+                into: &keys,
+                canonicalKeys: &canonicalKeys
+            )
         }
         bookshelfKeys = keys
+        canonicalBookshelfKeys = canonicalKeys
+    }
+
+    /// 从轻量书架身份投影更新匹配键集合，避免仅判断「已在书架」时执行完整书架补全。
+    func updateBookshelfKeys(from records: [BookshelfIdentityRecord]) {
+        var keys = Set<String>()
+        var canonicalKeys = Set<String>()
+        for record in records {
+            Self.insertBookshelfKeys(
+                title: record.title,
+                originalTitle: record.originalTitle,
+                author: record.author,
+                detailURL: ReadingDataHealth.detailURL(from: record.bookID),
+                into: &keys,
+                canonicalKeys: &canonicalKeys
+            )
+        }
+        bookshelfKeys = keys
+        canonicalBookshelfKeys = canonicalKeys
+    }
+
+    private static func insertBookshelfKeys(
+        title: String,
+        originalTitle: String?,
+        author rawAuthor: String,
+        detailURL: String?,
+        into keys: inout Set<String>,
+        canonicalKeys: inout Set<String>
+    ) {
+        let author = rawAuthor.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canonicalAuthor = TextMatchNormalizer.canonical(author)
+        // 用户改过书名后，搜索结果里的原书名仍要能识别为“已在书架”。
+        for candidateTitle in Set([title, originalTitle ?? title]) {
+            keys.insert(author.isEmpty || author == "未知作者" ? candidateTitle : "\(candidateTitle)-\(author)")
+            keys.insert(candidateTitle)
+            // 繁简归一后的派生键：搜索结果是繁体书名时也能识别为已在书架。
+            let canonicalTitle = TextMatchNormalizer.canonical(candidateTitle)
+            canonicalKeys.insert(canonicalAuthor.isEmpty || author == "未知作者" ? canonicalTitle : "\(canonicalTitle)-\(canonicalAuthor)")
+            canonicalKeys.insert(canonicalTitle)
+        }
+        if let url = detailURL, !url.isEmpty {
+            keys.insert(url)
+        }
     }
 
     /// 对标安卓 SearchViewModel.isInBookShelf(book):
@@ -769,9 +849,17 @@ final class SearchViewModel: ObservableObject {
     func isInBookshelf(_ item: SearchBookItem) -> Bool {
         let author = (item.author ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let nameAuthor = author.isEmpty ? item.bookName : "\(item.bookName)-\(author)"
-        return bookshelfKeys.contains(nameAuthor)
+        if bookshelfKeys.contains(nameAuthor)
             || bookshelfKeys.contains(item.bookName)
-            || bookshelfKeys.contains(item.detailUrl)
+            || bookshelfKeys.contains(item.detailUrl) {
+            return true
+        }
+        // 书架里存的是简体书名、搜索结果是繁体书名（或反过来）时，再用归一键比一次。
+        let canonicalName = TextMatchNormalizer.canonical(item.bookName)
+        let canonicalAuthor = TextMatchNormalizer.canonical(author)
+        let canonicalNameAuthor = canonicalAuthor.isEmpty ? canonicalName : "\(canonicalName)-\(canonicalAuthor)"
+        return canonicalBookshelfKeys.contains(canonicalNameAuthor)
+            || canonicalBookshelfKeys.contains(canonicalName)
     }
 
     // MARK: - Empty Result Auto-Expansion（对标安卓 SearchActivity.onSearchFinish alert）
@@ -899,6 +987,12 @@ final class SearchViewModel: ObservableObject {
             }
             pendingProgressReports = reports
         }
+        if isSearching, !isLoadingNextPage, !isResuming,
+           activeResultPage == 1, results.isEmpty,
+           pendingProgressItems?.isEmpty == false {
+            flushPendingProgress(sessionID: sessionID)
+            return
+        }
         let elapsed = Date().timeIntervalSince(lastProgressFlushAt)
         if elapsed >= progressUpdateInterval {
             flushPendingProgress(sessionID: sessionID)
@@ -909,11 +1003,16 @@ final class SearchViewModel: ObservableObject {
 
     private func scheduleProgressFlush(after delay: TimeInterval, sessionID: Int) {
         guard progressFlushTask == nil else { return }
+        let operationID = activeOperationID
         progressFlushTask = Task { [weak self] in
             let nanoseconds = UInt64(max(0, delay) * 1_000_000_000)
             try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
-                self?.flushPendingProgress(sessionID: sessionID)
+                guard !Task.isCancelled,
+                      let self,
+                      self.isCurrentSearchOperation(sessionID, operationID: operationID) else { return }
+                self.flushPendingProgress(sessionID: sessionID)
             }
         }
     }

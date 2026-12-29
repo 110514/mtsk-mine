@@ -12,6 +12,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 struct VoicePackManagerView: View {
+    @EnvironmentObject private var container: DependencyContainer
     @ObservedObject var store: TTSProfileStore
     @ObservedObject var importCoordinator: VoicePackImportCoordinator
     @ObservedObject var sessionStore: ReadAloudSessionStore
@@ -114,12 +115,13 @@ struct VoicePackManagerView: View {
                 importedPacksSection
             }
         }
+        .appSettingsSurface()
         .navigationTitle("朗读语音包")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            let exportable = packs.filter { !$0.isOfficial && $0.kind != .system && $0.kind != .localModel }
-            if !exportable.isEmpty {
-                ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                let exportable = packs.filter { !$0.isOfficial && $0.kind != .system && $0.kind != .localModel }
+                if !exportable.isEmpty {
                     Menu {
                         Button("导出全部为红笺语音包 (.json)") {
                             exportProfiles(exportable, format: .mtskVoicePack)
@@ -181,7 +183,11 @@ struct VoicePackManagerView: View {
     private func applyActionPresentation<Content: View>(to content: Content) -> some View {
         content
             .sheet(item: $loginSheetProfile) { target in
-                VoicePackLoginSheet(profile: target)
+                VoicePackLoginSheet(
+                    profile: target,
+                    service: container.legadoAccessActionService,
+                    store: store
+                )
             }
             .sheet(item: $consentPromptProfile, onDismiss: {
                 let action = pendingAfterConsentAction
@@ -358,7 +364,7 @@ struct VoicePackManagerView: View {
                     if pack.kind == .httpTTS, let httpRule = pack.voicePackConfig?.httpRule,
                        (!httpRule.parseLoginUIFields().isEmpty || !(httpRule.loginUrl ?? "").isEmpty) {
                         Button {
-                            loginSheetProfile = pack
+                            withConsent(pack) { loginSheetProfile = $0 }
                         } label: {
                             Label("账号 / 登录凭据", systemImage: "person.badge.key")
                         }
@@ -395,21 +401,43 @@ struct VoicePackManagerView: View {
                 .accessibilityLabel("语音包操作 \(pack.name)")
             }
 
-            if let options = pack.voicePackConfig?.availableVoices, !options.isEmpty {
+            if pack.kind == .httpTTS,
+               let loginOptions = pack.voicePackConfig?.httpRule?.loginUIVoiceOptions,
+               !loginOptions.isEmpty {
+                loginUIVoicePicker(for: pack, options: loginOptions)
+            } else if let config = pack.voicePackConfig, config.supportsVoiceSelection {
                 Picker("音色", selection: Binding(
-                    get: { pack.voice.isEmpty ? (options.first?.id ?? "") : pack.voice },
+                    get: { pack.voice.isEmpty ? (config.availableVoices.first?.id ?? "") : pack.voice },
                     set: { newVoice in
                         var updated = pack
                         updated.voice = newVoice
                         store.updateVoicePackProfile(updated)
                     }
                 )) {
-                    ForEach(options) { option in
+                    ForEach(config.availableVoices) { option in
                         Text(option.name).tag(option.id)
                     }
                 }
                 .pickerStyle(.menu)
                 .font(.caption)
+            } else if let config = pack.voicePackConfig, !config.availableVoices.isEmpty {
+                Text("当前规则音色固定，不支持切换音色")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            // 含 loginUi / 登录脚本的语音包（如 MiMo）：登录与选音色入口常驻在卡片上，
+            // 保存 Key 后也能随时重新打开选音色，不必再去「…」菜单里找。
+            if pack.kind == .httpTTS, let httpRule = pack.voicePackConfig?.httpRule,
+               (!httpRule.parseLoginUIFields().isEmpty || !(httpRule.loginUrl ?? "").isEmpty) {
+                Button {
+                    withConsent(pack) { loginSheetProfile = $0 }
+                } label: {
+                    Label("账号 / 选择音色", systemImage: "person.badge.key")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
 
             if let status = testStatusByID[pack.id] {
@@ -531,32 +559,60 @@ struct VoicePackManagerView: View {
         return types
     }
 
-    private func activatePack(_ pack: TTSProviderProfile) {
+    @ViewBuilder
+    private func loginUIVoicePicker(for pack: TTSProviderProfile, options: [LegadoLoginUIVoiceOption]) -> some View {
+        Picker("音色", selection: Binding(
+            get: {
+                let current = store.profiles.first(where: { $0.id == pack.id }) ?? pack
+                return HTTPTTSProvider(profile: current).selectedLoginUIVoiceID() ?? options.first?.id ?? ""
+            },
+            set: { newVoice in
+                selectLoginUIVoice(newVoice, for: pack)
+            }
+        )) {
+            ForEach(options) { option in
+                Text(option.name).tag(option.id)
+            }
+        }
+        .pickerStyle(.menu)
+        .font(.caption)
+    }
+
+    private func selectLoginUIVoice(_ voiceID: String, for pack: TTSProviderProfile) {
+        Task { @MainActor in
+            do {
+                let provider = HTTPTTSProvider(profile: pack)
+                let label = try await provider.selectLoginUIVoiceSerialized(voiceID) ?? voiceID
+                var updated = store.profiles.first(where: { $0.id == pack.id }) ?? pack
+                guard updated.voice != label else { return }
+                updated.voice = label
+                store.updateVoicePackProfile(updated)
+            } catch {
+                statusBanner = error.localizedDescription
+            }
+        }
+    }
+
+    private func withConsent(_ pack: TTSProviderProfile, perform: @escaping (TTSProviderProfile) -> Void) {
         requireCustomThirdPartyAccess {
             if pack.kind.isCloudProvider && !consentStore.isGranted(for: pack) {
-                pendingAfterConsentAction = { consented in
-                    store.selectProfile(consented)
-                    statusBanner = String(localized: "已切换到「\(consented.name)」")
-                }
+                pendingAfterConsentAction = perform
                 consentPromptProfile = pack
-                return
+            } else {
+                perform(pack)
             }
-            store.selectProfile(pack)
-            statusBanner = String(localized: "已切换到「\(pack.name)」")
+        }
+    }
+
+    private func activatePack(_ pack: TTSProviderProfile) {
+        withConsent(pack) { selected in
+            store.selectProfile(selected)
+            statusBanner = String(localized: "已切换到「\(selected.name)」")
         }
     }
 
     private func runTestWithConsentGuard(_ pack: TTSProviderProfile) {
-        requireCustomThirdPartyAccess {
-            if pack.kind.isCloudProvider && !consentStore.isGranted(for: pack) {
-                pendingAfterConsentAction = { consented in
-                    runConnectionTest(consented)
-                }
-                consentPromptProfile = pack
-                return
-            }
-            runConnectionTest(pack)
-        }
+        withConsent(pack, perform: runConnectionTest)
     }
 
     private func runConnectionTest(_ pack: TTSProviderProfile) {

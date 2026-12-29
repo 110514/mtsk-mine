@@ -2,13 +2,13 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// 主题清单（`theme.json`）解析与校验。规则说明见 `docs/THEME_SCHEMA_V1.md`。
+/// 主题清单（`theme.json`）解析与校验。规则说明见 `docs/离线主题制作指南.md`。
 ///
 /// 校验是严格的：未知键、类型不对、超出范围都报错，并把所有问题一次性列出来，
 /// 每条带 JSON 路径。这样用 AI 生成主题时，把报错原样贴回去就能改对。
 enum ThemeManifest {
     static let fileName = "theme.json"
-    static let supportedSchemaVersion = 1
+    static let supportedSchemaVersion = 2
     /// 清单大小上限：正常主题不到 10 KB。
     static let maxBytes = 256 * 1024
 
@@ -59,23 +59,20 @@ enum ThemeManifest {
             throw LoadError.invalid([Issue(path: "$", message: "顶层必须是对象 {…}")])
         }
 
-        let known: Set<String> = ["schemaVersion", "id", "name", "author", "version", "description",
+        let schema: Int
+        switch root["schemaVersion"] {
+        case let number as NSNumber where !isBool(number) && [1.0, 2.0].contains(number.doubleValue):
+            schema = number.intValue
+        case let number as NSNumber where !isBool(number) && number.doubleValue > Double(supportedSchemaVersion):
+            throw LoadError.invalid([Issue(path: "schemaVersion", message: "请升级 App 后再导入，本机支持 V1 和 V2。")])
+        default:
+            throw LoadError.invalid([Issue(path: "schemaVersion", message: "必须是数字 1 或 2")])
+        }
+        var known: Set<String> = ["schemaVersion", "id", "name", "author", "version", "description",
                                   "base", "colors", "layout", "behavior", "tokens"]
+        if schema == 2 { known.formUnion(["preset", "presentationDefaults", "components"]) }
         for key in root.keys.sorted() where !known.contains(key) {
             issues.append(Issue(path: key, message: "未知字段（允许的字段：\(known.sorted().joined(separator: ", "))）"))
-        }
-
-        // schemaVersion 先单独判断：版本不对时后面的报错没有意义。
-        switch root["schemaVersion"] {
-        case let number as NSNumber where !isBool(number) && number.doubleValue == Double(supportedSchemaVersion):
-            break
-        case let number as NSNumber where !isBool(number) && number.doubleValue > Double(supportedSchemaVersion):
-            throw LoadError.invalid([Issue(path: "schemaVersion",
-                                           message: "主题需要更新版本的 App（本机支持到 \(supportedSchemaVersion)）")])
-        case nil:
-            issues.append(Issue(path: "schemaVersion", message: "缺少，必须写 \(supportedSchemaVersion)"))
-        default:
-            issues.append(Issue(path: "schemaVersion", message: "必须是数字 \(supportedSchemaVersion)"))
         }
 
         let id = requiredString(root, "id", &issues)
@@ -99,21 +96,56 @@ enum ThemeManifest {
             }
         }
 
+        var preset = AppTheme.builtin(base)
+        if schema == 2 {
+            if version?.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) == nil {
+                issues.append(Issue(path: "version", message: "请填写三段数字版本，如 1.0.0"))
+            }
+            if let value = root["preset"] {
+                guard let id = value as? String,
+                      let builtin = AppTheme.builtins.first(where: { $0.id == id && $0.base == base }) else {
+                    throw LoadError.invalid(issues + [Issue(path: "preset", message: "请选择与 base 匹配的内置主题 ID")])
+                }
+                preset = builtin
+            }
+        }
         let colors = parseColors(root["colors"], &issues)
-        var layout = AppSkinLayout.builtin(base)
-        parseLayout(root["layout"], into: &layout, &issues)
-        var behavior = AppSkinBehavior.builtin(base)
+        var layout = preset.layout
+        parseLayout(root["layout"], schema: schema, into: &layout, &issues)
+        var behavior = preset.behavior
         parseBehavior(root["behavior"], into: &behavior, &issues)
-        var tokens = AppSkinTokens.builtin(base)
+        var tokens = preset.tokens
         parseTokens(root["tokens"], into: &tokens, &issues)
+        var presentation = preset.presentationDefaults
+        if schema == 2, let defaults = root["presentationDefaults"] {
+            parsePresentation(defaults, into: &presentation, &issues)
+        }
+        var actionOrder = ThemeDetailAction.templateOrder(for: layout.bookDetail)
+        if schema == 2, let components = root["components"] {
+            let required = actionOrder.map(\.rawValue)
+            if let fields = components as? [String: Any], fields.count == 1,
+               let actions = fields["detailActions"] as? [String: Any], actions.count == 1,
+               let order = actions["order"] as? [String], order.count == required.count,
+               Set(order) == Set(required) {
+                actionOrder = order.compactMap(ThemeDetailAction.init(rawValue:))
+            } else {
+                issues.append(Issue(path: "components.detailActions.order",
+                                    message: "仅支持详情操作排序，须各包含一次 " + required.joined(separator: "、")))
+            }
+        }
 
         guard issues.isEmpty, let id, let name else { throw LoadError.invalid(issues) }
 
         let theme = AppTheme(
             id: id, title: name, base: base,
-            palette: AppSkinPalette(base: .builtin(base),
+            palette: AppSkinPalette(base: preset.palette,
                                     overrides: AppSkinPalette.expandingInkLinks(colors, base: base)),
-            layout: layout, behavior: behavior, tokens: tokens
+            layout: layout, behavior: behavior, tokens: tokens,
+            presentationDefaults: presentation,
+            requiredFeature: preset.requiredFeature ?? (AppSkinLayout.keyPaths.values.contains {
+                !layout[keyPath: $0].isPublic
+            } ? .premiumThemes : nil),
+            presetID: preset.id, detailActionOrder: actionOrder
         )
         return (Summary(id: id, name: name, author: author, version: version, summary: summary, base: base), theme)
     }
@@ -203,10 +235,45 @@ enum ThemeManifest {
         )
     }
 
-    private static func parseLayout(_ value: Any?, into layout: inout AppSkinLayout, _ issues: inout [Issue]) {
+    static func variants(for key: String, schema: Int) -> [AppSkinVariant] {
+        guard schema == 2 else { return [.classic, .ink] }
+        switch key {
+        case "bookDetail", "discoverTabs", "shelfCover": return [.classic, .ink, .dengxia, .yelan]
+        case "catalog": return [.classic, .ink, .dengxia]
+        default: return [.classic, .ink]
+        }
+    }
+
+    private static func parsePresentation(_ value: Any, into defaults: inout ThemePresentationDefaults,
+                                          _ issues: inout [Issue]) {
+        guard let dict = value as? [String: Any] else {
+            issues.append(Issue(path: "presentationDefaults", message: "必须是对象"))
+            return
+        }
+        for (key, raw) in dict {
+            let path = "presentationDefaults.\(key)"
+            switch key {
+            case "discoverDisplayMode":
+                if let mode = DiscoverDisplayMode(rawValue: raw as? String ?? "") {
+                    defaults.discoverDisplayMode = mode
+                } else { issues.append(Issue(path: path, message: "请选择 list 或 curated")) }
+            case "showsBookshelfResumeCard":
+                if let flag = raw as? NSNumber, isBool(flag) {
+                    defaults.showsBookshelfResumeCard = flag.boolValue
+                } else { issues.append(Issue(path: path, message: "必须是 true 或 false")) }
+            case "bookshelfSortPlacement":
+                if let placement = BookshelfHeaderSortPlacement(rawValue: raw as? String ?? "") {
+                    defaults.bookshelfSortPlacement = placement
+                } else { issues.append(Issue(path: path, message: "请选择 settingsOnly 或 header")) }
+            default: issues.append(Issue(path: path, message: "未知的展示偏好"))
+            }
+        }
+    }
+
+    private static func parseLayout(_ value: Any?, schema: Int, into layout: inout AppSkinLayout, _ issues: inout [Issue]) {
         guard let value else { return }
         guard let dict = value as? [String: Any] else {
-            issues.append(Issue(path: "layout", message: "必须是对象 {\"组件族\": \"classic\" | \"ink\"}"))
+            issues.append(Issue(path: "layout", message: "必须是按组件族指定布局的对象，例如 {\"catalog\": \"classic\"}"))
             return
         }
         for key in dict.keys.sorted() {
@@ -215,8 +282,9 @@ enum ThemeManifest {
                 issues.append(Issue(path: path, message: "未知组件族\(suggestion(for: key, in: AppSkinLayout.keyPaths.keys))"))
                 continue
             }
-            guard let raw = dict[key] as? String, let variant = AppSkinVariant(rawValue: raw), variant.isPublic else {
-                issues.append(Issue(path: path, message: "必须是 \"classic\"（经典香色样式）或 \"ink\"（纸墨样式）"))
+            let allowed = variants(for: key, schema: schema)
+            guard let raw = dict[key] as? String, let variant = AppSkinVariant(rawValue: raw), allowed.contains(variant) else {
+                issues.append(Issue(path: path, message: "可选值为 " + allowed.map(\.rawValue).joined(separator: " / ")))
                 continue
             }
             layout[keyPath: keyPath] = variant

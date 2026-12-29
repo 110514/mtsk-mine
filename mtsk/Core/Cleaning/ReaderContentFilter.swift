@@ -19,20 +19,61 @@ import Foundation
 struct ReaderFilterBookScope: Codable, Hashable, Sendable {
     let key: String
     let title: String
+    /// 旧版匹配文本（未做繁简归一）按同一本书算出的 key。只存在于运行期构造的范围，不编码进规则；
+    /// 用于让升级前按繁体书名保存的「本书范围」规则继续命中。
+    private var legacyKey: String? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case key
+        case title
+    }
 
     fileprivate init(key: String, title: String) {
         self.key = key
         self.title = title
+        self.legacyKey = nil
     }
 
     init?(sourceID: String, context: [String: String]) {
         title = (context["bookName"] ?? context["name"] ?? context["title"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let author = normalizedBookMatchText(context["author"])
         if !title.isEmpty, !author.isEmpty {
-            key = "book-" + ReaderContentFingerprint.make(for: [normalizedBookMatchText(title), author].joined(separator: "\u{1f}"))
+            let currentKey = "book-" + ReaderContentFingerprint.make(for: [normalizedBookMatchText(title), author].joined(separator: "\u{1f}"))
+            let legacyAuthor = Self.legacyMatchText(context["author"])
+            let previousKey = "book-" + ReaderContentFingerprint.make(for: [Self.legacyMatchText(title), legacyAuthor].joined(separator: "\u{1f}"))
+            key = currentKey
+            legacyKey = previousKey == currentKey ? nil : previousKey
         } else if let url = context["bookUrl"], !url.isEmpty {
             key = "url-" + ReaderContentFingerprint.make(for: [sourceID, normalizedChapterURLMatchText(url)].joined(separator: "\u{1f}"))
+            legacyKey = nil
         } else { return nil }
+    }
+
+    /// 规则的 bookScope 是否覆盖当前书籍范围（规则没有 bookScope 即全局规则）。
+    func matches(ruleScope: ReaderFilterBookScope?) -> Bool {
+        guard let ruleScope else { return true }
+        if ruleScope.key == key { return true }
+        if let legacyKey, ruleScope.key == legacyKey { return true }
+        return false
+    }
+
+    static func == (lhs: ReaderFilterBookScope, rhs: ReaderFilterBookScope) -> Bool {
+        lhs.key == rhs.key && lhs.title == rhs.title
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(key)
+        hasher.combine(title)
+    }
+
+    /// 旧版 `normalizedBookMatchText`：繁简归一之前的实现，只用于兼容旧 key。
+    private static func legacyMatchText(_ value: String?) -> String {
+        guard let value else { return "" }
+        return (value.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? value)
+            .lowercased()
+            .filter { character in
+                character.isLetter || character.isNumber
+            }
     }
 }
 
@@ -86,7 +127,7 @@ struct ReaderFilterConfig: Codable, Equatable, Sendable {
 
     func rulesVisible(from book: ReaderFilterBookScope?) -> [ReaderFilterRule] {
         guard let book else { return rules }
-        return rules.filter { $0.bookScope == nil || $0.bookScope?.key == book.key }
+        return rules.filter { book.matches(ruleScope: $0.bookScope) }
     }
 
     var isActive: Bool {
@@ -149,7 +190,7 @@ struct ReaderContentFilter: Sendable {
     func forBook(_ book: ReaderFilterBookScope?) -> Self {
         var result = self
         result.applicableRules = book.map { scope in
-            compiled.filter { $0.rule.bookScope == nil || $0.rule.bookScope?.key == scope.key }
+            compiled.filter { scope.matches(ruleScope: $0.rule.bookScope) }
         } ?? globalRules
         return result
     }
@@ -200,15 +241,103 @@ struct ReaderContentFilter: Sendable {
     /// `<img …>` 是行内图片标记，里面的 URL 含 `.`、`/` 等字符，任何规则都不能碰。
     private static let imageTag = try! NSRegularExpression(pattern: #"<img\b[^>]*>"#, options: [.caseInsensitive])
 
+    fileprivate struct OffsetEdit: Equatable, Sendable {
+        let range: NSRange
+        let replacementLength: Int
+    }
+
+    struct FilteredTextResult: Equatable, Sendable {
+        let text: String
+        let anchors: [String: Int]
+        fileprivate var edits: [[OffsetEdit]] = []
+
+        init(text: String, anchors: [String: Int]) {
+            self.text = text
+            self.anchors = anchors
+        }
+
+        var hasEdits: Bool { !edits.isEmpty }
+
+        func displayOffset(forSourceOffset offset: Int) -> Int {
+            let mapped = edits.reduce(offset) { position, change in
+                ReaderContentFilter.mapOffset(position, through: change)
+            }
+            return min(max(0, mapped), text.utf16.count)
+        }
+
+        func sourceOffset(forDisplayOffset offset: Int) -> Int {
+            edits.reversed().reduce(min(max(0, offset), text.utf16.count)) { position, change in
+                var delta = 0
+                for edit in change {
+                    let start = edit.range.location + delta
+                    if position < start { break }
+                    if position < start + edit.replacementLength { return edit.range.location }
+                    delta += edit.replacementLength - edit.range.length
+                }
+                return position - delta
+            }
+        }
+
+        func displayRange(forSourceRange range: NSRange) -> NSRange {
+            let start = displayOffset(forSourceOffset: range.location)
+            let end = displayOffset(forSourceOffset: NSMaxRange(range))
+            return NSRange(location: start, length: max(0, end - start))
+        }
+
+        func sourceRange(forDisplayRange range: NSRange) -> NSRange {
+            let start = sourceOffset(forDisplayOffset: range.location)
+            let end = sourceOffset(forDisplayOffset: NSMaxRange(range))
+            return NSRange(location: start, length: max(0, end - start))
+        }
+
+        func removing(utf16Range range: NSRange) -> FilteredTextResult {
+            let totalLength = text.utf16.count
+            guard range.location >= 0,
+                  range.length > 0,
+                  NSMaxRange(range) <= totalLength,
+                  range.length < totalLength else {
+                return self
+            }
+            let updatedText = (text as NSString).replacingCharacters(in: range, with: "")
+            let edit = [OffsetEdit(range: range, replacementLength: 0)]
+            var mappedAnchors = anchors
+            if !mappedAnchors.isEmpty {
+                ReaderContentFilter.mapUTF16Offsets(&mappedAnchors, through: edit, resultingLength: updatedText.utf16.count)
+                let maxValidOffset = max(0, updatedText.utf16.count - 1)
+                for (key, offset) in mappedAnchors {
+                    mappedAnchors[key] = min(max(0, offset), maxValidOffset)
+                }
+            }
+            var result = FilteredTextResult(text: updatedText, anchors: mappedAnchors)
+            result.edits = edits + [edit]
+            return result
+        }
+    }
+
     func apply(to text: String) -> String {
         applyReportingTimeouts(to: text).text
+    }
+
+    /// 过滤正文并同步将章节内 UTF-16 锚点映射为过滤后的显示偏移。
+    func apply(to text: String, mappingAnchors anchors: [String: Int]) -> FilteredTextResult {
+        guard isActive, !text.isEmpty else {
+            return FilteredTextResult(text: text, anchors: anchors)
+        }
+        let mutable = NSMutableAttributedString(string: text)
+        var mapped = anchors
+        var edits: [[OffsetEdit]] = []
+        _ = applyInPlace(to: mutable, mappingAnchors: &mapped) { edits.append($0) }
+        var result = FilteredTextResult(text: mutable.string, anchors: mapped)
+        result.edits = edits
+        return result
     }
 
     /// 同 `apply(to:)`，另外返回本次因超时被跳过的规则（规则编辑页的试一试用）。
     func applyReportingTimeouts(to text: String) -> (text: String, timedOutRuleIDs: Set<UUID>) {
         guard isActive, !text.isEmpty else { return (text, []) }
         let mutable = NSMutableAttributedString(string: text)
-        let timedOut = applyInPlace(to: mutable)
+        var emptyAnchors: [String: Int] = [:]
+        let timedOut = applyInPlace(to: mutable, mappingAnchors: &emptyAnchors)
         return (mutable.string, timedOut)
     }
 
@@ -222,16 +351,65 @@ struct ReaderContentFilter: Sendable {
     /// 就地修改：同一套编辑同时作用于文字和它的属性（行内图片、样式），两条路径结果一致。
     @discardableResult
     func applyInPlace(to mutable: NSMutableAttributedString) -> Set<UUID> {
+        var emptyAnchors: [String: Int] = [:]
+        return applyInPlace(to: mutable, mappingAnchors: &emptyAnchors)
+    }
+
+    @discardableResult
+    private func applyInPlace(
+        to mutable: NSMutableAttributedString,
+        mappingAnchors anchors: inout [String: Int],
+        recordEdits: (([OffsetEdit]) -> Void)? = nil
+    ) -> Set<UUID> {
         var timedOut: Set<UUID> = []
         for item in applicableRules where item.rule.scopeContent {
-            guard !applyRule(item, to: mutable) else { continue }
-            timedOut.insert(item.rule.id)
+            guard let edits = applyRuleRecordingEdits(item, to: mutable) else {
+                timedOut.insert(item.rule.id)
+                continue
+            }
+            if !edits.isEmpty {
+                recordEdits?(edits)
+                Self.mapUTF16Offsets(&anchors, through: edits, resultingLength: mutable.length)
+            }
         }
         if !removableUnits.isEmpty {
-            removePunctuation(from: mutable)
+            let removedRanges = removePunctuation(from: mutable)
+            if !removedRanges.isEmpty, recordEdits != nil || !anchors.isEmpty {
+                let edits = removedRanges.map { OffsetEdit(range: $0, replacementLength: 0) }
+                recordEdits?(edits)
+                Self.mapUTF16Offsets(&anchors, through: edits, resultingLength: mutable.length)
+            }
+        }
+        if !anchors.isEmpty {
+            let maxValidOffset = max(0, mutable.length - 1)
+            for (key, offset) in anchors {
+                anchors[key] = min(max(0, offset), maxValidOffset)
+            }
         }
         disableTimedOutRules(timedOut)
         return timedOut
+    }
+
+    private static func mapUTF16Offsets(
+        _ anchors: inout [String: Int],
+        through edits: [OffsetEdit],
+        resultingLength: Int
+    ) {
+        for (key, offset) in anchors {
+            anchors[key] = min(max(0, mapOffset(offset, through: edits)), resultingLength)
+        }
+    }
+
+    /// Edits are in ascending order and their ranges refer to the text before that rule.
+    private static func mapOffset(_ offset: Int, through edits: [OffsetEdit]) -> Int {
+        var delta = 0
+        for edit in edits {
+            if offset < edit.range.location { break }
+            if edit.range.length == 0, offset == edit.range.location { break }
+            if offset < NSMaxRange(edit.range) { return edit.range.location + delta }
+            delta += edit.replacementLength - edit.range.length
+        }
+        return offset + delta
     }
 
     /// One catalog pass skips a timed-out rule for the rest of the rows.
@@ -270,8 +448,16 @@ struct ReaderContentFilter: Sendable {
 
     /// - Returns: false 表示这条正则超时，本次未做任何修改。
     private func applyRule(_ item: CompiledRule, to mutable: NSMutableAttributedString) -> Bool {
+        applyRuleRecordingEdits(item, to: mutable) != nil
+    }
+
+    /// - Returns: `nil` 表示这条正则超时（未修改正文）；否则返回正向不重叠编辑记录。
+    private func applyRuleRecordingEdits(
+        _ item: CompiledRule,
+        to mutable: NSMutableAttributedString
+    ) -> [OffsetEdit]? {
         let string = mutable.string as NSString
-        guard string.length > 0 else { return true }
+        guard string.length > 0 else { return [] }
         let protected = protectedRanges(in: string)
         var edits: [(range: NSRange, replacement: String)] = []
 
@@ -295,7 +481,7 @@ struct ReaderContentFilter: Sendable {
                     for: match, in: source, offset: 0, template: item.rule.replacement
                 )))
             }
-            if timedOut { return false }
+            if timedOut { return nil }
         } else {
             var searchRange = NSRange(location: 0, length: string.length)
             while searchRange.length > 0 {
@@ -313,12 +499,13 @@ struct ReaderContentFilter: Sendable {
         for edit in edits.reversed() {
             mutable.replaceCharacters(in: edit.range, with: edit.replacement)
         }
-        return true
+        return edits.map { OffsetEdit(range: $0.range, replacementLength: $0.replacement.utf16.count) }
     }
 
-    private func removePunctuation(from mutable: NSMutableAttributedString) {
+    @discardableResult
+    private func removePunctuation(from mutable: NSMutableAttributedString) -> [NSRange] {
         let string = mutable.string as NSString
-        guard string.length > 0 else { return }
+        guard string.length > 0 else { return [] }
         let protected = protectedRanges(in: string)
         var ranges: [NSRange] = []
         var index = 0
@@ -345,6 +532,7 @@ struct ReaderContentFilter: Sendable {
         for range in ranges.reversed() {
             mutable.deleteCharacters(in: range)
         }
+        return ranges
     }
 }
 
@@ -368,6 +556,13 @@ enum ReaderFilterRuleCodec {
                 messages.append(String(localized: "跳过 \(invalidCount) 条无效或超长规则。"))
             }
             return messages
+        }
+
+        /// 一次多选多份替换规则文件时合并成一个预览：规则拼接，跳过计数求和。
+        static func merged(_ previews: [ImportPreview]) -> ImportPreview {
+            ImportPreview(rules: previews.flatMap(\.rules),
+                          unsupportedScriptCount: previews.reduce(0) { $0 + $1.unsupportedScriptCount },
+                          invalidCount: previews.reduce(0) { $0 + $1.invalidCount })
         }
     }
 

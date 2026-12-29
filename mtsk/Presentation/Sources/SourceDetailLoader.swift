@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Navigation can resolve an alias even before either source list has been opened.
+/// 发现页直接显示所选书源。恢复导航时可能只有别名，此时再从仓库加载。
 struct SourceDetailLoader: View {
     let alias: String
     let library: SourceLibraryViewModel
@@ -8,10 +8,18 @@ struct SourceDetailLoader: View {
     @State private var model: SourceDetailViewModel?
     @State private var message: String?
 
+    init(alias: String, library: SourceLibraryViewModel, initialSource: StoredSource?) {
+        self.alias = alias
+        self.library = library
+        if let initialSource, initialSource.alias == alias {
+            _model = State(initialValue: library.makeSourceDetailViewModel(source: initialSource))
+        }
+    }
+
     var body: some View {
         Group {
             if let model {
-                SourceDetailView(viewModel: model)
+                SourceDetailView(viewModel: model, library: library)
             } else if let message {
                 Text(message).foregroundStyle(.secondary).padding()
             } else {
@@ -19,7 +27,7 @@ struct SourceDetailLoader: View {
             }
         }
         .task(id: alias) {
-            model = nil
+            guard model == nil else { return }
             message = nil
             do {
                 guard let source = try await container.sourceRepository.fetchSource(alias: alias) else {

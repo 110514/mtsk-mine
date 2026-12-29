@@ -8,6 +8,8 @@
 import Foundation
 #if canImport(UIKit)
 import UIKit
+#else
+import ImageIO
 #endif
 
 enum RemoteCoverPayload: Sendable {
@@ -85,6 +87,7 @@ enum RemoteCoverPipeline {
 
 struct BookCoverCandidate: Identifiable, Hashable, Sendable {
     let id: String
+    let item: SearchBookItem
     let sourceID: String
     let sourceName: String
     let sourceType: String?
@@ -103,7 +106,6 @@ struct CoverCandidateSearchProgress: Equatable, Sendable {
 }
 
 struct CoverCandidateSearchUpdate: Sendable {
-    let candidates: [BookCoverCandidate]
     let rawItems: [SearchBookItem]
     let responseTimes: [String: Int]
     let progress: CoverCandidateSearchProgress
@@ -154,7 +156,7 @@ struct SearchBookCoversUseCase: Sendable {
 
     static func defaultIncludeDifferentAuthor(author: String?, sourceType: String?) -> Bool {
         if isUnknownAuthor(author) { return true }
-        return sourceType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "audio"
+        return BookSourceKind(stringValue: sourceType) == .audio
     }
 
     static func coverDeduplicationKey(sourceID: String, strippedURL: String) -> String {
@@ -177,6 +179,7 @@ struct SearchBookCoversUseCase: Sendable {
         currentSourceID: String = "",
         currentCoverURL: String? = nil,
         includeDifferentAuthor: Bool,
+        requiresCover: Bool = true,
         responseTimes: [String: Int] = [:],
         scoreStore: SourceScoreStore = .shared
     ) -> [BookCoverCandidate] {
@@ -207,22 +210,37 @@ struct SearchBookCoversUseCase: Sendable {
             if !currentSourceID.isEmpty, item.sourceID == currentSourceID {
                 return nil
             }
-            guard let rawCover = item.cover?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawCover.isEmpty,
-                  !AudiobookCoverView.isPlaceholderCoverURL(rawCover) else {
-                return nil
-            }
+            let validCover: (raw: String, normalized: String)? = {
+                guard let candidateRaw = item.cover?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !candidateRaw.isEmpty,
+                      !AudiobookCoverView.isPlaceholderCoverURL(candidateRaw) else {
+                    return nil
+                }
+                let candidateNormalized = CoverRequestReference.strippedURL(candidateRaw)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !candidateNormalized.isEmpty,
+                      !AudiobookCoverView.isPlaceholderCoverURL(candidateNormalized) else {
+                    return nil
+                }
+                return (candidateRaw, candidateNormalized)
+            }()
 
-            let normalizedCover = CoverRequestReference.strippedURL(rawCover)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !normalizedCover.isEmpty,
-                  !AudiobookCoverView.isPlaceholderCoverURL(normalizedCover) else {
-                return nil
-            }
-
-            let dedupeKey = coverDeduplicationKey(sourceID: item.sourceID, strippedURL: normalizedCover)
-            if let currentCoverDedupeKey, dedupeKey == currentCoverDedupeKey {
-                return nil
+            let rawCover: String
+            let normalizedCover: String
+            let dedupeKey: String
+            if requiresCover {
+                guard let validCover else { return nil }
+                let coverKey = coverDeduplicationKey(sourceID: item.sourceID, strippedURL: validCover.normalized)
+                if let currentCoverDedupeKey, coverKey == currentCoverDedupeKey {
+                    return nil
+                }
+                rawCover = validCover.raw
+                normalizedCover = validCover.normalized
+                dedupeKey = coverKey
+            } else {
+                rawCover = validCover?.raw ?? ""
+                normalizedCover = validCover?.normalized ?? ""
+                dedupeKey = "book::\(item.sourceID)::\(item.detailUrl)"
             }
 
             let candidateTitle = normalizedBookMatchText(item.bookName)
@@ -257,6 +275,7 @@ struct SearchBookCoversUseCase: Sendable {
 
             let itemType = item.sourceType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let typeScore = (preferredType?.isEmpty == false && itemType == preferredType) ? 5 : 0
+            let introBonus = (!requiresCover && item.desc?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? 4 : 0
             let sourceScore = scoreStore.sourceScore(origin: item.sourceID)
 
             return RankedItem(
@@ -264,7 +283,7 @@ struct SearchBookCoversUseCase: Sendable {
                 rawCover: rawCover,
                 normalizedCover: normalizedCover,
                 dedupeKey: dedupeKey,
-                matchScore: titleScore + authorScore + typeScore,
+                matchScore: titleScore + authorScore + typeScore + introBonus,
                 sourceScore: sourceScore
             )
         }
@@ -283,6 +302,7 @@ struct SearchBookCoversUseCase: Sendable {
             output.append(
                 BookCoverCandidate(
                     id: "\(entry.item.sourceID)::\(entry.dedupeKey)",
+                    item: entry.item,
                     sourceID: entry.item.sourceID,
                     sourceName: entry.item.sourceName,
                     sourceType: entry.item.sourceType,
@@ -302,11 +322,7 @@ struct SearchBookCoversUseCase: Sendable {
 
     func searchCandidates(
         keyword: String,
-        author: String?,
         currentSourceID: String,
-        currentCoverURL: String? = nil,
-        preferredSourceType: String? = nil,
-        includeDifferentAuthor: Bool,
         scope: SearchScope = .all,
         onUpdate: @escaping @Sendable (CoverCandidateSearchUpdate) async -> Void
     ) async throws -> CoverCandidateSearchUpdate {
@@ -315,15 +331,7 @@ struct SearchBookCoversUseCase: Sendable {
             throw SearchBookCoverError.emptyKeyword
         }
 
-        let observer = CoverSearchObserver(
-            preferredTitle: trimmed,
-            preferredAuthor: author,
-            preferredSourceType: preferredSourceType,
-            currentSourceID: currentSourceID,
-            currentCoverURL: currentCoverURL,
-            includeDifferentAuthor: includeDifferentAuthor,
-            onUpdate: onUpdate
-        )
+        let observer = CoverSearchObserver(onUpdate: onUpdate)
 
         let excluding: Set<String> = currentSourceID.isEmpty ? [] : [currentSourceID]
         let response = try await searchBooksUseCase.execute(
@@ -336,20 +344,9 @@ struct SearchBookCoversUseCase: Sendable {
         )
 
         let times = Self.extractResponseTimes(from: response.sourceReports)
-        let candidates = Self.makeCoverCandidates(
-            from: response.rawItems,
-            preferredTitle: trimmed,
-            preferredAuthor: author,
-            preferredSourceType: preferredSourceType,
-            currentSourceID: currentSourceID,
-            currentCoverURL: currentCoverURL,
-            includeDifferentAuthor: includeDifferentAuthor,
-            responseTimes: times
-        )
         let targetCount = max(response.targetSourceCount, await observer.targetSourceCount)
         let completedCount = max(response.sourceReports.count, targetCount > 0 ? await observer.completedCount : 0)
         return CoverCandidateSearchUpdate(
-            candidates: candidates,
             rawItems: response.rawItems,
             responseTimes: times,
             progress: CoverCandidateSearchProgress(completedSources: completedCount, totalSources: targetCount)
@@ -362,6 +359,7 @@ struct SearchBookCoversUseCase: Sendable {
         targetSize: CGSize,
         scale: CGFloat
     ) async -> UIImage? {
+        guard !candidate.rawCoverURL.isEmpty else { return nil }
         guard let payload = await RemoteCoverPipeline.resolveCoverPayload(
             sourceID: candidate.sourceID,
             rawCoverURL: candidate.rawCoverURL,
@@ -373,13 +371,17 @@ struct SearchBookCoversUseCase: Sendable {
         }
         switch payload {
         case .cachedFile(let path, let cacheSalt):
-            return await DisplayImageDecoder.shared.image(
+            let image = await DisplayImageDecoder.shared.image(
                 contentsOfFile: path,
                 identity: candidate.sourceID + "|" + (cacheSalt ?? ""),
                 size: targetSize,
                 scale: scale,
                 rejectsPlaceholder: true
             )
+            if image == nil, !Task.isCancelled {
+                await coverStore.discardUndecodableCover(atPath: path)
+            }
+            return image
         case .data(let data, let cacheSalt):
             return await DisplayImageDecoder.shared.image(
                 data: data,
@@ -392,7 +394,7 @@ struct SearchBookCoversUseCase: Sendable {
     }
     #endif
 
-    /// 下载、过滤「暂无封面」等低反差占位图，并压缩为标准 JPEG 封面字节。
+    /// 下载并校验图片有效性及「暂无封面」等低反差占位图，返回原始字节；JPEG 压缩交由写入路径的 `BookCoverImage.prepare` 执行一次。
     func downloadValidatedCoverData(for candidate: BookCoverCandidate) async throws -> Data {
         guard let payload = await RemoteCoverPipeline.resolveCoverPayload(
             sourceID: candidate.sourceID,
@@ -406,9 +408,11 @@ struct SearchBookCoversUseCase: Sendable {
 
         let rawData: Data
         let cacheSalt: String?
+        var cachedFilePath: String?
         switch payload {
         case .cachedFile(let path, let salt):
             cacheSalt = salt
+            cachedFilePath = path
             do {
                 rawData = try await Task.detached(priority: .userInitiated) {
                     try Data(contentsOf: URL(fileURLWithPath: path))
@@ -421,6 +425,10 @@ struct SearchBookCoversUseCase: Sendable {
             rawData = data
         }
 
+        guard rawData.count <= 20 * 1024 * 1024 else {
+            throw SearchBookCoverError.invalidOrPlaceholderCover
+        }
+
         #if canImport(UIKit)
         let validatedImage = await DisplayImageDecoder.shared.image(
             data: rawData,
@@ -431,17 +439,22 @@ struct SearchBookCoversUseCase: Sendable {
             rejectsPlaceholder: true
         )
         guard validatedImage != nil else {
+            // 校验不过的缓存文件是坏图：删 + 负缓存，不反复校验同一文件。
+            if let cachedFilePath {
+                await coverStore.discardUndecodableCover(atPath: cachedFilePath)
+            }
+            throw SearchBookCoverError.invalidOrPlaceholderCover
+        }
+        #else
+        guard CGImageSourceCreateWithData(rawData as CFData, nil) != nil else {
+            if let cachedFilePath {
+                await coverStore.discardUndecodableCover(atPath: cachedFilePath)
+            }
             throw SearchBookCoverError.invalidOrPlaceholderCover
         }
         #endif
 
-        do {
-            return try await Task.detached(priority: .userInitiated) {
-                try BookCoverImage.prepare(rawData)
-            }.value
-        } catch {
-            throw SearchBookCoverError.invalidOrPlaceholderCover
-        }
+        return rawData
     }
 
     private static func extractResponseTimes(from reports: [SourceRunReport]) -> [String: Int] {
@@ -454,32 +467,12 @@ struct SearchBookCoversUseCase: Sendable {
     }
 
     private actor CoverSearchObserver: SearchProgressObserver {
-        private let preferredTitle: String
-        private let preferredAuthor: String?
-        private let preferredSourceType: String?
-        private let currentSourceID: String
-        private let currentCoverURL: String?
-        private let includeDifferentAuthor: Bool
         private let onUpdate: @Sendable (CoverCandidateSearchUpdate) async -> Void
 
         private(set) var targetSourceCount = 0
         private(set) var completedCount = 0
 
-        init(
-            preferredTitle: String,
-            preferredAuthor: String?,
-            preferredSourceType: String?,
-            currentSourceID: String,
-            currentCoverURL: String?,
-            includeDifferentAuthor: Bool,
-            onUpdate: @escaping @Sendable (CoverCandidateSearchUpdate) async -> Void
-        ) {
-            self.preferredTitle = preferredTitle
-            self.preferredAuthor = preferredAuthor
-            self.preferredSourceType = preferredSourceType
-            self.currentSourceID = currentSourceID
-            self.currentCoverURL = currentCoverURL
-            self.includeDifferentAuthor = includeDifferentAuthor
+        init(onUpdate: @escaping @Sendable (CoverCandidateSearchUpdate) async -> Void) {
             self.onUpdate = onUpdate
         }
 
@@ -487,7 +480,6 @@ struct SearchBookCoversUseCase: Sendable {
             self.targetSourceCount = targetSourceCount
             await onUpdate(
                 CoverCandidateSearchUpdate(
-                    candidates: [],
                     rawItems: [],
                     responseTimes: [:],
                     progress: CoverCandidateSearchProgress(completedSources: 0, totalSources: targetSourceCount)
@@ -502,19 +494,8 @@ struct SearchBookCoversUseCase: Sendable {
         func searchProgressUpdated(_ items: [SearchBookItem], rawItems: [SearchBookItem], reports: [SourceRunReport]) async {
             completedCount = reports.count
             let times = SearchBookCoversUseCase.extractResponseTimes(from: reports)
-            let candidates = SearchBookCoversUseCase.makeCoverCandidates(
-                from: rawItems,
-                preferredTitle: preferredTitle,
-                preferredAuthor: preferredAuthor,
-                preferredSourceType: preferredSourceType,
-                currentSourceID: currentSourceID,
-                currentCoverURL: currentCoverURL,
-                includeDifferentAuthor: includeDifferentAuthor,
-                responseTimes: times
-            )
             await onUpdate(
                 CoverCandidateSearchUpdate(
-                    candidates: candidates,
                     rawItems: rawItems,
                     responseTimes: times,
                     progress: CoverCandidateSearchProgress(completedSources: reports.count, totalSources: targetSourceCount)

@@ -37,7 +37,7 @@ enum InkReader {
     static let pressSpring = Animation.spring(response: 0.28, dampingFraction: 0.72)
     static let selectSpring = Animation.spring(response: 0.36, dampingFraction: 0.78)
 
-    /// 底栏旧图片图标 → 新版 SF Symbols（文字、漫画、本地阅读器共用）。没有映射的回落到原图片。
+    /// 底栏旧图片图标 → 新版 SF Symbols（底栏图标解析的唯一入口：`ReaderBottomBar.Item.inkSymbol` 读取，文字、本地、漫画底栏共用）。没有映射的回落到原图片。
     static func symbol(forAsset asset: String) -> String? {
         switch asset {
         case "target_mulu", "target_mulu_hl": return "list.bullet"
@@ -45,25 +45,25 @@ enum InkReader {
         case "target_zihao", "target_zihao_hl": return "textformat.size"
         case "target_shuaxin", "target_shuaxin_hl": return "arrow.triangle.2.circlepath"
         case "target_fanye", "target_fanye_hl": return "book.pages"
+        case "target_back", "target_back_hl": return "chevron.left"
+        case "target_more", "target_more_hl": return "ellipsis"
+        case "target_shoucang", "target_shoucang_hl": return "bookmark"
         default: return nil
         }
     }
 }
 
 extension View {
-    /// 玻璃底：系统毛玻璃（随明暗）+ 纸色/墨色底 + 一圈极细高光 + 柔和投影。
-    /// 灯下不用毛玻璃：一张几乎不透明的纸，发丝描边，投影很淡。
-    func inkGlass<S: InsettableShape>(_ shape: S, shadow: Bool = true) -> some View {
+    /// 玻璃底：统一走全 App 的 `appGlass`（iOS 26 原生玻璃 / iOS 18–25 超薄材质 / 更低纯色）。
+    /// 灯下保留纸面：固定用不透明纸色底，不铺玻璃。
+    func inkGlass<S: InsettableShape>(_ shape: S) -> some View {
         let appearance = ReaderChromeAppearanceKind.active
-        return background {
-            ZStack {
-                if !appearance.usesOpaquePaperGlass { shape.fill(.ultraThinMaterial) }
-                shape.fill(InkReader.glassTint)
-                shape.strokeBorder(InkChrome.rim, lineWidth: appearance.glassRimWidth)
-            }
-            .shadow(color: .black.opacity(shadow ? appearance.glassShadowOpacity : 0),
-                    radius: appearance.glassShadowRadius, x: 0, y: appearance.glassShadowY)
-        }
+        return appGlass(
+            in: shape,
+            fallback: InkReader.glassTint,
+            opaqueFallback: InkReader.glassTint,
+            forceOpaque: appearance.usesOpaquePaperGlass
+        )
     }
 }
 
@@ -79,65 +79,6 @@ struct InkReaderPressStyle: ButtonStyle {
             .opacity(configuration.isPressed ? appearance.pressedOpacity : 1)
             .animation(reduceMotion ? nil : (configuration.isPressed ? .easeOut(duration: 0.08) : InkReader.pressSpring),
                        value: configuration.isPressed)
-    }
-}
-
-/// 新版面板里的分组卡片底。
-struct InkReaderSection<Content: View>: View {
-    var title: String?
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let title {
-                Text(title)
-                    .appChromeFont(size: 12.5, weight: .semibold)
-                    .foregroundStyle(InkReader.secondary)
-                    .padding(.leading, 4)
-            }
-            content
-        }
-    }
-}
-
-/// 新版分段控件（深色）：一条圆角轨道，选中段浮起一枚浅色滑块。
-struct InkReaderSegmented<Value: Hashable>: View {
-    let options: [(value: Value, title: String)]
-    let selection: Value
-    let onSelect: (Value) -> Void
-
-    @Namespace private var thumb
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        HStack(spacing: 0) {
-            ForEach(options, id: \.value) { option in
-                let isSelected = option.value == selection
-                Button {
-                    guard !isSelected else { return }
-                    AppHaptics.selection()
-                    withAnimation(reduceMotion ? nil : InkReader.selectSpring) { onSelect(option.value) }
-                } label: {
-                    Text(option.title)
-                        .appChromeFont(size: 14.5, weight: isSelected ? .semibold : .regular)
-                        .foregroundStyle(isSelected ? InkReader.text : InkReader.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background {
-                            if isSelected {
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                    .fill(InkReader.fillStrong)
-                                    .padding(3)
-                                    .matchedGeometryEffect(id: "thumb", in: thumb)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
-            }
-        }
-        .frame(height: 40)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(InkReader.fill))
     }
 }
 
@@ -158,110 +99,14 @@ struct InkPanelCardShell: ViewModifier {
     }
 }
 
-// MARK: - 微信读书式胶囊滑条
-
-/// 一整条圆角轨道，两端是小字标签（如「A … A」「小 … 大」），中间一枚白色圆钮写着当前值。
-/// `commitsOnRelease` 为真时拖动只更新圆钮上的显示，松手才写回绑定——字号、边距、行距
-/// 一改就要整章重新分页，逐帧写回会卡顿。
-struct InkCapsuleSlider: View {
-    @Binding var value: Double
-    let range: ClosedRange<Double>
-    var step: Double = 1
-    let leading: AnyView
-    let trailing: AnyView
-    /// 圆钮上的文字；nil 时显示当前数值。
-    var thumbTitle: String? = nil
-    var commitsOnRelease = true
-    var accessibilityLabel: String
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dragValue: Double?
-    private let height: CGFloat = 46
-    private let thumb: CGFloat = 40
-
-    private var shown: Double { dragValue ?? value }
-
-    var body: some View {
-        GeometryReader { proxy in
-            let usable = max(proxy.size.width - thumb - 6, 1)
-            let fraction = (min(max(shown, range.lowerBound), range.upperBound) - range.lowerBound)
-                / max(range.upperBound - range.lowerBound, 0.0001)
-            ZStack(alignment: .leading) {
-                Capsule(style: .continuous).fill(InkReader.fill)
-                HStack {
-                    leading
-                    Spacer()
-                    trailing
-                }
-                .foregroundStyle(InkReader.secondary)
-                .padding(.horizontal, 18)
-                Text(thumbTitle ?? "\(Int(shown.rounded()))")
-                    .appChromeFont(size: thumbTitle == nil ? 15 : 13, weight: .semibold)
-                    .monospacedDigit()
-                    .foregroundStyle(ReadingChromeStyle.onChrome(0.88))
-                    .frame(width: thumb, height: thumb)
-                    .background(Circle().fill(InkChrome.thumb))
-                    .shadow(color: .black.opacity(0.12), radius: 5, x: 0, y: 2)
-                    .scaleEffect(dragValue == nil || reduceMotion ? 1 : 1.08)
-                    .offset(x: 3 + usable * fraction)
-                    .animation(reduceMotion ? nil : InkReader.pressSpring, value: dragValue == nil)
-            }
-            .contentShape(Capsule())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { gesture in
-                        let raw = range.lowerBound + Double((gesture.location.x - thumb / 2 - 3) / usable)
-                            * (range.upperBound - range.lowerBound)
-                        let stepped = InkSliderValuePolicy.stepped(raw, in: range, step: step)
-                        if stepped != dragValue { AppHaptics.selection() }
-                        dragValue = stepped
-                        if !commitsOnRelease { value = stepped }
-                    }
-                    .onEnded { _ in
-                        if let dragValue, dragValue != value { value = dragValue }
-                        dragValue = nil
-                    }
-            )
-        }
-        .frame(height: height)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityLabel)
-        .accessibilityValue("\(Int(value.rounded()))")
-        .accessibilityAdjustableAction { direction in
-            switch direction {
-            case .increment: value = InkSliderValuePolicy.stepped(value + step, in: range, step: step)
-            case .decrement: value = InkSliderValuePolicy.stepped(value - step, in: range, step: step)
-            @unknown default: break
-            }
-        }
-    }
-}
-
-/// Clamp after snapping too: fractional steps can otherwise round past an endpoint.
-enum InkSliderValuePolicy {
-    static func stepped(_ raw: Double, in range: ClosedRange<Double>, step: Double) -> Double {
-        let clamped = ReaderTypographyLimits.clamped(raw, to: range)
-        guard step.isFinite, step > 0 else { return clamped }
-        let snapped = range.lowerBound + ((clamped - range.lowerBound) / step).rounded() * step
-        return ReaderTypographyLimits.clamped(snapped, to: range)
-    }
-}
-
-extension InkChrome {
-    /// 胶囊滑条的圆钮：浅色主题纯白、深色主题浅墨灰。
-    static let thumb = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(white: 0.32, alpha: 1)
-            : .white
-    })
-}
-
-/// 新版阅读器底栏里的一个纯图标按钮（微信读书式，无文字）；选中时朱砂色。
+/// 新版阅读器底栏按钮（图标 + 下方文字标签，向香色闺阁靠齐）；选中时高亮。
 struct InkReaderBarIcon: View {
     let systemImage: String?
     var text: String? = nil
     let accessibilityLabel: String
     let isSelected: Bool
+    /// 可选的自定义无障碍标识；不传时沿用按钮名（与经典底栏一致，UI 测试按「设置」「目录」查找）。
+    var accessibilityID: String? = nil
     let action: () -> Void
 
     var body: some View {
@@ -269,15 +114,22 @@ struct InkReaderBarIcon: View {
             AppHaptics.light()
             action()
         } label: {
-            Group {
-                if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.system(size: ReaderChromeAppearanceKind.active.barIconSize,
-                                      weight: ReaderChromeAppearanceKind.active.barIconWeight))
-                } else if let text {
-                    Text(text)
-                        .appChromeFont(size: 25, weight: .regular)
+            VStack(spacing: 3) {
+                Group {
+                    if let systemImage {
+                        Image(systemName: systemImage)
+                            .font(.system(size: min(ReaderChromeAppearanceKind.active.barIconSize, 19),
+                                          weight: isSelected ? .semibold : ReaderChromeAppearanceKind.active.barIconWeight))
+                    } else if let text {
+                        Text(text)
+                            .appChromeFont(size: 19, weight: isSelected ? .semibold : .medium)
+                    }
                 }
+                .frame(height: 22)
+
+                Text(accessibilityLabel)
+                    .appChromeFont(size: 11, weight: isSelected ? .semibold : .regular)
+                    .lineLimit(1)
             }
             .foregroundStyle(isSelected ? InkReader.accent : ReadingChromeStyle.onChrome(0.78))
             .frame(maxWidth: .infinity, minHeight: 50)
@@ -285,8 +137,8 @@ struct InkReaderBarIcon: View {
         }
         .buttonStyle(InkReaderPressStyle())
         .accessibilityLabel(accessibilityLabel)
-        // 与经典底栏一致：标识就是按钮名（UI 测试按「设置」「目录」查找）。
-        .accessibilityIdentifier(accessibilityLabel)
+        // 与经典底栏一致：默认标识就是按钮名（UI 测试按「设置」「目录」查找）。
+        .accessibilityIdentifier(accessibilityID ?? accessibilityLabel)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

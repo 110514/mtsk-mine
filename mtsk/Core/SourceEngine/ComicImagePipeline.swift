@@ -4,7 +4,7 @@
 //
 //  PR-3：漫画图片加载管线（Actor 隔离）。
 //  流程：内存 → 磁盘 → 请求构造 → 限流下载（失败有限重试，401/403 直接报鉴权错）
-//       → imageDecode 脚本变换 → 格式校验 → 磁盘落盘 → ImageIO 显示解码 → 内存 → 返回。
+//       → imageDecode（JS 脚本或原生解码器）→ 格式校验 → 磁盘落盘 → ImageIO 显示解码 → 内存 → 返回。
 //  data:/file: 短路，不走网络。
 //  并发安全：同（书+作用域+页+尺寸）共享同一下载任务；缓存键按书隔离，
 //  旧书任务不可能把图片写入新书页面；换书由调用方取消各自 Task，管线以
@@ -45,14 +45,6 @@ enum ComicImageError: Error, Equatable, Sendable {
         case .chapterNotLoaded: return "章节未就绪"
         }
     }
-}
-
-/// 图片请求状态（PR-4 UI 在主执行器消费；UIImage 不可变，跨执行器传递安全）。
-enum ComicImageLoadState: @unchecked Sendable {
-    case idle
-    case loading
-    case loaded(UIImage)
-    case failed(ComicImageError)
 }
 
 /// 显示图片承载：UIImage 本身非 Sendable，经此盒跨执行器传递
@@ -115,7 +107,8 @@ struct ComicImageLoadRequest: Sendable {
     let finalURL: String?
     let sourceHeaders: [String: String]
     let legadoSource: LegadoBookSource?
-    let decodeRule: String?
+    /// 解码计划：JS 脚本或原生解码器二选一（见 ComicImageDecodePlan）。
+    let decodePlan: ComicImageDecodePlan
     let authScope: String
     let chapterRevision: String
     let bookURL: String?
@@ -139,7 +132,7 @@ struct ComicImageLoadRequest: Sendable {
         finalURL: String? = nil,
         sourceHeaders: [String: String] = [:],
         legadoSource: LegadoBookSource? = nil,
-        decodeRule: String? = nil,
+        decodePlan: ComicImageDecodePlan = .none,
         authScope: String,
         chapterRevision: String = "",
         bookURL: String? = nil,
@@ -158,7 +151,7 @@ struct ComicImageLoadRequest: Sendable {
         self.finalURL = finalURL
         self.sourceHeaders = sourceHeaders
         self.legadoSource = legadoSource
-        self.decodeRule = page.resource.isNativeUnavailablePage ? nil : decodeRule
+        self.decodePlan = page.resource.isNativeUnavailablePage ? .none : decodePlan
         self.authScope = authScope
         self.chapterRevision = chapterRevision
         self.bookURL = bookURL
@@ -197,7 +190,7 @@ struct ComicImageLoadRequest: Sendable {
             chapterID: chapterID,
             pageIndex: page.pageIndex,
             chapterRevision: chapterRevision,
-            scriptSalt: (decodeRule ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            scriptSalt: decodePlan.salt,
             authScope: authScope
         )
     }
@@ -430,20 +423,25 @@ actor ComicImagePipeline {
         let maxDimForDisplay = request.maxPixelDimension
         let shared = Task.detached(priority: request.priority) { [weak self] in
             Self.stageLog.debug("[comicImage] fetch \(pageTag, privacy: .public) maxDim=\(maxDim, privacy: .public)")
-            defer { await self?.forgetInFlight(dedupKey, generation: generation) }
-            guard let strongSelf = self else { throw CancellationError() }
-            let data = try await strongSelf.sharedEffectiveBytes(
-                bytesHandle.task,
-                generation: bytesHandle.generation,
-                key: bytesHandle.key,
-                token: bytesHandle.waiterToken
-            )
-            guard let image = ComicImageDecoder.displayImage(from: data, maxPixelDimension: maxDimForDisplay) else {
-                Self.stageLog.debug("[comicImage] displayDecodeFailed bytes=\(data.count, privacy: .public) \(pageTag, privacy: .public)")
-                throw ComicImageError.decodeFailed("显示解码失败")
+            do {
+                guard let strongSelf = self else { throw CancellationError() }
+                let data = try await strongSelf.sharedEffectiveBytes(
+                    bytesHandle.task,
+                    generation: bytesHandle.generation,
+                    key: bytesHandle.key,
+                    token: bytesHandle.waiterToken
+                )
+                guard let image = ComicImageDecoder.displayImage(from: data, maxPixelDimension: maxDimForDisplay) else {
+                    Self.stageLog.debug("[comicImage] displayDecodeFailed bytes=\(data.count, privacy: .public) \(pageTag, privacy: .public)")
+                    throw ComicImageError.decodeFailed("显示解码失败")
+                }
+                Self.stageLog.debug("[comicImage] displayOk w=\(Int(image.size.width), privacy: .public) h=\(Int(image.size.height), privacy: .public) \(pageTag, privacy: .public)")
+                await self?.forgetInFlight(dedupKey, generation: generation)
+                return ImageBox(image: image)
+            } catch {
+                await self?.forgetInFlight(dedupKey, generation: generation)
+                throw error
             }
-            Self.stageLog.debug("[comicImage] displayOk w=\(Int(image.size.width), privacy: .public) h=\(Int(image.size.height), privacy: .public) \(pageTag, privacy: .public)")
-            return ImageBox(image: image)
         }
         inFlight[dedupKey] = InFlightEntry(generation: generation, task: shared)
         return try await loadSharing(
@@ -700,19 +698,24 @@ actor ComicImagePipeline {
         let pageTag = request.page.pageID
         let task = Task.detached(priority: request.priority) { [weak self] in
             Self.stageLog.debug("[comicImage] bytesFetch \(pageTag, privacy: .public)")
-            defer { await self?.forgetInFlightBytes(key, generation: generation) }
-            let data = try await Self.fetchEffectiveBytes(
-                descriptor: descriptor,
-                request: request,
-                transport: transport,
-                bytesDecoder: bytesDecoder,
-                diskCache: diskCache,
-                gate: gate,
-                cacheKey: cacheKey,
-                fileExtension: fileExtension,
-                maxRetries: maxRetries
-            )
-            return DataBox(data: data)
+            do {
+                let data = try await Self.fetchEffectiveBytes(
+                    descriptor: descriptor,
+                    request: request,
+                    transport: transport,
+                    bytesDecoder: bytesDecoder,
+                    diskCache: diskCache,
+                    gate: gate,
+                    cacheKey: cacheKey,
+                    fileExtension: fileExtension,
+                    maxRetries: maxRetries
+                )
+                await self?.forgetInFlightBytes(key, generation: generation)
+                return DataBox(data: data)
+            } catch {
+                await self?.forgetInFlightBytes(key, generation: generation)
+                throw error
+            }
         }
         inFlightBytes[key] = InFlightBytesEntry(generation: generation, task: task)
         joinBytesWaiters(generation: generation, token: token)
@@ -864,17 +867,23 @@ actor ComicImagePipeline {
             let contentType = response.headers.first(where: { $0.key.lowercased() == "content-type" })?.value ?? "-"
             Self.stageLog.debug("[comicImage] http status=\(response.statusCode ?? -1, privacy: .public) bytes=\(response.rawData.count, privacy: .public) ct=\(contentType, privacy: .public) \(pageTag, privacy: .public)")
             try Task.checkCancellation()
-            let hasRule = !(request.decodeRule?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            let decoded = await bytesDecoder.decode(
-                data: response.rawData,
-                script: request.decodeRule,
-                source: request.legadoSource,
-                src: request.page.resource.resolvedURL,
-                book: request.resolvedBookContext,
-                chapter: ["url": request.chapterURL, "title": request.chapterTitle],
-                baseURL: request.finalURL ?? request.chapterURL
-            )
-            Self.stageLog.debug("[comicImage] decode rule=\(hasRule ? "yes" : "no", privacy: .public) in=\(response.rawData.count, privacy: .public) out=\(decoded?.count ?? -1, privacy: .public) \(pageTag, privacy: .public)")
+            let decodePlan = request.decodePlan
+            let decoded: Data?
+            if let nativeDecoder = decodePlan.nativeDecoder {
+                // 原生解码器（如 jm-scramble）在字节层还原；不进 JS 沙箱。
+                decoded = nativeDecoder.decode(response.rawData, imageURL: request.page.resource.resolvedURL)
+            } else {
+                decoded = await bytesDecoder.decode(
+                    data: response.rawData,
+                    script: decodePlan.script,
+                    source: request.legadoSource,
+                    src: request.page.resource.resolvedURL,
+                    book: request.resolvedBookContext,
+                    chapter: ["url": request.chapterURL, "title": request.chapterTitle],
+                    baseURL: request.finalURL ?? request.chapterURL
+                )
+            }
+            Self.stageLog.debug("[comicImage] decode plan=\(decodePlan.logLabel, privacy: .public) in=\(response.rawData.count, privacy: .public) out=\(decoded?.count ?? -1, privacy: .public) \(pageTag, privacy: .public)")
             guard let effective = decoded, !effective.isEmpty else {
                 throw ComicImageError.decodeFailed("imageDecode 无输出")
             }
@@ -1106,7 +1115,7 @@ extension ComicImageLoadRequest {
             finalURL: manifest.finalURL,
             sourceHeaders: bundle.sourceHeaders,
             legadoSource: bundle.legadoSource,
-            decodeRule: manifest.decodeRule,
+            decodePlan: manifest.decodePlan,
             authScope: bundle.authScope,
             chapterRevision: manifest.revision,
             bookURL: bundle.bookURL,

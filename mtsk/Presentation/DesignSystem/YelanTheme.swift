@@ -11,7 +11,6 @@ import UIKit
 //
 // 组件族：单独设计过的只有书籍详情（`bookDetail`）、书封（`bookCover`）、书架封面模式（`shelfCover`）
 // 和阅读器外框（`readerChrome`）；其余沿用纸墨结构，只取夜阑的色板。
-// 抽屉直接用黑洞那套结构（`drawerSidebar: .blackHole`），只换色。
 
 extension AppTheme {
     static let yelanID = "builtin.yelan"
@@ -19,26 +18,9 @@ extension AppTheme {
     static let yelan = AppTheme(
         id: yelanID, title: String(localized: "夜阑"), base: .refined,
         palette: .yelan, layout: .yelan, behavior: .yelan, tokens: .yelan,
+        presentationDefaults: .yelan,
         requiredFeature: .premiumThemes
     )
-}
-
-/// 夜阑的明暗：可跟随系统，也可在外观设置中固定日间 / 夜间。
-enum YelanAppearance: String, CaseIterable, Identifiable {
-    case system, day, night
-    static let defaultsKey = "yelan.appearance"
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .system: return String(localized: "跟随系统")
-        case .day: return String(localized: "日间")
-        case .night: return String(localized: "夜间")
-        }
-    }
-    var colorScheme: ColorScheme? {
-        switch self { case .system: return nil; case .day: return .light; case .night: return .dark }
-    }
-    static func stored(_ rawValue: String) -> Self { Self(rawValue: rawValue) ?? .system }
 }
 
 enum YelanStyle {
@@ -78,11 +60,10 @@ extension AppSkinPalette {
             .inkAccent: c(0xDB593C, 0xDB593C),
             .inkAccentSoft: a(0xDB593C, 0.12, 0xDB593C, 0.16),
             .inkDanger: c(0xA44032, 0xEF9B8C),
-            .inkDrawerTop: c(0xFBF8F2, 0x1B1917),
-            .inkDrawerBottom: c(0xECE7DD, 0x0F0E0D),
-            .inkDrawerCard: a(0xFFFFFF, 0.72, 0xFFFFFF, 0.06),
-            .inkDrawerHairline: a(ink, 0.09, 0xFFFFFF, 0.07),
-            .inkDrawerText: c(ink, paper),
+            // 侧滑菜单（抽屉色板）与新版默认（纸墨）一致：墨色渐变底、6% 暖白卡片、5% 白描边、7% 白分隔线、暖白文字。
+            .inkDrawerTop: .color(InkPaperRaw.drawerTop), .inkDrawerBottom: .color(InkPaperRaw.drawerBottom),
+            .inkDrawerCard: .color(InkPaperRaw.drawerCard), .inkDrawerStroke: .color(InkPaperRaw.drawerStroke),
+            .inkDrawerHairline: .color(InkPaperRaw.drawerHairline), .inkDrawerText: .color(InkPaperRaw.drawerText),
             .inkChromeForeground: c(ink, paper),
             .inkChromePaperBar: c(0xF4F0E8, 0x0D0C0B),
             .inkChromeGlassTint: a(0xFFFFFF, 0.92, 0x1C1A18, 0.96),
@@ -98,9 +79,9 @@ extension AppSkinLayout {
         button: .ink, rowHighlight: .ink, topBarDivider: .ink, searchBar: .ink,
         pageState: .ink, bookCover: .yelan, bookFeedRow: .ink,
         listSurface: .ink, hairlineSeparator: .ink, drawerPush: .ink,
-        rootDrawer: .ink, homeHeader: .ink, drawerSidebar: .blackHole, shelfList: .ink,
+        rootDrawer: .ink, homeHeader: .ink, drawerSidebar: .yelan, shelfList: .ink,
         shelfCover: .yelan, shelfPlaceholder: .ink, localShelf: .ink, discoverTabs: .yelan,
-        discoverCategory: .ink, searchScope: .ink, searchFooter: .ink, bookDetail: .yelan,
+        searchScope: .ink, searchFooter: .ink, bookDetail: .yelan,
         catalog: .ink, sourceSwitchPage: .ink, siteManager: .ink,
         readerBars: .ink, readerTutorial: .ink, readerFontDrawer: .ink, readerSettings: .ink,
         readerChrome: .yelan
@@ -110,8 +91,8 @@ extension AppSkinLayout {
 extension AppSkinBehavior {
     static let yelan: AppSkinBehavior = {
         var behavior = refined
-        // 从书里回来时书架要立刻可读，不逐个浮入。
-        behavior.staggeredShelfAppear = false
+        // 书架首次出现时与纸墨、灯下一样逐行浮入；从书里回来时 hasRevealedRows 已置位，不再重播。
+        behavior.staggeredShelfAppear = true
         return behavior
     }()
 }
@@ -211,8 +192,14 @@ struct YelanDiscoverHeroCard: View {
                 Text(title)
                     .appFont(size: 24, weight: .heavy)
                     .foregroundStyle(.white)
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.75)
+                    .modifier(AppTitleSafeRange(
+                        text: title,
+                        designSize: 24,
+                        weight: .heavy,
+                        preferredLines: 2,
+                        scaleFloor: 0.75,
+                        maxLines: 3
+                    ))
                     .padding(.top, 6)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)

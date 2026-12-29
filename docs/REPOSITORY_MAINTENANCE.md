@@ -1,5 +1,9 @@
 # 仓库维护
 
+## AI 助手协作
+
+遵守[仓库协作规则](../AGENTS.md)。只有用户明确要求本次构建时才能构建。开始工作前先告知计划，过程中主动同步进展。
+
 ## 本机官方模型配置
 
 官方构建的维护者可在 `Config/OfficialSpeech.local.xcconfig` 设置 `MTSK_OFFICIAL_SPEECH_CONFIG_URL`。使用 Xcode 的可选 include，文件已加入 Git 忽略规则。XCConfig 会把连续的两个斜杠解析为注释，配置示例如下。
@@ -13,34 +17,17 @@ MTSK_OFFICIAL_SPEECH_CONFIG_URL = https:$(MTSK_URL_SLASH)$(MTSK_URL_SLASH)speech
 
 ## main 合并
 
-所有改动都要通过 PR 合并到 `main`，包括维护者自己的改动。只有 `cloudmantou` 可以执行合并。GitHub 的批准票数设为 0，`CODEOWNERS` 用于指派审阅者。合并前须解决所有讨论，分支须包含最新的 `main`，且当前提交的 `local-audit/owner` 必须通过。强制推送和删除均被禁止。
+所有改动都须通过 Pull Request 合并到 `main`。`cloudmantou` 和 `entyr233` 都可以合并。合并前须解决所有 PR 讨论。合并无需本地审计或 `local-audit/owner` 通过状态。代码审查和测试可按改动范围安排。
 
-这些要求由 [所有者合并规则](../.github/rulesets/main-owner.json)和 [本地审计规则](../.github/rulesets/main-audit.json)共同执行。
+两位维护者的合并权限仅适用于 PR。`main` 继续禁止强制推送和删除。
 
-1. 在本机检出 PR，核对目标分支和完整提交号，审阅改动并运行适用测试。
-2. 维护者确认后，将草稿标为可供审阅。若 PR 的提交或 `main` 基线已变更，先更新分支并重新审计。
-3. 由 `cloudmantou` 在本机运行下方命令，输入已审计的完整提交号登记状态。合并前再次核对 PR 的最新提交。
+GitHub 上的[合并权限规则](https://github.com/cloudmantou/mtsk-open-source/rules/29342151)和[分支保护规则](https://github.com/cloudmantou/mtsk-open-source/rules/29342146)共同生效。仓库中保留[合并权限配置](../.github/rulesets/main-owner.json)和[分支保护配置](../.github/rulesets/main-audit.json)供查阅。
 
-```sh
-(
-  set -e
-  printf 'PR 编号 '
-  read -r pr_number
-  test -z "$(git status --porcelain)"
-  git fetch https://github.com/cloudmantou/mtsk-open-source.git refs/heads/main
-  audit_head=$(git rev-parse HEAD)
-  remote_head=$(gh pr view "$pr_number" --repo cloudmantou/mtsk-open-source \
-    --json headRefOid,baseRefName,state,isDraft \
-    --jq 'select(.baseRefName == "main" and .state == "OPEN" and .isDraft == false) | .headRefOid')
-  test "$(gh api user --jq .login)" = cloudmantou
-  test "$audit_head" = "$remote_head"
-  git merge-base --is-ancestor FETCH_HEAD "$audit_head"
-  printf '本地已审计提交 %s，输入该提交完整 SHA 确认登记 ' "$audit_head"
-  read -r confirmed
-  test "$confirmed" = "$audit_head"
-  gh api --method POST "repos/cloudmantou/mtsk-open-source/statuses/$audit_head" \
-    -f state=success -f context=local-audit/owner -f description='Maintainer completed local code audit'
-)
-```
+## 关于我们与贡献数据
 
-GitHub 检查当前提交的状态，实际审计由维护者在本机完成。有写入权限的账号或集成也可以提交同名状态，新增写入权限时应复核状态来源。
+[贡献快照工作流](../.github/workflows/contributors.yml)在主仓库合入 `main` 后和每天定时运行，也可在 Actions 中从 `main` 手动执行。它需要读取 PR 和写入仓库内容，仅向独立的 `contributor-data` 分支推送 `Contributors.json`。该分支只保存数据，不参与功能分支清理或合并。快照相同就不提交。发布失败时先检查工作流日志、分支写入权限与 GitHub API 状态，修复后重跑，无需修改 `main` 保护规则。
+
+- 统计按 GitHub 用户 ID 归并。提交限主分支可达的非合并提交，排除机器人和未关联账号。PR 按已合入主分支的发起人计数，分页按编号去重，按实际合并时间倒序展示。Swift 增删包括应用、小组件、共享模块及测试，排除初次整库导入和第三方目录。参与方向按改动文件推算。14 天图按北京时间和代码快照日期计算。
+- 快照包括公开账号、头像、记录标题、日期和 GitHub 标识，不读取作者邮箱或个人简介。每人每类最多保留 300 条近期记录，超出 4 MiB 时缩减明细，累计值保留。完整历史链接指向 GitHub。
+- 两处入口共用 `ContributorStore`。打开关于页先读取内置数据与磁盘缓存，再按 6 小时间隔检查远端。网络或解析失败时保留旧数据，5 分钟后再次进入可重试。客户端不需要 GitHub 令牌。
+- 刷新随包首屏数据时，在完整检出的、已推送的主分支版本运行 `python3 -B tools/generate_contributors.py mtsk/Resources/Contributors.json`，需已登录 GitHub CLI。通过普通 PR 提交更新。不要从尚未推送的开发提交生成。

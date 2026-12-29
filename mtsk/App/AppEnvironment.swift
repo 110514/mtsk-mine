@@ -13,6 +13,87 @@ extension Notification.Name {
     static let readerFontDidChange = Notification.Name("reader.font.didChange")
 }
 
+/// 书架变更通知的事件语义，用于区分单书进度更新、单书增改/移除与批量重载。
+/// 未携带事件载荷的旧通知按 `.bulkReload` 兜底，保持向后兼容。
+enum BookshelfChangeEvent: Equatable, Sendable {
+    case progressUpdated(bookID: String)
+    case bookUpserted(bookID: String)
+    case bookRemoved(bookID: String)
+    case bulkReload
+
+    private static let kindKey = "bookshelfChangeKind"
+    private static let bookIDKey = "bookID"
+
+    static func post(_ event: BookshelfChangeEvent, center: NotificationCenter = .default) {
+        switch event {
+        case .progressUpdated(let bookID):
+            center.post(
+                name: .bookshelfDidChange,
+                object: bookID,
+                userInfo: [kindKey: "progressUpdated", bookIDKey: bookID]
+            )
+        case .bookUpserted(let bookID):
+            center.post(
+                name: .bookshelfDidChange,
+                object: bookID,
+                userInfo: [kindKey: "bookUpserted", bookIDKey: bookID]
+            )
+        case .bookRemoved(let bookID):
+            center.post(
+                name: .bookshelfDidChange,
+                object: bookID,
+                userInfo: [kindKey: "bookRemoved", bookIDKey: bookID]
+            )
+        case .bulkReload:
+            center.post(
+                name: .bookshelfDidChange,
+                object: nil,
+                userInfo: [kindKey: "bulkReload"]
+            )
+        }
+    }
+
+    static func decode(from notification: Notification) -> BookshelfChangeEvent {
+        let kind = notification.userInfo?[kindKey] as? String
+        let bookID = (notification.userInfo?[bookIDKey] as? String ?? notification.object as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        switch kind {
+        case "progressUpdated":
+            if let bookID, !bookID.isEmpty { return .progressUpdated(bookID: bookID) }
+            return .bulkReload
+        case "bookUpserted":
+            if let bookID, !bookID.isEmpty { return .bookUpserted(bookID: bookID) }
+            return .bulkReload
+        case "bookRemoved":
+            if let bookID, !bookID.isEmpty { return .bookRemoved(bookID: bookID) }
+            return .bulkReload
+        case "bulkReload":
+            return .bulkReload
+        default:
+            return .bulkReload
+        }
+    }
+
+    var affectedBookID: String? {
+        switch self {
+        case .progressUpdated(let id), .bookUpserted(let id), .bookRemoved(let id):
+            return id
+        case .bulkReload:
+            return nil
+        }
+    }
+
+    /// 是否可能影响「搜索结果是否在书架」的成员集合或书名/作者键。
+    var affectsMembershipOrIdentity: Bool {
+        switch self {
+        case .progressUpdated:
+            return false
+        case .bookUpserted, .bookRemoved, .bulkReload:
+            return true
+        }
+    }
+}
+
 enum BuildFlavor: String, Codable, Sendable {
     case capability
     case `public`
@@ -130,21 +211,21 @@ struct AppEnvironment: Sendable {
 }
 
 enum BookshelfSortMode: String, CaseIterable, Identifiable {
+    case mixed = "3"
     case readingTime = "0"
     case addedTime = "1"
     case updateTime = "2"
-    case mixed = "3"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .readingTime:
-            return String(localized: "按阅读时间排")
+            return String(localized: "按阅读时间")
         case .addedTime:
-            return String(localized: "按添加时间排")
+            return String(localized: "按添加时间")
         case .updateTime:
-            return String(localized: "按更新排")
+            return String(localized: "按更新时间")
         case .mixed:
             return String(localized: "综合排序")
         }
@@ -241,6 +322,16 @@ enum ReaderPopGestureMode: Int, CaseIterable, Identifiable {
     case disabled = 0
     case guarded = 1
     case always = 2
+
+    static let comicPopGestureKey = "cr_popGestureType"
+
+    /// 旧的侧滑偏好只迁移到漫画，小说动作完全由四向手势决定。
+    static func migrateComicPopGestureIfNeeded(defaults: UserDefaults = .standard) {
+        if defaults.object(forKey: comicPopGestureKey) == nil,
+           let legacy = defaults.object(forKey: "r_popGestureType") as? Int {
+            defaults.set(legacy, forKey: comicPopGestureKey)
+        }
+    }
 
     var id: Int { rawValue }
 

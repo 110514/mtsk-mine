@@ -22,7 +22,13 @@ actor SQLiteSourceRepository: SourceRepositoryProtocol {
     var executionIndex: ExecutionSourceIndex?
     var inFlightIndexBuild: (generation: UInt64, task: Task<ExecutionSourceIndex, Error>)?
     var resolvedByAlias = ExecutionBoundedCache<ExecutionSourceLookup, ResolvedExecutionSource>(capacity: 64)
-    var decodedByRowID = ExecutionBoundedCache<String, StoredSource>(capacity: 32)
+    var decodedByRowID = ExecutionBoundedCache<String, StoredSource>(capacity: 64)
+    /// `fetchSource(alias:)` 的代次内定位缓存（含未命中），命中后直接复用 `decodedByRowID`。
+    var rowIDByAlias = ExecutionBoundedCache<String, CachedRowIDLookup>(capacity: 128)
+    /// `fetchSource(bookSourceUrl:)` 的代次内定位缓存（含未命中），与 `fetchSource(alias:)` 共用 `decodedByRowID`。
+    var rowIDByBookSourceURL = ExecutionBoundedCache<String, CachedRowIDLookup>(capacity: 128)
+    var cachedSummaries: (generation: UInt64, summaries: [SourceSummary])?
+    var inFlightFetchSummaries: (generation: UInt64, id: UUID, task: Task<[SourceSummary], Error>)?
     var inFlightMetadataBackfill: Task<Void, Error>?
     var metadataBackfillHook: (@Sendable () async -> Void)?
     var inFlightFetchAll: (generation: UInt64, id: UUID, task: Task<[StoredSource], Error>)?
@@ -98,6 +104,8 @@ actor SQLiteSourceRepository: SourceRepositoryProtocol {
             rawJSON = String(decoding: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]), as: UTF8.self)
         }
         let changed = groupChanged || (disable && source.source.enable != 0)
+        // 写库 await 之前先清缓存，避免挂起期间 actor 重入读到旧代次缓存。
+        invalidateExecutionIndex()
         let rows = try await database.query(
             """
             UPDATE sources SET source_group = ?, raw_json = ?,
@@ -187,6 +195,9 @@ actor SQLiteSourceRepository: SourceRepositoryProtocol {
         // 只有「事务前」或「事务后」两种可见状态, 中间态不存在。
         // PR-16/F2: 删行前按 source_id 收集正文文件路径(事务前快照), 事务后清理。
         let invalidatedFilePaths = try await contentFilePaths(aliases: invalidatedAliases)
+        // 事务提交前先清缓存，防止 executeTransaction / operationGate.release 挂起期间重入读到旧值；
+        // upsert 外层 defer 会在释放锁后再次递增代次，阻断写前在途读回填。
+        invalidateExecutionIndex()
         try await database.executeTransaction(statements)
         removeInvalidatedContentFiles(invalidatedFilePaths)
         return existing == nil
@@ -269,9 +280,14 @@ actor SQLiteSourceRepository: SourceRepositoryProtocol {
         }
     }
 
-    /// 内存告急时丢掉解码好的全部书源；下次搜索再解一遍。
+    /// 内存告急或退后台时丢掉可重建的书源内存缓存；下次访问再按需解码。
     func dropDecodedSourceList() {
         cachedAll = nil
+        cachedSummaries = nil
+        decodedByRowID.removeAll()
+        rowIDByAlias.removeAll()
+        rowIDByBookSourceURL.removeAll()
+        resolvedByAlias.removeAll()
     }
 
     /// Bulk execution API; callers own the returned values for their operation.
@@ -281,6 +297,7 @@ actor SQLiteSourceRepository: SourceRepositoryProtocol {
 
     /// 首次启动时回填 custom_order：对 legacy 行从 raw_json 提取值
     func backfillCustomOrderIfNeeded() async throws {
+        invalidateExecutionIndex()
         defer { invalidateExecutionIndex() }
         try await database.execute(
             """
@@ -306,57 +323,72 @@ actor SQLiteSourceRepository: SourceRepositoryProtocol {
 
     // MARK: - 书源管理（对标 Android menu_disable_source / menu_delete_source）
 
-    /// 禁用书源：将 enable 设为 0
-    /// 对标 Android: `bookSource.enable = false; AppDb.dbBookSourceDao.update(bookSource)`
-    ///
-    /// ★ P1-7 修正：通知传的 key 是 bookSourceUrl/sourceUrl（LegadoRuleEngine __sourceKey），
-    /// 但数据库主键是 id。改为同时匹配 id 和 source_url，确保两种 key 都能命中。
+    /// Legado 使用独立的网址索引。不能回退到 source_url，同站的香色源也会命中。
+    func sourceIDForLegadoAction(_ key: String) async throws -> String {
+        let value = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { throw ReaderError.invalidSource("缺少书源标识。") }
+        let rows = try await database.query(
+            "SELECT id FROM sources WHERE book_source_url <> '' AND (book_source_url = ? OR id = ?) LIMIT 2;",
+            bindings: [.text(value), .text(value)]
+        )
+        guard rows.count == 1, let first = rows.first else {
+            throw ReaderError.invalidSource("无法唯一确定书源，请在书源管理中操作。")
+        }
+        return first.string("id")
+    }
+
     func disableSource(_ alias: String) async throws {
         try await setSourceEnabled(alias, enabled: false)
+    }
+
+    func disableSourceByID(_ id: String) async throws {
+        try await setSourceEnabled(id, enabled: false)
     }
 
     /// Explicit enable/disable flip. This is the only writer of the `enable`
     /// column besides `upsert` for fresh rows; `upsert` never changes the
     /// flag of an existing row.
     func setSourceEnabled(_ alias: String, enabled: Bool) async throws {
-        let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !alias.isEmpty else { return }
+        invalidateExecutionIndex()
         defer { invalidateExecutionIndex() }
         try await database.execute(
-            "UPDATE sources SET enable = ?, updated_at = ? WHERE id = ? OR source_url = ?;",
-            bindings: [.integer(enabled ? 1 : 0), .double(Date().timeIntervalSince1970), .text(trimmed), .text(trimmed)]
+            "UPDATE sources SET enable = ?, updated_at = ? WHERE id = ?;",
+            bindings: [.integer(enabled ? 1 : 0), .double(Date().timeIntervalSince1970), .text(alias)]
         )
     }
 
-    /// 删除书源：从数据库完全移除
-    /// 对标 Android: `AppDb.dbBookSourceDao.delete(bookSource)`
-    /// ★ P1-7 同上，支持 id 或 source_url 匹配
     func deleteSource(_ alias: String) async throws {
-        let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        try await deleteSourceByID(alias)
+    }
+
+    /// 仅按唯一主键 id 删除单个书源，避免同 source_url 的其他别名书源被连带删除。
+    func deleteSourceByID(_ id: String) async throws {
+        guard !id.isEmpty else { return }
+        invalidateExecutionIndex()
         defer { invalidateExecutionIndex() }
         try await database.execute(
-            "DELETE FROM sources WHERE id = ? OR source_url = ?;",
-            bindings: [.text(trimmed), .text(trimmed)]
+            "DELETE FROM sources WHERE id = ?;",
+            bindings: [.text(id)]
         )
     }
 
-    /// 批量删除。`id` 是主键、`source_url` 没有索引，逐条 `WHERE id = ? OR source_url = ?`
-    /// 会让每一条都做一次全表扫描并各自提交一次事务；这里把别名分块放进 IN 列表，整体一个事务。
+    /// 批量按唯一主键 `id` 删除，避免同一 `source_url` 的其他别名书源被连带删除。
     func deleteSources(_ aliases: [String]) async throws {
         let unique = Array(Set(aliases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }))
         guard !unique.isEmpty else { return }
+        invalidateExecutionIndex()
         defer { invalidateExecutionIndex() }
-        // 每个别名绑定两次（id 与 source_url），SQLite 默认变量上限 999。
-        let chunkSize = 400
+        // SQLite 默认变量上限 999，这里每批绑定一次 id，安全取 900。
+        let chunkSize = 900
         var statements: [SQLiteStatement] = []
         var start = 0
         while start < unique.count {
             let chunk = Array(unique[start..<min(start + chunkSize, unique.count)])
             let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
-            let bindings = (chunk + chunk).map(SQLiteValue.text)
+            let bindings = chunk.map(SQLiteValue.text)
             statements.append(SQLiteStatement(
-                "DELETE FROM sources WHERE id IN (\(placeholders)) OR source_url IN (\(placeholders));",
+                "DELETE FROM sources WHERE id IN (\(placeholders));",
                 bindings: bindings
             ))
             start += chunkSize
@@ -364,26 +396,92 @@ actor SQLiteSourceRepository: SourceRepositoryProtocol {
         try await database.executeTransaction(statements)
     }
 
+    func fetchSourceByID(_ id: String) async throws -> StoredSource? {
+        if let cached = decodedByRowID.value(for: id) {
+            return cached
+        }
+        let generation = sourceGeneration
+        let rows = try await database.query("SELECT * FROM sources WHERE id = ?;", bindings: [.text(id)])
+        guard let row = rows.first else { return nil }
+        let stored = try decodeStoredSource(row: row)
+        if generation == sourceGeneration {
+            decodedByRowID.insert(stored, for: id)
+        }
+        return stored
+    }
+
+    /// `fetchSource(alias:)` / `fetchSourceStamp(alias:)` 共用查找：同站多源命中多行时必须优先精确 alias / id，
+    /// 其次 book_source_url，最后才是同网址的 source_url，否则按 alias 的写操作会落到另一行。
+    private func sourceLookupQuery(columns: String = "*") -> String {
+        "SELECT \(columns) FROM sources WHERE alias = ? OR id = ? OR book_source_url = ? OR source_url = ? "
+            + "ORDER BY CASE WHEN alias = ? THEN 0 WHEN id = ? THEN 1 WHEN book_source_url = ? THEN 2 ELSE 3 END LIMIT 1;"
+    }
+
+    private func sourceLookupBindings(_ alias: String) -> [SQLiteValue] {
+        Array(repeating: .text(alias), count: 7)
+    }
+
     func fetchSource(alias: String) async throws -> StoredSource? {
-        let rows = try await database.query(
-            "SELECT * FROM sources WHERE alias = ? OR id = ? OR book_source_url = ? OR source_url = ? LIMIT 1;",
-            bindings: [.text(alias), .text(alias), .text(alias), .text(alias)]
-        )
+        if let memo = rowIDByAlias.value(for: alias) {
+            guard let rowID = memo.rowID else { return nil }
+            return try await decodedSource(rowID: rowID)
+        }
+        let generation = sourceGeneration
+        let rows = try await database.query(sourceLookupQuery(), bindings: sourceLookupBindings(alias))
         guard let row = rows.first else {
+            if generation == sourceGeneration {
+                rowIDByAlias.insert(CachedRowIDLookup(rowID: nil), for: alias)
+            }
             return nil
         }
-        return try? decodeStoredSource(row: row)
+        let rowID = row.string("id")
+        if let cached = decodedByRowID.value(for: rowID) {
+            if generation == sourceGeneration {
+                rowIDByAlias.insert(CachedRowIDLookup(rowID: rowID), for: alias)
+            }
+            return cached
+        }
+        guard let stored = try? decodeStoredSource(row: row) else {
+            return nil
+        }
+        if generation == sourceGeneration {
+            rowIDByAlias.insert(CachedRowIDLookup(rowID: rowID), for: alias)
+            decodedByRowID.insert(stored, for: rowID)
+        }
+        return stored
+    }
+
+    func fetchEnabledNativeXBSSources(matchingHost host: String) async throws -> [StoredSource] {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmedHost.isEmpty else { return [] }
+        let rows = try await database.query(
+            """
+            SELECT id FROM sources
+            WHERE enable != 0
+              AND json_valid(normalized_json)
+              AND json_extract(normalized_json, '$.ruleEngine') IN ('xiangse-adapter', 'legacy-xiangse')
+              AND instr(lower(source_url), ?) > 0
+            ORDER BY custom_order ASC, weight ASC;
+            """,
+            bindings: [.text(trimmedHost)]
+        )
+        var results: [StoredSource] = []
+        results.reserveCapacity(rows.count)
+        for row in rows {
+            try Task.checkCancellation()
+            if let decoded = try await decodedSource(rowID: row.string("id")) {
+                results.append(decoded)
+            }
+        }
+        return results
     }
 
     /// 香色内核的分流每次都要确认书源有没有改过；只读版本戳与规则引擎，不解码整行
     /// （`decodeStoredSource` 要解两份 JSON，实测每条约 1 ms）。查找条件与 `fetchSource(alias:)` 相同。
     func fetchSourceStamp(alias: String) async throws -> (updatedAt: Date, ruleEngine: String?)? {
         let rows = try await database.query(
-            """
-            SELECT updated_at, json_extract(normalized_json, '$.ruleEngine') AS rule_engine FROM sources
-            WHERE alias = ? OR id = ? OR book_source_url = ? OR source_url = ? LIMIT 1;
-            """,
-            bindings: [.text(alias), .text(alias), .text(alias), .text(alias)]
+            sourceLookupQuery(columns: "updated_at, json_extract(normalized_json, '$.ruleEngine') AS rule_engine"),
+            bindings: sourceLookupBindings(alias)
         )
         guard let row = rows.first else { return nil }
         let engine = row.string("rule_engine")
@@ -395,14 +493,36 @@ actor SQLiteSourceRepository: SourceRepositoryProtocol {
         guard !trimmed.isEmpty else {
             return nil
         }
+        if let memo = rowIDByBookSourceURL.value(for: trimmed) {
+            guard let rowID = memo.rowID else { return nil }
+            return try await decodedSource(rowID: rowID)
+        }
+        let generation = sourceGeneration
         let rows = try await database.query(
             "SELECT * FROM sources WHERE book_source_url = ? OR source_url = ? LIMIT 1;",
             bindings: [.text(trimmed), .text(trimmed)]
         )
         guard let row = rows.first else {
+            if generation == sourceGeneration {
+                rowIDByBookSourceURL.insert(CachedRowIDLookup(rowID: nil), for: trimmed)
+            }
             return nil
         }
-        return try? decodeStoredSource(row: row)
+        let rowID = row.string("id")
+        if let cached = decodedByRowID.value(for: rowID) {
+            if generation == sourceGeneration {
+                rowIDByBookSourceURL.insert(CachedRowIDLookup(rowID: rowID), for: trimmed)
+            }
+            return cached
+        }
+        guard let stored = try? decodeStoredSource(row: row) else {
+            return nil
+        }
+        if generation == sourceGeneration {
+            rowIDByBookSourceURL.insert(CachedRowIDLookup(rowID: rowID), for: trimmed)
+            decodedByRowID.insert(stored, for: rowID)
+        }
+        return stored
     }
 
     func resolveExecutionSource(alias: String) async throws -> StoredSource? {
@@ -530,6 +650,12 @@ private func invalidateSourceCacheStatements(aliases: [String]) -> [SQLiteStatem
         statements.append(
             SQLiteStatement(
                 "DELETE FROM chapter_cache WHERE source_id = ?;",
+                bindings: [.text(alias)]
+            )
+        )
+        statements.append(
+            SQLiteStatement(
+                "DELETE FROM bookshelf_catalog_summary WHERE source_id = ?;",
                 bindings: [.text(alias)]
             )
         )

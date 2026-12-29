@@ -15,12 +15,34 @@ struct ReaderTapZoneConfiguration: Equatable {
     }
     static let key = "reader.tapZones"
     static let standard = "2,2,3,2,1,3,3,3,3"
+    private static let standardActions: [Action] = [
+        .previous, .previous, .next,
+        .previous, .menu, .next,
+        .next, .next, .next
+    ]
     let actions: [Action]
-    init(rawValue: String) {
+
+    static func parseValidActions(rawValue: String) -> [Action]? {
         let components = rawValue.split(separator: ",", omittingEmptySubsequences: false)
-        let values = components.compactMap { Int($0).flatMap(Action.init(rawValue:)) }
-        actions = components.count == 9 && values.count == 9 && values.contains(.menu)
-            ? values : [.previous, .previous, .next, .previous, .menu, .next, .next, .next, .next]
+        guard components.count == 9 else { return nil }
+        let values = components.compactMap { token -> Action? in
+            guard let raw = Int(token),
+                  let action = Action(rawValue: raw),
+                  String(action.rawValue) == String(token) else {
+                return nil
+            }
+            return action
+        }
+        guard values.count == 9, values.contains(.menu) else { return nil }
+        return values
+    }
+
+    static func isValidRawValue(_ rawValue: String) -> Bool {
+        parseValidActions(rawValue: rawValue) != nil
+    }
+
+    init(rawValue: String) {
+        actions = Self.parseValidActions(rawValue: rawValue) ?? Self.standardActions
     }
     var rawValue: String { actions.map { String($0.rawValue) }.joined(separator: ",") }
     func setting(_ action: Action, at index: Int) -> Self? {
@@ -40,6 +62,7 @@ struct ReaderTapZoneConfiguration: Equatable {
 
 struct ReaderTapZoneEditor: View {
     @Environment(\.dismiss) private var dismiss
+    var onBackToInteraction: (() -> Void)? = nil
     @AppStorage(ReaderTapZoneConfiguration.key) private var stored = ReaderTapZoneConfiguration.standard
     @State private var showsMenuWarning = false
     private var configuration: ReaderTapZoneConfiguration { .init(rawValue: stored) }
@@ -75,7 +98,24 @@ struct ReaderTapZoneEditor: View {
             .padding()
             .navigationTitle("翻页区域")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if let onBackToInteraction {
+                        Button {
+                            dismiss()
+                            onBackToInteraction()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "chevron.backward")
+                                    .font(.system(size: 15, weight: .semibold))
+                                Text("交互")
+                            }
+                        }
+                        .accessibilityIdentifier("reader.tapZone.backToInteraction")
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+            }
             .alert("请保留一个菜单区域", isPresented: $showsMenuWarning) { Button("知道了", role: .cancel) {} }
         }
     }

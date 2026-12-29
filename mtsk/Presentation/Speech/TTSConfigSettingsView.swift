@@ -13,9 +13,20 @@ import SwiftUI
 /// 终结旧“OpenAI Key 写进 MiniMax / 切 MiMo 删 Key”串扰；豆包按 schema 出完整字段。
 struct TTSConfigSettingsView: View {
     @Environment(\.dismiss) private var dismiss
+    /// iOS 16.x path 根栈上「语音包管理」经根路由推入；其余系统沿用页面内 NavigationLink。
+    var onOpenVoicePackManager: (() -> Void)? = nil
+    private var usesRootRouteNavigation: Bool {
+        RootNavigationMechanism.usesPathDrivenStack && onOpenVoicePackManager != nil
+    }
+
+    init(onOpenVoicePackManager: (() -> Void)? = nil) {
+        self.onOpenVoicePackManager = onOpenVoicePackManager
+    }
     @ObservedObject private var store = TTSProfileStore.shared
     @ObservedObject private var session = ReadAloudSessionStore.shared
-    @ObservedObject private var officialQuota = OfficialListeningQuotaStore.shared
+    /// 语音包登录 / 选音色入口（导入的 HTTP TTS 包）复用 VoicePackManagerView 的登录表单。
+    @EnvironmentObject private var container: DependencyContainer
+    @State private var loginSheetProfile: TTSProviderProfile?
     @AppStorage(ReadAloudPositionPreference.defaultsKey) private var positionPreference = ReadAloudPositionPreference.ask
     @AppStorage(SpeechListeningQuickStart.defaultsKey) private var defaultsForNewBooks: Data?
 
@@ -46,6 +57,21 @@ struct TTSConfigSettingsView: View {
     @State private var draftEnableContinuousSynthesis: Bool = true
     @State private var draftEnableAdaptiveDirector: Bool = false
 
+    /// Identity of the draft configuration a fetched model list belongs to.
+    /// A response is only applied while the draft still matches this source,
+    /// so switching endpoint/provider/credential mid-flight cannot leak the
+    /// previous configuration's models into the current draft.
+    private struct RemoteModelsSource: Equatable {
+        var kind: TTSProviderKind
+        var endpoint: String
+        var apiKey: String
+    }
+
+    @State private var remoteModels: [String] = []
+    @State private var remoteModelsSource: RemoteModelsSource?
+    @State private var modelFetchGeneration = 0
+    @State private var isFetchingModels = false
+    @State private var modelFetchMessage: String?
     @State private var isTestingConnection = false
     @State private var testResultMessage: String = ""
     @State private var showTestResult = false
@@ -101,7 +127,7 @@ struct TTSConfigSettingsView: View {
             cacheSection.inkListRowSurface()
             cloudPrivacySection.inkListRowSurface()
         }
-        .inkScrollBackground()
+        .appSettingsSurface()
         .onChangeCompat(of: store.activeProfileID) { _ in
             if store.activeProfile.isImportedVoicePack {
                 draftOfficial = false
@@ -109,6 +135,11 @@ struct TTSConfigSettingsView: View {
             } else if draftKind == .httpTTS || draftKind == .localModel {
                 draftKind = store.activeProfile.kind
             }
+        }
+        .onChangeCompat(of: draftKind) { _ in invalidateRemoteModels() }
+        .onChangeCompat(of: draft.endpoint) { _ in invalidateRemoteModels() }
+        .onChangeCompat(of: providerDrafts[.openAICompatible]?.credentials["apiKey"] ?? "") { _ in
+            invalidateRemoteModels()
         }
         .navigationTitle("听书设置")
         .navigationBarTitleDisplayMode(.inline)
@@ -154,6 +185,13 @@ struct TTSConfigSettingsView: View {
             Button("好", role: .cancel) {}
         } message: {
             Text(testResultMessage)
+        }
+        .sheet(item: $loginSheetProfile) { target in
+            VoicePackLoginSheet(
+                profile: target,
+                service: container.legadoAccessActionService,
+                store: store
+            )
         }
         .sheet(item: $pendingCloudConsent, onDismiss: {
             if closeAfterConsent { dismiss() }
@@ -225,13 +263,7 @@ struct TTSConfigSettingsView: View {
 
     @ViewBuilder
     private var modelSelectionSection: some View {
-        let officialSubtitle = SpeechAccessPolicy.hasUnlimitedOfficialListening()
-            ? String(localized: "角色识别与语音合成")
-            : String(localized: "每日试听 30 分钟 · \(officialQuota.remainingSummaryText())")
         Section(header: Text("语音模型"), footer: Text("修改语音模型和播放设置后，点右上角「保存」生效。")) {
-            modelRow(title: "官方模型", subtitle: officialSubtitle, icon: "waveform",
-                     isSelected: draftOfficial, locked: false) { draftOfficial = true }
-                .accessibilityIdentifier("tts.official.select")
             modelRow(
                 title: "自定义小米 MiMo",
                 subtitle: "拟真 AI 语音 · 支持官方音色 (BYOK)",
@@ -273,37 +305,44 @@ struct TTSConfigSettingsView: View {
 
     private var voicePackSection: some View {
         Section(header: Text("语音包")) {
-            NavigationLink {
-                VoicePackManagerView()
-            } label: {
-                HStack(spacing: AppSpacing.compact) {
-                    settingsIcon("waveform.and.mic", isSelected: store.activeProfile.isImportedVoicePack)
+            if usesRootRouteNavigation {
+                Button { onOpenVoicePackManager?() } label: { voicePackRowLabel }
+                    .buttonStyle(AppRowHighlightButtonStyle())
+            } else {
+                NavigationLink { VoicePackManagerView() } label: { voicePackRowLabel }
+            }
+        }
+    }
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("语音包管理")
-                            .appChromeFont(size: 15, weight: .medium)
-                            .foregroundStyle(InkPaper.primaryText)
-                        if store.activeProfile.isImportedVoicePack {
-                            Text("当前使用：\(store.activeProfile.name)")
-                                .appChromeFont(size: 12)
-                                .foregroundStyle(XiangseStyle.readerAccent)
-                        } else {
-                            Text("已导入 \(store.importedVoicePacks.count) 个 · 支持 Legado httpTTS、链接、剪贴板")
-                                .appChromeFont(size: 12)
-                                .foregroundStyle(InkPaper.secondaryText)
-                        }
-                    }
+    @ViewBuilder
+    private func voicePackLink(_ title: String) -> some View {
+        if usesRootRouteNavigation {
+            Button(title) { onOpenVoicePackManager?() }
+        } else {
+            NavigationLink(title) { VoicePackManagerView() }
+        }
+    }
 
-                    Spacer()
+    private var voicePackRowLabel: some View {
+        HStack(spacing: AppSpacing.compact) {
+            settingsIcon("waveform.and.mic", isSelected: store.activeProfile.isImportedVoicePack)
 
-                    if !allowsCustomThirdParty {
-                        PremiumFeatureBadge()
-                    } else if store.activeProfile.isImportedVoicePack {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(XiangseStyle.readerAccent)
-                            .appChromeFont(size: 18)
-                    }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("语音包管理").appChromeFont(size: 15, weight: .medium).foregroundStyle(InkPaper.primaryText)
+                if store.activeProfile.isImportedVoicePack {
+                    Text("当前使用：\(store.activeProfile.name)").appChromeFont(size: 12).foregroundStyle(XiangseStyle.readerAccent)
+                } else {
+                    Text("已导入 \(store.importedVoicePacks.count) 个 · 支持 Legado httpTTS、链接、剪贴板")
+                        .appChromeFont(size: 12).foregroundStyle(InkPaper.secondaryText)
                 }
+            }
+
+            Spacer()
+
+            if !allowsCustomThirdParty {
+                PremiumFeatureBadge()
+            } else if store.activeProfile.isImportedVoicePack {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(XiangseStyle.readerAccent).appChromeFont(size: 18)
             }
         }
     }
@@ -436,13 +475,43 @@ struct TTSConfigSettingsView: View {
                                 .lineLimit(2)
                         }
                     }
-                    NavigationLink("切换 / 管理语音包") {
-                        VoicePackManagerView()
+                    if let options = store.activeProfile.voicePackConfig?.httpRule?.loginUIVoiceOptions,
+                       !options.isEmpty {
+                        // loginUi 预设音色（type=button、action 形如 p1()）：下拉直接选，
+                        // 选中项打勾，选中后执行对应 action 并落盘 sourceVariables。
+                        Picker("音色", selection: Binding(
+                            get: {
+                                HTTPTTSProvider(profile: store.activeProfile).selectedLoginUIVoiceID()
+                                    ?? options.first?.id ?? ""
+                            },
+                            set: { selectLoginUIVoice($0) }
+                        )) {
+                            ForEach(options) { option in
+                                Text(option.name).tag(option.id)
+                            }
+                        }
+                    } else if !store.activeProfile.voice.isEmpty {
+                        HStack {
+                            Text("音色")
+                            Spacer()
+                            Text(store.activeProfile.voice)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
+                    // 含 loginUi / 登录脚本的语音包（如 MiMo）：保存 Key 后仍能从这里打开登录页选音色。
+                    if let httpRule = store.activeProfile.voicePackConfig?.httpRule,
+                       (!httpRule.parseLoginUIFields().isEmpty || !(httpRule.loginUrl ?? "").isEmpty) {
+                        Button {
+                            loginSheetProfile = store.activeProfile
+                        } label: {
+                            Label("账号 / 选择音色", systemImage: "person.badge.key")
+                        }
+                        .accessibilityIdentifier("tts.voicepack.login.entry")
+                    }
+                    voicePackLink("切换 / 管理语音包")
                 } else {
-                    NavigationLink("选择或导入语音包") {
-                        VoicePackManagerView()
-                    }
+                    voicePackLink("选择或导入语音包")
                 }
             }
         } else {
@@ -476,6 +545,38 @@ struct TTSConfigSettingsView: View {
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
                         .multilineTextAlignment(.trailing)
+                }
+
+                if draftKind == .openAICompatible {
+                    if !remoteModels.isEmpty, remoteModelsSource == currentRemoteModelsSource {
+                        Picker("服务端模型", selection: draftFieldBinding(\.model)) {
+                            if !draft.model.isEmpty, !remoteModels.contains(draft.model) {
+                                Text(draft.model).tag(draft.model)
+                            }
+                            ForEach(remoteModels, id: \.self) { model in
+                                Text(model).tag(model)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                    }
+                    Button {
+                        fetchRemoteModels()
+                    } label: {
+                        if isFetchingModels {
+                            HStack {
+                                ProgressView()
+                                Text("正在获取模型列表…")
+                            }
+                        } else {
+                            Text(remoteModels.isEmpty ? "获取模型列表" : "重新获取模型列表")
+                        }
+                    }
+                    .disabled(isFetchingModels)
+                    if let modelFetchMessage {
+                        Text(modelFetchMessage)
+                            .appChromeFont(size: 11)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 HStack {
@@ -611,6 +712,69 @@ struct TTSConfigSettingsView: View {
 
     private func draftVoiceBinding() -> Binding<String> {
         draftFieldBinding(\.voice)
+    }
+
+    /// Source identity for the model list of the current draft.
+    private var currentRemoteModelsSource: RemoteModelsSource {
+        let endpoint = draft.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        return RemoteModelsSource(
+            kind: draftKind,
+            endpoint: endpoint.isEmpty ? "https://api.openai.com/v1" : endpoint,
+            apiKey: currentDraftCredential("apiKey", kind: .openAICompatible)
+        )
+    }
+
+    /// Drop any fetched/in-flight model list: it belongs to a previous
+    /// draft configuration and must not be shown or selected for this one.
+    private func invalidateRemoteModels() {
+        modelFetchGeneration += 1
+        remoteModels = []
+        remoteModelsSource = nil
+        isFetchingModels = false
+        modelFetchMessage = nil
+    }
+
+    /// BYOK: pull `GET /v1/models` from the draft endpoint so the model
+    /// can be picked instead of typed; failure keeps the text field.
+    /// The result is bound to the source configuration captured at fetch
+    /// time; if the draft changed meanwhile, the response is discarded.
+    private func fetchRemoteModels() {
+        let source = currentRemoteModelsSource
+        modelFetchGeneration += 1
+        let generation = modelFetchGeneration
+        isFetchingModels = true
+        modelFetchMessage = nil
+        Task {
+            let provider = OpenAICompatibleTTSProvider(
+                baseURL: source.endpoint,
+                apiKeyProvider: { source.apiKey }
+            )
+            var models: [String] = []
+            var failureReason: String?
+            do {
+                models = try await provider.models()
+            } catch {
+                // 以前是 `(try? await provider.models()) ?? []`：401、404、超时都变成
+                // 同一句「未获取到模型列表」，用户无从判断该改地址、换 Key 还是查网络。
+                failureReason = (error as? TTSServiceError)?.diagnosticReason ?? error.localizedDescription
+            }
+            await MainActor.run {
+                guard generation == modelFetchGeneration,
+                      source == currentRemoteModelsSource else { return }
+                isFetchingModels = false
+                remoteModels = models
+                remoteModelsSource = models.isEmpty ? nil : source
+                let emptyHint = String(localized: "未获取到模型列表，可继续手动填写模型名称。")
+                if let failureReason {
+                    // 复用既有本地化文案，失败原因用诊断口径（不含响应体）附在后面。
+                    modelFetchMessage = "\(emptyHint)（\(failureReason)）"
+                } else if models.isEmpty {
+                    modelFetchMessage = emptyHint
+                } else {
+                    modelFetchMessage = String(localized: "已获取 \(models.count) 个模型，可在上方选择。")
+                }
+            }
+        }
     }
 
     private func draftCredentialBinding(kind: TTSProviderKind, id: String) -> Binding<String> {
@@ -764,6 +928,24 @@ struct TTSConfigSettingsView: View {
     }
 
     /// 草稿连接测试（MiMo/系统语音；自定义模型保存后首次播放验证）。
+    /// loginUi 预设音色（如 MiMo 的 p1()/p2()）选中后执行对应 action 并落盘。
+    private func selectLoginUIVoice(_ voiceID: String) {
+        let profile = store.activeProfile
+        Task { @MainActor in
+            do {
+                let provider = HTTPTTSProvider(profile: profile)
+                let label = try await provider.selectLoginUIVoiceSerialized(voiceID) ?? voiceID
+                var updated = store.profiles.first(where: { $0.id == profile.id }) ?? profile
+                guard updated.voice != label else { return }
+                updated.voice = label
+                store.updateVoicePackProfile(updated)
+            } catch {
+                testResultMessage = error.localizedDescription
+                showTestResult = true
+            }
+        }
+    }
+
     private func testDraftConnection() {
         if !draftOfficial && draftKind != .system && !allowsCustomThirdParty {
             paywallFeature = .customThirdPartyTTS

@@ -39,6 +39,7 @@ actor ReadAloudCoordinator {
     private var prefetchTasks: [String: PrefetchEntry] = [:]
     private let targetBufferDuration: TimeInterval
     private let durationInspector: @Sendable (TTSAudioArtifact) -> TimeInterval?
+    private let officialServiceConfiguredProvider: @Sendable () -> Bool
     private var rateTracker = SpeechRateBaselineTracker()
     private var suspiciousAudioCount: Int = 0
     private var anomalyFallbackCount: Int = 0
@@ -52,12 +53,16 @@ actor ReadAloudCoordinator {
         targetBufferDuration: TimeInterval = 30.0,
         durationInspector: @escaping @Sendable (TTSAudioArtifact) -> TimeInterval? = {
             SpeechAudioAnomalyDetector.measureDuration(of: $0)
-        }
+        },
+        officialServiceConfiguredProvider: (@Sendable () -> Bool)? = nil
     ) {
         self.officialGateway = officialGateway
         self.cache = cache
         self.targetBufferDuration = targetBufferDuration
         self.durationInspector = durationInspector
+        self.officialServiceConfiguredProvider = officialServiceConfiguredProvider ?? {
+            (officialGateway !== OfficialReaderSpeechGateway.shared) || OfficialReaderSpeechWebsite.isConfigured()
+        }
     }
 
     // MARK: - Synthesis & Cache Coordination
@@ -205,9 +210,10 @@ actor ReadAloudCoordinator {
             throw CancellationError()
         }
 
-        // System speech needs no network and no disk caching
-        if profile.kind == .system {
-            let voiceIdentifier = profile.voice.isEmpty ? "zh-CN" : profile.voice
+        // System speech needs no network and no disk caching.
+        // 官方听书服务不可用时，若仍有官方 profile 透传至此，兜底回落系统语音，绝不请求不可用的官方网关。
+        if profile.kind == .system || (profile.isOfficial && !officialServiceConfiguredProvider()) {
+            let voiceIdentifier = (profile.kind == .system && !profile.voice.isEmpty) ? profile.voice : "zh-CN"
             return .system(
                 text: SpeechTextSegmenter.synthesisText(segment.text),
                 voiceIdentifier: voiceIdentifier,
@@ -380,6 +386,7 @@ actor ReadAloudCoordinator {
             if let resolvedProfiles, resolvedProfiles[seg.id] == nil { continue }
             let segProfile = resolvedProfiles?[seg.id] ?? profile
             guard segProfile.kind != .system else { continue }
+            if segProfile.isOfficial && !officialServiceConfiguredProvider() { continue }
             let sameService = segProfile == profile || (segProfile.isOfficial && profile.isOfficial)
             let segProvider = resolvedProviders?[seg.id]
                 ?? (sameService ? provider : TTSProviderFactory.makeProvider(for: segProfile))
@@ -509,4 +516,31 @@ actor ReadAloudCoordinator {
     func debugAnomalyStats() -> (suspicious: Int, fallbacks: Int) {
         (suspiciousAudioCount, anomalyFallbackCount)
     }
+
+#if DEBUG
+    // MARK: - 测试观测点（仅 Debug 编译，不参与生产逻辑）
+
+    /// 测试用：在途预取任务的可等待完成句柄。
+    /// 由 actor 内部按当前任务快照生成，测试通过 `waitForCompletion()` 等待任务收尾，
+    /// 无需反射私有存储，也不依赖字段名或内存表示。
+    struct DebugPrefetchCompletionHandle: Sendable {
+        private let task: Task<Void, Never>
+
+        fileprivate init(task: Task<Void, Never>) {
+            self.task = task
+        }
+
+        /// 等待该预取任务完全结束（含取消后的收尾与就绪回调派发）；
+        /// 再让出一次主线程执行权，确保任务结束前已排入主线程队列的就绪回调先执行完。
+        func waitForCompletion() async {
+            await task.value
+            await MainActor.run {}
+        }
+    }
+
+    /// 测试用：当前在途预取任务的完成句柄快照（actor 隔离访问）。
+    func debugPrefetchCompletionHandles() -> [DebugPrefetchCompletionHandle] {
+        prefetchTasks.values.map { DebugPrefetchCompletionHandle(task: $0.task) }
+    }
+#endif
 }

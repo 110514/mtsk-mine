@@ -50,7 +50,7 @@ enum LocalBookArchive {
     /// 在 `directory` 里写出 `mtsk-localbooks-<时间>.zip`，返回其地址。
     static func export(books: [LocalBook], root: URL = LocalBookFiles.root, to directory: URL) throws -> URL {
         let formatter = DateFormatter()
-        formatter.dateFormat = BackupConstants.dateFormat
+        formatter.dateFormat = BackupSettingFormatLimits.dateFormat
         formatter.locale = Locale(identifier: "en_US_POSIX")
         let destination = directory.appendingPathComponent("mtsk-localbooks-\(formatter.string(from: Date())).zip")
 
@@ -91,6 +91,29 @@ enum LocalBookArchive {
             throw error
         }
         return destination
+    }
+
+    /// 轻量读取 ZIP 内的 `manifest.json`（用于识别与预览旧版 `LocalBookArchive`），不解包整书。
+    static func readManifestData(from archive: URL) throws -> Data? {
+        let staging = FileManager.default.temporaryDirectory
+            .appendingPathComponent("localbooks-manifest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        try extractForSelectiveRestore(from: archive, to: staging)
+        let manifestURL = staging.appendingPathComponent(manifestName)
+        guard FileManager.default.fileExists(atPath: manifestURL.path) else { return nil }
+        return try ICloudBackupPackage.readBounded(manifestURL, maximumBytes: maximumManifestBytes)
+    }
+
+    /// 供应用层选择性恢复旧版 `LocalBookArchive` ZIP 使用，避免上层直接依赖 `LibArchiveKit`。
+    static func extractForSelectiveRestore(from archive: URL, to staging: URL) throws {
+        try LibArchiveReader.shared.extractPublication(
+            archivePath: archive.path,
+            to: staging,
+            maximumBytes: maximumArchiveBytes,
+            maximumEntryBytes: Int64(LocalBook.maximumImportBytes),
+            maximumEntries: maximumBooks * 3 + 1
+        )
     }
 
     // MARK: 恢复
@@ -165,10 +188,33 @@ enum LocalBookArchive {
         if saved.title != imported.title || coverData != nil {
             try await library.edit(id: imported.id, title: saved.title, coverData: coverData, removeCustomCover: false)
         }
-        if imported.format == .txt, let pattern = saved.txtChapterPattern,
-           pattern != imported.txtChapterPattern || saved.txtChapterTitleReplacement != imported.txtChapterTitleReplacement {
-            try await library.rebuildTXTChapters(id: imported.id, pattern: pattern,
-                                                 replacement: saved.txtChapterTitleReplacement ?? "")
+        let current = library.books.first(where: { $0.id == imported.id }) ?? imported
+        // 旧备份没有作者/标签/简介字段：缺失时保留导入后已有的值，避免恢复备份把后来匹配的信息清空。
+        let restoredAuthor = saved.author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? current.author : saved.author
+        let restoredTags = saved.tags ?? current.tags
+        let restoredIntroduction = saved.introduction ?? current.introduction
+        if restoredAuthor != current.author
+            || restoredTags != current.tags
+            || restoredIntroduction != current.introduction {
+            try await library.updateInfo(id: imported.id, author: restoredAuthor, tags: restoredTags,
+                                         introduction: restoredIntroduction)
+        }
+        if let spec = LocalBookLibraryWorker.txtRebuildSpec(
+            current: imported,
+            restoredPattern: saved.txtChapterPattern,
+            restoredReplacement: saved.txtChapterTitleReplacement,
+            restoredEncodingName: saved.txtEncodingName,
+            restoredCatalogVersion: saved.txtCatalogVersion
+        ) {
+            try await library.rebuildTXTChapters(
+                id: imported.id,
+                pattern: spec.pattern,
+                replacement: spec.replacement,
+                encodingName: spec.encodingName,
+                allowUnmatchedFallback: spec.allowUnmatchedFallback,
+                legacyCompatibility: spec.legacyCompatibility
+            )
         }
         guard saved.lastReadAt != nil || saved.chapterIndex > 0 || saved.progression > 0 else { return }
         let chapters = library.books.first(where: { $0.id == imported.id })?.chapters ?? []
@@ -204,11 +250,27 @@ struct StoredZipWriter {
     }
 
     mutating func add(name: String, file: URL) throws {
+        _ = try add(name: name, file: file, expectedSize: nil) { _ in }
+    }
+
+    /// 流式写入本地常规文件，复验两遍读取的字节数与 CRC-32 一致；`onWrittenChunk` 按实际写出字节流顺序回调，供调用方核对摘要。
+    @discardableResult
+    mutating func add(
+        name: String,
+        file: URL,
+        expectedSize: Int64? = nil,
+        onWrittenChunk: (Data) throws -> Void
+    ) throws -> Int64 {
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular else {
+            throw LocalBookArchiveError.invalid("待打包文件不是常规文件：\(file.lastPathComponent)")
+        }
         let reader = try FileHandle(forReadingFrom: file)
         defer { try? reader.close() }
         var crc = StreamingCRC32()
         var size: Int64 = 0
         while true {
+            try Task.checkCancellation()
             let count: Int = try autoreleasepool {
                 guard let chunk = try reader.read(upToCount: 1 << 20), !chunk.isEmpty else { return 0 }
                 crc.update(chunk)
@@ -216,19 +278,41 @@ struct StoredZipWriter {
             }
             guard count > 0 else { break }
             size += Int64(count)
+            if let expectedSize, size > expectedSize {
+                throw LocalBookArchiveError.invalid("文件在打包写入期间发生变化：\(file.lastPathComponent)")
+            }
+            guard size <= Int64(UInt32.max), size < LocalBookArchive.maximumArchiveBytes else {
+                throw LocalBookArchiveError.tooLarge
+            }
+        }
+        if let expectedSize, size != expectedSize {
+            throw LocalBookArchiveError.invalid("文件在打包写入期间发生变化：\(file.lastPathComponent)")
         }
         try reader.seek(toOffset: 0)
         let handle = self.handle
+        var writtenSize: Int64 = 0
+        var writtenCRC = StreamingCRC32()
         try addEntry(name: name, crc: crc.value, size: size) {
             while true {
+                try Task.checkCancellation()
                 let wrote: Bool = try autoreleasepool {
                     guard let chunk = try reader.read(upToCount: 1 << 20), !chunk.isEmpty else { return false }
+                    writtenSize += Int64(chunk.count)
+                    guard writtenSize <= size else {
+                        throw LocalBookArchiveError.invalid("文件在打包写入期间发生变化：\(file.lastPathComponent)")
+                    }
+                    writtenCRC.update(chunk)
                     try handle.write(contentsOf: chunk)
+                    try onWrittenChunk(chunk)
                     return true
                 }
                 guard wrote else { break }
             }
+            guard writtenSize == size, writtenCRC.value == crc.value else {
+                throw LocalBookArchiveError.invalid("文件在打包写入期间发生变化：\(file.lastPathComponent)")
+            }
         }
+        return writtenSize
     }
 
     private mutating func addEntry(name: String, crc: UInt32, size: Int64, body: () throws -> Void) throws {

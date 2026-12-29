@@ -27,7 +27,7 @@ final class ICloudBackupScheduler {
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
         let defaults = UserDefaults.standard
         guard defaults.bool(forKey: ICloudBackupController.automaticKey) else { return }
-        let hours = min(168, max(1, defaults.integer(forKey: ICloudBackupController.intervalKey)))
+        let hours = min(168, max(1, ICloudBackupController.intervalHours(in: defaults)))
         let request = BGProcessingTaskRequest(identifier: Self.taskIdentifier)
         request.requiresNetworkConnectivity = true
         request.earliestBeginDate = Date(timeIntervalSinceNow: TimeInterval(hours * 3600))

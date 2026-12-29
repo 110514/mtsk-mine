@@ -42,6 +42,8 @@ enum InkPaper {
     static var drawerBottom: Color { palette[.inkDrawerBottom] }
     /// 抽屉分组卡片。
     static var drawerCard: Color { palette[.inkDrawerCard] }
+    /// 抽屉卡片描边。
+    static var drawerStroke: Color { palette[.inkDrawerStroke] }
     static var drawerHairline: Color { palette[.inkDrawerHairline] }
     static var drawerText: Color { palette[.inkDrawerText] }
 
@@ -105,9 +107,11 @@ enum InkPaperRaw {
     static let accentSoft = InkPaper.dynamicUI(light: accentHex, lightAlpha: 0.11, dark: accentHex, darkAlpha: 0.2)
     static let danger = InkPaper.dynamicUI(light: dangerHex.light, dark: dangerHex.dark)
 
+    // 抽屉：恢复新版主题原来的深色效果（墨色渐变 + 6% 暖白卡片 + 暖白文字）。
     static let drawerTop = Color(red: 0.150, green: 0.137, blue: 0.125)
     static let drawerBottom = Color(red: 0.078, green: 0.071, blue: 0.067)
     static let drawerCard = Color.white.opacity(0.06)
+    static let drawerStroke = Color.white.opacity(0.05)
     static let drawerHairline = Color.white.opacity(0.07)
     static let drawerText = Color(red: 0.95, green: 0.93, blue: 0.90)
 }
@@ -116,8 +120,6 @@ enum InkPaperRaw {
 /// UIKit 侧的同一套纸墨色（站点列表还是 UITableView，拿不到 SwiftUI 的 Color）。
 extension InkPaper {
     static var uiCanvas: UIColor { palette.ui(.inkCanvas) }
-    static var uiSurface: UIColor { palette.ui(.inkSurface) }
-    static var uiFill: UIColor { palette.ui(.inkFill) }
     static var uiInk: UIColor { palette.ui(.inkText) }
     static var uiInkSecondary: UIColor { palette.ui(.inkTextSecondary) }
     static var uiInkTertiary: UIColor { palette.ui(.inkTextTertiary) }
@@ -185,23 +187,31 @@ enum InkPaperAppearance {
         }
 
         if AppSkinBehavior.active.overridesSystemBars {
-            let navigation = UINavigationBarAppearance()
-            navigation.configureWithOpaqueBackground()
-            navigation.backgroundColor = InkPaper.uiCanvas
-            navigation.shadowColor = InkPaper.uiHairline
-            navigation.titleTextAttributes = [.foregroundColor: InkPaper.uiInk]
-            navigation.largeTitleTextAttributes = [.foregroundColor: InkPaper.uiInk]
-            navigationBar.standardAppearance = navigation
-            navigationBar.scrollEdgeAppearance = navigation
-            navigationBar.compactAppearance = navigation
-            navigationBar.tintColor = InkPaper.uiInk
+            if #available(iOS 26.0, *) {
+                // iOS 26 的返回转场会把正在滑出的页面按系统圆角裁切，导航栏背景由系统 Liquid Glass 绘制。
+                // 旧式整块不透明背景不参与这次裁切：侧滑返回时页面左下角是圆角，左上角却被不透明导航栏
+                // 盖成直角。按 TN3106 不再自定义导航栏背景，只保留墨色 tint，背景与标题交给系统。
+                // tab bar 同理交给系统，不自定义背景。
+                navigationBar.tintColor = InkPaper.uiInk
+            } else {
+                let navigation = UINavigationBarAppearance()
+                navigation.configureWithOpaqueBackground()
+                navigation.backgroundColor = InkPaper.uiCanvas
+                navigation.shadowColor = InkPaper.uiHairline
+                navigation.titleTextAttributes = [.foregroundColor: InkPaper.uiInk]
+                navigation.largeTitleTextAttributes = [.foregroundColor: InkPaper.uiInk]
+                navigationBar.standardAppearance = navigation
+                navigationBar.scrollEdgeAppearance = navigation
+                navigationBar.compactAppearance = navigation
+                navigationBar.tintColor = InkPaper.uiInk
 
-            let tab = UITabBarAppearance()
-            tab.configureWithOpaqueBackground()
-            tab.backgroundColor = InkPaper.uiCanvas
-            tab.shadowColor = .clear
-            tabBar.standardAppearance = tab
-            tabBar.scrollEdgeAppearance = tab
+                let tab = UITabBarAppearance()
+                tab.configureWithOpaqueBackground()
+                tab.backgroundColor = InkPaper.uiCanvas
+                tab.shadowColor = .clear
+                tabBar.standardAppearance = tab
+                tabBar.scrollEdgeAppearance = tab
+            }
         } else if let pristine {
             navigationBar.standardAppearance = pristine.navigationStandard
             navigationBar.scrollEdgeAppearance = pristine.navigationScrollEdge
@@ -228,15 +238,23 @@ enum InkPaperAppearance {
     private static func refresh(from controller: UIViewController) {
         if let navigation = controller as? UINavigationController {
             let proxy = UINavigationBar.appearance()
-            navigation.navigationBar.standardAppearance = proxy.standardAppearance
-            navigation.navigationBar.scrollEdgeAppearance = proxy.scrollEdgeAppearance
-            navigation.navigationBar.compactAppearance = proxy.compactAppearance
-            navigation.navigationBar.tintColor = proxy.tintColor
+            // iOS 26 起导航栏背景由系统 Liquid Glass 管理，只同步 tint，不覆盖 appearance 背景。
+            if #available(iOS 26.0, *) {
+                navigation.navigationBar.tintColor = proxy.tintColor
+            } else {
+                navigation.navigationBar.standardAppearance = proxy.standardAppearance
+                navigation.navigationBar.scrollEdgeAppearance = proxy.scrollEdgeAppearance
+                navigation.navigationBar.compactAppearance = proxy.compactAppearance
+                navigation.navigationBar.tintColor = proxy.tintColor
+            }
         }
         if let tabs = controller as? UITabBarController {
-            let proxy = UITabBar.appearance()
-            tabs.tabBar.standardAppearance = proxy.standardAppearance
-            tabs.tabBar.scrollEdgeAppearance = proxy.scrollEdgeAppearance
+            // iOS 26 起 tab bar 背景由系统 Liquid Glass 管理，只在低版本覆盖外观。
+            if #unavailable(iOS 26.0) {
+                let proxy = UITabBar.appearance()
+                tabs.tabBar.standardAppearance = proxy.standardAppearance
+                tabs.tabBar.scrollEdgeAppearance = proxy.scrollEdgeAppearance
+            }
         }
         for child in controller.children {
             refresh(from: child)
@@ -269,9 +287,8 @@ extension View {
     /// 新版下把 List / Form 的系统分组底色换成纸色（iOS 16 才有这个开关；iOS 15 与经典保持原样）。
     @ViewBuilder
     func inkScrollBackground() -> some View {
-        if AppSkinLayout.active.listSurface.isInk, #available(iOS 16.0, *) {
-            self.scrollContentBackground(.hidden)
-                .background(InkPaper.canvas.ignoresSafeArea())
+        if AppSkinLayout.active.listSurface.isInk {
+            appListCanvasBackgroundCompat(InkPaper.canvas, legacyOnIOS15: false)
         } else {
             self
         }
@@ -342,61 +359,58 @@ private extension UIColor {
 }
 #endif
 
-// MARK: - 分段控件
+// MARK: - 统一轻量分段控件
 
-/// 新版首页「书架 / 发现」切换：胶囊轨道上一枚浮起的滑块，选中时弹簧滑动并轻触反馈。
-/// 宽度由调用方给定，和经典的系统分段控件占同一块位置。
+/// 分段控件视觉表面风格。
+enum AppSegmentedStyle: Equatable, Sendable {
+    /// 通用页面表面（导航栏、表单、弹窗、目录、筛选栏等），跟随当前皮肤与浅色/深色外观。
+    case surface
+    /// 阅读器工具面板与排版编辑器内部表面，跟随阅读器 Chrome 明暗色板。
+    case readerChrome
+}
+
+/// 全 App 统一分段控件入口。
+/// 全版本（iOS 15–26+）统一使用系统原生 `Picker(...).pickerStyle(.segmented)`：
+/// iOS 26+ 自动获得原生 Liquid Glass 液态透镜与连续拖动交互，iOS 15–25 沿用系统 `UISegmentedControl`。
+/// 保留 `style`、`height`、`segmentAccessibilityIdentifier`、`providesSelectionFeedback` 参数以兼容既有调用方。
+struct AppSegmentedControl<Value: Hashable>: View {
+    let options: [(value: Value, title: String)]
+    @Binding var selection: Value
+    var style: AppSegmentedStyle = .surface
+    var height: CGFloat = 34
+    var accessibilityIdentifier: String? = nil
+    var segmentAccessibilityIdentifier: ((Value) -> String)? = nil
+    var providesSelectionFeedback = true
+
+    var body: some View {
+        Picker("", selection: $selection) {
+            ForEach(options, id: \.value) { option in
+                Text(option.title)
+                    .tag(option.value)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .optionalAccessibilityIdentifier(accessibilityIdentifier)
+    }
+}
+
+/// 兼容旧调用的纸墨分段控件别名，内部统一复用 `AppSegmentedControl`。
 struct InkSegmentedControl<Value: Hashable>: View {
     let options: [(value: Value, title: String)]
     @Binding var selection: Value
     var accessibilityIdentifier: String? = nil
     var providesSelectionFeedback = true
 
-    @Namespace private var thumb
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     var body: some View {
-        HStack(spacing: 0) {
-            ForEach(options, id: \.value) { option in
-                segment(option)
-            }
-        }
-        .frame(height: 34)
-        .background(Capsule(style: .continuous).fill(InkPaper.fill))
-        .accessibilityElement(children: .contain)
-        .optionalAccessibilityIdentifier(accessibilityIdentifier)
-    }
-
-    private func segment(_ option: (value: Value, title: String)) -> some View {
-        let isSelected = option.value == selection
-        return Button {
-            guard !isSelected else { return }
-            if providesSelectionFeedback { AppHaptics.selection() }
-            withAnimation(reduceMotion ? .easeOut(duration: 0.12) : InkPaper.selectionSpring) {
-                selection = option.value
-            }
-        } label: {
-            Text(option.title)
-                .appFont(size: 14.5, weight: isSelected ? .semibold : .medium)
-                .foregroundStyle(isSelected ? InkPaper.ink : InkPaper.inkSecondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.82)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background {
-                    if isSelected {
-                        Capsule(style: .continuous)
-                            .fill(InkPaper.surface)
-                            .shadow(color: .black.opacity(0.10), radius: 6, x: 0, y: 2)
-                            .shadow(color: .black.opacity(0.05), radius: 1, x: 0, y: 0.5)
-                            .padding(3)
-                            .matchedGeometryEffect(id: "thumb", in: thumb)
-                    }
-                }
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(option.title)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        AppSegmentedControl(
+            options: options,
+            selection: $selection,
+            style: .surface,
+            height: 34,
+            accessibilityIdentifier: accessibilityIdentifier,
+            providesSelectionFeedback: providesSelectionFeedback
+        )
     }
 }
 
@@ -410,17 +424,23 @@ struct InkStaggeredAppear: ViewModifier {
     @State private var isShown = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var animates: Bool { isEnabled && !reduceMotion && index < 14 }
+
     func body(content: Content) -> some View {
-        let animates = isEnabled && !reduceMotion && index < 14
         content
             .opacity(animates && !isShown ? 0 : 1)
             .offset(y: animates && !isShown ? 14 : 0)
-            .onAppear {
-                guard animates, !isShown else { return }
-                withAnimation(InkPaper.staggerSpring.delay(Double(index) * InkPaper.staggerStep)) {
-                    isShown = true
-                }
-            }
+            .onAppear { revealIfNeeded() }
+            // iOS 15/16 切主题不重建书架视图：从关闭浮入的主题切到纸墨 / 灯下时补播一次，
+            // 否则已经显示过的行会停在尚未浮现的初始态。
+            .onChangeCompat(of: isEnabled) { _ in revealIfNeeded() }
+    }
+
+    private func revealIfNeeded() {
+        guard animates, !isShown else { return }
+        withAnimation(InkPaper.staggerSpring.delay(Double(index) * InkPaper.staggerStep)) {
+            isShown = true
+        }
     }
 }
 
@@ -437,31 +457,6 @@ extension View {
             self.opacity(0).overlay(Rectangle().fill(InkPaper.hairline))
         } else {
             self
-        }
-    }
-}
-
-// MARK: - 抽屉推开效果
-
-/// 新版：抽屉拉出时，书架页随手指进度后退缩小、圆角浮起并轻微压暗，像一张纸被推到一旁。
-/// 进度为 0 时是恒等变换；经典皮肤原样返回。
-struct InkDrawerPushEffect: ViewModifier {
-    let progress: CGFloat
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func body(content: Content) -> some View {
-        // 只按皮肤分支（整个运行期不变）；不要按 progress 分支，否则抽屉一拉开书架页就会被
-        // 重建，丢掉滚动位置。新版下始终挂同一组修饰器，progress 为 0 时都是恒等变换。
-        if AppSkinLayout.active.drawerPush.isInk {
-            let scale = reduceMotion ? 1 : 1 - 0.07 * progress
-            content
-                .overlay(Color.black.opacity(0.12 * progress).allowsHitTesting(false))
-                .clipShape(RoundedRectangle(cornerRadius: 30 * progress, style: .continuous))
-                .shadow(color: .black.opacity(0.28 * progress), radius: 28, x: -6, y: 0)
-                .scaleEffect(scale, anchor: .leading)
-        } else {
-            content
         }
     }
 }

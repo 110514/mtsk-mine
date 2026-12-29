@@ -7,12 +7,6 @@
 <p align="center">在 iPhone 和 iPad 上读小说、看漫画、听故事。</p>
 
 <p align="center">
-  <a href="https://apps.apple.com/us/app/%E7%BA%A2%E7%AC%BA%E5%A2%A8%E8%AF%AD/id6768168121"><img src="docs/images/app-store-zh-cn.svg" alt="在美区 App Store 下载红笺墨语" height="48"></a>
-  <br>
-  <a href="https://apps.apple.com/us/app/%E7%BA%A2%E7%AC%BA%E5%A2%A8%E8%AF%AD/id6768168121"><strong>已上架美区 App Store</strong></a> · 免费下载，提供 App 内购买
-</p>
-
-<p align="center">
   <a href="docs/images/iphone/reader.png"><img src="docs/images/iphone/reader.png" width="31%" alt="iPhone 上的羊皮纸阅读主题，《旧书店的灯》正文"></a>
   <a href="docs/images/iphone/comic.png"><img src="docs/images/iphone/comic.png" width="31%" alt="在 iPhone 上阅读内置漫画《红笺小日记》"></a>
   <a href="docs/images/iphone/read-aloud.png"><img src="docs/images/iphone/read-aloud.png" width="31%" alt="在 iPhone 上听《山海旧信》，当前朗读句子随进度高亮"></a>
@@ -44,7 +38,9 @@
 
 ## 开发与交流
 
-[GitHub 源码仓库](https://github.com/cloudmantou/mtsk-open-source) · [加入红笺墨语开发交流群（QQ）](https://qm.qq.com/q/izSWsOvSv0) · [开发者 X](https://x.com/cloud8813942671) · [墨点无痕的个人空间 · 哔哩哔哩](https://bili2233.cn/EQjJDx3)
+**协作开发** 请先阅读[贡献指南](CONTRIBUTING.md)，按[应用架构与开发规范](docs/App整体架构与开发规范.md)定位模块，查阅[公共组件与服务复用清单](docs/公共组件与服务复用清单.md)。使用 AI 辅助开发时请先读 [AGENTS.md](AGENTS.md)，提交变更时按 [PR 模板](.github/pull_request_template.md)记录影响范围和验证结果。
+
+[GitHub 源码仓库](https://github.com/cloudmantou/mtsk-open-source) · [加入红笺墨语交流群（QQ）](https://qm.qq.com/q/jjXsObH9du) · [开发者 X](https://x.com/cloud8813942671) · [墨点无痕的个人空间 · 哔哩哔哩](https://bili2233.cn/EQjJDx3)
 
 ### 本地构建
 
@@ -56,7 +52,7 @@ open mtsk.xcodeproj
 
 在 Xcode 中选择 `mtsk` scheme 和 iOS 模拟器，等 Swift Package 依赖解析完成后按 ⌘R 运行。按 ⌘U 可运行单元测试。
 
-公开源码可直接构建。官方模型需要维护者的本机服务配置，省略时该功能会提示服务不可用。贡献代码请提交 Pull Request，由维护者在本地审计后合并。详见[仓库维护说明](docs/REPOSITORY_MAINTENANCE.md)。
+公开源码可直接构建。官方模型需要维护者的本机服务配置，省略时该功能会提示服务不可用。贡献代码请提交 Pull Request，由 `cloudmantou` 或 `entyr233` 合并到 `main`，本地审计为可选。详见[仓库维护说明](docs/REPOSITORY_MAINTENANCE.md)。
 
 ## 开源许可
 

@@ -10,15 +10,23 @@ import SwiftUI
 struct SiteListBatchActionBar: View {
     let selectedCount: Int
     let totalCount: Int
+    /// 已选中但未启用的书源数：可批量启用。
+    let enableCount: Int
+    /// 已选中且已启用的书源数：可批量禁用。
+    let disableCount: Int
     let isChecking: Bool
     let checkProgress: SourceCheckProgress?
-    let onCancel: () -> Void
+    let onDone: () -> Void
     let onSelectAll: () -> Void
     let onClearSelection: () -> Void
+    let onEnable: () -> Void
+    let onDisable: () -> Void
+    let onGroups: () -> Void
+    let onDelete: () -> Void
     let onExport: () -> Void
     let onFlip: () -> Void
-    let onDelete: () -> Void
     let onCheck: () -> Void
+    let onInvert: () -> Void
 
     var body: some View {
         VStack(spacing: AppSpacing.small) {
@@ -35,50 +43,20 @@ struct SiteListBatchActionBar: View {
 
                 Spacer(minLength: 8)
 
-                HStack(spacing: AppSpacing.small) {
-                    Button {
-                        onSelectAll()
-                    } label: {
-                        Text("全选")
-                            .appFont(size: 12, weight: .semibold)
-                            .foregroundStyle(canSelectAll ? XiangseStyle.readerAccent : InkPaper.secondaryText)
-                    }
-                    .buttonStyle(AppPressableButtonStyle())
-                    .disabled(!canSelectAll)
-
-                    Button {
-                        onClearSelection()
-                    } label: {
-                        Text("清空")
-                            .appFont(size: 12, weight: .semibold)
-                            .foregroundStyle(selectedCount > 0 ? XiangseStyle.readerAccent : InkPaper.secondaryText)
-                    }
-                    .buttonStyle(AppPressableButtonStyle())
-                    .disabled(selectedCount == 0)
+                // 全选/清空/完成改为大号描边胶囊：原小字按钮点击区不足 44pt。
+                HStack(spacing: AppSpacing.compact) {
+                    topPill(title: String(localized: "全选"), isOn: canSelectAll, id: "source.batch.selectAll.button", action: onSelectAll)
+                    topPill(title: String(localized: "清空"), isOn: selectedCount > 0, id: "source.batch.clear.button", action: onClearSelection)
+                    topPill(title: String(localized: "完成"), isOn: true, id: "source.batch.done.button", action: onDone)
                 }
-
-                Button {
-                    onCancel()
-                } label: {
-                    Text("取消")
-                        .appFont(size: 12, weight: .semibold)
-                        .foregroundStyle(InkPaper.primaryText)
-                        .padding(.vertical, 6)
-                        .padding(.horizontal, 10)
-                        .background(
-                            Capsule().stroke(Color.skin(.siteChipOutline),
-                                             lineWidth: 0.7)
-                        )
-                }
-                .buttonStyle(AppPressableButtonStyle())
             }
 
             HStack(spacing: AppSpacing.small) {
-                batchButton(title: "导出", role: .primary, enabled: selectedCount > 0, action: onExport)
-                batchButton(title: "反选", role: .neutral, enabled: totalCount > 0, action: onFlip)
+                batchButton(title: "启用", role: .primary, enabled: enableCount > 0, action: onEnable)
+                batchButton(title: "禁用", role: .neutral, enabled: disableCount > 0, action: onDisable)
+                batchButton(title: "分组", role: .neutral, enabled: selectedCount > 0, action: onGroups)
                 batchButton(title: "删除", role: .destructive, enabled: selectedCount > 0, action: onDelete)
-                batchButton(title: isChecking ? "检测中" : "检测", role: .primary,
-                            enabled: selectedCount > 0 && !isChecking, action: onCheck)
+                batchMoreMenu
             }
 
             if let checkProgress {
@@ -166,37 +144,74 @@ struct SiteListBatchActionBar: View {
         .buttonStyle(.plain)
         .disabled(!enabled)
     }
+
+    /// 顶行大号描边胶囊（全选/清空/完成）：点击区不小于 44pt。
+    private func topPill(title: String, isOn: Bool, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .appFont(size: 12.5, weight: .semibold)
+                .foregroundStyle(isOn ? InkPaper.primaryText : InkPaper.secondaryText)
+                .padding(.horizontal, 12)
+                .frame(height: 30)
+                .background(
+                    Capsule().stroke(Color.skin(.siteChipOutline), lineWidth: 0.7)
+                )
+                .frame(minHeight: AppControlMetrics.minimumTouchTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(AppPressableButtonStyle())
+        .disabled(!isOn)
+        .accessibilityIdentifier(id)
+    }
+
+    /// 低频批量操作收进「更多」菜单：导出已选、反选、检测已选、反转可用性。
+    private var batchMoreMenu: some View {
+        Menu {
+            Button {
+                onExport()
+            } label: {
+                Label("导出已选", systemImage: "square.and.arrow.up")
+            }
+            .disabled(selectedCount == 0)
+
+            Button {
+                onFlip()
+            } label: {
+                Label("反选", systemImage: "checkmark.square")
+            }
+            .disabled(totalCount == 0)
+
+            Button {
+                onCheck()
+            } label: {
+                Label(isChecking ? "检测中" : "检测已选", systemImage: "checkmark.shield")
+            }
+            .disabled(selectedCount == 0 || isChecking)
+
+            Button {
+                onInvert()
+            } label: {
+                Label("反转可用性", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .disabled(selectedCount == 0)
+        } label: {
+            Image(systemName: "ellipsis")
+                .appFont(size: 13, weight: .semibold)
+                .foregroundStyle(InkPaper.primaryText)
+                .frame(width: 44, height: 34)
+                .background(
+                    RoundedRectangle(cornerRadius: AppSkinLayout.active.siteManager.isInk ? 11 : 9, style: .continuous)
+                        .fill(Color.skin(.siteBatchNeutral))
+                )
+        }
+        .accessibilityLabel("更多批量操作")
+        .accessibilityIdentifier("source.batch.more.button")
+    }
 }
 
 /// 检测进度的强调色：经典仍是 teal，新版跟随纸墨的单一强调色。
 enum SiteCheckTint {
     static var active: Color { Color.skin(.siteCheckActive) }
-}
-
-struct SiteToast: View {
-    let message: String
-
-    var body: some View {
-        AppToastBanner(message: message)
-    }
-}
-
-struct SiteCheckControlButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .appFont(size: 12, weight: .semibold)
-            .foregroundStyle(InkPaper.primaryText)
-            .padding(.horizontal, AppSpacing.standard)
-            .padding(.vertical, AppSpacing.small)
-            .background(InkPaper.cardSurface)
-            .clipShape(Capsule())
-            .overlay {
-                Capsule()
-                    .stroke(Color.skin(.siteFloatingOutline), lineWidth: 0.5)
-            }
-            .shadow(color: .black.opacity(0.1), radius: 8, y: 4)
-            .opacity(configuration.isPressed ? 0.6 : 1)
-    }
 }
 
 struct SiteCheckProgressBanner: View {
@@ -234,31 +249,11 @@ struct SiteCheckProgressBanner: View {
     }
 }
 
-struct SiteMenuItem {
-    let title: String
-    let role: ButtonRole?
-    let action: () -> Void
-
-    init(title: String, role: ButtonRole? = nil, action: @escaping () -> Void) {
-        self.title = title
-        self.role = role
-        self.action = action
-    }
-}
-
 struct SiteManagerSectionModel: Identifiable {
     var id: String { title }
 
     let title: String
     let sources: SiteManagerSourceCollection
-}
-
-struct SitePreviewSource: Identifiable {
-    let id: String
-    let title: String
-    let type: SiteReplicaType
-    let updatedAt: Date
-    let isEnabled: Bool
 }
 
 struct SiteCheckSheet: View {
@@ -278,12 +273,12 @@ struct SiteCheckSheet: View {
         CompatibleNavigationRoot {
             Form {
                 Section(header: Text("检测配置")) {
-                    Picker("检测模式", selection: $viewModel.checkMode) {
-                        ForEach(SourceCheckMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+                    AppSegmentedControl(
+                        options: SourceCheckMode.allCases.map { ($0, $0.title) },
+                        selection: $viewModel.checkMode,
+                        style: .surface,
+                        height: 34
+                    )
                     Text("快速检测适合先筛选可用站点；阅读和完整检测还会请求详情、目录和正文，耗时更长。单站等待上限分别为 25、45、60 秒，超时不代表书源失效。低电量、设备发热或需要网页处理时会降低并发；可随时暂停或取消。")
                         .appFont(size: 12)
                         .foregroundStyle(.secondary)
@@ -379,7 +374,7 @@ struct SiteCheckSheet: View {
                     }
                 }
             }
-            .inkScrollBackground()
+            .appSettingsSurface()
             .navigationTitle("检测站点")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

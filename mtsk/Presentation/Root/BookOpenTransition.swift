@@ -1168,11 +1168,19 @@ final class BookOpenAnimator {
         let theme = library.readingTheme(for: preferences, systemScheme: systemScheme)
         page.backgroundColor = UIColor(theme.fallbackBackgroundColor)
         if let image = library.image(for: theme) {
-            if (theme.backgroundStyle ?? (theme.shouldTileImage ? .tile : .fill)) == .tile {
-                page.backgroundColor = UIColor(patternImage: image)
+            let style = theme.backgroundStyle ?? (theme.shouldTileImage ? .tile : .fill)
+            if style == .tile,
+               let tiled = ReaderAppearanceLibrary.makeTiledBackgroundImage(
+                   tile: image,
+                   size: frame.size,
+                   scale: window.screen.scale > 0 ? window.screen.scale : UIScreen.main.scale,
+                   baseColor: UIColor(theme.fallbackBackgroundColor)
+               ) {
+                page.layer.contents = tiled.cgImage
+                page.layer.contentsGravity = .resize
             } else {
                 page.layer.contents = image.cgImage
-                page.layer.contentsGravity = .resizeAspectFill
+                page.layer.contentsGravity = style == .stretch ? .resize : .resizeAspectFill
             }
         }
         page.layer.cornerCurve = .continuous

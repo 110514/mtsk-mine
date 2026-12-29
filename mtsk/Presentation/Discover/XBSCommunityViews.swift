@@ -77,9 +77,9 @@ final class XBSPagedList<Item: Identifiable & Hashable>: ObservableObject {
 
 // MARK: - 书单
 
-struct XBSBookListHomeView<Detail: View>: View {
+struct XBSBookListHomeView: View {
     let context: XBSCommunityContext
-    let detailFactory: (SearchBookItem) -> Detail
+    let onSelectBook: (SearchBookItem) -> Void
     @StateObject private var pager = XBSPagedList<XBSBookList>()
     @State private var selectedCategory: String?
     @State private var keyword = ""
@@ -110,7 +110,7 @@ struct XBSBookListHomeView<Detail: View>: View {
             Section {
                 ForEach(pager.items) { list in
                     NavigationLink {
-                        XBSBookListDetailView(context: context, list: list, detailFactory: detailFactory)
+                        XBSBookListDetailView(context: context, list: list, onSelectBook: onSelectBook)
                     } label: {
                         XBSBookListRow(sourceID: context.normalized.alias, list: list)
                     }
@@ -154,10 +154,10 @@ struct XBSBookListHomeView<Detail: View>: View {
     }
 }
 
-struct XBSBookListDetailView<Detail: View>: View {
+struct XBSBookListDetailView: View {
     let context: XBSCommunityContext
     let list: XBSBookList
-    let detailFactory: (SearchBookItem) -> Detail
+    let onSelectBook: (SearchBookItem) -> Void
     @StateObject private var pager = XBSPagedList<SearchBookItem>()
 
     var body: some View {
@@ -174,12 +174,12 @@ struct XBSBookListDetailView<Detail: View>: View {
                     emptyMessage: String(localized: "书单里没有书"),
                     isLoadingMore: pager.isLoading && !pager.items.isEmpty,
                     canLoadMore: !pager.reachedEnd,
-                    detailFactory: detailFactory,
                     onLoadMore: { await pager.loadMore() },
                     onReachEnd: { item in if item.id == pager.items.last?.id { await pager.loadMore() } },
                     onRetry: { Task { await reload() } },
                     secondaryActionTitle: nil,
-                    onSecondaryAction: nil
+                    onSecondaryAction: nil,
+                    onSelectBook: onSelectBook
                 )
             }
         }
@@ -315,10 +315,24 @@ struct XBSReviewListView: View {
     }
 }
 
-private struct XBSReviewRow: View {
+struct XBSReviewRow: View {
     let sourceID: String
     let review: XBSReview
+    var isParagraph = false
+    var replies: [XBSReview]?
+    var isLoadingReplies = false
+    var repliesFailed = false
+    var showsReplyToggle = false
+    var repliesExpanded = false
+    var onToggleReplies: (() -> Void)?
+    var onRetryReplies: (() -> Void)?
     @State private var expanded = false
+
+    private var displayTime: String? {
+        guard isParagraph, let value = review.time, let seconds = Double(value),
+              seconds.isFinite, seconds > 0, seconds < 253402300800 else { return review.time }
+        return Date(timeIntervalSince1970: seconds).formatted(date: .abbreviated, time: .shortened)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -330,11 +344,20 @@ private struct XBSReviewRow: View {
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     if let author = review.author { Text(author).appFont(size: 13, weight: .medium) }
-                    if let time = review.time { Text(time).appFont(size: 11).foregroundStyle(.tertiary) }
+                    if let time = displayTime { Text(time).appFont(size: 11).foregroundStyle(.tertiary) }
                 }
                 Spacer(minLength: 0)
+                if isParagraph, let likes = review.score {
+                    Label(likes, systemImage: "hand.thumbsup").appFont(size: 12).foregroundStyle(.secondary)
+                }
                 if let replies = review.replyCount {
-                    Label(replies, systemImage: "bubble.left").appFont(size: 12).foregroundStyle(.secondary)
+                    Label(replies, systemImage: repliesExpanded ? "chevron.up" : "bubble.left")
+                        .appFont(size: 12)
+                        .foregroundStyle(showsReplyToggle ? AnyShapeStyle(XiangseStyle.accent) : AnyShapeStyle(.secondary))
+                } else if showsReplyToggle {
+                    Image(systemName: repliesExpanded ? "chevron.up" : "bubble.left")
+                        .appFont(size: 12)
+                        .foregroundStyle(XiangseStyle.accent)
                 }
             }
             if let title = review.title { Text(title).appFont(size: 15, weight: .semibold) }
@@ -342,11 +365,36 @@ private struct XBSReviewRow: View {
                 Text(detail)
                     .appFont(size: 14)
                     .foregroundStyle(.secondary)
-                    .lineLimit(expanded ? nil : 5)
-                    .onTapGesture { expanded.toggle() }
+                    .lineLimit(expanded || repliesExpanded ? nil : 5)
+                    .onTapGesture { if !showsReplyToggle { expanded.toggle() } }
+            }
+            if showsReplyToggle, repliesExpanded {
+                if isLoadingReplies {
+                    ProgressView().frame(maxWidth: .infinity, alignment: .leading)
+                } else if repliesFailed {
+                    // 独立重试动作：保持展开态重新请求，不触发收起切换。
+                    Text("加载回复失败，轻点重试")
+                        .appFont(size: 12)
+                        .foregroundStyle(XiangseStyle.accent)
+                        .contentShape(Rectangle())
+                        .onTapGesture { onRetryReplies?() }
+                } else if let replies {
+                    if replies.isEmpty {
+                        Text("暂无回复").appFont(size: 12).foregroundStyle(.tertiary)
+                    } else {
+                        ForEach(replies) { sub in
+                            XBSReviewRow(sourceID: sourceID, review: sub, isParagraph: true)
+                                .padding(.leading, 14)
+                        }
+                    }
+                }
             }
         }
         .padding(.vertical, 6)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if showsReplyToggle { onToggleReplies?() } else { expanded.toggle() }
+        }
     }
 }
 
@@ -398,9 +446,9 @@ private struct XBSPagerFooter: View {
 }
 
 /// 发现页顶部的「书单」「书评」入口：只对配了这些动作的原生香色书源显示。
-struct XBSCommunityEntryBar<Detail: View>: View {
+struct XBSCommunityEntryBar: View {
     let alias: String?
-    let detailFactory: (SearchBookItem) -> Detail
+    let onSelectBook: (SearchBookItem) -> Void
     @EnvironmentObject private var container: DependencyContainer
     @State private var context: XBSCommunityContext?
 
@@ -410,7 +458,7 @@ struct XBSCommunityEntryBar<Detail: View>: View {
                 HStack(spacing: AppSpacing.standard) {
                     if context.source.supportsBookLists {
                         NavigationLink {
-                            XBSBookListHomeView(context: context, detailFactory: detailFactory)
+                            XBSBookListHomeView(context: context, onSelectBook: onSelectBook)
                         } label: {
                             Label("书单", systemImage: "list.bullet.rectangle")
                         }

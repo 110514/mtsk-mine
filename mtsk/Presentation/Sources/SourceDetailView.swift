@@ -11,17 +11,27 @@ struct SourceDetailView: View {
     @EnvironmentObject private var container: DependencyContainer
     @EnvironmentObject private var authCoordinator: SourceAuthenticationCoordinator
     @StateObject var viewModel: SourceDetailViewModel
+    /// 列表状态所有者：分组编辑的写库走它，详情页自己只做展示。
+    @ObservedObject var library: SourceLibraryViewModel
     @State private var sharingSource: XBSSource?
     @State private var sharesScriptCache = false
     @State private var sharesReadingPreferences = false
     @State private var sharesCopyCache = false
+    @State private var selectedBook: SearchBookItem?
+    @State private var isGroupEditorPresented = false
+    /// 每次打开分组弹层换一个标识，保证弹层状态不沿用上一次。
+    @State private var groupEditorSessionID = UUID()
+    /// 保存后的乐观展示：详情页持有的是打开时的书源快照，不随写库刷新。
+    @State private var appliedGroups: [String]?
+    @State private var groupEditMessage: String?
 
     private var discoverEntries: [DiscoverKeywordItem] {
         viewModel.activeEntries.map(DiscoverKeywordItem.init(entry:))
     }
 
-    init(viewModel: SourceDetailViewModel) {
+    init(viewModel: SourceDetailViewModel, library: SourceLibraryViewModel) {
         _viewModel = StateObject(wrappedValue: viewModel)
+        self.library = library
     }
 
     var body: some View {
@@ -29,12 +39,7 @@ struct SourceDetailView: View {
             VStack(alignment: .leading, spacing: 14) {
                 sourceOverview
 
-                if viewModel.activeEntries.isEmpty && !viewModel.isLoading {
-                    DiscoverSourceNotice(
-                        text: viewModel.errorMessage ?? "当前书源没有可浏览分类。"
-                    )
-                    .padding(.horizontal, AppSpacing.standard)
-                } else {
+                if !viewModel.activeEntries.isEmpty {
                     DiscoverKeywordFlow(
                         entries: discoverEntries,
                         selectedEntryID: viewModel.selectedEntry?.id,
@@ -48,19 +53,15 @@ struct SourceDetailView: View {
                     .padding(.horizontal, AppSpacing.standard)
                 }
 
-                if let reportMessage = viewModel.latestReport?.message, !reportMessage.isEmpty {
-                    DiscoverSourceNotice(text: reportMessage)
-                        .padding(.horizontal, AppSpacing.standard)
-                }
-
                 DiscoverBookFeedSection(
                     items: viewModel.items,
                     isLoading: viewModel.isLoading,
                     errorMessage: viewModel.errorMessage,
-                    emptyMessage: "当前分类还没有可展示的书籍。",
+                    emptyMessage: viewModel.activeEntries.isEmpty
+                        ? "当前书源没有可浏览分类。"
+                        : "当前分类还没有可展示的书籍。",
                     isLoadingMore: viewModel.isLoadingMore,
                     canLoadMore: viewModel.canLoadMore,
-                    detailFactory: makeDetailView,
                     onLoadMore: {
                         await viewModel.loadMore()
                     },
@@ -68,24 +69,30 @@ struct SourceDetailView: View {
                         await viewModel.loadMoreIfNeeded(currentItem: item)
                     },
                     onRetry: {
-                        guard let entry = viewModel.selectedEntry else { return }
-                        Task { await viewModel.selectEntry(entry) }
+                        if let entry = viewModel.selectedEntry {
+                            Task { await viewModel.selectEntry(entry) }
+                        } else {
+                            Task { await viewModel.loadInitial() }
+                        }
                     },
                     secondaryActionTitle: nil,
-                    onSecondaryAction: nil
+                    onSecondaryAction: nil,
+                    onSelectBook: { selectedBook = $0 }
                 )
             }
             .padding(.top, AppSpacing.small)
             .padding(.bottom, AppSpacing.small)
         }
         .background(InkPaper.pageCanvas)
+        // 沉浸式：系统导航栏背景透明，上滑时内容透过栏显示、不再被一条不透明白 bar 截断。
+        // 返回按钮、标题布局保持系统行为，只去掉白底。
         .navigationTitle(viewModel.source.source.sourceName)
         .navigationBarTitleDisplayMode(.inline)
-        .hidesNavigationBarCompat(false)
+        .immersiveNavigationBarCompat()
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 NavigationLink {
-                    SourceDebuggerSettingsPage(container: container, sourceAlias: viewModel.source.alias)
+                    SourceDebuggerSettingsPage(container: container, library: library, sourceAlias: viewModel.source.alias)
                 } label: {
                     Image(systemName: "ladybug")
                 }
@@ -105,6 +112,41 @@ struct SourceDetailView: View {
         .pageLifecycleLog("SourceDetailView") {
             "source=\(viewModel.source.alias) items=\(viewModel.items.count) loading=\(viewModel.isLoading)"
         }
+        .sheet(item: $selectedBook) { item in
+            bookDetailSheet(item)
+        }
+        .sheet(isPresented: $isGroupEditorPresented) {
+            SourceGroupEditSheet(
+                availableGroups: library.sourceGroups,
+                initialSelected: appliedGroups ?? SourceGroupTags.parse(viewModel.source.source.sourceGroup),
+                targetCount: 1,
+                onCancel: {
+                    isGroupEditorPresented = false
+                },
+                onConfirm: { tags in
+                    isGroupEditorPresented = false
+                    appliedGroups = tags
+                    groupEditMessage = nil
+                    Task {
+                        let result = await library.setSourceGroups([SourceSummary(viewModel.source)], groups: tags)
+                        if result.updatedCount < result.totalCount {
+                            appliedGroups = nil
+                            groupEditMessage = "分组保存失败，请重试。"
+                        }
+                    }
+                }
+            )
+            .id(groupEditorSessionID)
+        }
+    }
+
+    /// 使用系统悬浮卡片从底部升起；目录留在卡片导航中，阅读器则以全屏模态展开。
+    private func bookDetailSheet(_ item: SearchBookItem) -> some View {
+        CompatibleNavigationRoot {
+            makeDetailView(item: item)
+        }
+        .appContainerEnvironment(container)
+        .environmentObject(authCoordinator)
     }
 
     private var sourceOverview: some View {
@@ -152,9 +194,20 @@ struct SourceDetailView: View {
                 sourceMeta("类型", sourceTypeLabel)
                 sourceMeta("格式", viewModel.source.format.title)
                 sourceMeta("权重", "\(viewModel.source.normalized.weight)")
-                if let group = sourceGroupLabel {
-                    sourceMeta("分组", group)
+                Button {
+                    groupEditorSessionID = UUID()
+                    isGroupEditorPresented = true
+                } label: {
+                    sourceMeta("分组", sourceGroupLabel ?? "未设置")
                 }
+                .buttonStyle(.plain)
+                .accessibilityHint("点击设置分组")
+            }
+
+            if let groupEditMessage {
+                Text(groupEditMessage)
+                    .appFont(size: 12)
+                    .foregroundStyle(InkPaper.danger)
             }
 
             if hasLoginEntry {
@@ -290,8 +343,8 @@ struct SourceDetailView: View {
     }
 
     private var sourceGroupLabel: String? {
-        let value = viewModel.source.source.sourceGroup?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return value.isEmpty ? nil : value
+        let tags = appliedGroups ?? SourceGroupTags.parse(viewModel.source.source.sourceGroup)
+        return tags.isEmpty ? nil : tags.joined(separator: " · ")
     }
 
     /// 书源健康度 PR4：读一次真实阅读期间累积的状态，不额外发请求。
@@ -342,8 +395,48 @@ struct SourceDetailView: View {
                 sourceRepository: container.sourceRepository,
                 switchBookSourceUseCase: container.switchBookSourceUseCase,
                 commitPreparedSourceSwitchUseCase: container.commitPreparedSourceSwitchUseCase,
-                appLogger: container.logger
-            )
+                appLogger: container.logger,
+                comicProgressRepository: container.comicReadingProgressRepository
+            ),
+            authorSearchFactory: { author in
+                AnyView(makeAuthorSearchView(author: author))
+            },
+            // 书目或相关搜索都由本页在栈内推入；卡片详情打开阅读器时改用全屏呈现。
+            allowsRootFullScreenBack: true,
+            presentsReadersFullScreen: true
         )
+    }
+
+    private func makeAuthorSearchView(author: String) -> some View {
+        StableViewModelHost {
+            SearchViewModel(
+                searchBooksUseCase: container.searchBooksUseCase,
+                fetchSearchHistoryUseCase: container.fetchSearchHistoryUseCase,
+                saveSearchHistoryUseCase: container.saveSearchHistoryUseCase,
+                logger: container.logger,
+                sessionMode: .temporaryAuthor
+            )
+        } content: { vm in
+            SearchView(
+                viewModel: vm,
+                initialQuery: author,
+                detailFactory: { makeDetailView(item: $0) }
+            )
+            .task {
+                await refreshAuthorSearchBookshelfKeys(for: vm)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .bookshelfDidChange)) { notification in
+                guard BookshelfChangeEvent.decode(from: notification).affectsMembershipOrIdentity else { return }
+                Task { await refreshAuthorSearchBookshelfKeys(for: vm) }
+            }
+        }
+    }
+
+    private func refreshAuthorSearchBookshelfKeys(for vm: SearchViewModel) async {
+        do {
+            let records = try await container.progressRepository.fetchBookshelfIdentityRecords()
+            guard !Task.isCancelled else { return }
+            vm.updateBookshelfKeys(from: records)
+        } catch {}
     }
 }

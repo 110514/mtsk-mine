@@ -29,7 +29,7 @@ struct PremiumPaywallView: View {
                     Image(systemName: "book.closed")
                         .font(.system(size: 28, weight: .light)).foregroundStyle(Color.skin(.appTint))
                     Text("让阅读与听书更合心意").font(.title2.weight(.semibold))
-                    Text("解锁多人朗读、自定义第三方语音与官方模型不限时长听书，以及专属主题、字体与云端备份。")
+                    Text("解锁多人朗读、自定义第三方语音，以及专属主题、字体、局域网阅读与云端备份。")
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 12)
@@ -62,7 +62,7 @@ struct PremiumPaywallView: View {
                     entitlementSection(.aiListening, products: [.aiListeningMonthly, .aiListeningYearly])
                 }
 
-                if case let .failed(message) = store.productsState, store.proAccessSource != .testFlight {
+                if case let .failed(message) = store.productsState {
                     Section {
                         Text(message).font(.footnote).foregroundStyle(.secondary)
                     }
@@ -106,13 +106,12 @@ struct PremiumPaywallView: View {
                      ? String(localized: Self.subscriptionTerms) : String(localized: "终身版为一次性购买，不会自动续费。购买由 App Store 处理。"))
             }
         }
-        .appReadableListWidth()
         .listStyle(.insetGrouped)
-        .inkScrollBackground()
+        .appSettingsSurface()
         .navigationTitle("红笺墨语 Pro")
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            if store.proAccessSource != .testFlight && !store.isSelfSignedBuild { await store.loadProductsIfNeeded() }
+            if !store.isSelfSignedBuild { await store.loadProductsIfNeeded() }
             await store.refreshEntitlements()
         }
         .alert("提示", isPresented: Binding(
@@ -147,8 +146,7 @@ struct PremiumPaywallView: View {
                     .foregroundStyle(feature == highlightedFeature ? .primary : .secondary)
             }
             if store.has(entitlement) {
-                Label(entitlement == .pro && store.proAccessSource == .testFlight
-                      ? store.proStatusText : String(localized: "已解锁"), systemImage: "checkmark.seal.fill")
+                Label("已解锁", systemImage: "checkmark.seal.fill")
                     .foregroundStyle(Color.skin(.appTint))
                     .accessibilityIdentifier("premium.unlocked.\(entitlement.rawValue)")
             } else {
@@ -157,13 +155,11 @@ struct PremiumPaywallView: View {
                 }
             }
         } header: {
-            Text(entitlement == .pro && store.proAccessSource == .testFlight ? String(localized: "Pro 测试权益") : entitlement.title)
+            Text(entitlement.title)
         } footer: {
             switch entitlement {
             case .pro:
-                Text(store.proAccessSource == .testFlight
-                     ? String(localized: "此测试版本自动开放 Pro，无需购买；正式版按 App Store 购买权益解锁。")
-                     : String(localized: "一次购买，永久使用。解锁多人朗读、自定义第三方听书语音与语音包、官方模型不限时长听书，以及主题、字体与备份等权益。退款后恢复默认设置，已导入的文件会保留。"))
+                Text(String(localized: "一次购买，永久使用。解锁多人朗读、自定义第三方听书语音与语音包，以及主题、字体、局域网阅读与备份等权益。退款后恢复默认设置，已导入的文件会保留。"))
             case .aiListening:
                 Text("使用内置的官方听书模型朗读。iOS 系统朗读始终免费。")
             }
@@ -176,9 +172,9 @@ struct PremiumPaywallView: View {
             Button {
                 Task { await store.purchase(product) }
             } label: {
-                HStack(spacing: 12) {
+                AppAdaptivePair {
                     productTitle(info.displayName, period: info.periodDescription, isSubscription: product.isSubscription)
-                    Spacer()
+                } second: {
                     if store.purchasingProductID == product.rawValue {
                         ProgressView()
                     } else {
@@ -191,14 +187,16 @@ struct PremiumPaywallView: View {
                     }
                 }
                 .padding(.vertical, 2)
+                .multilineTextAlignment(.leading)
+                .appControlTarget()
             }
             .disabled(store.purchasingProductID != nil || store.isRestoring)
             .accessibilityIdentifier("premium.buy.\(product.rawValue)")
         } else {
             // 商品没加载到时不是按钮：「重试」要能点，不能被禁用的购买按钮连带禁掉。
-            HStack(spacing: 12) {
+            AppAdaptivePair {
                 productTitle(Self.fallbackName(product), period: nil, isSubscription: product.isSubscription)
-                Spacer()
+            } second: {
                 priceStatus
             }
             .padding(.vertical, 2)

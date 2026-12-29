@@ -11,10 +11,16 @@ actor LocalBookLibraryWorker {
     private var recovered = false
     private let rootURL: URL
     private let progressWriter: @Sendable (Data, URL) throws -> Void
+    private let indexWriter: @Sendable (Data, URL) throws -> Void
 
-    init(rootURL: URL = LocalBookFiles.root, progressWriter: @escaping @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }) {
+    init(
+        rootURL: URL = LocalBookFiles.root,
+        progressWriter: @escaping @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) },
+        indexWriter: @escaping @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
+    ) {
         self.rootURL = rootURL
         self.progressWriter = progressWriter
+        self.indexWriter = indexWriter
     }
     private func directory(_ id: String) -> URL { rootURL.appendingPathComponent(id, isDirectory: true) }
     private var index: URL { rootURL.appendingPathComponent("library.json") }
@@ -83,14 +89,19 @@ actor LocalBookLibraryWorker {
     }
 
     private func save(_ books: [LocalBook]) throws {
-        try JSONEncoder().encode(books).write(to: index, options: .atomic)
+        try indexWriter(JSONEncoder().encode(books), index)
         cachedBooks = books
         // books 来自 load()，已含全部进度；进度文件留着也只会被判为不比书库新。
         pendingProgress.removeAll()
         try? manager.removeItem(at: progressIndex)
     }
 
-    func importFile(_ url: URL, forBackupRestore: Bool = false, consumeTemporaryFile: Bool = false) throws -> [LocalBook] {
+    func importFile(
+        _ url: URL,
+        forBackupRestore: Bool = false,
+        consumeTemporaryFile: Bool = false,
+        fallbackTitle: String? = nil
+    ) throws -> [LocalBook] {
         try Task.checkCancellation()
         var books = try load()
         guard let format = LocalBook.Format(rawValue: url.pathExtension.lowercased()) else {
@@ -119,7 +130,8 @@ actor LocalBookLibraryWorker {
         try Self.validateOriginal(at: original)
         let id = try Self.fileIdentifier(at: original)
         if books.contains(where: { $0.id == id }) { return books }
-        let title = url.deletingPathExtension().lastPathComponent
+        let trimmedFallback = fallbackTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let title = trimmedFallback.isEmpty ? url.deletingPathExtension().lastPathComponent : trimmedFallback
         var book: LocalBook
         switch format {
         case .pdf:
@@ -136,10 +148,36 @@ actor LocalBookLibraryWorker {
                                                           maximumBytes: 2 * Int64(LocalBook.maximumImportBytes))
             let publication = try EPUBPublicationParser.parse(at: resources, fallbackTitle: title)
             book = LocalBook(id: id, title: publication.title, author: publication.author, format: .epub,
-                             chapters: publication.chapters, navigation: publication.navigation, coverPath: publication.cover.map { "contents/" + $0 }, importedAt: Date())
+                             chapters: publication.chapters, navigation: publication.navigation,
+                             epubCatalogVersion: EPUBPublicationParser.currentCatalogVersion,
+                             coverPath: publication.cover.map { "contents/" + $0 },
+                             introduction: publication.introduction, tags: publication.tags, importedAt: Date())
         case .txt:
-            let catalog = try LocalTXTChapterCatalog.build(from: original, writingTo: staging)
-            book = LocalBook(id: id, title: title, author: "", format: .txt, chapters: catalog.chapters, navigation: [], coverPath: nil, importedAt: Date())
+            if forBackupRestore {
+                let catalog = try LocalTXTChapterCatalog.build(
+                    from: original,
+                    writingTo: staging,
+                    pattern: LocalTXTChapterCatalog.legacyDefaultPattern,
+                    legacyCompatibility: true
+                )
+                book = LocalBook(id: id, title: title, author: "", format: .txt,
+                                 chapters: catalog.chapters, navigation: [],
+                                 txtChapterPattern: nil, txtChapterTitleReplacement: nil,
+                                 txtCatalogVersion: nil,
+                                 coverPath: nil, importedAt: Date())
+            } else {
+                let (catalog, sample) = try LocalTXTChapterCatalog.buildAutoWithSample(from: original, writingTo: staging)
+                let extracted = LocalTXTMetadataExtractor.extract(
+                    filenameTitle: title,
+                    sampleText: sample,
+                    firstChapterUTF16Offset: catalog.firstHeadingUTF16Offset
+                )
+                book = LocalBook(id: id, title: extracted.title, author: extracted.author, format: .txt,
+                                 chapters: catalog.chapters, navigation: [],
+                                 txtChapterPattern: catalog.appliedPattern, txtChapterTitleReplacement: catalog.appliedReplacement,
+                                 txtCatalogVersion: LocalTXTChapterCatalog.currentCatalogVersion,
+                                 coverPath: nil, introduction: extracted.introduction, importedAt: Date())
+            }
         }
         try Task.checkCancellation()
         let destination = directory(id)
@@ -191,31 +229,204 @@ actor LocalBookLibraryWorker {
         if let localDate = books.first(where: { $0.id == id })?.lastReadAt, localDate > (savedAt ?? .distantPast) {
             return books
         }
-        return try updateProgress(id: id, chapter: chapter, progression: progression, resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset)
+        return try updateProgress(
+            id: id,
+            chapter: chapter,
+            progression: progression,
+            resourcePath: resourcePath,
+            textOffset: textOffset,
+            comicPageOffset: comicPageOffset,
+            eventTime: savedAt ?? Date(),
+            readingUpdateSource: .actualReading
+        ).books
     }
 
-    func updateProgress(id: String, chapter: Int, progression: Double, resourcePath: String?, textOffset: Int?, comicPageOffset: Double? = nil) throws -> [LocalBook] {
+    struct RestoreBatch: Sendable {
+        let books: [LocalBook]
+        let applied: Int
+        let skipped: Int
+        let missingBooks: Int
+        let changed: Bool
+    }
+
+    /// 同一批记录只保存一次索引。缺书与已存在但未更新（如本机进度更新）分开统计。
+    private func restoreBatch<Record>(
+        _ records: [Record], keyedBy id: KeyPath<Record, String>,
+        update: (inout LocalBook, Record) -> Bool
+    ) throws -> RestoreBatch {
         var books = try load()
-        if let i = books.firstIndex(where: { $0.id == id }) {
-            let stored = StoredProgress(
-                chapterIndex: max(0, chapter),
-                progression: progression.isFinite ? min(max(progression, 0), 1) : 0,
-                lastReadAt: max(Date(), (books[i].lastReadAt ?? .distantPast).addingTimeInterval(0.001)),
-                lastResourcePath: resourcePath,
-                textOffset: textOffset.map { max(0, $0) },
-                comicPageOffset: comicPageOffset.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil }
-            )
-            var pending = pendingProgress
-            pending[id] = stored
-            try progressWriter(JSONEncoder().encode(pending), progressIndex)
-            pendingProgress = pending
-            books = Self.applying([id: stored], to: books)
-            cachedBooks = books
+        var indexByID: [String: Int] = [:]
+        for (index, book) in books.enumerated() { indexByID[book.id] = index }
+
+        var applied = 0
+        var skipped = 0
+        var missingBooks = 0
+        var changed = false
+        for record in records {
+            guard let index = indexByID[record[keyPath: id]] else {
+                missingBooks += 1
+                continue
+            }
+            var book = books[index]
+            guard update(&book, record) else {
+                skipped += 1
+                continue
+            }
+            applied += 1
+            if book != books[index] {
+                books[index] = book
+                changed = true
+            }
         }
+        if changed { try save(books) }
+        return RestoreBatch(books: books, applied: applied, skipped: skipped, missingBooks: missingBooks, changed: changed)
+    }
+
+    func applyRestoredGroupsBatch(_ assignments: [BackupBookGroupAssignment]) throws -> RestoreBatch {
+        try restoreBatch(assignments, keyedBy: \.bookID) { book, item in
+            book.groupID = BookshelfCustomGroups.resolvedGroupID(item.groupID, validGroupIDs: nil)
+            return true
+        }
+    }
+
+    func applyRestoredProgressBatch(_ records: [BackupLocalProgressRecord]) throws -> RestoreBatch {
+        try restoreBatch(records, keyedBy: \.bookID) { book, record in
+            if let localDate = book.lastReadAt, localDate >= (record.lastReadAt ?? .distantPast) {
+                return false
+            }
+            let chapters = book.chapters
+            let safeChapter = chapters.isEmpty ? max(0, record.chapterIndex) : min(max(0, record.chapterIndex), chapters.count - 1)
+            let resolvedPath: String? = (book.format == .txt && record.lastResourcePath != nil && chapters.indices.contains(safeChapter))
+                ? chapters[safeChapter].path
+                : record.lastResourcePath
+            let safeProg = record.progression.isFinite ? min(max(record.progression, 0), 1) : 0
+            let safeOffset = record.textOffset.map { max(0, $0) }
+            let safeComic = record.comicPageOffset.flatMap { $0.isFinite ? min(max(0, $0), 1) : nil }
+            let sameFields = book.chapterIndex == safeChapter
+                && book.progression == safeProg
+                && book.lastResourcePath == resolvedPath
+                && book.textOffset == safeOffset
+                && book.comicPageOffset == safeComic
+            if record.lastReadAt == nil && sameFields { return false }
+            book.chapterIndex = safeChapter
+            book.progression = safeProg
+            book.lastResourcePath = resolvedPath
+            book.textOffset = safeOffset
+            book.comicPageOffset = safeComic
+            book.lastReadAt = record.lastReadAt ?? Date()
+            return true
+        }
+    }
+
+    struct ProgressUpdateResult: Sendable {
+        let books: [LocalBook]
+        let didPersist: Bool
+    }
+
+    /// Check the exact snapshot and commit on this actor without an intervening suspension.
+    func saveSharedProgress(expected: LocalBook, chapter: Int, progression: Double, resourcePath: String?,
+                            textOffset: Int?, comicPageOffset: Double? = nil, permit: LANReadPermit,
+                            eventTime: Date = Date(),
+                            readingUpdateSource: LastActualReadingUpdateSource = .actualReading) throws -> ProgressUpdateResult {
+        let current = try load().first(where: { $0.id == expected.id })
+        return try permit.withActive {
+            guard let current, current == expected, current.pendingArchiveRestore != true else { throw LANReadingError.conflict }
+            try Task.checkCancellation()
+            return try updateProgress(id: current.id, chapter: chapter, progression: progression,
+                                      resourcePath: resourcePath, textOffset: textOffset,
+                                      comicPageOffset: comicPageOffset, eventTime: eventTime,
+                                      readingUpdateSource: readingUpdateSource)
+        }
+    }
+
+    func updateProgress(
+        id: String,
+        chapter: Int,
+        progression: Double,
+        resourcePath: String?,
+        textOffset: Int?,
+        comicPageOffset: Double? = nil,
+        eventTime: Date = Date(),
+        readingUpdateSource: LastActualReadingUpdateSource = .actualReading
+    ) throws -> ProgressUpdateResult {
+        var books = try load()
+        guard readingUpdateSource == .actualReading,
+              let i = books.firstIndex(where: { $0.id == id }) else {
+            return ProgressUpdateResult(books: books, didPersist: false)
+        }
+        if let existingLastReadAt = books[i].lastReadAt, eventTime < existingLastReadAt {
+            return ProgressUpdateResult(books: books, didPersist: false)
+        }
+        let stored = StoredProgress(
+            chapterIndex: max(0, chapter),
+            progression: progression.isFinite ? min(max(progression, 0), 1) : 0,
+            lastReadAt: eventTime,
+            lastResourcePath: resourcePath,
+            textOffset: textOffset.map { max(0, $0) },
+            comicPageOffset: comicPageOffset.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil }
+        )
+        var pending = pendingProgress
+        pending[id] = stored
+        try progressWriter(JSONEncoder().encode(pending), progressIndex)
+        pendingProgress = pending
+        books = Self.applying([id: stored], to: books)
+        cachedBooks = books
+        return ProgressUpdateResult(books: books, didPersist: true)
+    }
+
+    func updateIntroduction(id: String, text: String) throws -> [LocalBook] {
+        var books = try load()
+        guard let index = books.firstIndex(where: { $0.id == id }) else {
+            throw LocalBookImportError.invalid("书籍已不存在。")
+        }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+        guard books[index].introduction != value else { return books }
+        books[index].introduction = value
+        try save(books)
         return books
     }
 
-    func edit(id: String, title: String, coverData: Data?, removeCustomCover: Bool) throws -> [LocalBook] {
+    /// 写入最终的书名（可选）、作者、标签和简介；nil 书名表示保留原书名，nil 标签或简介表示清空。
+    func updateInfo(id: String, title: String? = nil, author: String, tags: [String]?, introduction: String?) throws -> [LocalBook] {
+        var books = try load()
+        guard let index = books.firstIndex(where: { $0.id == id }) else {
+            throw LocalBookImportError.invalid("书籍已不存在。")
+        }
+        let finalTitle: String
+        if let title {
+            let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedTitle.isEmpty else {
+                throw LocalBookImportError.invalid("书名不能为空。")
+            }
+            finalTitle = trimmedTitle
+        } else {
+            finalTitle = books[index].title
+        }
+        let trimmedAuthor = author.trimmingCharacters(in: .whitespacesAndNewlines)
+        var seen = Set<String>()
+        let cleanedTags = tags?.compactMap { raw -> String? in
+            let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty, seen.insert(value).inserted else { return nil }
+            return value
+        }
+        let finalTags = cleanedTags?.isEmpty == false ? cleanedTags : nil
+        let finalIntroduction = introduction.flatMap { text -> String? in
+            text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+        }
+        guard books[index].title != finalTitle
+            || books[index].author != trimmedAuthor
+            || books[index].tags != finalTags
+            || books[index].introduction != finalIntroduction else { return books }
+        books[index].title = finalTitle
+        books[index].author = trimmedAuthor
+        books[index].tags = finalTags
+        books[index].introduction = finalIntroduction
+        try save(books)
+        return books
+    }
+
+    func edit(id: String, title: String, coverData: Data?, removeCustomCover: Bool,
+              matchedInfo: LocalBookMatchedInfo? = nil) throws -> [LocalBook] {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { throw LocalBookImportError.invalid("书名不能为空。") }
         var books = try load()
@@ -223,6 +434,12 @@ actor LocalBookLibraryWorker {
         let oldCover = books[i].customCoverPath
         var createdURL: URL?
         books[i].title = title
+        if let matchedInfo {
+            if let matchedTitle = matchedInfo.title { books[i].title = matchedTitle }
+            if let author = matchedInfo.author { books[i].author = author }
+            if !matchedInfo.tags.isEmpty { books[i].tags = matchedInfo.tags }
+            if let introduction = matchedInfo.introduction { books[i].introduction = introduction }
+        }
         if let coverData {
             let data = try BookCoverImage.prepare(coverData)
             let name = "custom-cover-" + UUID().uuidString + ".jpg"
@@ -272,6 +489,18 @@ actor LocalBookLibraryWorker {
         return books
     }
 
+    func setFanjianMode(id: String, mode: Int?) throws -> [LocalBook] {
+        var books = try load()
+        guard let index = books.firstIndex(where: { $0.id == id }) else {
+            throw LocalBookImportError.invalid("书籍已不存在。")
+        }
+        let normalized = mode.flatMap { (0...2).contains($0) ? $0 : nil }
+        guard books[index].fanjianMode != normalized else { return books }
+        books[index].fanjianMode = normalized
+        try save(books)
+        return books
+    }
+
     func remove(id: String) throws -> [LocalBook] {
         var books = try load()
         guard books.contains(where: { $0.id == id }) else { return books }
@@ -298,20 +527,81 @@ actor LocalBookLibraryWorker {
         LocalTextEncodingDecoder.commonChineseStats(text)
     }
 
-    func previewTXTChapters(id: String, pattern: String, replacement: String = "") throws -> [LocalBook.Chapter] {
+    func detectTXTChapterRules(id: String, encodingName: String? = nil) throws -> [LocalTXTChapterRuleEvaluation] {
+        let books = try load()
+        guard let book = books.first(where: { $0.id == id }), book.format == .txt else {
+            throw LocalBookImportError.invalid("只有 TXT 书籍支持重新识别章节标题。")
+        }
+        let original = directory(id).appendingPathComponent("original.txt")
+        return try LocalTXTChapterCatalog.detectRules(from: original, forcedEncodingName: encodingName)
+    }
+
+    func previewTXTChapterSummary(
+        id: String,
+        pattern: String,
+        replacement: String = "",
+        encodingName: String? = nil,
+        allowUnmatchedFallback: Bool = false
+    ) throws -> LocalTXTChapterCatalog.PreviewSummary {
         let books = try load()
         guard let book = books.first(where: { $0.id == id }), book.format == .txt else {
             throw LocalBookImportError.invalid("只有 TXT 书籍支持重新识别章节标题。")
         }
         let original = directory(id).appendingPathComponent("original.txt")
         return try LocalTXTChapterCatalog.build(from: original, pattern: pattern, replacement: replacement,
-                                                requireMatches: true).chapters
+                                                forcedEncodingName: encodingName,
+                                                requireMatches: !allowUnmatchedFallback).previewSummary
     }
 
-    func rebuildTXTChapters(id: String, pattern: String, replacement: String = "") async throws -> [LocalBook] {
+    struct TXTRebuildSpec: Equatable, Sendable {
+        let pattern: String
+        let replacement: String
+        let encodingName: String?
+        let allowUnmatchedFallback: Bool
+        let legacyCompatibility: Bool
+    }
+
+    static func txtRebuildSpec(
+        current: LocalBook,
+        restoredPattern: String?,
+        restoredReplacement: String?,
+        restoredEncodingName: String?,
+        restoredCatalogVersion: Int? = nil
+    ) -> TXTRebuildSpec? {
+        guard current.format == .txt else { return nil }
+        let targetPattern = restoredPattern?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? restoredPattern : nil
+        let targetReplacement = targetPattern != nil ? (restoredReplacement ?? "") : (current.txtChapterTitleReplacement ?? "")
+        let targetCatalogVersion = restoredCatalogVersion ?? (restoredEncodingName != nil ? LocalTXTChapterCatalog.currentCatalogVersion : nil)
+        let legacyCompatibility = targetCatalogVersion == nil
+        let needsPatternRebuild = targetPattern != nil
+            && (targetPattern != current.txtChapterPattern || targetReplacement != (current.txtChapterTitleReplacement ?? ""))
+        let needsEncodingRebuild = restoredEncodingName != current.txtEncodingName
+        let needsVersionRebuild = targetCatalogVersion != current.txtCatalogVersion
+        guard needsPatternRebuild || needsEncodingRebuild || needsVersionRebuild else { return nil }
+        let fallbackPattern = legacyCompatibility ? LocalTXTChapterCatalog.legacyDefaultPattern : LocalTXTChapterCatalog.defaultPattern
+        let pattern = targetPattern ?? (legacyCompatibility && current.txtCatalogVersion != nil ? fallbackPattern : (current.txtChapterPattern ?? fallbackPattern))
+        return TXTRebuildSpec(
+            pattern: pattern,
+            replacement: targetReplacement,
+            encodingName: restoredEncodingName,
+            allowUnmatchedFallback: targetPattern == nil,
+            legacyCompatibility: legacyCompatibility
+        )
+    }
+
+    func rebuildTXTChapters(
+        id: String,
+        pattern: String,
+        replacement: String = "",
+        encodingName: String? = nil,
+        allowUnmatchedFallback: Bool = false,
+        legacyCompatibility: Bool = false
+    ) async throws -> [LocalBook] {
         guard let book = try load().first(where: { $0.id == id }), book.format == .txt else {
             throw LocalBookImportError.invalid("只有 TXT 书籍支持重新识别章节标题。")
         }
+        let trimmedEncoding = encodingName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedEncoding = (trimmedEncoding?.isEmpty == false) ? trimmedEncoding : nil
         let root = directory(id)
         let revision = "catalog-" + UUID().uuidString
         let generated = root.appendingPathComponent("contents/" + revision, isDirectory: true)
@@ -327,13 +617,15 @@ actor LocalBookLibraryWorker {
                                                              prefix: prefix, expectedOffset: previousOffset ?? 0)
             let catalog = try LocalTXTChapterCatalog.build(from: root.appendingPathComponent("original.txt"), writingTo: root,
                                                           subdirectory: revision, pattern: pattern, replacement: replacement,
-                                                          requireMatches: true, readingAnchor: anchor)
+                                                          forcedEncodingName: normalizedEncoding,
+                                                          requireMatches: !allowUnmatchedFallback, readingAnchor: anchor,
+                                                          legacyCompatibility: legacyCompatibility)
             let chapters = catalog.chapters
             let fraction = (Double(oldIndex) + book.progression) / Double(book.chapters.count)
             let absolute = catalog.restoredAnchorOffset ?? previousOffset ?? Int(Double(catalog.sourceUTF16Length) * fraction)
             var target = chapters.lastIndex(where: { ($0.sourceUTF16Offset ?? 0) <= absolute }) ?? 0
             var updated = book
-            updated.chapters = chapters; updated.navigation = []; updated.txtChapterPattern = pattern
+            updated.chapters = chapters; updated.navigation = []; updated.txtChapterPattern = catalog.appliedPattern
             let reader = LocalBookPublicationReader(book: updated, directoryURL: root)
             var targetText = try await reader.chapter(at: target).text as NSString
             var offset = min(max(absolute - (chapters[target].sourceUTF16Offset ?? 0), 0), targetText.length)
@@ -358,8 +650,11 @@ actor LocalBookLibraryWorker {
             // Retain metadata edits and use new resource paths only after all
             // generation/parsing succeeded. Old readers can finish safely.
             updated = latest[index]
-            updated.chapters = chapters; updated.navigation = []; updated.txtChapterPattern = pattern
-            updated.txtChapterTitleReplacement = replacement.isEmpty ? nil : replacement
+            updated.chapters = chapters; updated.navigation = []
+            updated.txtChapterPattern = catalog.appliedPattern
+            updated.txtChapterTitleReplacement = catalog.appliedReplacement
+            updated.txtEncodingName = normalizedEncoding
+            updated.txtCatalogVersion = legacyCompatibility ? nil : LocalTXTChapterCatalog.currentCatalogVersion
             updated.chapterIndex = target; updated.textOffset = offset
             updated.progression = Double(offset) / Double(max(targetText.length, 1))
             updated.lastResourcePath = chapters[target].path
@@ -379,6 +674,74 @@ actor LocalBookLibraryWorker {
             throw error
         }
     }
+
+    struct EPUBCatalogRefreshContext: Sendable {
+        let contentsURL: URL
+        let existingBook: LocalBook
+    }
+
+    func epubCatalogRefreshContext(id: String, force: Bool) throws -> EPUBCatalogRefreshContext? {
+        let books = try load()
+        guard let book = books.first(where: { $0.id == id }), book.format == .epub else {
+            return nil
+        }
+        if !force && (book.epubCatalogVersion ?? 0) >= EPUBPublicationParser.currentCatalogVersion {
+            return nil
+        }
+        let contentsURL = directory(id).appendingPathComponent("contents", isDirectory: true)
+        guard manager.fileExists(atPath: contentsURL.path) else {
+            throw LocalBookImportError.invalid("书籍内容目录不存在，无法刷新目录。")
+        }
+        return EPUBCatalogRefreshContext(contentsURL: contentsURL, existingBook: book)
+    }
+
+    static func validateEPUBCatalogCandidate(
+        existing: LocalBook,
+        candidateNavigation: [LocalBook.Chapter],
+        contentsURL: URL
+    ) throws {
+        if !existing.navigation.isEmpty && candidateNavigation.isEmpty {
+            throw LocalBookImportError.invalid("重新解析出的目录为空，已保留原目录。")
+        }
+        var existingReadableDocs = Set<String>()
+        var existingReadableFragmentPaths = Set<String>()
+        for entry in existing.navigation {
+            guard let target = try? LocalBookFiles.resource(entry.path, in: contentsURL),
+                  FileManager.default.fileExists(atPath: target.path) else { continue }
+            let doc = String(LocalBookFiles.documentPath(entry.path))
+            existingReadableDocs.insert(doc)
+            if entry.path.contains("#") {
+                existingReadableFragmentPaths.insert(entry.path)
+            }
+        }
+        guard !existingReadableDocs.isEmpty else { return }
+        var candidateBook = existing
+        candidateBook.navigation = candidateNavigation
+        let candidateEntries = candidateBook.catalogEntries
+        let candidateDocs = Set(candidateEntries.map { String(LocalBookFiles.documentPath($0.path)) })
+        let missingDocs = existingReadableDocs.subtracting(candidateDocs)
+        let candidateExactPaths = Set(candidateEntries.map(\.path))
+        let missingAnchors = existingReadableFragmentPaths.subtracting(candidateExactPaths)
+        let missingCount = missingDocs.count + missingAnchors.count
+        guard missingCount == 0 else {
+            throw LocalBookImportError.invalid("新目录缺少原有可读章节（\(missingCount) 处），已保留原目录。")
+        }
+    }
+
+    func commitRefreshedEPUBCatalog(
+        id: String,
+        navigation: [LocalBook.Chapter],
+        version: Int
+    ) throws -> [LocalBook] {
+        var latest = try load()
+        guard let index = latest.firstIndex(where: { $0.id == id }), latest[index].format == .epub else {
+            throw LocalBookImportError.invalid("书籍已不存在。")
+        }
+        latest[index].navigation = navigation
+        latest[index].epubCatalogVersion = version
+        try save(latest)
+        return latest
+    }
 }
 
 @MainActor
@@ -393,12 +756,17 @@ final class LocalBookLibrary: ObservableObject {
     @Published private(set) var hasLoadedOnce = false
     private let worker: LocalBookLibraryWorker
     private var activeImports = 0
+    private var epubCatalogRefreshTasks: [String: Task<Bool, Error>] = [:]
     /// 书库目录：默认 Application Support/LocalBooks；测试注入临时目录。
     let rootURL: URL
 
-    init(rootURL: URL = LocalBookFiles.root, progressWriter: @escaping @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }) {
+    init(
+        rootURL: URL = LocalBookFiles.root,
+        progressWriter: @escaping @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) },
+        indexWriter: @escaping @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
+    ) {
         self.rootURL = rootURL
-        worker = LocalBookLibraryWorker(rootURL: rootURL, progressWriter: progressWriter)
+        worker = LocalBookLibraryWorker(rootURL: rootURL, progressWriter: progressWriter, indexWriter: indexWriter)
     }
 
     func load() async {
@@ -406,17 +774,58 @@ final class LocalBookLibrary: ObservableObject {
         do { books = try await worker.load() }
         catch { errorMessage = "本地书架读取失败：\(error.localizedDescription)" }
     }
-    func importFile(_ url: URL, forBackupRestore: Bool = false, consumeTemporaryFile: Bool = false) async throws {
+    func importFile(
+        _ url: URL,
+        forBackupRestore: Bool = false,
+        consumeTemporaryFile: Bool = false,
+        fallbackTitle: String? = nil
+    ) async throws {
         activeImports += 1
         isImporting = true
         defer {
             activeImports -= 1
             if activeImports == 0 { isImporting = false }
         }
-        books = try await worker.importFile(url, forBackupRestore: forBackupRestore, consumeTemporaryFile: consumeTemporaryFile)
+        books = try await worker.importFile(
+            url,
+            forBackupRestore: forBackupRestore,
+            consumeTemporaryFile: consumeTemporaryFile,
+            fallbackTitle: fallbackTitle
+        )
     }
     func lastReadBook() async throws -> LocalBook? { try await worker.lastReadBook() }
-    func snapshotForBackup() async throws -> [LocalBook] { try await worker.load() }
+    func currentSnapshot() async throws -> [LocalBook] { try await worker.load() }
+    func snapshotForBackup() async throws -> [LocalBook] { try await currentSnapshot() }
+
+    func saveSharedProgress(expected: LocalBook, chapter: Int, progression: Double, resourcePath: String?,
+                            textOffset: Int?, comicPageOffset: Double? = nil, permit: LANReadPermit,
+                            eventTime: Date = Date(),
+                            readingUpdateSource: LastActualReadingUpdateSource = .actualReading) async throws -> LocalBook {
+        let result = try await worker.saveSharedProgress(
+            expected: expected,
+            chapter: chapter,
+            progression: progression,
+            resourcePath: resourcePath,
+            textOffset: textOffset,
+            comicPageOffset: comicPageOffset,
+            permit: permit,
+            eventTime: eventTime,
+            readingUpdateSource: readingUpdateSource
+        )
+        guard let saved = result.books.first(where: { $0.id == expected.id }) else { throw LANReadingError.conflict }
+        if result.didPersist {
+            LastActualReadingStore.shared.record(
+                bookID: saved.id,
+                sourceID: "",
+                mediaKind: comicPageOffset != nil ? "comic" : "text",
+                isLocal: true,
+                lastReadAt: eventTime,
+                source: readingUpdateSource
+            )
+            books = result.books
+        }
+        return saved
+    }
     func exportBackup(to directory: URL, premiumGate: PremiumGate? = nil) async throws -> URL {
         try await PremiumBackupAccess.requireExport(using: premiumGate)
         let books = try await snapshotForBackup()
@@ -437,15 +846,160 @@ final class LocalBookLibrary: ObservableObject {
     func saveRestoredProgress(id: String, chapter: Int, progression: Double, resourcePath: String?, textOffset: Int?, comicPageOffset: Double?, savedAt: Date? = nil) async throws {
         books = try await worker.restoreArchiveProgress(id: id, chapter: chapter, progression: progression, resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset, savedAt: savedAt)
     }
-    func saveProgress(id: String, chapter: Int, progression: Double, resourcePath: String? = nil, textOffset: Int? = nil, comicPageOffset: Double? = nil, refreshShelf: Bool = false) async {
-        do {
-            let updated = try await worker.updateProgress(id: id, chapter: chapter, progression: progression, resourcePath: resourcePath, textOffset: textOffset, comicPageOffset: comicPageOffset)
-            if refreshShelf { books = updated } else { onReadingChange?() }
-        }
-        catch { errorMessage = "阅读进度保存失败：\(error.localizedDescription)" }
+
+    /// 供备份恢复使用：刷新书库清单并在读取失败时直接抛错（区分空书库与读失败）。
+    @discardableResult
+    func reloadForBackup() async throws -> [LocalBook] {
+        let loaded = try await worker.load()
+        books = loaded
+        hasLoadedOnce = true
+        return loaded
     }
-    func edit(id: String, title: String, coverData: Data?, removeCustomCover: Bool) async throws {
-        books = try await worker.edit(id: id, title: title, coverData: coverData, removeCustomCover: removeCustomCover)
+
+    enum BackupOriginalRestoreOutcome: Equatable, Sendable {
+        case imported(LocalBook)
+        case alreadyExists(LocalBook)
+        case hashMismatch
+    }
+
+    /// 选择性恢复本地书籍原件：仅导入原文件，不自动套用未选的进度、分组或自定义封面。
+    /// 在调用 `importFile` 之前先校验文件 SHA-256 与预期书籍 ID 一致，避免写入错误文件或遗留待恢复记录。
+    /// `fallbackTitle` 用于在临时随机文件名场景下保留可信的原始书名（尤其是无内嵌元数据的 TXT）。
+    func importOriginalForBackupRestore(
+        from originalURL: URL,
+        expectedBookID: String,
+        format: LocalBook.Format,
+        fallbackTitle: String? = nil
+    ) async throws -> BackupOriginalRestoreOutcome {
+        let currentBooks = try await worker.load()
+        if let existing = currentBooks.first(where: { $0.id == expectedBookID }),
+           existing.pendingArchiveRestore != true {
+            return .alreadyExists(existing)
+        }
+        let digest = try await Task.detached(priority: .userInitiated) {
+            try ICloudBackupPackage.digest(originalURL, limit: Int64(LocalBook.maximumImportBytes))
+        }.value
+        guard digest.sha256 == expectedBookID else {
+            return .hashMismatch
+        }
+        // `worker.importFile` 已在后台 actor 上流式拷贝至书籍目录，`consumeTemporaryFile: false` 保留解包暂存文件供校验与清理。
+        try await importFile(
+            originalURL,
+            forBackupRestore: true,
+            consumeTemporaryFile: false,
+            fallbackTitle: fallbackTitle
+        )
+        guard let imported = books.first(where: { $0.id == expectedBookID }) else {
+            return .hashMismatch
+        }
+        try await completeArchiveRestore(id: imported.id)
+        let finalBook = books.first(where: { $0.id == imported.id }) ?? imported
+        return .imported(finalBook)
+    }
+
+    /// 仅更新已有本地书的书架元数据与自定义封面（不修改原文件、阅读进度或分组）。
+    @discardableResult
+    func applyRestoredShelfMetadata(
+        id: String,
+        title: String,
+        author: String,
+        tags: [String]?,
+        introduction: String?,
+        txtChapterPattern: String?,
+        txtChapterTitleReplacement: String?,
+        txtEncodingName: String? = nil,
+        txtCatalogVersion: Int? = nil,
+        fanjianMode: Int?,
+        coverData: Data?
+    ) async throws -> Bool {
+        guard let current = books.first(where: { $0.id == id }) else { return false }
+        let safeTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? current.title : title
+        if safeTitle != current.title || coverData != nil {
+            try await edit(id: id, title: safeTitle, coverData: coverData, removeCustomCover: false)
+        }
+        let refreshed = books.first(where: { $0.id == id }) ?? current
+        let safeAuthor = author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? refreshed.author : author
+        let mergedTags = tags ?? refreshed.tags
+        let mergedIntro = introduction ?? refreshed.introduction
+        if safeAuthor != refreshed.author || mergedTags != refreshed.tags || mergedIntro != refreshed.introduction {
+            try await updateInfo(id: id, author: safeAuthor, tags: mergedTags, introduction: mergedIntro)
+        }
+        if let fanjianMode {
+            try await setFanjianMode(id: id, mode: fanjianMode)
+        }
+        if let spec = LocalBookLibraryWorker.txtRebuildSpec(
+            current: refreshed,
+            restoredPattern: txtChapterPattern,
+            restoredReplacement: txtChapterTitleReplacement,
+            restoredEncodingName: txtEncodingName,
+            restoredCatalogVersion: txtCatalogVersion
+        ) {
+            try await rebuildTXTChapters(
+                id: id,
+                pattern: spec.pattern,
+                replacement: spec.replacement,
+                encodingName: spec.encodingName,
+                allowUnmatchedFallback: spec.allowUnmatchedFallback,
+                legacyCompatibility: spec.legacyCompatibility
+            )
+        }
+        return true
+    }
+
+    private func publishRestoredBatch(_ batch: LocalBookLibraryWorker.RestoreBatch) -> (applied: Int, skipped: Int, missingBooks: Int) {
+        if batch.changed || !hasLoadedOnce { books = batch.books }
+        if !hasLoadedOnce { hasLoadedOnce = true }
+        return (batch.applied, batch.skipped, batch.missingBooks)
+    }
+
+    func applyRestoredGroupsBatch(_ assignments: [BackupBookGroupAssignment]) async throws -> (applied: Int, skipped: Int, missingBooks: Int) {
+        publishRestoredBatch(try await worker.applyRestoredGroupsBatch(assignments))
+    }
+
+    func applyRestoredProgressBatch(_ records: [BackupLocalProgressRecord]) async throws -> (applied: Int, skipped: Int, missingBooks: Int) {
+        publishRestoredBatch(try await worker.applyRestoredProgressBatch(records))
+    }
+
+    @discardableResult
+    func saveProgress(id: String, chapter: Int, progression: Double, resourcePath: String? = nil, textOffset: Int? = nil, comicPageOffset: Double? = nil, refreshShelf: Bool = false, eventTime: Date = Date(), readingUpdateSource: LastActualReadingUpdateSource = .actualReading) async -> Bool {
+        do {
+            let result = try await worker.updateProgress(
+                id: id,
+                chapter: chapter,
+                progression: progression,
+                resourcePath: resourcePath,
+                textOffset: textOffset,
+                comicPageOffset: comicPageOffset,
+                eventTime: eventTime,
+                readingUpdateSource: readingUpdateSource
+            )
+            guard result.didPersist else { return false }
+            LastActualReadingStore.shared.record(
+                bookID: id,
+                sourceID: "",
+                mediaKind: comicPageOffset != nil ? "comic" : "text",
+                isLocal: true,
+                lastReadAt: eventTime,
+                source: readingUpdateSource
+            )
+            if refreshShelf { books = result.books } else { onReadingChange?() }
+            return true
+        }
+        catch {
+            errorMessage = "阅读进度保存失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+    func updateIntroduction(id: String, text: String) async throws {
+        books = try await worker.updateIntroduction(id: id, text: text)
+    }
+    func updateInfo(id: String, title: String? = nil, author: String, tags: [String]?, introduction: String?) async throws {
+        books = try await worker.updateInfo(id: id, title: title, author: author, tags: tags, introduction: introduction)
+    }
+    func edit(id: String, title: String, coverData: Data?, removeCustomCover: Bool,
+              matchedInfo: LocalBookMatchedInfo? = nil) async throws {
+        books = try await worker.edit(id: id, title: title, coverData: coverData, removeCustomCover: removeCustomCover,
+                                      matchedInfo: matchedInfo)
     }
     func move(id: String, toGroupID groupID: String?) async throws {
         books = try await worker.move(id: id, toGroupID: groupID)
@@ -456,14 +1010,97 @@ final class LocalBookLibrary: ObservableObject {
     func clearGroupID(_ groupID: String) async throws {
         books = try await worker.clearGroupID(groupID)
     }
-    func previewTXTChapters(id: String, pattern: String, replacement: String = "") async throws -> [LocalBook.Chapter] {
-        try await worker.previewTXTChapters(id: id, pattern: pattern, replacement: replacement)
+    func setFanjianMode(id: String, mode: Int?) async throws {
+        books = try await worker.setFanjianMode(id: id, mode: mode)
     }
-    func rebuildTXTChapters(id: String, pattern: String, replacement: String = "") async throws {
-        books = try await worker.rebuildTXTChapters(id: id, pattern: pattern, replacement: replacement)
+    func detectTXTChapterRules(id: String, encodingName: String? = nil) async throws -> [LocalTXTChapterRuleEvaluation] {
+        try await worker.detectTXTChapterRules(id: id, encodingName: encodingName)
+    }
+    func previewTXTChapterSummary(
+        id: String,
+        pattern: String,
+        replacement: String = "",
+        encodingName: String? = nil,
+        allowUnmatchedFallback: Bool = false
+    ) async throws -> LocalTXTChapterCatalog.PreviewSummary {
+        try await worker.previewTXTChapterSummary(
+            id: id,
+            pattern: pattern,
+            replacement: replacement,
+            encodingName: encodingName,
+            allowUnmatchedFallback: allowUnmatchedFallback
+        )
+    }
+    func rebuildTXTChapters(
+        id: String,
+        pattern: String,
+        replacement: String = "",
+        encodingName: String? = nil,
+        allowUnmatchedFallback: Bool = false,
+        legacyCompatibility: Bool = false
+    ) async throws {
+        books = try await worker.rebuildTXTChapters(
+            id: id,
+            pattern: pattern,
+            replacement: replacement,
+            encodingName: encodingName,
+            allowUnmatchedFallback: allowUnmatchedFallback,
+            legacyCompatibility: legacyCompatibility
+        )
+    }
+
+    /// Lazily upgrades legacy EPUB navigation metadata once per book when needed.
+    /// Failures preserve the original index, chapters, progress, bookmarks, and notes.
+    func refreshEPUBCatalogIfNeeded(id: String) async {
+        _ = try? await performEPUBCatalogRefresh(id: id, force: false)
+    }
+
+    /// Manually re-parses an EPUB's navigation hierarchy without altering spine, fonts, or reading progress.
+    @discardableResult
+    func rebuildEPUBCatalog(id: String) async throws -> Bool {
+        try await performEPUBCatalogRefresh(id: id, force: true)
+    }
+
+    private func performEPUBCatalogRefresh(id: String, force: Bool) async throws -> Bool {
+        if let existingTask = epubCatalogRefreshTasks[id] {
+            return try await existingTask.value
+        }
+        let worker = self.worker
+        let task = Task<Bool, Error> {
+            guard let context = try await worker.epubCatalogRefreshContext(id: id, force: force) else {
+                return false
+            }
+            let navResult = try await Task.detached(priority: .utility) {
+                try EPUBPublicationParser.parseNavigation(at: context.contentsURL)
+            }.value
+            try LocalBookLibraryWorker.validateEPUBCatalogCandidate(
+                existing: context.existingBook,
+                candidateNavigation: navResult.navigation,
+                contentsURL: context.contentsURL
+            )
+            let updatedBooks = try await worker.commitRefreshedEPUBCatalog(
+                id: id,
+                navigation: navResult.navigation,
+                version: EPUBPublicationParser.currentCatalogVersion
+            )
+            #if DEBUG
+            let volumeCount = navResult.navigation.filter { !($0.volumeTitle?.isEmpty ?? true) }.count
+            let entryCount = updatedBooks.first(where: { $0.id == id })?.catalogEntries.count ?? 0
+            print("[EPUBCatalogRefresh] idPrefix=\(id.prefix(8)) nav=\(navResult.navigation.count) withVolume=\(volumeCount) entries=\(entryCount) force=\(force)")
+            #endif
+            self.books = updatedBooks
+            return true
+        }
+        epubCatalogRefreshTasks[id] = task
+        defer { epubCatalogRefreshTasks[id] = nil }
+        return try await task.value
     }
     @discardableResult func remove(_ book: LocalBook) async -> Bool {
-        do { books = try await worker.remove(id: book.id); return true }
+        do {
+            books = try await worker.remove(id: book.id)
+            LastActualReadingStore.shared.clearIfMatches(bookID: book.id, isLocal: true)
+            return true
+        }
         catch { errorMessage = "本地书籍删除失败：\(error.localizedDescription)"; return false }
     }
 }

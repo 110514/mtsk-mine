@@ -35,6 +35,8 @@ enum DiscoverMode: String, Codable, Hashable {
 enum DiscoverFilterGroup: String, Codable, Hashable {
     case category
     case ranking
+    /// 发现页「数据」标签：书籍按详情统计指标排行，不进分类/榜单。
+    case data
 }
 
 struct DiscoverFilterEntry: Identifiable, Codable, Hashable {
@@ -45,6 +47,14 @@ struct DiscoverFilterEntry: Identifiable, Codable, Hashable {
     let filterValue: String?
     let group: DiscoverFilterGroup
     let additionalFilters: [String: String]
+    /// 数据入口对应的统计键（匹配 `ruleBookInfo.statistics`）；普通分类/榜单为 nil。
+    let metricKey: String?
+    /// 列表接口不支持该指标排序时，取回列表后按统计值在本地从高到低排列。
+    let localSort: Bool?
+    /// 本地排序只取候选列表前 N 部；nil 表示整页。
+    let candidateLimit: Int?
+    /// 数据入口的补充说明，显示在数据页。
+    let metricNote: String?
 
     init(
         id: String,
@@ -53,7 +63,11 @@ struct DiscoverFilterEntry: Identifiable, Codable, Hashable {
         filterKey: String?,
         filterValue: String?,
         group: DiscoverFilterGroup,
-        additionalFilters: [String: String] = [:]
+        additionalFilters: [String: String] = [:],
+        metricKey: String? = nil,
+        localSort: Bool? = nil,
+        candidateLimit: Int? = nil,
+        metricNote: String? = nil
     ) {
         self.id = id
         self.label = label
@@ -62,6 +76,10 @@ struct DiscoverFilterEntry: Identifiable, Codable, Hashable {
         self.filterValue = filterValue
         self.group = group
         self.additionalFilters = additionalFilters
+        self.metricKey = metricKey
+        self.localSort = localSort
+        self.candidateLimit = candidateLimit
+        self.metricNote = metricNote
     }
 }
 
@@ -661,7 +679,7 @@ struct MultipartFileDescriptor: Codable, Hashable {
 struct RequestDescriptor: Codable, Hashable {
     let url: String
     let method: HTTPMethod
-    let headers: [String: String]
+    private(set) var headers: [String: String]
     let queryItems: [String: String]
     let bodyParams: [String: String]
     let bodyData: Data?
@@ -726,18 +744,22 @@ struct RequestDescriptor: Codable, Hashable {
     /// ResponseLoader reads it as the AnalyzeURL marker and derives default
     /// headers and response-cookie persistence from it. The resolved owner
     /// also partitions response caching and in-flight request reuse.
-    let cookieOwnerKey: String?
+    private(set) var cookieOwnerKey: String?
     let concurrentRate: String?
     let debugStage: String?
     let proxy: ProxyConfig?
     /// 请求读取超时（秒），由 URL option `timeout`（毫秒）解析得来，为 nil 时沿用环境默认超时
-    let timeout: TimeInterval?
+    private(set) var timeout: TimeInterval?
     /// 是否跟随重定向，由 URL option `followRedirects` 解析得来，为 nil 时沿用默认跟随策略
     let followRedirects: Bool?
     /// 响应体二次处理 JS 脚本，由 URL option `bodyJs` 解析得来（对标 Android UrlOption.bodyJs）
     let bodyJs: String?
     /// 强制解析 IP（支持逗号分隔多个 IPv4/IPv6 字面量），由 URL option `dnsIp`/`resolveIp` 解析得来（对标 Android UrlOption.dnsIp）
     let dnsIp: String?
+    /// 显式重试时绕过响应缓存与在飞 GET 请求合并。
+    var bypassesInFlightCoalescing: Bool? = nil
+    /// 显式标记预取请求，确保旧系统（无 async TaskLocal）也能保持低优先级并发限制。
+    var isPrefetchLoad: Bool? = nil
 
     /// The explicit owner key, else the concurrency key, else no source.
     var cookieOwner: CookieOwner {
@@ -755,93 +777,15 @@ struct RequestDescriptor: Codable, Hashable {
     /// The same request with another cookie owner key; every other field is
     /// copied (`CookieOwnerKernelBuilderTests` checks that with `Mirror`).
     func withCookieOwnerKey(_ cookieOwnerKey: String?) -> RequestDescriptor {
-        RequestDescriptor(
-            url: url,
-            method: method,
-            headers: headers,
-            queryItems: queryItems,
-            bodyParams: bodyParams,
-            bodyData: bodyData,
-            uploadType: uploadType,
-            uploadServerID: uploadServerID,
-            uploadOrigin: uploadOrigin,
-            binaryResponseMode: binaryResponseMode,
-            omitsBinaryResponseText: omitsBinaryResponseText,
-            fileUploadContext: fileUploadContext,
-            multipartBodyParams: multipartBodyParams,
-            multipartFileFields: multipartFileFields,
-            multipartFileRequestFields: multipartFileRequestFields,
-            charset: charset,
-            retryCount: retryCount,
-            forbidCookie: forbidCookie,
-            verifiesAnonymousHTTP: verifiesAnonymousHTTP,
-            forbidCache: forbidCache,
-            allowsInsecureSSL: allowsInsecureSSL,
-            cacheTime: cacheTime,
-            sourceRegex: sourceRegex,
-            useWebView: useWebView,
-            webViewHTML: webViewHTML,
-            webViewJs: webViewJs,
-            webViewJsDelay: webViewJsDelay,
-            webViewSkipUrls: webViewSkipUrls,
-            webViewSkipUrlsUnless: webViewSkipUrlsUnless,
-            webViewFinishOnCommit: webViewFinishOnCommit,
-            overrideURLRegex: overrideURLRegex,
-            sourceConcurrencyKey: sourceConcurrencyKey,
-            cookieOwnerKey: cookieOwnerKey,
-            concurrentRate: concurrentRate,
-            debugStage: debugStage,
-            proxy: proxy,
-            timeout: timeout,
-            followRedirects: followRedirects,
-            bodyJs: bodyJs,
-            dnsIp: dnsIp
-        )
+        var copy = self
+        copy.cookieOwnerKey = cookieOwnerKey
+        return copy
     }
 
     func withTimeout(_ timeout: TimeInterval?) -> RequestDescriptor {
-        RequestDescriptor(
-            url: url,
-            method: method,
-            headers: headers,
-            queryItems: queryItems,
-            bodyParams: bodyParams,
-            bodyData: bodyData,
-            uploadType: uploadType,
-            uploadServerID: uploadServerID,
-            uploadOrigin: uploadOrigin,
-            binaryResponseMode: binaryResponseMode,
-            omitsBinaryResponseText: omitsBinaryResponseText,
-            fileUploadContext: fileUploadContext,
-            multipartBodyParams: multipartBodyParams,
-            multipartFileFields: multipartFileFields,
-            multipartFileRequestFields: multipartFileRequestFields,
-            charset: charset,
-            retryCount: retryCount,
-            forbidCookie: forbidCookie,
-            verifiesAnonymousHTTP: verifiesAnonymousHTTP,
-            forbidCache: forbidCache,
-            allowsInsecureSSL: allowsInsecureSSL,
-            cacheTime: cacheTime,
-            sourceRegex: sourceRegex,
-            useWebView: useWebView,
-            webViewHTML: webViewHTML,
-            webViewJs: webViewJs,
-            webViewJsDelay: webViewJsDelay,
-            webViewSkipUrls: webViewSkipUrls,
-            webViewSkipUrlsUnless: webViewSkipUrlsUnless,
-            webViewFinishOnCommit: webViewFinishOnCommit,
-            overrideURLRegex: overrideURLRegex,
-            sourceConcurrencyKey: sourceConcurrencyKey,
-            cookieOwnerKey: cookieOwnerKey,
-            concurrentRate: concurrentRate,
-            debugStage: debugStage,
-            proxy: proxy,
-            timeout: timeout,
-            followRedirects: followRedirects,
-            bodyJs: bodyJs,
-            dnsIp: dnsIp
-        )
+        var copy = self
+        copy.timeout = timeout
+        return copy
     }
 
     /// 合并补充请求头（不区分大小写覆盖已有同名头），其余请求属性保持不变。
@@ -856,48 +800,9 @@ struct RequestDescriptor: Codable, Hashable {
             }
             merged[trimmedKey] = value
         }
-        return RequestDescriptor(
-            url: url,
-            method: method,
-            headers: merged,
-            queryItems: queryItems,
-            bodyParams: bodyParams,
-            bodyData: bodyData,
-            uploadType: uploadType,
-            uploadServerID: uploadServerID,
-            uploadOrigin: uploadOrigin,
-            binaryResponseMode: binaryResponseMode,
-            omitsBinaryResponseText: omitsBinaryResponseText,
-            fileUploadContext: fileUploadContext,
-            multipartBodyParams: multipartBodyParams,
-            multipartFileFields: multipartFileFields,
-            multipartFileRequestFields: multipartFileRequestFields,
-            charset: charset,
-            retryCount: retryCount,
-            forbidCookie: forbidCookie,
-            verifiesAnonymousHTTP: verifiesAnonymousHTTP,
-            forbidCache: forbidCache,
-            allowsInsecureSSL: allowsInsecureSSL,
-            cacheTime: cacheTime,
-            sourceRegex: sourceRegex,
-            useWebView: useWebView,
-            webViewHTML: webViewHTML,
-            webViewJs: webViewJs,
-            webViewJsDelay: webViewJsDelay,
-            webViewSkipUrls: webViewSkipUrls,
-            webViewSkipUrlsUnless: webViewSkipUrlsUnless,
-            webViewFinishOnCommit: webViewFinishOnCommit,
-            overrideURLRegex: overrideURLRegex,
-            sourceConcurrencyKey: sourceConcurrencyKey,
-            cookieOwnerKey: cookieOwnerKey,
-            concurrentRate: concurrentRate,
-            debugStage: debugStage,
-            proxy: proxy,
-            timeout: timeout,
-            followRedirects: followRedirects,
-            bodyJs: bodyJs,
-            dnsIp: dnsIp
-        )
+        var copy = self
+        copy.headers = merged
+        return copy
     }
 
     init(
@@ -940,7 +845,9 @@ struct RequestDescriptor: Codable, Hashable {
         timeout: TimeInterval? = nil,
         followRedirects: Bool? = nil,
         bodyJs: String? = nil,
-        dnsIp: String? = nil
+        dnsIp: String? = nil,
+        bypassesInFlightCoalescing: Bool? = nil,
+        isPrefetchLoad: Bool? = nil
     ) {
         self.url = url
         self.method = method
@@ -982,6 +889,8 @@ struct RequestDescriptor: Codable, Hashable {
         self.followRedirects = followRedirects
         self.bodyJs = bodyJs
         self.dnsIp = dnsIp
+        self.bypassesInFlightCoalescing = bypassesInFlightCoalescing
+        self.isPrefetchLoad = isPrefetchLoad
     }
 }
 
@@ -1278,14 +1187,21 @@ struct SourceImportPreview: Hashable, Sendable {
             }
         }
 
-        let id: String
+        var id: String
         let alias: String
         let sourceName: String
         let sourceUrl: String
         let status: Status
         var inputAlias: String? = nil
         var format: SourceFormat = .legado
-        var selectionAlias: String { inputAlias ?? alias }
+        /// 多文件合并预览时该条目来自第几份文件（与待确认 payload 下标一致）及其来源文件名；单文件预览均为 nil。
+        var payloadIndex: Int? = nil
+        var sourceFileName: String? = nil
+        var selectionAlias: String {
+            let raw = inputAlias ?? alias
+            guard let index = payloadIndex else { return raw }
+            return "\(index)\(SourceImportPreview.batchSelectionSeparator)\(raw)"
+        }
     }
 
     /// 解析时被跳过、不会出现在列表里的书源，以及原因（例如 Release 构建不收 http 地址）。
@@ -1326,6 +1242,43 @@ struct SourceImportPreview: Hashable, Sendable {
 
     var unchangedCount: Int {
         items.filter { $0.status == .unchanged }.count
+    }
+}
+
+extension SourceImportPreview {
+    /// 多文件合并预览里「文件序号 + 文件内 alias」组合选中键的分隔符（单元分隔符，不会出现在 alias 里）。
+    static let batchSelectionSeparator: Character = "\u{1F}"
+
+    /// 多份书源文件的预览合并成一个批量预览：条目 id 与 `selectionAlias` 按文件序号加作用域，不同文件的同名 alias 可独立勾选。
+    static func merged(_ previews: [(preview: SourceImportPreview, fileName: String?)]) -> SourceImportPreview {
+        var items: [Item] = [], skipped: [Skipped] = []
+        for (index, entry) in previews.enumerated() {
+            items += entry.preview.items.map { original in
+                var item = original
+                item.id = "\(index)|\(original.id)"; item.payloadIndex = index; item.sourceFileName = entry.fileName
+                return item
+            }
+            skipped += entry.preview.skipped
+        }
+        return SourceImportPreview(items: items, skipped: skipped)
+    }
+
+    /// 把勾选的组合键拆回「文件序号 → 文件内 alias 集合」；不带作用域的键（单文件预览）归到第 0 份。
+    static func splitBatchSelection(_ selectedKeys: Set<String>) -> [Int: Set<String>] {
+        var grouped: [Int: Set<String>] = [:]
+        for key in selectedKeys {
+            let parts = key.split(separator: batchSelectionSeparator, maxSplits: 1, omittingEmptySubsequences: false)
+            if parts.count == 2, let index = Int(parts[0]) { grouped[index, default: []].insert(String(parts[1])) }
+            else { grouped[0, default: []].insert(key) }
+        }
+        return grouped
+    }
+}
+
+extension SourceImportReport {
+    func merging(_ other: SourceImportReport) -> SourceImportReport {
+        .init(importedCount: importedCount + other.importedCount, updatedCount: updatedCount + other.updatedCount,
+              failedCount: failedCount + other.failedCount, reports: reports + other.reports)
     }
 }
 
@@ -1382,6 +1335,28 @@ struct SourceRunReport: Codable, Hashable, Identifiable {
 extension SourceRunReport {
     var isPartialChapterList: Bool {
         actionID == "chapterList" && (message?.contains("partial=") ?? false)
+    }
+
+    /// 复制一份并替换 message，其余字段（含状态码）原样保留。
+    /// 简繁补搜命中时用来在原报告上标注补搜词。
+    func replacingMessage(_ message: String?) -> SourceRunReport {
+        var copy = SourceRunReport(
+            sourceID: sourceID,
+            sourceName: sourceName,
+            actionID: actionID,
+            success: success,
+            runtimeEngine: runtimeEngine,
+            requestURL: requestURL,
+            executedRequestURL: executedRequestURL,
+            finalResponseURL: finalResponseURL,
+            attemptedRequestURLs: attemptedRequestURLs,
+            resolvedSourceAlias: resolvedSourceAlias,
+            message: message,
+            elapsedMs: elapsedMs,
+            bookWorldParseDiagnostics: bookWorldParseDiagnostics
+        )
+        copy.responseStatusCode = responseStatusCode
+        return copy
     }
 }
 

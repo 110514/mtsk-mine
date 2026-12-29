@@ -5,7 +5,7 @@
 //  PR-4：漫画阅读设置。与参考实现（StandarReader 2.56.1
 //  `dir_res/plist_settingComicRead.plist` + `plist_settingKeyInfo.plist`）
 //  键名、标题、默认值逐项对齐：
-//  - r_popGestureType：阅读时侧滑返回方式（与小说共用，default 2）
+//  - cr_popGestureType：漫画阅读时侧滑返回方式
 //  - cr_showCpTitle：显示章节标题（default true）
 //  - cr_showPProgress：显示章节页进度（default true）
 //  - cr_showFProgress：显示全书百分比进度（default false）
@@ -13,11 +13,14 @@
 //  - cr_showS：显示分割线（default false）
 //  - cr_showSI：显示滚动条（default false）
 //  - comic_prefetchingEnabled：预加载开关（参考二进制内键，无 plist 条目，默认开）
-//  - cr_pageType：翻页方式（滚动/普通/日漫 × 间隔），default 滚动
+//  - cr_pageType：翻页方式（滚动/平移/卡片），default 滚动
+//  - comic.pageTurn.reverseDirection：反转翻页方向（平移/卡片），default false
+//  - comic.background：漫画背景颜色（跟随系统/纯白/灰白/深灰/黑色），default 跟随系统
 //
 
 import Combine
 import Foundation
+import SwiftUI
 
 @MainActor final class ComicReaderSettings: ObservableObject {
     enum Key {
@@ -31,10 +34,11 @@ import Foundation
         static let showScrollIndicator = "cr_showSI"
         static let prefetchingEnabled = "comic_prefetchingEnabled"
         static let pageTurn = "cr_pageType"
-        // r_popGestureType 由小说偏好统一管理，此处只读。
+        static let reversePageTurnDirection = "comic.pageTurn.reverseDirection"
+        static let comicBackground = "comic.background"
     }
 
-    static let titles: [String: String] = [
+    nonisolated static let titles: [String: String] = [
         Key.showChapterTitle: "显示章节标题",
         Key.showPageProgress: "显示章节页进度",
         Key.showFullProgress: "显示全书百分比进度",
@@ -42,7 +46,15 @@ import Foundation
         Key.showDividers: "显示分割线",
         Key.showScrollIndicator: "显示滚动条",
         Key.prefetchingEnabled: "预加载",
+        Key.comicBackground: "漫画背景",
     ]
+
+    nonisolated static let comicBackgroundDescription = "图片以外的上下留白；平移、卡片翻页与圆角裁切使用同一颜色。"
+
+    /// 设置项标题：漫画阅读设置面板与「我的 → 漫画阅读」设置页共用同一份文案。
+    nonisolated static func title(for key: String) -> String {
+        titles[key] ?? key
+    }
 
     private let defaults: UserDefaults
 
@@ -62,6 +74,16 @@ import Foundation
     /// 翻页方式（参考漫画阅读页底栏「翻页」菜单）。
     @Published var pageTurn: ComicPageTurnMode { didSet { defaults.set(pageTurn.rawValue, forKey: Key.pageTurn) } }
 
+    /// 反转翻页方向：对平移与卡片生效，开启后下一页从左侧进入。
+    @Published var reversePageTurnDirection: Bool {
+        didSet { defaults.set(reversePageTurnDirection, forKey: Key.reversePageTurnDirection) }
+    }
+
+    /// 漫画背景：图片以外的上下留白颜色，平移与卡片共用。
+    @Published var comicBackground: ComicBackgroundColor {
+        didSet { defaults.set(comicBackground.rawValue, forKey: Key.comicBackground) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         func bool(_ key: String, fallback: Bool) -> Bool {
@@ -80,6 +102,196 @@ import Foundation
         self.showDividers = bool(Key.showDividers, fallback: false)
         self.showScrollIndicator = bool(Key.showScrollIndicator, fallback: false)
         self.prefetchingEnabled = bool(Key.prefetchingEnabled, fallback: true)
-        self.pageTurn = ComicPageTurnMode(rawValue: defaults.string(forKey: Key.pageTurn) ?? "") ?? .scroll
+        let storedPageTurn = defaults.string(forKey: Key.pageTurn)
+        let storedReverse = defaults.object(forKey: Key.reversePageTurnDirection) as? Bool
+        let pageTurnPreference = ComicPageTurnPreference(storedMode: storedPageTurn, storedReversed: storedReverse)
+        // 旧版普通、日漫及有间隔值读入后仅在实际变化时规范化落盘。
+        if let storedPageTurn, storedPageTurn != pageTurnPreference.mode.rawValue {
+            defaults.set(pageTurnPreference.mode.rawValue, forKey: Key.pageTurn)
+        }
+        if storedReverse != pageTurnPreference.reversesDirection,
+           storedReverse != nil || pageTurnPreference.reversesDirection {
+            defaults.set(pageTurnPreference.reversesDirection, forKey: Key.reversePageTurnDirection)
+        }
+        let storedBackground = defaults.string(forKey: Key.comicBackground)
+        let comicBackground = ComicBackgroundColor.fromStoredValue(storedBackground)
+        if let storedBackground, storedBackground != comicBackground.rawValue {
+            defaults.set(comicBackground.rawValue, forKey: Key.comicBackground)
+        }
+        self.pageTurn = pageTurnPreference.mode
+        self.reversePageTurnDirection = pageTurnPreference.reversesDirection
+        self.comicBackground = comicBackground
+    }
+}
+
+// MARK: - 设置面板
+
+/// 漫画背景五选一，阅读器设置面板与「我的 → 漫画阅读」设置页共用。
+struct ComicBackgroundOptionsPicker: View {
+    @Binding var selection: ComicBackgroundColor
+
+    var body: some View {
+        Picker("漫画背景颜色", selection: $selection) {
+            ForEach(ComicBackgroundColor.allCases) { option in
+                Text(option.title).tag(option)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .accessibilityIdentifier("comic.background.picker")
+    }
+}
+
+/// 漫画阅读侧滑返回选项行，阅读器设置面板与「我的 → 漫画阅读」设置页共用。
+/// 两侧文本均强制单行与自适应轻缩放，避免长文案折成两行越过底部分割线。
+struct ComicPopGesturePickerRow: View {
+    @Binding var selection: Int
+    var usesChromeFont: Bool = false
+    var titleColor: Color = .primary
+    var valueColor: Color = .secondary
+
+    private var currentMode: ReaderPopGestureMode {
+        ReaderPopGestureMode(rawValue: selection) ?? .guarded
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            titleLabel
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .layoutPriority(1)
+            Spacer(minLength: 6)
+            Menu {
+                Picker("阅读时侧滑返回", selection: $selection) {
+                    ForEach(ReaderPopGestureMode.allCases) { mode in
+                        Text(mode.title).tag(mode.rawValue)
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    valueLabel
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(valueColor)
+            }
+            .accessibilityLabel("阅读时侧滑返回方式")
+            .accessibilityValue(currentMode.title)
+        }
+    }
+
+    @ViewBuilder
+    private var titleLabel: some View {
+        if usesChromeFont {
+            Text("阅读时侧滑返回")
+                .appChromeFont(size: 15, weight: .medium)
+                .foregroundStyle(titleColor)
+        } else {
+            Text("阅读时侧滑返回")
+                .foregroundStyle(titleColor)
+        }
+    }
+
+    @ViewBuilder
+    private var valueLabel: some View {
+        if usesChromeFont {
+            Text(currentMode.title)
+                .appChromeFont(size: 15, weight: .regular)
+        } else {
+            Text(currentMode.title)
+        }
+    }
+}
+
+/// 漫画阅读设置面板（选项与「我的 → 漫画阅读」设置页一致）：侧滑返回、进度信息、漫画背景、滚动。
+@MainActor struct ComicReaderSettingsPanel: View {
+    @ObservedObject var settings: ComicReaderSettings
+    @AppStorage(ReaderPopGestureMode.comicPopGestureKey) private var popGestureType = ReaderPopGestureMode.guarded.rawValue
+
+    private var accent: Color { ReaderSettingsStyle.accent }
+    private var primaryText: Color { ReadingChromeStyle.onChrome(0.9) }
+    private var secondaryText: Color { ReadingChromeStyle.onChrome(0.56) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ComicPopGesturePickerRow(
+                selection: $popGestureType,
+                usesChromeFont: true,
+                titleColor: primaryText,
+                valueColor: accent
+            )
+            .padding(.horizontal, AppSpacing.large)
+            .padding(.vertical, 10)
+            .frame(minHeight: 44)
+
+            ReaderSettingsDivider()
+
+            sectionHeader("进度信息")
+            toggleRow(ComicReaderSettings.Key.showChapterTitle, isOn: $settings.showChapterTitle)
+            ReaderHeaderTypographyControls(
+                fontSize: $settings.chapterFontSize,
+                fontWeight: $settings.chapterFontWeight,
+                title: "章节标题"
+            )
+            .padding(.horizontal, AppSpacing.large)
+            .padding(.vertical, 4)
+            toggleRow(ComicReaderSettings.Key.showPageProgress, isOn: $settings.showPageProgress)
+            toggleRow(ComicReaderSettings.Key.showFullProgress, isOn: $settings.showFullProgress)
+
+            ReaderSettingsDivider()
+
+            sectionHeader(ComicReaderSettings.title(for: ComicReaderSettings.Key.comicBackground))
+            ComicBackgroundOptionsPicker(selection: $settings.comicBackground)
+                .padding(.horizontal, AppSpacing.large)
+                .padding(.vertical, 6)
+            Text(ComicReaderSettings.comicBackgroundDescription)
+                .appChromeFont(size: 12)
+                .foregroundStyle(secondaryText)
+                .padding(.horizontal, AppSpacing.large)
+                .padding(.bottom, 4)
+                .fixedSize(horizontal: false, vertical: true)
+
+            ReaderSettingsDivider()
+
+            sectionHeader("滚动")
+            toggleRow(ComicReaderSettings.Key.fastScroll, isOn: $settings.fastScroll)
+            Text("开启后，松手滑行距离更长，适合快速浏览长条漫画。")
+                .appChromeFont(size: 12)
+                .foregroundStyle(secondaryText)
+                .padding(.horizontal, AppSpacing.large)
+                .padding(.bottom, 4)
+                .fixedSize(horizontal: false, vertical: true)
+            toggleRow(ComicReaderSettings.Key.showDividers, isOn: $settings.showDividers)
+            toggleRow(ComicReaderSettings.Key.showScrollIndicator, isOn: $settings.showScrollIndicator)
+        }
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .tint(accent)
+        .background(ReaderSettingsStyle.panelBackground)
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .appChromeFont(size: 12.5, weight: .semibold)
+            .foregroundStyle(secondaryText)
+            .padding(.horizontal, AppSpacing.large)
+            .padding(.top, 10)
+            .padding(.bottom, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func toggleRow(_ key: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            Text(ComicReaderSettings.title(for: key))
+                .appChromeFont(size: 15, weight: .medium)
+                .foregroundStyle(primaryText)
+        }
+        .toggleStyle(.switch)
+        .tint(accent)
+        .padding(.horizontal, AppSpacing.large)
+        .padding(.vertical, 6)
+        .frame(minHeight: 44)
     }
 }

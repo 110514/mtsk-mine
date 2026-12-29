@@ -35,12 +35,6 @@ struct SourceActionRunner: SourceActionRunning, LegadoChapterRuleVariableCarryin
     private let logger: AppLogger
     private let legadoRunner: LegadoSourceActionRunner
 
-    // MARK: - Static compiled regex for chapter sorting
-    private static let arabicChapterRegex = try! NSRegularExpression(pattern: #"第?\s*(\d{1,7})\s*[章节回卷话集部篇]"#)
-    private static let chineseChapterRegex = try! NSRegularExpression(pattern: #"第\s*([零〇一二三四五六七八九十百千万两]{1,12})\s*[章节回卷话集部篇]"#)
-    private static let leadingNumberRegex = try! NSRegularExpression(pattern: #"^(\d{1,7})(?:[\.、\s]|$)"#)
-    private static let urlChapterRegex = try! NSRegularExpression(pattern: #"/(\d+)(?:_\d+)?\.(?:html|htm)(?:\?|$)"#)
-
     init(
         environment: AppEnvironment,
         requestBuilder: RequestBuilder,
@@ -386,7 +380,7 @@ struct SourceActionRunner: SourceActionRunning, LegadoChapterRuleVariableCarryin
             }
         }
 
-        items = normalizeChapterOrderIfNeeded(items)
+        items = ChapterListOrderNormalizer.normalizeDescendingOnly(items)
 
         let reportMessage: String = {
             var segments = ["chapters=\(items.count)", "pages=\(visited.count)"]
@@ -704,88 +698,6 @@ struct SourceActionRunner: SourceActionRunning, LegadoChapterRuleVariableCarryin
         urls.append(normalized)
     }
 
-    private func normalizeFilterValue(_ value: String, pageIndex: Int) -> String {
-        value
-            .replacingOccurrences(of: "{{page}}", with: String(pageIndex))
-            .replacingOccurrences(of: "{page}", with: String(pageIndex))
-    }
-
-    private func sanitizedSingleFilter(from raw: String?) -> String? {
-        guard let raw else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        // 多行 label::path 配置不能直接当请求参数传递，会把整个配置串拼进 URL。
-        if trimmed.contains("::") || trimmed.contains("\n") || trimmed.contains("\r") {
-            return nil
-        }
-        // JSON 配置同样不能直接当 URL 参数值。
-        if trimmed.first == "[" || trimmed.first == "{" {
-            return nil
-        }
-        return trimmed
-    }
-
-    private func explodeSerializedFilters(_ rawValue: String) -> (primary: String, filters: [String: String]) {
-        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return ("", [:])
-        }
-
-        if let data = trimmed.data(using: .utf8),
-           let jsonObject = try? JSONSerialization.jsonObject(with: data),
-           let dictionary = jsonObject as? [String: Any] {
-            let flattened = flattenScalarDictionary(dictionary)
-            if !flattened.isEmpty {
-                return (flattened.values.first ?? trimmed, flattened)
-            }
-        }
-
-        if trimmed.contains("=") {
-            var flattened: [String: String] = [:]
-            let separators = CharacterSet(charactersIn: "&;")
-            for pair in trimmed.components(separatedBy: separators) {
-                guard let split = pair.firstIndex(of: "=") else { continue }
-                let key = pair[..<split].trimmingCharacters(in: .whitespacesAndNewlines)
-                let value = pair[pair.index(after: split)...].trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let finalKey = key.nonBlank else { continue }
-                let normalizedValue = value.replacingOccurrences(of: "+", with: "%20").removingPercentEncoding ?? String(value)
-                flattened[finalKey] = normalizedValue
-            }
-            if !flattened.isEmpty {
-                let primary = flattened["cat"]
-                    ?? flattened["category"]
-                    ?? flattened["filter"]
-                    ?? flattened["requestFilters"]
-                    ?? flattened.values.first
-                    ?? trimmed
-                return (primary, flattened)
-            }
-        }
-
-        return (trimmed, [:])
-    }
-
-    private func flattenScalarDictionary(_ dictionary: [String: Any]) -> [String: String] {
-        dictionary.reduce(into: [String: String]()) { partial, pair in
-            switch pair.value {
-            case let text as String:
-                if let key = pair.key.nonBlank, let value = text.nonBlank {
-                    partial[key] = value
-                }
-            case let number as NSNumber:
-                if let key = pair.key.nonBlank {
-                    partial[key] = number.stringValue
-                }
-            case let bool as Bool:
-                if let key = pair.key.nonBlank {
-                    partial[key] = bool ? "true" : "false"
-                }
-            default:
-                break
-            }
-        }
-    }
-
     private func firstNonEmpty(_ fields: [String: String], keys: [String]) -> String? {
         for key in keys {
             if let value = fields[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
@@ -805,116 +717,8 @@ struct SourceActionRunner: SourceActionRunning, LegadoChapterRuleVariableCarryin
             || lower.contains("offset")
     }
 
-    @MainActor
-    private func normalizedChapterListURL(candidate: String, detailURL: String) -> String {
-        let trimmedCandidate = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedDetail = detailURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedCandidate.isEmpty else { return trimmedDetail }
-        if let candidateRoot = chapterListRootFromChapterURL(trimmedCandidate) {
-            logger.log(
-                "[bookDetail] chapterListUrl '\(trimmedCandidate)' looks like chapter URL, normalize to '\(candidateRoot)'",
-                category: "engine"
-            )
-            return candidateRoot
-        }
-        if let detailRoot = chapterListRootFromChapterURL(trimmedDetail) {
-            logger.log(
-                "[bookDetail] detail '\(trimmedDetail)' looks like chapter URL, normalize chapterListUrl to '\(detailRoot)'",
-                category: "engine"
-            )
-            return detailRoot
-        }
-        guard
-            let candidateComponents = URLComponents(string: trimmedCandidate),
-            let detailComponents = URLComponents(string: trimmedDetail)
-        else {
-            return trimmedDetail
-        }
-
-        let candidateHost = candidateComponents.host?.lowercased() ?? ""
-        let detailHost = detailComponents.host?.lowercased() ?? ""
-        guard !candidateHost.isEmpty, !detailHost.isEmpty, isSameSiteHost(candidateHost, detailHost) else {
-            return trimmedCandidate
-        }
-
-        guard
-            let candidateListID = listCategoryID(from: candidateComponents.path.lowercased()),
-            let detailBookID = detailBookID(from: detailComponents.path.lowercased()),
-            candidateListID != detailBookID
-        else {
-            return trimmedCandidate
-        }
-
-        logger.log(
-            "[bookDetail] chapterListUrl '\(trimmedCandidate)' mismatches detail '\(trimmedDetail)', fallback to detail URL",
-            category: "engine"
-        )
-        return trimmedDetail
-    }
-
     private func isSameSiteHost(_ lhs: String, _ rhs: String) -> Bool {
         LegadoSiteHostMatcher.isSameSite(lhs, rhs)
-    }
-
-    private func chapterListRootFromChapterURL(_ rawURL: String) -> String? {
-        guard var components = URLComponents(string: rawURL) else {
-            return nil
-        }
-        let path = components.path.lowercased()
-        let patterns = [
-            #"/(\d+)/(\d+)(?:_\d+)?\.(?:html|htm)$"#,
-            #"/book/(\d+)/(\d+)(?:_\d+)?\.(?:html|htm)$"#,
-            #"/novel/(\d+)/(\d+)(?:_\d+)?\.(?:html|htm)$"#
-        ]
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
-                continue
-            }
-            let range = NSRange(path.startIndex ..< path.endIndex, in: path)
-            guard let match = regex.firstMatch(in: path, options: [], range: range),
-                  match.numberOfRanges >= 2,
-                  let bookRange = Range(match.range(at: 1), in: path)
-            else {
-                continue
-            }
-            let bookID = String(path[bookRange])
-            if pattern.contains("/book/") {
-                components.path = "/book/\(bookID)/"
-            } else if pattern.contains("/novel/") {
-                components.path = "/novel/\(bookID)/"
-            } else {
-                components.path = "/\(bookID)/"
-            }
-            components.query = nil
-            components.fragment = nil
-            return components.url?.absoluteString
-        }
-        return nil
-    }
-
-    private func listCategoryID(from path: String) -> String? {
-        let prefix = "/list/"
-        let suffix = ".html"
-        guard path.hasPrefix(prefix), path.hasSuffix(suffix) else {
-            return nil
-        }
-        let body = String(path.dropFirst(prefix.count).dropLast(suffix.count))
-        guard !body.isEmpty, body.allSatisfy(\.isNumber) else {
-            return nil
-        }
-        return body
-    }
-
-    private func detailBookID(from path: String) -> String? {
-        let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !trimmed.isEmpty, let first = trimmed.split(separator: "/").first else {
-            return nil
-        }
-        let candidate = String(first)
-        guard candidate.allSatisfy(\.isNumber) else {
-            return nil
-        }
-        return candidate
     }
 
     private func shouldFollowChapterListNextPage(
@@ -1133,101 +937,6 @@ struct SourceActionRunner: SourceActionRunning, LegadoChapterRuleVariableCarryin
         return false
     }
 
-    private func normalizeChapterOrderIfNeeded(_ items: [ChapterItem]) -> [ChapterItem] {
-        guard items.count >= 5 else { return items }
-
-        let keyed = items.enumerated().compactMap { index, item -> (Int, Int)? in
-            guard let key = chapterSortKey(for: item), key > 0 else { return nil }
-            return (index, key)
-        }
-        guard keyed.count >= max(4, items.count / 3) else {
-            return items
-        }
-
-        var ascending = 0
-        var descending = 0
-        for idx in 1 ..< keyed.count {
-            let previous = keyed[idx - 1].1
-            let current = keyed[idx].1
-            if current > previous {
-                ascending += 1
-            } else if current < previous {
-                descending += 1
-            }
-        }
-
-        guard descending >= max(3, ascending * 2) else {
-            return items
-        }
-
-        return Array(items.reversed()).enumerated().map { index, item in
-            ChapterItem(
-                sourceID: item.sourceID,
-                title: item.title,
-                url: item.url,
-                baseUrl: item.baseUrl,
-                detailUrl: item.detailUrl,
-                bookUrl: item.bookUrl,
-                index: index,
-                isVolume: item.isVolume,
-                ruleVariables: item.ruleVariables
-            )
-        }
-    }
-
-    private func chapterSortKey(for item: ChapterItem) -> Int? {
-        chapterNumberFromTitle(item.title) ?? chapterNumberFromURL(item.url)
-    }
-
-    private func chapterNumberFromTitle(_ rawTitle: String) -> Int? {
-        let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return nil }
-
-        if let match = Self.arabicChapterRegex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
-           let range = Range(match.range(at: 1), in: title),
-           let value = Int(title[range]), value > 0 {
-            return value
-        }
-
-        if let match = Self.chineseChapterRegex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
-           let range = Range(match.range(at: 1), in: title),
-           let value = chineseNumeralValue(String(title[range])),
-           value > 0 {
-            return value
-        }
-
-        if let match = Self.leadingNumberRegex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
-           let range = Range(match.range(at: 1), in: title),
-           let value = Int(title[range]), value > 0 {
-            return value
-        }
-
-        return nil
-    }
-
-    private func chapterNumberFromURL(_ rawURL: String) -> Int? {
-        let lower = rawURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lower.isEmpty else { return nil }
-
-        if let match = Self.urlChapterRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
-           let range = Range(match.range(at: 1), in: lower),
-           let value = Int(lower[range]), value > 0 {
-            return value
-        }
-
-        guard let components = URLComponents(string: lower) else { return nil }
-        let queryKeys = Set(["chapterid", "chapter_id", "cid", "chapter", "readid", "id"])
-        for item in components.queryItems ?? [] {
-            if queryKeys.contains(item.name.lowercased()),
-               let value = item.value,
-               let number = Int(value),
-               number > 0 {
-                return number
-            }
-        }
-        return nil
-    }
-
     private func chapterListBookID(from rawURL: String) -> String? {
         guard let components = URLComponents(string: rawURL) else {
             return nil
@@ -1330,47 +1039,6 @@ struct SourceActionRunner: SourceActionRunning, LegadoChapterRuleVariableCarryin
         current.host = source.host
         current.port = source.port
         return current.url?.absoluteString
-    }
-
-    private func chineseNumeralValue(_ text: String) -> Int? {
-        let digits: [Character: Int] = [
-            "零": 0, "〇": 0,
-            "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
-            "五": 5, "六": 6, "七": 7, "八": 8, "九": 9
-        ]
-        let units: [Character: Int] = ["十": 10, "百": 100, "千": 1_000]
-
-        var total = 0
-        var section = 0
-        var number = 0
-        var consumed = false
-
-        for char in text {
-            if let digit = digits[char] {
-                number = digit
-                consumed = true
-                continue
-            }
-            if let unit = units[char] {
-                let base = number == 0 ? 1 : number
-                section += base * unit
-                number = 0
-                consumed = true
-                continue
-            }
-            if char == "万" {
-                let base = section + number
-                total += (base == 0 ? 1 : base) * 10_000
-                section = 0
-                number = 0
-                consumed = true
-                continue
-            }
-            return nil
-        }
-
-        guard consumed else { return nil }
-        return total + section + number
     }
 
     @MainActor

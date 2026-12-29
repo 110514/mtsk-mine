@@ -20,7 +20,10 @@ final class ChapterListViewModel: ObservableObject {
     @Published private(set) var isLoadingSources = false
     @Published private(set) var sourceSearchProgress: CandidateSearchProgress?
     @Published private(set) var sourceSearchErrorMessage: String?
+    @Published private(set) var retryingSourceID: String?
     private let candidateSearchRunner = AlternativeSourceSearchRunner()
+    private var sourceSearchID: UUID?
+    private var sessionDisabledSourceIDs: Set<String> = []
 
     @Published private(set) var detail: BookDetailModel
     @Published private(set) var bookID: String
@@ -44,6 +47,9 @@ final class ChapterListViewModel: ObservableObject {
     private var didAttemptInitialLoad = false
     private var didAttemptProgressHydration = false
     private(set) var loadTask: Task<Void, Never>?
+    private var activeLoadID: UUID?
+    private var activeLoadWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    var activeLoadWaiterCount: Int { activeLoadWaiters.count }
     private var stateGeneration = UUID()
     private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "mtsk", category: "chapter-list")
     /// When set, warnings/errors go to AppLogger and land in diagnostic
@@ -120,25 +126,27 @@ final class ChapterListViewModel: ObservableObject {
         self.commitPreparedSourceSwitchUseCase = commitPreparedSourceSwitchUseCase
     }
 
-    func hydrateProgressIfNeeded() async {
-        if didAttemptProgressHydration {
-            await hydrateBookExtraIfNeeded()
-            return
+    deinit {
+        loadTask?.cancel()
+    }
+
+    func cancelInFlightLoad() {
+        activeLoadID = nil
+        loadTask?.cancel()
+        loadTask = nil
+        if chapters.isEmpty {
+            didAttemptInitialLoad = false
         }
-        let expectedBookID = bookID
-        let generation = stateGeneration
-        didAttemptProgressHydration = true
-        do {
-            let loaded = try await progressRepository.fetch(bookID: expectedBookID)
-            guard bookID == expectedBookID, stateGeneration == generation, !Task.isCancelled else { return }
-            progress = loaded
-            if let loaded {
-                isPersistedBookshelfEntry = loaded.isInBookshelf
-            }
-        } catch {
-            logWarning("Failed to hydrate reading progress for \(self.bookID): \(error.localizedDescription)")
+        isLoading = false
+        resumeAllLoadWaiters()
+    }
+
+    private func resumeAllLoadWaiters() {
+        let continuations = Array(activeLoadWaiters.values)
+        activeLoadWaiters.removeAll()
+        for continuation in continuations {
+            continuation.resume()
         }
-        await hydrateBookExtraIfNeeded()
     }
 
     /// 目录页每次出现都重读进度：这个 view model 在详情页里复用，
@@ -155,6 +163,29 @@ final class ChapterListViewModel: ObservableObject {
             isPersistedBookshelfEntry = loaded.isInBookshelf
         } catch {
             logWarning("Failed to refresh reading progress for \(self.bookID): \(error.localizedDescription)")
+        }
+    }
+
+    /// 本地书进度保存在 `LocalBookLibrary`，不经过在线进度仓库；由详情页直接同步过来。
+    func applyReadingProgress(_ entry: ReadingProgressEntry?) {
+        progress = entry
+        if let entry {
+            isPersistedBookshelfEntry = entry.isInBookshelf
+        }
+    }
+
+    /// 本地书目录刷新（如 EPUB 导航补齐分卷）后就地更新当前快照，让已打开的目录页即时生效。
+    func applyLocalCatalogUpdate(
+        detail: BookDetailModel,
+        chapters: [ChapterItem],
+        progress: ReadingProgressEntry?
+    ) {
+        self.detail = detail
+        self.catalogSnapshot = ChapterCatalogSnapshot(chapters: chapters)
+        self.didAttemptInitialLoad = true
+        self.progress = progress
+        if let progress {
+            isPersistedBookshelfEntry = progress.isInBookshelf
         }
     }
 
@@ -179,13 +210,15 @@ final class ChapterListViewModel: ObservableObject {
     }
 
     func loadIfNeeded() async {
+        guard !Task.isCancelled else { return }
         guard !didAttemptInitialLoad else {
             await refreshProgress()
             await hydrateBookExtraIfNeeded()
-            await loadTask?.value
+            if let existing = loadTask {
+                await awaitLoadTask(existing)
+            }
             return
         }
-        didAttemptInitialLoad = true
         await load()
     }
 
@@ -199,30 +232,85 @@ final class ChapterListViewModel: ObservableObject {
     }
 
     func load(forceRefresh: Bool = false) async {
-        if let loadTask {
-            await loadTask.value
+        guard !Task.isCancelled else { return }
+        if let existing = loadTask {
+            await awaitLoadTask(existing)
             return
         }
-        if forceRefresh {
-            didAttemptInitialLoad = true
-        }
+        didAttemptInitialLoad = true
         let generation = stateGeneration
-        let task = Task { @MainActor in
-            await performLoad(forceRefresh: forceRefresh, generation: generation)
+        let loadID = UUID()
+        activeLoadID = loadID
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performLoad(forceRefresh: forceRefresh, generation: generation, loadID: loadID)
+            if self.activeLoadID == loadID {
+                self.activeLoadID = nil
+                self.loadTask = nil
+                self.resumeAllLoadWaiters()
+            }
         }
         loadTask = task
-        await task.value
-        if stateGeneration == generation {
-            loadTask = nil
+        await awaitLoadTask(task)
+    }
+
+    private func awaitLoadTask(_ task: Task<Void, Never>) async {
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if loadTask != task {
+                    continuation.resume()
+                    return
+                }
+                if Task.isCancelled {
+                    if activeLoadWaiters.isEmpty {
+                        activeLoadID = nil
+                        loadTask?.cancel()
+                        loadTask = nil
+                        if chapters.isEmpty {
+                            didAttemptInitialLoad = false
+                        }
+                        isLoading = false
+                    }
+                    continuation.resume()
+                    return
+                }
+                activeLoadWaiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task<Void, Never> { @MainActor [weak self] in
+                guard let self else { return }
+                self.cancelLoadWaiter(waiterID, matching: task)
+            }
         }
     }
 
-    private func performLoad(forceRefresh: Bool, generation: UUID) async {
-        guard stateGeneration == generation else { return }
+    private func cancelLoadWaiter(_ waiterID: UUID, matching task: Task<Void, Never>) {
+        guard let continuation = activeLoadWaiters.removeValue(forKey: waiterID) else { return }
+        if activeLoadWaiters.isEmpty, loadTask == task {
+            activeLoadID = nil
+            loadTask?.cancel()
+            loadTask = nil
+            if chapters.isEmpty {
+                didAttemptInitialLoad = false
+            }
+            isLoading = false
+        }
+        continuation.resume()
+    }
+
+    private func performLoad(forceRefresh: Bool, generation: UUID, loadID: UUID) async {
+        guard stateGeneration == generation, activeLoadID == loadID else { return }
+        if Task.isCancelled {
+            if chapters.isEmpty {
+                didAttemptInitialLoad = false
+            }
+            return
+        }
         isLoading = true
         errorMessage = nil
         defer {
-            if stateGeneration == generation {
+            if stateGeneration == generation, activeLoadID == loadID {
                 isLoading = false
             }
         }
@@ -233,7 +321,8 @@ final class ChapterListViewModel: ObservableObject {
             let loadedProgress = try await progressRepository.fetch(bookID: loadBookID)
             let extraRevision = bookExtraRevision
             let loadedExtra = try? await bookExtraRepository?.fetch(bookID: loadBookID)
-            guard stateGeneration == generation, !Task.isCancelled else { return }
+            guard stateGeneration == generation, activeLoadID == loadID else { return }
+            try Task.checkCancellation()
             let chapterListURL = preferredChapterListURL(for: loadDetail)
             guard !chapterListURL.isEmpty else {
                 errorMessage = "目录 URL 为空，无法加载目录"
@@ -253,7 +342,8 @@ final class ChapterListViewModel: ObservableObject {
                 bookContext: tocContext
             )
             let catalog = try await ChapterCatalogSnapshot.prepare(chapters: output.0)
-            guard stateGeneration == generation, !Task.isCancelled else { return }
+            guard stateGeneration == generation, activeLoadID == loadID else { return }
+            try Task.checkCancellation()
             progress = loadedProgress
             if let loadedProgress {
                 isPersistedBookshelfEntry = loadedProgress.isInBookshelf
@@ -267,9 +357,12 @@ final class ChapterListViewModel: ObservableObject {
                 errorMessage = "目录为空，未生成详情页占位章节。"
             }
         } catch is CancellationError {
+            if stateGeneration == generation, activeLoadID == loadID, chapters.isEmpty {
+                didAttemptInitialLoad = false
+            }
             return
         } catch {
-            guard stateGeneration == generation, !Task.isCancelled else { return }
+            guard stateGeneration == generation, activeLoadID == loadID, !Task.isCancelled else { return }
             errorMessage = "加载目录失败：\(error.localizedDescription)"
             logError(
                 "load failed: sourceID=\(loadDetail.sourceID), chapterListUrl=\(loadDetail.chapterListUrl ?? "nil"), url=\(loadDetail.url ?? "nil"), error=\(String(describing: error))"
@@ -279,12 +372,23 @@ final class ChapterListViewModel: ObservableObject {
 
     func loadAvailableSources(forceRefresh: Bool = false) async {
         // 同 BookDetailViewModel：真缓存在 use case 层，VM 不再二级缓存。
-        guard !isLoadingSources else { return }
+        if isLoadingSources {
+            guard forceRefresh else { return }
+            candidateSearchRunner.cancel()
+        }
+        guard !Task.isCancelled else { return }
+        let searchID = UUID()
+        sourceSearchID = searchID
         isLoadingSources = true
         sourceSearchErrorMessage = nil
         sourceSearchProgress = nil
         if forceRefresh { availableSources = [] }
-        defer { isLoadingSources = false }
+        defer {
+            if sourceSearchID == searchID {
+                isLoadingSources = false
+                sourceSearchID = nil
+            }
+        }
         let perfStart = ProcessInfo.processInfo.systemUptime
         var perfFirstLogged = false
         defer {
@@ -292,28 +396,40 @@ final class ChapterListViewModel: ObservableObject {
         }
 
         do {
-            availableSources = try await candidateSearchRunner.run(
+            let sources = try await candidateSearchRunner.run(
                 useCase: switchBookSourceUseCase,
                 title: detail.displayTitle,
                 author: detail.author,
                 currentSourceID: detail.sourceID,
-                expectedSourceType: sourceType,
+                expectedSourceType: effectiveSourceType,
                 forceRefresh: forceRefresh,
                 onProgress: { [weak self] progress in
-                    guard let self, self.isLoadingSources else { return }
-                    if !perfFirstLogged, !progress.candidates.isEmpty {
+                    guard let self, self.sourceSearchID == searchID else { return }
+                    let filteredCandidates = progress.candidates.filter { !self.sessionDisabledSourceIDs.contains($0.sourceID) }
+                    let filteredUnmatched = progress.unmatchedSources.filter { !self.sessionDisabledSourceIDs.contains($0.sourceID) }
+                    let filteredProgress = CandidateSearchProgress(
+                        candidates: filteredCandidates,
+                        completedSources: progress.completedSources,
+                        failedSources: progress.failedSources,
+                        snapshotDate: progress.snapshotDate,
+                        unmatchedSources: filteredUnmatched
+                    )
+                    if !perfFirstLogged, !filteredCandidates.isEmpty {
                         perfFirstLogged = true
-                        PerfTrace.mark("switch.first", "ms=\(PerfTrace.elapsedMs(since: perfStart)) completed=\(progress.completedSources) from=catalog")
+                        PerfTrace.mark("switch.first", "ms=\(PerfTrace.elapsedMs(since: perfStart)) completed=\(filteredProgress.completedSources) from=catalog")
                     }
-                    self.sourceSearchProgress = progress
-                    if !progress.candidates.isEmpty || self.availableSources.isEmpty {
-                        self.availableSources = progress.candidates
+                    self.sourceSearchProgress = filteredProgress
+                    if !filteredCandidates.isEmpty || self.availableSources.isEmpty {
+                        self.availableSources = filteredCandidates
                     }
                 }
             )
+            guard sourceSearchID == searchID else { return }
+            availableSources = sources.filter { !sessionDisabledSourceIDs.contains($0.sourceID) }
         } catch is CancellationError {
-            // 用户停止：保留已收到的候选。
+            // 用户停止或被新的 forceRefresh 取代：保留已收到的候选。
         } catch {
+            guard sourceSearchID == searchID else { return }
             if availableSources.isEmpty {
                 sourceSearchErrorMessage = error.localizedDescription
             }
@@ -321,7 +437,49 @@ final class ChapterListViewModel: ObservableObject {
     }
 
     func cancelAlternativeSourceSearch() {
+        sourceSearchID = nil
         candidateSearchRunner.cancel()
+        isLoadingSources = false
+        retryingSourceID = nil
+    }
+
+    /// 仅重新搜索单个未命中书源（极简单飞策略）。
+    @discardableResult
+    func retryUnmatchedAlternativeSource(sourceID: String) async -> Bool {
+        let key = "\(bookID)|\(detail.displayTitle)|\(detail.sourceID)|\(SourceSwitchPreferences.requireAuthorMatch)"
+        return await candidateSearchRunner.retrySingleSource(
+            sourceID: sourceID,
+            useCase: switchBookSourceUseCase,
+            title: detail.displayTitle,
+            author: detail.author,
+            currentSourceID: detail.sourceID,
+            expectedSourceType: effectiveSourceType,
+            expectedBookKey: key,
+            currentBookKey: { [weak self] in
+                guard let self else { return nil }
+                return "\(self.bookID)|\(self.detail.displayTitle)|\(self.detail.sourceID)|\(SourceSwitchPreferences.requireAuthorMatch)"
+            },
+            disabledSourceIDs: { [weak self] in self?.sessionDisabledSourceIDs ?? [] },
+            readCurrentState: { [weak self] in
+                guard let self else { return ([], []) }
+                return (self.availableSources, self.unmatchedAlternativeSources)
+            },
+            applyMergedState: { [weak self] candidates, unmatched in
+                guard let self else { return }
+                self.availableSources = candidates
+                let prev = self.sourceSearchProgress
+                self.sourceSearchProgress = CandidateSearchProgress(
+                    candidates: candidates,
+                    completedSources: prev?.completedSources ?? 0,
+                    failedSources: prev?.failedSources ?? 0,
+                    snapshotDate: prev?.snapshotDate,
+                    unmatchedSources: unmatched
+                )
+            },
+            onRetryingChanged: { [weak self] retrying in
+                self?.retryingSourceID = retrying
+            }
+        )
     }
 
     /// 给候选书源打好/差评（Legado 式评分），并立即按新评分重排列表。
@@ -329,10 +487,24 @@ final class ChapterListViewModel: ObservableObject {
         availableSources = availableSources.ratingApplied(to: source, score: score)
     }
 
+    var unmatchedAlternativeSources: [UnmatchedSwitchSource] {
+        sourceSearchProgress?.unmatchedSources ?? []
+    }
+
     /// 禁用候选书源并从当前列表移除。
     func disableAlternativeSource(_ source: AlternativeSource) async throws {
-        try await switchBookSourceUseCase.disableCandidateSource(source)
-        availableSources.removeAll { $0.sourceID == source.sourceID }
+        try await disableAlternativeSource(sourceID: source.sourceID)
+    }
+
+    /// 按书源 ID 禁用换源列表中的书源（包括未命中/需验证书源）。
+    func disableAlternativeSource(sourceID: String) async throws {
+        try await switchBookSourceUseCase.disableSource(id: sourceID)
+        sessionDisabledSourceIDs.insert(sourceID)
+        availableSources.removeAll { $0.sourceID == sourceID }
+        if var progress = sourceSearchProgress {
+            progress.unmatchedSources.removeAll { $0.sourceID == sourceID }
+            sourceSearchProgress = progress
+        }
     }
 
     @discardableResult
@@ -360,7 +532,7 @@ final class ChapterListViewModel: ObservableObject {
                 currentChapterIndex: progress?.locator?.chapterIndex ?? currentChapter?.index,
                 currentOffset: progress?.offset ?? 0.0,
                 precheckContent: false,
-                expectedSourceType: sourceType
+                expectedSourceType: effectiveSourceType
             )
 
             let preparedCatalog = try await ChapterCatalogSnapshot.prepare(chapters: prepared.targetChapters)
@@ -417,8 +589,10 @@ final class ChapterListViewModel: ObservableObject {
     ) {
         let newGeneration = UUID()
         stateGeneration = newGeneration
+        activeLoadID = nil
         loadTask?.cancel()
         loadTask = nil
+        resumeAllLoadWaiters()
 
         // The cancelled load can no longer clear its own spinner: `performLoad` only resets
         // `isLoading` when its generation still matches, and the generation just changed. The
@@ -433,7 +607,7 @@ final class ChapterListViewModel: ObservableObject {
         progress = commitResult.targetProgress
         isPersistedBookshelfEntry = commitResult.didReplaceBookshelfEntry
         if commitResult.didReplaceBookshelfEntry {
-            NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+            BookshelfChangeEvent.post(.bulkReload)
         }
         didAttemptProgressHydration = true
         availableSources.removeAll { $0.sourceID == sourceID }
@@ -449,8 +623,10 @@ final class ChapterListViewModel: ObservableObject {
         sourceSwitchConflict = nil
         let newGeneration = UUID()
         stateGeneration = newGeneration
+        activeLoadID = nil
         loadTask?.cancel()
         loadTask = nil
+        resumeAllLoadWaiters()
         isLoading = false
 
         // Read into locals first; shared state is only touched after the
@@ -521,8 +697,110 @@ final class ChapterListViewModel: ObservableObject {
         sourceSwitchConflict = nil
     }
 
+    var effectiveSourceType: String {
+        BookRuntimeKindStore.shared.resolvedSourceType(
+            sourceID: detail.sourceID,
+            bookID: bookID,
+            urls: [detail.chapterListUrl, detail.url, ReadingDataHealth.detailURL(from: bookID)],
+            fallbackSourceType: sourceType
+        ) ?? sourceType
+    }
+
+    var effectiveDestinationKind: ReaderDestinationKind {
+        ReaderDestinationKind(sourceType: effectiveSourceType)
+    }
+
     var supportsAudioPlayer: Bool {
-        normalizedSourceType(sourceType) == "audio"
+        effectiveDestinationKind == .audio
+    }
+
+    var supportsComicReader: Bool {
+        effectiveDestinationKind == .comic
+    }
+
+    var supportsVideoReader: Bool {
+        effectiveDestinationKind == .video
+    }
+
+    func makeComicLaunchContext(for chapter: ChapterItem) -> ComicLaunchContext {
+        let fallbackBookURL = detail.url ?? ReadingDataHealth.detailURL(from: bookID)
+        let descriptors = chapters
+            .filter { !$0.isVolume }
+            .map {
+                ComicChapterDescriptor(chapter: $0, bookURL: fallbackBookURL, tocURL: detail.chapterListUrl)
+            }
+        let resolvedDescriptors: [ComicChapterDescriptor]
+        if descriptors.isEmpty {
+            resolvedDescriptors = [
+                ComicChapterDescriptor(chapter: chapter, bookURL: fallbackBookURL, tocURL: detail.chapterListUrl)
+            ]
+        } else {
+            resolvedDescriptors = descriptors
+        }
+        return ComicLaunchContext(
+            bookID: bookID,
+            title: detail.displayTitle,
+            author: detail.author,
+            coverURL: detail.cover,
+            sourceID: detail.sourceID,
+            bookURL: fallbackBookURL,
+            tocURL: detail.chapterListUrl,
+            chapters: resolvedDescriptors,
+            requestedStart: ComicNavigationTarget(chapterIndex: chapter.index, pageIndex: 0)
+        )
+    }
+
+    func makeVideoPlayerViewModel(
+        for chapter: ChapterItem,
+        sourceRepository: SQLiteSourceRepository,
+        webFallback: VideoReaderRoute?
+    ) -> VideoPlayerViewModel {
+        let chapterListURL = resolveChapterListURL()
+        let loader: () async throws -> [ChapterItem] = { [self] in
+            guard !chapterListURL.isEmpty else { return [] }
+            return try await self.fetchChapterListUseCase.execute(
+                sourceID: chapter.sourceID,
+                chapterListURL: chapterListURL,
+                forceRefresh: false,
+                refreshContext: nil,
+                bookContext: self.legadoBookContext(from: self.detail, url: chapterListURL)
+            ).0
+        }
+        let resolver = ResolveVideoStreamUseCase(
+            fetchChapterContentUseCase: fetchChapterContentUseCase,
+            sourceRepository: sourceRepository
+        )
+        return VideoPlayerViewModel(
+            bookID: bookID,
+            bookTitle: detail.displayTitle,
+            bookAuthor: detail.author,
+            bookCoverURL: detail.cover,
+            bookDetailURL: detail.url ?? ReadingDataHealth.detailURL(from: bookID),
+            sourceName: detail.sourceName,
+            chapter: chapter,
+            chapters: chapters,
+            chapterListLoader: loader,
+            webFallback: webFallback,
+            saveReadingProgressUseCase: saveReadingProgressUseCase,
+            isPersistedBookshelfEntry: isPersistedBookshelfEntry,
+            resolveStream: { targetChapter, next, context, refresh in
+                try await resolver.execute(
+                    chapter: targetChapter,
+                    nextChapterURL: next,
+                    bookContext: context,
+                    forceRefresh: refresh
+                )
+            }
+        )
+    }
+
+    /// 与书架页/详情页同一规则解析出的自定义封面：播放器没有本地路径时只能按远程地址取图，
+    /// 书上换过封面就会和书架页不一致。
+    var customCoverLocalPath: String? {
+        guard let name = bookExtra?.customCover,
+              let url = BookCustomCoverFiles.url(for: name),
+              FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url.path
     }
 
     func makeReaderViewModel(for chapter: ChapterItem) -> ReaderViewModel {
@@ -545,6 +823,7 @@ final class ChapterListViewModel: ObservableObject {
             bookTitle: detail.displayTitle,
             bookAuthor: detail.author,
             bookCoverURL: detail.cover,
+            bookCoverLocalPath: customCoverLocalPath,
             bookDetailURL: detail.url ?? ReadingDataHealth.detailURL(from: bookID),
             chapterListURL: chapterListURL,
             chapter: chapter,
@@ -582,6 +861,7 @@ final class ChapterListViewModel: ObservableObject {
             bookTitle: detail.displayTitle,
             bookAuthor: detail.author,
             bookCoverURL: detail.cover,
+            bookCoverLocalPath: customCoverLocalPath,
             bookDetailURL: detail.url ?? ReadingDataHealth.detailURL(from: bookID),
             chapter: chapter,
             chapters: chapters,
@@ -589,7 +869,8 @@ final class ChapterListViewModel: ObservableObject {
             fetchChapterContentUseCase: fetchChapterContentUseCase,
             saveReadingProgressUseCase: saveReadingProgressUseCase,
             progressRepository: progressRepository,
-            isPersistedBookshelfEntry: isPersistedBookshelfEntry
+            isPersistedBookshelfEntry: isPersistedBookshelfEntry,
+            diagnosticLogger: appLogger
         )
     }
 
@@ -632,25 +913,4 @@ final class ChapterListViewModel: ObservableObject {
         return book.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
-    private func mergedSwitchedDetail(
-        _ resolved: BookDetailModel,
-        fallbackURL: String
-    ) -> BookDetailModel {
-        BookDetailModel(
-            sourceID: resolved.sourceID,
-            sourceName: resolved.sourceName,
-            title: resolved.title,
-            bookName: resolved.bookName ?? detail.bookName,
-            author: resolved.author ?? detail.author,
-            cover: resolved.cover ?? detail.cover,
-            desc: resolved.desc ?? detail.desc,
-            category: resolved.category ?? detail.category,
-            status: resolved.status ?? detail.status,
-            lastChapterTitle: resolved.lastChapterTitle ?? detail.lastChapterTitle,
-            updateTime: resolved.updateTime,
-            chapterListUrl: resolved.chapterListUrl ?? resolved.url ?? fallbackURL,
-            url: resolved.url ?? fallbackURL,
-            infoHtml: resolved.infoHtml ?? detail.infoHtml
-        )
-    }
 }

@@ -42,7 +42,7 @@ struct ThemeLibrary: Sendable {
         var themes: [String: AppTheme] = [:]
         let entries = folders
             .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-            .map { folder in
+            .map { (folder: URL) -> Entry in
                 let id = folder.lastPathComponent
                 do {
                     let loaded = try load(id: id)
@@ -60,6 +60,16 @@ struct ThemeLibrary: Sendable {
     }
 
     func load(id: String) throws -> (summary: ThemeManifest.Summary, theme: AppTheme) {
+        let result = try ThemeManifest.parse(manifestData(id: id))
+        guard result.summary.id == id else {
+            throw ThemeManifest.LoadError.invalid([
+                .init(path: "id", message: "清单里的 id（\(result.summary.id)）和所在目录名（\(id)）不一致")
+            ])
+        }
+        return result
+    }
+
+    func manifestData(id: String) throws -> Data {
         guard ThemeManifest.isValidID(id) else {
             throw ThemeManifest.LoadError.invalid([.init(path: "id", message: "目录名 \(id) 不是合法的主题 id")])
         }
@@ -70,13 +80,7 @@ struct ThemeLibrary: Sendable {
         } catch {
             throw ThemeManifest.LoadError.invalid([.init(path: ThemeManifest.fileName, message: "读不到文件")])
         }
-        let result = try ThemeManifest.parse(data)
-        guard result.summary.id == id else {
-            throw ThemeManifest.LoadError.invalid([
-                .init(path: "id", message: "清单里的 id（\(result.summary.id)）和所在目录名（\(id)）不一致")
-            ])
-        }
-        return result
+        return data
     }
 
     // MARK: - 安装 / 删除

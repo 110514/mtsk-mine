@@ -39,6 +39,12 @@ extension Dictionary where Key == String, Value == SQLiteValue {
         return value.isEmpty ? nil : value
     }
 
+    /// 保留空文本：nil 表示没有值，空串表示用户明确清空。
+    func optionalRawText(_ key: String) -> String? {
+        guard let raw = self[key], case .text(let value) = raw else { return nil }
+        return value
+    }
+
     func double(_ key: String) -> Double {
         switch self[key] {
         case .double(let value):

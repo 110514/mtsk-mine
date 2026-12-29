@@ -48,6 +48,12 @@ struct JSRuntimeEvaluationHooks {
     let sourceLogin: (() throws -> Void)?
     /// HttpTTS `loginCheckJs` retry hook (`java.getResponse()`), preserving raw binary bytes in Swift.
     let javaGetResponse: (([String: String]) throws -> [String: Any])?
+    /// HttpTTS `loginCheckJs` generic synchronous WebSocket hook (`java.webSocket`).
+    /// Takes a JSON request string and returns a JSON result string.
+    let javaWebSocket: ((String) throws -> String)?
+    /// HttpTTS `loginCheckJs` base64 audio override hook (`java.setResponseBase64`).
+    /// Only set during HTTP TTS synthesis; nil elsewhere so the call fails closed.
+    let javaSetResponseBase64: ((String, String?) throws -> Void)?
     /// Batch content context (Android BatchContentContext) for `java.cacheContent`.
     let batchContext: BatchContentContext?
 
@@ -64,6 +70,8 @@ struct JSRuntimeEvaluationHooks {
         refreshTocURL: ((String, String, [String: String]) -> String?)? = nil,
         sourceLogin: (() throws -> Void)? = nil,
         javaGetResponse: (([String: String]) throws -> [String: Any])? = nil,
+        javaWebSocket: ((String) throws -> String)? = nil,
+        javaSetResponseBase64: ((String, String?) throws -> Void)? = nil,
         batchContext: BatchContentContext? = nil
     ) {
         self.runtimeParams = runtimeParams
@@ -78,6 +86,8 @@ struct JSRuntimeEvaluationHooks {
         self.refreshTocURL = refreshTocURL
         self.sourceLogin = sourceLogin
         self.javaGetResponse = javaGetResponse
+        self.javaWebSocket = javaWebSocket
+        self.javaSetResponseBase64 = javaSetResponseBase64
         self.batchContext = batchContext
     }
 }
@@ -200,7 +210,7 @@ struct JSTaskDeadline: Sendable {
     }
 }
 
-final class JSRuntime: @unchecked Sendable {
+final class JSRuntime: @unchecked Sendable, MemoryPressureReleasable {
     private let environment: AppEnvironment
     private let cryptoBridge: CryptoBridge
     private let cookieManager: CookieManager
@@ -341,10 +351,12 @@ final class JSRuntime: @unchecked Sendable {
     private var sourceVariablesAccessClock = 0
     private struct SourceEvaluationScope {
         let key: String
+        let name: String
         let properties: LegadoSourcePropertyStore
 
-        init(key: String) {
+        init(key: String, name: String) {
             self.key = key
+            self.name = name
             properties = key.isEmpty ? LegadoSourcePropertyStore() : .shared
         }
     }
@@ -364,6 +376,15 @@ final class JSRuntime: @unchecked Sendable {
     private let urlNormalizer = URLNormalizer()
     private var reusableContextPool: [PooledContext] = []
     private let maxReusableContextPoolSize = 2
+    private var reusableContextCreationCount = 0
+
+    var reusableContextPoolCount: Int {
+        locked { reusableContextPool.count }
+    }
+
+    var reusableContextMissCount: Int {
+        locked { reusableContextCreationCount }
+    }
     private var jsLibRealms: [String: JSLibRealm] = [:]
     private var jsLibRealmAccessClock = 0
     private let maxJSLibContextPoolSize = 8
@@ -507,8 +528,10 @@ final class JSRuntime: @unchecked Sendable {
         let wrapperFactories = CompiledWrapperFactories()
         let jsLibStringValue = JSLibStringValueCache()
         let context: JSContext
-        let baselineKeys: Set<String>
-        let baselineKeyLiteral: String
+        /// Precompiled cleanup closure for `reusableContextPool` (`nil` for persistent `JSLibRealm`).
+        /// Removes non-baseline globals and restores overwritten baseline bindings (`java`, `cache`,
+        /// `__queryTTFObject`); returns `false` if a script left an unremovable or irrestorable mutation.
+        let cleanupFunction: CachedJSValue?
     }
 
     /// Persistent context and serialization belong to one jsLib identity.
@@ -597,6 +620,13 @@ final class JSRuntime: @unchecked Sendable {
         let overrideURLRegex: String?
         /// The source bound to the calling script; picks its cookie partition.
         var sourceKey: String? = nil
+        /// Request headers to carry into the WebView (already credential-sanitized
+        /// by the caller); empty for plain `java.webView` calls.
+        var headers: [String: String] = [:]
+        var forbidCookie: Bool = false
+        /// Extra wait before evaluating `js`, e.g. for a challenge page to
+        /// write its cookie and finish reloading.
+        var jsDelay: TimeInterval = 0
     }
 
     private final class WebViewResultBox: @unchecked Sendable {
@@ -714,9 +744,11 @@ final class JSRuntime: @unchecked Sendable {
         self.httpBridgeHandler = httpBridgeHandler
         self.lowLevelHTTPBridgeHandler = lowLevelHTTPBridgeHandler
         self.logHandler = logHandler
+        MemoryPressureCoordinator.shared.register(self)
     }
 
     deinit {
+        MemoryPressureCoordinator.shared.unregister(self)
         nativeRedirectingHTTPSession?.finishTasksAndInvalidate()
         nativeNonRedirectingHTTPSession?.finishTasksAndInvalidate()
     }
@@ -1415,16 +1447,108 @@ final class JSRuntime: @unchecked Sendable {
             }
         }
         context.setObject(nativeJavaGetResponse, forKeyedSubscript: "_nativeJavaGetResponse" as NSString)
+
+        // Generic synchronous WebSocket bridge (`java.webSocket`): takes a JSON
+        // request string and returns a JSON result string. Unavailable outside
+        // HttpTTS loginCheckJs evaluation, failing closed.
+        let nativeJavaWebSocket: @convention(block) (String) -> String = { [weak self] requestJSON in
+            guard let self, let context = JSContext.current() else {
+                return "{\"ok\":false,\"status\":0,\"error\":\"java.webSocket is unavailable in this evaluation\"}"
+            }
+            guard let javaWebSocket = self.currentEvaluationHooks(for: context)?.javaWebSocket else {
+                return "{\"ok\":false,\"status\":0,\"error\":\"java.webSocket is unavailable in this evaluation\"}"
+            }
+            do {
+                return try javaWebSocket(requestJSON)
+            } catch {
+                let escaped = error.localizedDescription
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                    .replacingOccurrences(of: "\n", with: "\\n")
+                    .replacingOccurrences(of: "\r", with: "\\r")
+                return "{\"ok\":false,\"status\":0,\"error\":\"\(escaped)\"}"
+            }
+        }
+        context.setObject(nativeJavaWebSocket, forKeyedSubscript: "_nativeJavaWebSocket" as NSString)
+        // Returns nil on success, or the failure text for the JavaScript
+        // wrapper to throw, like the source-login bridge above.
+        let nativeJavaSetResponseBase64: @convention(block) (JSValue?, JSValue?) -> String? = { [weak self] base64Value, contentTypeValue in
+            guard let self, let context = JSContext.current() else {
+                return "java.setResponseBase64 is unavailable in this evaluation"
+            }
+            guard let javaSetResponseBase64 = self.currentEvaluationHooks(for: context)?.javaSetResponseBase64 else {
+                return "java.setResponseBase64 is unavailable in this evaluation"
+            }
+            let base64 = self.bridgeString(base64Value) ?? ""
+            let contentType = self.bridgeString(contentTypeValue)
+            do {
+                try javaSetResponseBase64(base64, contentType)
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        context.setObject(nativeJavaSetResponseBase64, forKeyedSubscript: "_nativeJavaSetResponseBase64" as NSString)
+
     }
 
-    private func makePooledContext() -> PooledContext? {
+    private static let pooledContextCleanupFactoryScript = """
+    (function(g) {
+        var preserved = Object.create(null);
+        var baselineValues = Object.create(null);
+        var baselineKeys = Object.getOwnPropertyNames(g);
+        for (var i = 0; i < baselineKeys.length; i++) {
+            var k = baselineKeys[i];
+            preserved[k] = true;
+            try { baselineValues[k] = g[k]; } catch (_) {}
+        }
+        return function() {
+            var clean = true;
+            var keys = Object.getOwnPropertyNames(g);
+            for (var j = 0; j < keys.length; j++) {
+                var key = keys[j];
+                if (!preserved[key]) {
+                    try {
+                        if (!delete g[key]) { clean = false; }
+                    } catch (_) { clean = false; }
+                }
+            }
+            if (typeof Object.getOwnPropertySymbols === "function") {
+                var symbols = Object.getOwnPropertySymbols(g);
+                for (var s = 0; s < symbols.length; s++) {
+                    try {
+                        if (!delete g[symbols[s]]) { clean = false; }
+                    } catch (_) { clean = false; }
+                }
+            }
+            for (var m = 0; m < baselineKeys.length; m++) {
+                var bk = baselineKeys[m];
+                try {
+                    if (!Object.is(g[bk], baselineValues[bk])) {
+                        g[bk] = baselineValues[bk];
+                        if (!Object.is(g[bk], baselineValues[bk])) { clean = false; }
+                    }
+                } catch (_) { clean = false; }
+            }
+            return clean;
+        };
+    })(this)
+    """
+
+    private func makePooledContext(includeCleanup: Bool) -> PooledContext? {
         guard let context = try? makeContext() else { return nil }
-        let baselineKeys = globalKeySet(in: context)
-        guard !baselineKeys.isEmpty else { return nil }
+        guard includeCleanup else {
+            return PooledContext(context: context, cleanupFunction: nil)
+        }
+        guard let cleanup = context.evaluateScript(Self.pooledContextCleanupFactoryScript),
+              context.exception == nil,
+              !cleanup.isUndefined,
+              !cleanup.isNull else {
+            return nil
+        }
         return PooledContext(
             context: context,
-            baselineKeys: baselineKeys,
-            baselineKeyLiteral: javaScriptStringArrayLiteral(Array(baselineKeys))
+            cleanupFunction: CachedJSValue(cleanup)
         )
     }
 
@@ -1435,7 +1559,7 @@ final class JSRuntime: @unchecked Sendable {
 
     /// 只找第一个非空白字符就返回。以前用 `trimmingCharacters(...).isEmpty`，对几十 KB 的 jsLib
     /// 每次执行都要整份裁剪一遍（86KB 约 1.5ms），目录一章要执行二十多次脚本，几千章就是两分钟。
-    private static func isBlank(_ text: String) -> Bool {
+    static func isBlank(_ text: String) -> Bool {
         for scalar in text.unicodeScalars where !CharacterSet.whitespacesAndNewlines.contains(scalar) {
             return false
         }
@@ -1578,7 +1702,7 @@ final class JSRuntime: @unchecked Sendable {
         }
 
         if realm.pooledContext == nil {
-            realm.pooledContext = makePooledContext()
+            realm.pooledContext = makePooledContext(includeCleanup: false)
         }
         guard let pooled = realm.pooledContext else {
             realm.lock.unlock()
@@ -1650,69 +1774,38 @@ final class JSRuntime: @unchecked Sendable {
     }
 
     private func acquireReusableContext() -> PooledContext? {
-        locked {
-            reusableContextPool.popLast()
-        } ?? makePooledContext()
+        if let pooled = locked({ reusableContextPool.popLast() }) {
+            return pooled
+        }
+        guard let created = makePooledContext(includeCleanup: true) else { return nil }
+        locked { reusableContextCreationCount &+= 1 }
+        return created
     }
 
     private func releaseReusableContext(_ pooledContext: PooledContext, reusable: Bool) {
-        guard reusable else { return }
+        guard reusable, let cleanupFunction = pooledContext.cleanupFunction else { return }
         let context = pooledContext.context
-        guard !pooledContext.baselineKeys.isEmpty else { return }
         context.exceptionHandler = nil
-        cleanupReusableContext(context, baselineKeyLiteral: pooledContext.baselineKeyLiteral)
         context.exception = nil
+        let cleanupResult = cleanupFunction.value.call(withArguments: [])
+        let isClean = context.exception == nil && cleanupResult?.toBool() == true
+        context.exception = nil
+        guard isClean else { return }
         locked {
             guard reusableContextPool.count < maxReusableContextPoolSize else { return }
             reusableContextPool.append(pooledContext)
         }
     }
 
-    private func cleanupReusableContext(_ context: JSContext, baselineKeyLiteral: String) {
-        context.evaluateScript(
-            """
-            (function(preservedKeys) {
-                var preserved = Object.create(null);
-                for (var i = 0; i < preservedKeys.length; i++) {
-                    preserved[preservedKeys[i]] = true;
-                }
-                var keys = Object.getOwnPropertyNames(this);
-                for (var j = 0; j < keys.length; j++) {
-                    var key = keys[j];
-                    if (!preserved[key]) {
-                        try { delete this[key]; } catch (_) {}
-                    }
-                }
-                delete this.config;
-                delete this.params;
-                delete this.result;
-                delete this.src;
-                delete this.book;
-                delete this.chapter;
-                delete this.baseUrl;
-            }).call(this, \(baselineKeyLiteral));
-            """
-        )
-    }
-
-    private func globalKeySet(in context: JSContext) -> Set<String> {
-        guard let value = context.evaluateScript("Object.getOwnPropertyNames(this)"),
-              let array = value.toArray() else {
-            return []
+    /// 内存告警时仅清空闲置池化上下文；交给后台释放队列避免主线程在 JSLock 上阻塞。
+    func releaseCachesUnderPressure() {
+        let evicted = locked { () -> [PooledContext] in
+            let snapshot = reusableContextPool
+            reusableContextPool.removeAll()
+            return snapshot
         }
-        return Set(array.compactMap { item in
-            if let string = item as? String { return string }
-            return String(describing: item)
-        })
-    }
-
-    private func javaScriptStringArrayLiteral(_ values: [String]) -> String {
-        guard JSONSerialization.isValidJSONObject(values),
-              let data = try? JSONSerialization.data(withJSONObject: values, options: []),
-              let string = String(data: data, encoding: .utf8) else {
-            return "[]"
-        }
-        return string
+        guard !evicted.isEmpty else { return }
+        CachedJSValue.releaseQueue.async { withExtendedLifetime(evicted) {} }
     }
 
     private func evaluateSynchronously(
@@ -1729,7 +1822,10 @@ final class JSRuntime: @unchecked Sendable {
         let jsLibContext = try (useSharedJSLibRealm
             ? acquireJSLibContext(config: config, deadline: deadline, diagnosticTaskId: diagnosticTaskId)
             : nil)
-        let canReuseContext = hooks == nil && jsLibContext == nil && shouldReuseContext(config: config)
+        // Evaluation hooks are dispatched dynamically per JSContext stack and
+        // popped in defer; pooled contexts reset all non-baseline globals and
+        // restore overwritten baseline bindings (`java`, `cache`) before reuse.
+        let canReuseContext = jsLibContext == nil && shouldReuseContext(config: config)
         let pooledContext = canReuseContext ? acquireReusableContext() : nil
         let context: JSContext
         if let jsLibContext {
@@ -1739,7 +1835,7 @@ final class JSRuntime: @unchecked Sendable {
         } else {
             context = try makeContext()
         }
-        bindSourceScope(sourceIdentity(from: config), to: context)
+        bindSourceScope(sourceIdentity(from: config), name: sourceName(from: config), to: context)
         // A rule can re-enter its own jsLib realm on this thread (source.login(),
         // java.getString with a JavaScript rule). The inner evaluation hands the
         // context back as it found it: JavaScriptCore calls the exception handler
@@ -1799,7 +1895,7 @@ final class JSRuntime: @unchecked Sendable {
         let bridgedArrayNormalization = """
         if (Array.prototype.toArray === undefined) { try { Object.defineProperty(Array.prototype, "toArray", { value: function() { return this.slice(); }, enumerable: false, configurable: true, writable: true }); } catch (_) {} }
         """
-        let factoryCache = jsLibContext?.pooledContext.wrapperFactories.values
+        let factoryCache = (jsLibContext?.pooledContext ?? pooledContext)?.wrapperFactories.values
         let factoryKey = ScriptCacheKey(script)
 
         try Task.checkCancellation()
@@ -1856,7 +1952,7 @@ final class JSRuntime: @unchecked Sendable {
             throw err
         }
         let output = convert(jsValue)
-        shouldReturnContextToPool = jsLibContext != nil || hooks == nil
+        shouldReturnContextToPool = jsLibContext != nil || pooledContext != nil
         return output
     }
 
@@ -3404,7 +3500,7 @@ final class JSRuntime: @unchecked Sendable {
             UIPasteboard.general.string = text
             #endif
         }
-        let nativeStartBrowser: @convention(block) (String, String) -> Void = { url, title in
+        let nativeStartBrowser: @convention(block) (String, String, String) -> Void = { url, title, userAgent in
             self.emitLog("[startBrowser] host=\(URL(string: url)?.host ?? "local")")
             // Legado 的 startBrowser 进入应用内 WebView，用户完成登录/验证后
             // 仍然要把当前页面的 Cookie 留在书源 CookieStore 中。跳 Safari
@@ -3413,7 +3509,8 @@ final class JSRuntime: @unchecked Sendable {
                 url: url,
                 title: title.isEmpty ? "书源网页" : title,
                 html: nil,
-                javaScript: nil
+                javaScript: nil,
+                browserOptions: userAgent.isEmpty ? "" : "{\"userAgent\":\(String(reflecting: userAgent))}"
             )
         }
         let nativeShowBrowser: @convention(block) (String, String, String, String) -> Void = { url, html, javaScript, options in
@@ -3426,14 +3523,15 @@ final class JSRuntime: @unchecked Sendable {
                 browserOptions: options
             )
         }
-        let nativeStartBrowserAwait: @convention(block) (String, String, Bool) -> JSValue? = { url, title, refetchAfterSuccess in
+        let nativeStartBrowserAwait: @convention(block) (String, String, Bool, String) -> JSValue? = { url, title, refetchAfterSuccess, userAgent in
             self.emitLog("[startBrowserAwait] host=\(URL(string: url)?.host ?? "local"), refetch=\(refetchAfterSuccess)")
             // 对标 Android SourceVerificationHelp.getVerificationResult(useBrowser=true)
             return self.presentSourceBrowserAndWait(
                 url: url,
                 title: String(title),
                 verificationEnable: true,
-                refetchAfterSuccess: Bool(refetchAfterSuccess)
+                refetchAfterSuccess: Bool(refetchAfterSuccess),
+                userAgent: userAgent.isEmpty ? nil : userAgent
             )
         }
         let nativeGetVerificationCode: @convention(block) (String) -> String = { imageUrl in
@@ -3968,6 +4066,10 @@ final class JSRuntime: @unchecked Sendable {
             return ""
         }
 
+        // 书源作用域绑定在 JS 线程的 JSContext 上（bindSourceScope），主线程取不到：
+        // 与 startBrowserAwait 一致，先在 JS 线程捕获，再切主线程呈现与回调。
+        let sourceKey = currentSourceKey()
+        let sourceName = currentSourceName()
         let semaphore = DispatchSemaphore(value: 0)
         let lock = NSLock()
         var result = ""
@@ -3982,8 +4084,8 @@ final class JSRuntime: @unchecked Sendable {
             // 使用增强版验证码视图控制器
             let vc = VerificationCodeViewController(
                 imageURL: trimmed,
-                sourceKey: self.currentSourceKey(),
-                sourceName: self.currentSourceName(),
+                sourceKey: sourceKey.isEmpty ? nil : sourceKey,
+                sourceName: sourceName.isEmpty ? nil : sourceName,
                 completion: { code, action in
                     switch action {
                     case .confirm:
@@ -3991,9 +4093,9 @@ final class JSRuntime: @unchecked Sendable {
                         result = code
                         lock.unlock()
                     case .disableSource:
-                        self.handleSourceAction(.disableSource)
+                        self.handleSourceAction(.disableSource, sourceKey: sourceKey, sourceName: sourceName)
                     case .deleteSource:
-                        self.handleSourceAction(.deleteSource)
+                        self.handleSourceAction(.deleteSource, sourceKey: sourceKey, sourceName: sourceName)
                     case .cancel:
                         break
                     }
@@ -4029,7 +4131,8 @@ final class JSRuntime: @unchecked Sendable {
         url: String,
         title: String,
         verificationEnable: Bool,
-        refetchAfterSuccess: Bool
+        refetchAfterSuccess: Bool,
+        userAgent: String? = nil
     ) -> JSValue? {
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -4067,7 +4170,8 @@ final class JSRuntime: @unchecked Sendable {
                 sourceKey: sourceKey,
                 sourceName: sourceName,
                 verificationEnable: verificationEnable,
-                refetchAfterSuccess: refetchAfterSuccess
+                refetchAfterSuccess: refetchAfterSuccess,
+                userAgent: userAgent
             )
             box.set(result)
         }
@@ -4168,7 +4272,8 @@ final class JSRuntime: @unchecked Sendable {
         sourceKey: String,
         sourceName: String,
         verificationEnable: Bool,
-        refetchAfterSuccess: Bool
+        refetchAfterSuccess: Bool,
+        userAgent: String? = nil
     ) async -> SourceBrowserAwaitResult {
         await withCheckedContinuation { continuation in
             let continuationBox = SourceBrowserContinuationBox(continuation)
@@ -4185,6 +4290,11 @@ final class JSRuntime: @unchecked Sendable {
                 sourceName: sourceName,
                 verificationEnable: verificationEnable,
                 refetchAfterSuccess: refetchAfterSuccess,
+                presentationOptions: {
+                    var options = SourceBrowserOptions()
+                    options.userAgent = userAgent
+                    return options
+                }(),
                 httpHandler: { [weak self] rawURL in
                     guard let self else {
                         return SourceBrowserHTTPResult(body: "", headers: [:], statusCode: nil, finalURL: rawURL)
@@ -4226,9 +4336,13 @@ final class JSRuntime: @unchecked Sendable {
         return (config["bookSourceName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
-    private func bindSourceScope(_ sourceKey: String, to context: JSContext) {
+    private func sourceName(from config: [String: Any]) -> String {
+        (config["bookSourceName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private func bindSourceScope(_ sourceKey: String, name: String, to context: JSContext) {
         let contextID = ObjectIdentifier(context)
-        let scope = SourceEvaluationScope(key: sourceKey)
+        let scope = SourceEvaluationScope(key: sourceKey, name: name)
         locked {
             sourceScopesByContext[contextID, default: []].append(scope)
         }
@@ -4647,6 +4761,9 @@ final class JSRuntime: @unchecked Sendable {
 
     /// 获取当前执行的书源名称
     private func currentSourceName() -> String {
+        if let scopeName = currentSourceScope()?.name, !scopeName.isEmpty {
+            return scopeName
+        }
         stateLock.lock()
         defer { stateLock.unlock() }
         return sourceVariables["__sourceName"] ?? ""
@@ -4663,9 +4780,15 @@ final class JSRuntime: @unchecked Sendable {
     /// ```
     ///
     /// iOS 对齐：通过 NotificationCenter 通知上层执行实际数据库操作
-    private func handleSourceAction(_ action: VerificationCodeAction) {
-        let key = currentSourceKey()
-        let name = currentSourceName()
+    private func handleSourceAction(
+        _ action: VerificationCodeAction,
+        sourceKey: String? = nil,
+        sourceName: String? = nil
+    ) {
+        // 回调可能在主线程触发（验证码弹窗 completion），那里取不到 JS 线程绑定的
+        // 作用域，由调用方传入捕获好的键值；未传时沿用当前 JS 线程上的作用域。
+        let key = sourceKey ?? currentSourceKey()
+        let name = sourceName ?? currentSourceName()
         guard !key.isEmpty else {
             emitLog("[sourceAction] 无法识别书源标识")
             return
@@ -5497,6 +5620,29 @@ final class JSRuntime: @unchecked Sendable {
         commentReuseScopeID: String? = nil,
         skipRateLimit: Bool = false
     ) throws -> NativeHTTPResponse {
+        // URL 选项里写了 {"webView":true} 的 java.ajax 必须真的走 WebView；
+        // 以前这里只跳过 bodyJs，请求照样原生发出，验证页原样回到脚本手里。
+        if descriptor.useWebView, descriptor.method == .get, !descriptor.binaryResponseMode,
+           let webViewResponse = performDescriptorWebView(
+               descriptor,
+               targetURL: descriptor.url,
+               js: descriptor.webViewJs?.isEmpty == false
+                   ? descriptor.webViewJs!
+                   : "document.documentElement.outerHTML",
+               sourceRegex: descriptor.sourceRegex,
+               overrideURLRegex: descriptor.overrideURLRegex,
+               jsDelay: descriptor.webViewJsDelay,
+               sourceKeyOverride: sourceKeyOverride
+           ),
+           !webViewResponse.source.isEmpty {
+            return NativeHTTPResponse(
+                body: webViewResponse.source,
+                headers: [:],
+                statusCode: 200,
+                finalURL: webViewResponse.finalURL.isEmpty ? descriptor.url : webViewResponse.finalURL,
+                statusMessage: "OK"
+            )
+        }
         let response = try executeNativeResponse(
             descriptor,
             followRedirects: followRedirects,
@@ -5505,12 +5651,104 @@ final class JSRuntime: @unchecked Sendable {
             skipRateLimit: skipRateLimit
         )
         var httpResponse = nativeHTTPResponse(from: response, descriptor: descriptor)
+        // 原生请求撞上 JS Challenge（200 + x-challenge: cn-js）时转 WebView
+        // 过验证；Cookie 由 WebViewRunner 同步回该书源分区，后续 ajax 直达。
+        if descriptor.method == .get, !descriptor.binaryResponseMode, !descriptor.useWebView,
+           JSChallengeDetector.isJSChallenge(statusCode: response.statusCode, headers: response.headers),
+           let solved = solveJSChallengeViaWebView(
+               descriptor,
+               finalURL: response.finalURL,
+               sourceKeyOverride: sourceKeyOverride
+           ) {
+            var headers = response.headers
+            headers = headers.filter { $0.key.caseInsensitiveCompare("x-challenge") != .orderedSame }
+            httpResponse = NativeHTTPResponse(
+                body: solved.source,
+                headers: headers,
+                statusCode: 200,
+                finalURL: solved.finalURL.isEmpty ? response.finalURL : solved.finalURL,
+                statusMessage: "OK"
+            )
+        }
         if !descriptor.binaryResponseMode && !descriptor.useWebView,
            let bodyJs = descriptor.bodyJs?.trimmingCharacters(in: .whitespacesAndNewlines),
            !bodyJs.isEmpty {
             httpResponse = try applyBodyJs(bodyJs, to: httpResponse, descriptor: descriptor)
         }
         return httpResponse
+    }
+
+    /// 把一次 AnalyzeUrl 描述符交给后台 WebView。请求头先按目标地址做凭据
+    /// 过滤，显式 Cookie 不带（让 CookieJar 里刚同步的值权威）。
+    private func performDescriptorWebView(
+        _ descriptor: RequestDescriptor,
+        targetURL: String,
+        js: String,
+        sourceRegex: String?,
+        overrideURLRegex: String?,
+        jsDelay: TimeInterval,
+        sourceKeyOverride: String?
+    ) -> WebViewResult? {
+        guard let handler = webViewHandler, let url = URL(string: targetURL) else { return nil }
+        var headers = SourceCredentialPolicy.sanitizedHeaders(
+            descriptor.headers,
+            sourceKey: sourceKeyOverride ?? descriptor.sourceConcurrencyKey,
+            targetURL: url,
+            forbidCookie: descriptor.forbidCookie,
+            allowsInsecureHTTP: environment.buildFlavor == .capability,
+            cookieManager: cookieManager
+        )
+        headers = headers.filter {
+            $0.key.caseInsensitiveCompare("Cookie") != .orderedSame
+                && $0.key.caseInsensitiveCompare(CookieManager.cookieJarHeader) != .orderedSame
+        }
+        return performWebViewCall(
+            request: WebViewRequest(
+                html: "",
+                url: targetURL,
+                js: js,
+                sourceRegex: sourceRegex,
+                overrideURLRegex: overrideURLRegex,
+                // 分区必须和原生请求用的 CookieJar 属主一致，验证 Cookie 才回得来。
+                sourceKey: descriptor.sourceConcurrencyKey
+                    ?? sourceKeyOverride
+                    ?? boundSourceKeyForCurrentContext(),
+                headers: headers,
+                forbidCookie: descriptor.forbidCookie,
+                jsDelay: jsDelay
+            ),
+            handler: handler
+        )
+    }
+
+    /// WebView 过 JS Challenge：最多两趟，第二趟吃第一趟同步回来的 Cookie。
+    /// 仍是验证页或 WebView 不可用时返回 nil，调用方原样交付原生响应。
+    private func solveJSChallengeViaWebView(
+        _ descriptor: RequestDescriptor,
+        finalURL: String,
+        sourceKeyOverride: String?
+    ) -> WebViewResult? {
+        let targetURL = finalURL.hasPrefix("http") ? finalURL : descriptor.url
+        for attempt in 1...2 {
+            guard let result = performDescriptorWebView(
+                descriptor,
+                targetURL: targetURL,
+                js: "document.documentElement.outerHTML",
+                sourceRegex: nil,
+                overrideURLRegex: nil,
+                // 验证页写完 Cookie 会自动刷新；多等一秒让刷新后的正文落定。
+                jsDelay: max(descriptor.webViewJsDelay, 1),
+                sourceKeyOverride: sourceKeyOverride
+            ) else {
+                return nil
+            }
+            if !result.source.isEmpty, !JSChallengeDetector.isChallengeDocument(result.source) {
+                emitLog("[js.http] js challenge solved via webview attempt=\(attempt) url=\(DiagnosticDescription.url(targetURL))")
+                return result
+            }
+            emitLog("[js.http] js challenge webview still challenged attempt=\(attempt) url=\(DiagnosticDescription.url(targetURL))")
+        }
+        return nil
     }
 
     private func applyBodyJs(
@@ -6231,15 +6469,6 @@ final class JSRuntime: @unchecked Sendable {
         scriptCacheAccessStamps.min(by: { $0.value < $1.value })?.key
     }
 
-    private func sourceVariable(sourceKey: String) -> String? {
-        locked {
-            let key = normalizedSourceKey(sourceKey)
-            guard let value = sourceVariables[key] else { return nil }
-            touchSourceVariable(key)
-            return value
-        }
-    }
-
     private func setSourceVariable(sourceKey: String, value: String) {
         locked {
             let key = normalizedSourceKey(sourceKey)
@@ -6634,23 +6863,6 @@ private struct NativeHTTPResponse: Sendable {
         self.statusMessage = statusMessage
         self.errorMessage = errorMessage
         self.callTime = callTime
-    }
-}
-
-private final class SynchronousResultBox<Value>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Result<Value, Error>?
-
-    func set(_ value: Result<Value, Error>) {
-        lock.lock()
-        self.value = value
-        lock.unlock()
-    }
-
-    func get() -> Result<Value, Error>? {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
     }
 }
 

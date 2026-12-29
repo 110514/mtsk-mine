@@ -10,6 +10,18 @@ import UIKit
 
 @main
 struct mtskApp: App {
+    /// 可执行文件写入时间：用于区分同版本号（1.1.7 build 41）的不同本地构建。
+    private static let buildTimeStamp: String = {
+        guard let path = Bundle.main.executablePath,
+              let date = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date else {
+            return "unknown"
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.string(from: date)
+    }()
+
     @StateObject private var container: DependencyContainer
 
     @MainActor
@@ -58,23 +70,54 @@ struct mtskApp: App {
                 defaults.synchronize()
             }
             if processInfo.arguments.contains("-ui-test-reader-pop-always") {
-                // ReaderPreferencesStore reads typed integers. NSArgumentDomain
-                // values such as `-r_popGestureType 2` are strings instead.
-                UserDefaults.standard.set(ReaderPopGestureMode.always.rawValue, forKey: "r_popGestureType")
+                UserDefaults.standard.set(ReaderSwipeGestureAction.exitReader.rawValue, forKey: ReaderSwipeDirection.right.storageKey)
+            }
+            // 启动冒烟测试要确定性地走到全新书架界面（底部 Dock）那条渲染路径。
+            if processInfo.arguments.contains("-ui-test-home-dock") {
+                UserDefaults.standard.set(HomeDockMode.on.rawValue, forKey: HomeDockSettings.modeKey)
             }
             C15ReadingFlowFixture.applyReaderLayoutOverrides()
         }
         #endif
+        ReaderPopGestureMode.migrateComicPopGestureIfNeeded()
+        DiscoverDisplayModePreference.migrateLegacyIfNeeded()
+        HomeDockLegacyPreferences.migrateIfNeeded()
+        DrawerMenuConfiguration.migrateDefaultToolsIfNeeded()
+        HomeDockConfiguration.migrateRecommendIfNeeded()
+        if !isUITesting, processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            AppInstallDefaults.applyIfNeeded(
+                defaults: .standard,
+                legacyInstallExists: Self.testDatabaseExists("mtsk.sqlite")
+            )
+        }
         let enableWidgets = (!isUITesting && processInfo.environment["XCTestConfigurationFilePath"] == nil)
             || processInfo.arguments.contains("-ui-test-widgets")
         let widgets = enableWidgets ? ReadingWidgetPublisher() : nil
         let container = DependencyContainer(
             databaseFilename: isUITesting ? testDatabaseFilename : "mtsk.sqlite",
             readingWidgets: widgets,
-            onReadingDataChange: { CloudKitReadingSyncEngine.shared.scheduleSync() }
+            onReadingDataChange: {
+                CloudKitReadingSyncEngine.shared.scheduleSync()
+                // 阅读器可能在 didEnterBackground 通知之后才完成最后一次落库。
+                if UIApplication.shared.applicationState == .background {
+                    Self.flushReadingSyncIfNeeded()
+                }
+            }
         )
         PerfTrace.markOnce("coldStart.containerReady")
         _container = StateObject(wrappedValue: container)
+        // 启动诊断：白屏排查用。把新界面/主题/系统版本等关键状态写进 app.log，
+        // 出问题时读日志就能确认走到哪一步，不用靠猜。
+        container.logger.logRuntime(
+            "launch state: os=\(ProcessInfo.processInfo.operatingSystemVersionString)"
+            + " homeDockMode=\(UserDefaults.standard.integer(forKey: HomeDockSettings.modeKey))"
+            + " homeDockEnabled=\(HomeDockSettings.isEnabled(mode: HomeDockSettings.mode(fromRaw: UserDefaults.standard.integer(forKey: HomeDockSettings.modeKey))))"
+            + " buildTime=\(Self.buildTimeStamp)"
+            + " homeDockSupported=\(HomeDockSettings.systemSupportsNewUI)"
+            + " skin=\(UserDefaults.standard.string(forKey: "app.skin") ?? "default")",
+            category: "launch",
+            level: .info
+        )
         if let widgets {
             container.localBookLibrary.onReadingChange = { [weak widgets] in widgets?.refresh() }
             widgets.configure(container, fileURL: ReadingWidgetSnapshot.fileURL)
@@ -97,7 +140,12 @@ struct mtskApp: App {
             let premiumGate = container.premiumGate
             container.skinStore.premiumGate = premiumGate
             PremiumGate.current = premiumGate
-            PremiumDowngradeActions.register(on: premiumGate, skinStore: container.skinStore)
+            PremiumDowngradeActions.register(
+                on: premiumGate,
+                skinStore: container.skinStore,
+                onStopLANReading: { [weak container] in container?.stopLANReadingIfNeeded() },
+                onDisableWebDAVAutoSync: { WebDAVBackgroundSyncScheduler.shared.scheduleFromCurrentSettings() }
+            )
             premiumGate.start()
             container.entitlementStore.start()
         }
@@ -136,28 +184,59 @@ struct mtskApp: App {
         }
     }
 
+    // 一次退后台可能有多个窗口通知、进度和笔记落库，共用一次后台执行机会。
+    @MainActor private static var flushingReadingSync = false
+
+    @MainActor
+    private static func flushReadingSyncIfNeeded() {
+        let engine = CloudKitReadingSyncEngine.shared
+        guard engine.needsBackgroundFlush, !flushingReadingSync else { return }
+        flushingReadingSync = true
+        let budget = BackgroundPlaybackKeepAlive()
+        budget.begin(name: "mtsk.reading.sync")
+        Task { @MainActor in
+            defer {
+                budget.end()
+                flushingReadingSync = false
+            }
+            repeat {
+                await engine.syncNow()
+            } while budget.isHolding && engine.hasPendingSave && UIApplication.shared.applicationState == .background
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView(container: container)
                 // 新版只有朱砂一个强调色：系统控件（弹窗按钮、选择器、开关）不再散装蓝。
                 .tint(AppSkinPalette.active.optional(.appTint))
                 .providesWindowMetrics()
-                .environmentObject(container)
+                .appContainerEnvironment(container)
                 .environmentObject(container.sourceAuthCoordinator)
                 .task {
                     guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
                           !ProcessInfo.processInfo.arguments.contains("-ui-testing") else { return }
+                    if UIApplication.shared.applicationState == .active {
+                        CloudKitReadingSyncEngine.shared.setForeground(true)
+                    }
                     _ = await container.iCloudBackupController.automaticBackupIfNeeded()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                     guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
                           !ProcessInfo.processInfo.arguments.contains("-ui-testing") else { return }
                     Task { _ = await container.iCloudBackupController.automaticBackupIfNeeded() }
-                    // CloudKit 多端同步 PR7：没有静默推送唤醒拉取，回到前台是最主要的拉取时机；
-                    // syncNow() 内部已经判断了 isEnabled，用户没打开开关时这里是空操作。
-                    Task { await CloudKitReadingSyncEngine.shared.syncNow() }
+                    CloudKitReadingSyncEngine.shared.setForeground(true)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                    CloudKitReadingSyncEngine.shared.setForeground(false)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+                    container.stopLANReadingIfNeeded()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                    Task { await container.fetchChapterListUseCase.pauseCatalogSessions() }
+                    CloudKitReadingSyncEngine.shared.setForeground(false)
+                    Self.flushReadingSyncIfNeeded()
                     let cookieManager = container.cookieManager
                     let application = UIApplication.shared
                     var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid

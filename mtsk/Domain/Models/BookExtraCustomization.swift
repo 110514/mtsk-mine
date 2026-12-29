@@ -57,4 +57,31 @@ extension BookExtraEntry {
         }
         return global
     }
+
+    /// 书架详情快照：从书架进入详情页时先展示本地缓存，避免等待书源网络。
+    var detailSnapshot: BookDetailModel? {
+        get {
+            guard let data = extraJSON?.data(using: .utf8),
+                  let values = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let json = values["detailSnapshot"] as? String,
+                  let jsonData = json.data(using: .utf8) else { return nil }
+            return try? JSONDecoder().decode(BookDetailModel.self, from: jsonData)
+        }
+        set {
+            var values: [String: Any] = [:]
+            if let data = extraJSON?.data(using: .utf8) {
+                guard let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+                values = existing
+            }
+            if let newValue, let encoded = try? JSONEncoder().encode(newValue),
+               let json = String(data: encoded, encoding: .utf8) {
+                values["detailSnapshot"] = json
+            } else {
+                values.removeValue(forKey: "detailSnapshot")
+            }
+            if let data = try? JSONSerialization.data(withJSONObject: values, options: [.sortedKeys]) {
+                extraJSON = String(data: data, encoding: .utf8)
+            }
+        }
+    }
 }

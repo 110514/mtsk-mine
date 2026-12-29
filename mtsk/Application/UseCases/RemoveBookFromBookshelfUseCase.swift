@@ -34,6 +34,9 @@ struct RemoveBookFromBookshelfUseCase: Sendable {
         let comicSourceID = (try? await comicProgressRepository?.fetch(bookID: trimmedBookID))?.sourceID
         let sourceRemoval = await prepareSourceRemoval?(trimmedBookID, catalogURL)
         try await repository.remove(bookID: trimmedBookID)
+        await MainActor.run {
+            LastActualReadingStore.shared.clearIfMatches(bookID: trimmedBookID, isLocal: false)
+        }
         if let sourceRemoval { await sourceRemoval() }
         await removeOrphanedCover(customCover)
         if let comicSourceID, let comicImageCache {
@@ -44,8 +47,8 @@ struct RemoveBookFromBookshelfUseCase: Sendable {
     /// 换源迁移后的另一条记录可能共用同一张封面：只有没有任何记录再引用时才删文件。
     private func removeOrphanedCover(_ name: String?) async {
         guard let name, let url = BookCustomCoverFiles.url(for: name),
-              let remaining = try? await bookExtraRepository?.fetchAll(),
-              !remaining.contains(where: { $0.customCover == name }) else { return }
+              let isReferenced = try? await bookExtraRepository?.isCustomCoverReferenced(name),
+              !isReferenced else { return }
         try? FileManager.default.removeItem(at: url)
     }
 }

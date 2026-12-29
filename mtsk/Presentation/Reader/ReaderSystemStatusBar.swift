@@ -39,36 +39,74 @@ enum ReaderStatusBarVisibility: Int, CaseIterable, Identifiable {
 }
 
 struct ReaderStatusBarSettings: View {
+    var segmentedStyle: AppSegmentedStyle = .surface
     @AppStorage("r_statusBarStatus") private var storedMode = 0
     @AppStorage(ReaderStatusBarVisibility.defaultsKey) private var storedVisibility = -1
 
     var body: some View {
-        Picker("状态栏显示", selection: Binding(
-            get: { ReaderStatusBarVisibility.stored(storedVisibility, legacyMode: .stored(storedMode)) },
-            set: { storedVisibility = $0.rawValue }
-        )) {
-            ForEach(ReaderStatusBarVisibility.allCases) { visibility in
-                Text(visibility.title).tag(visibility)
-            }
-        }
-        .pickerStyle(.segmented)
-        .accessibilityIdentifier("reader.systemStatusBar.visibility")
-        Picker("状态栏颜色", selection: Binding(
-            get: { storedMode == 1 || storedMode == 3 ? storedMode : ReaderStatusBarMode.automatic.rawValue },
-            set: { value in
-                // Materialize legacy visibility before changing the old color/visibility value.
-                if ReaderStatusBarVisibility(rawValue: storedVisibility) == nil {
-                    storedVisibility = ReaderStatusBarVisibility.stored(storedVisibility, legacyMode: .stored(storedMode)).rawValue
+        AppSegmentedControl(
+            options: ReaderStatusBarVisibility.allCases.map { ($0, $0.title) },
+            selection: Binding(
+                get: { ReaderStatusBarVisibility.stored(storedVisibility, legacyMode: .stored(storedMode)) },
+                set: { storedVisibility = $0.rawValue }
+            ),
+            style: segmentedStyle,
+            height: 32,
+            accessibilityIdentifier: "reader.systemStatusBar.visibility"
+        )
+        AppSegmentedControl(
+            options: [
+                (ReaderStatusBarMode.automatic.rawValue, String(localized: "随背景")),
+                (ReaderStatusBarMode.light.rawValue, String(localized: "白色")),
+                (ReaderStatusBarMode.dark.rawValue, String(localized: "黑色"))
+            ],
+            selection: Binding(
+                get: { storedMode == 1 || storedMode == 3 ? storedMode : ReaderStatusBarMode.automatic.rawValue },
+                set: { value in
+                    // Materialize legacy visibility before changing the old color/visibility value.
+                    if ReaderStatusBarVisibility(rawValue: storedVisibility) == nil {
+                        storedVisibility = ReaderStatusBarVisibility.stored(storedVisibility, legacyMode: .stored(storedMode)).rawValue
+                    }
+                    storedMode = value
                 }
-                storedMode = value
-            }
-        )) {
-            Text("随背景").tag(ReaderStatusBarMode.automatic.rawValue)
-            Text("白色").tag(ReaderStatusBarMode.light.rawValue)
-            Text("黑色").tag(ReaderStatusBarMode.dark.rawValue)
+            ),
+            style: segmentedStyle,
+            height: 32,
+            accessibilityIdentifier: "reader.systemStatusBar.mode"
+        )
+    }
+}
+
+enum ReaderSystemStatusBarPolicy {
+    static func resolved(
+        storedMode: Int,
+        storedVisibility: Int,
+        menuVisible: Bool,
+        backgroundColor: Color?,
+        inheritedScheme: ColorScheme
+    ) -> (hidden: Bool, colorScheme: ColorScheme?) {
+        let mode = ReaderStatusBarMode.stored(storedMode)
+        let visibility = ReaderStatusBarVisibility.stored(storedVisibility, legacyMode: mode)
+        let hidden = visibility.isHidden(menuVisible: menuVisible)
+        let colorScheme: ColorScheme?
+        if hidden {
+            colorScheme = nil
+        } else {
+            colorScheme = mode.colorScheme ?? automaticColorScheme(
+                backgroundColor: backgroundColor,
+                inheritedScheme: inheritedScheme
+            )
         }
-        .pickerStyle(.segmented)
-        .accessibilityIdentifier("reader.systemStatusBar.mode")
+        return (hidden: hidden, colorScheme: colorScheme)
+    }
+
+    static func automaticColorScheme(backgroundColor: Color?, inheritedScheme: ColorScheme) -> ColorScheme {
+        guard let backgroundColor else { return inheritedScheme }
+        let traits = UITraitCollection(userInterfaceStyle: inheritedScheme == .dark ? .dark : .light)
+        guard let luminance = MTSKLightWipeTransitionSpec.relativeLuminance(
+            of: UIColor(backgroundColor), traitCollection: traits
+        ) else { return inheritedScheme }
+        return luminance < 0.5 ? .dark : .light
     }
 }
 
@@ -79,27 +117,24 @@ private struct ReaderSystemStatusBarModifier: ViewModifier {
     var isFullPlayerPresented = false
     var menuVisible = false
     var backgroundColor: Color?
+    /// 调用方已解析出的外框明暗；nil 时沿用环境明暗。
+    var resolvedColorScheme: ColorScheme?
     @Environment(\.colorScheme) private var inheritedScheme
     @AppStorage("r_statusBarStatus") private var storedMode = 0
     @AppStorage(ReaderStatusBarVisibility.defaultsKey) private var storedVisibility = -1
 
     func body(content: Content) -> some View {
-        let mode = ReaderStatusBarMode.stored(storedMode)
-        let visibility = ReaderStatusBarVisibility.stored(storedVisibility, legacyMode: mode)
-        let hidden = visibility.isHidden(menuVisible: menuVisible)
+        let resolved = ReaderSystemStatusBarPolicy.resolved(
+            storedMode: storedMode,
+            storedVisibility: storedVisibility,
+            menuVisible: menuVisible,
+            backgroundColor: backgroundColor,
+            inheritedScheme: resolvedColorScheme ?? inheritedScheme
+        )
         content.preference(key: ReaderSystemStatusBarPreference.self, value: isExiting ? nil : .init(
-            hidden: hidden, colorScheme: hidden ? nil : mode.colorScheme ?? automaticColorScheme,
+            hidden: resolved.hidden, colorScheme: resolved.colorScheme,
             followsSystemAppearance: followsSystemAppearance, isFullPlayerPresented: isFullPlayerPresented
         ))
-    }
-
-    private var automaticColorScheme: ColorScheme {
-        guard let backgroundColor else { return inheritedScheme }
-        let traits = UITraitCollection(userInterfaceStyle: inheritedScheme == .dark ? .dark : .light)
-        guard let luminance = MTSKLightWipeTransitionSpec.relativeLuminance(
-            of: UIColor(backgroundColor), traitCollection: traits
-        ) else { return inheritedScheme }
-        return luminance < 0.5 ? .dark : .light
     }
 }
 
@@ -108,6 +143,11 @@ private struct ReaderPresentationAppearance: Equatable {
     let colorScheme: ColorScheme?
     let followsSystemAppearance: Bool
     let isFullPlayerPresented: Bool
+}
+
+/// 跨子 `UIHostingController` 边界中转状态栏偏好的不透明令牌（仅在阅读器进出或菜单切换时更新）。
+struct ReaderStatusBarForwardedPreference: Equatable {
+    fileprivate let appearance: ReaderPresentationAppearance
 }
 
 private struct ReaderSystemStatusBarPreference: PreferenceKey {
@@ -122,10 +162,20 @@ private struct ReaderSystemColorSchemeKey: EnvironmentKey {
     static let defaultValue: ColorScheme? = nil
 }
 
+private struct AppRootColorSchemeKey: EnvironmentKey {
+    static let defaultValue: ColorScheme? = nil
+}
+
 extension EnvironmentValues {
     var readerSystemColorScheme: ColorScheme? {
         get { self[ReaderSystemColorSchemeKey.self] }
         set { self[ReaderSystemColorSchemeKey.self] = newValue }
+    }
+
+    /// 根外观固定为日间/夜间或固定色主题时的方案；nil 表示自适应主题应跟随真实系统明暗。
+    var appRootColorScheme: ColorScheme? {
+        get { self[AppRootColorSchemeKey.self] }
+        set { self[AppRootColorSchemeKey.self] = newValue }
     }
 }
 
@@ -145,6 +195,7 @@ private struct ReaderSystemStatusBarHost: ViewModifier {
         // full-screen player inherit the device scheme for its own presentation.
         content
             .environment(\.colorScheme, followsSystem ? inheritedScheme : (defaultColorScheme ?? contentScheme ?? inheritedScheme))
+            .environment(\.appRootColorScheme, defaultColorScheme)
             .environment(\.readerSystemColorScheme, systemScheme)
             .statusBar(hidden: !followsSystem && readerAppearance?.hidden == true)
             .preferredColorScheme(followsSystem ? nil : (readerAppearance?.colorScheme ?? defaultColorScheme))
@@ -340,14 +391,31 @@ extension View {
 
     func readerSystemStatusBar(
         isExiting: Bool = false, followsSystemAppearance: Bool = false, isFullPlayerPresented: Bool = false,
-        menuVisible: Bool = false, backgroundColor: Color? = nil
+        menuVisible: Bool = false, backgroundColor: Color? = nil, resolvedColorScheme: ColorScheme? = nil
     ) -> some View {
         modifier(ReaderSystemStatusBarModifier(isExiting: isExiting, followsSystemAppearance: followsSystemAppearance,
                                                isFullPlayerPresented: isFullPlayerPresented,
-                                               menuVisible: menuVisible, backgroundColor: backgroundColor))
+                                               menuVisible: menuVisible, backgroundColor: backgroundColor,
+                                               resolvedColorScheme: resolvedColorScheme))
     }
 
     func readerSystemStatusBarHost(defaultColorScheme: ColorScheme?, isFullPlayerPresented: Bool = false) -> some View {
         modifier(ReaderSystemStatusBarHost(defaultColorScheme: defaultColorScheme, isFullPlayerPresented: isFullPlayerPresented))
+    }
+
+    /// 将子 `UIHostingController` 内的状态栏偏好转发给外层窗口根宿主。
+    func forwardReaderSystemStatusBarPreference(
+        _ onChange: @escaping (ReaderStatusBarForwardedPreference?) -> Void
+    ) -> some View {
+        onPreferenceChange(ReaderSystemStatusBarPreference.self) { next in
+            onChange(next.map(ReaderStatusBarForwardedPreference.init))
+        }
+    }
+
+    /// 在外层根宿主中重新注入由子容器转发的状态栏偏好。
+    func applyForwardedReaderSystemStatusBarPreference(
+        _ forwarded: ReaderStatusBarForwardedPreference?
+    ) -> some View {
+        preference(key: ReaderSystemStatusBarPreference.self, value: forwarded?.appearance)
     }
 }

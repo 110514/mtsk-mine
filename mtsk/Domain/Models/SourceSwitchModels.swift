@@ -258,7 +258,8 @@ func makeAlternativeSources(
     preferredAuthor: String?,
     requireAuthorMatch: Bool = true,
     responseTimes: [String: Int] = [:],
-    scoreStore: SourceScoreStore = .shared
+    scoreStore: SourceScoreStore = .shared,
+    latencyStore: SourceLatencyStore = .shared
 ) -> [AlternativeSource] {
     // 对标 legado ChangeBookSourceViewModel: name == name && (!checkAuthor || author.contains(author))。
     // 书名只允许在去掉「（精校版）」之类括号注释后全等；不再接受互相包含或仅作者相同。
@@ -323,7 +324,8 @@ func makeAlternativeSources(
             matchScore: candidate.titleScore + candidate.authorScore,
             lastChapterTitle: trimmedNonEmptyString(candidate.item.lastChapterTitle),
             wordCount: trimmedNonEmptyString(candidate.item.wordCount),
-            respondTimeMs: responseTimes[candidate.item.sourceID],
+            respondTimeMs: responseTimes[candidate.item.sourceID]
+                ?? latencyStore.latencyMs(for: candidate.item.sourceID),
             bookName: candidate.item.bookName,
             author: trimmedNonEmptyString(candidate.item.author),
             bookScore: scoreStore.bookScore(
@@ -342,13 +344,22 @@ func makeAlternativeSources(
     return sortedAlternativeSources(output)
 }
 
-/// 换源候选排序（移植 Legado ChangeBookSourceViewModel 的比较器）：
-/// 书评分 → 书源总分 → 匹配度 → 书源权重 → 书源名。
+/// 换源候选排序（移植 Legado ChangeBookSourceViewModel 的比较器，并补上慢源适配）：
+/// 书评分 → 书源总分 → 匹配度 → 响应快慢 → 响应耗时 → 书源权重 → 书源名。
+///
+/// 用户的「好源」评分仍然最高优先；同样好、同样匹配的候选之间，加载快的排前面。
+/// 没有耗时数据的源按「正常」处理，不会因为刚启动就被压到末尾。
 func sortedAlternativeSources(_ sources: [AlternativeSource]) -> [AlternativeSource] {
     sources.sorted { lhs, rhs in
         if lhs.bookScore != rhs.bookScore { return lhs.bookScore > rhs.bookScore }
         if lhs.sourceScore != rhs.sourceScore { return lhs.sourceScore > rhs.sourceScore }
         if lhs.matchScore != rhs.matchScore { return lhs.matchScore > rhs.matchScore }
+        let lhsSpeed = SourceLatencyPolicy.speed(for: lhs.respondTimeMs).rawValue
+        let rhsSpeed = SourceLatencyPolicy.speed(for: rhs.respondTimeMs).rawValue
+        if lhsSpeed != rhsSpeed { return lhsSpeed < rhsSpeed }
+        if let lhsMs = lhs.respondTimeMs, let rhsMs = rhs.respondTimeMs, lhsMs != rhsMs {
+            return lhsMs < rhsMs
+        }
         if lhs.weight != rhs.weight { return lhs.weight > rhs.weight }
         return lhs.sourceName < rhs.sourceName
     }
@@ -423,13 +434,10 @@ func bookAuthorMatchText(_ value: String?) -> String {
     return normalizedBookMatchText(stripped)
 }
 
+/// 书名/作者匹配文本：繁转简、全角转半角后只留字母数字。
+/// 换源、目录与章节定位、封面匹配、阅读过滤范围共用；与搜索侧共用 `TextMatchNormalizer.matchKey`。
 func normalizedBookMatchText(_ value: String?) -> String {
-    guard let value else { return "" }
-    return (value.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? value)
-        .lowercased()
-        .filter { character in
-            character.isLetter || character.isNumber
-        }
+    TextMatchNormalizer.matchKey(value)
 }
 
 extension BookDetailModel {
@@ -540,6 +548,29 @@ func chapterURLMatches(_ lhs: String?, _ rhs: String?) -> Bool {
     return !normalizedLHS.isEmpty && normalizedLHS == normalizedRHS
 }
 
+/// True when the URL still carries a Legado options suffix. Legacy
+/// progress that lost its suffix has none; a URL that retains complete
+/// options must only ever match strictly, never via the stripped key.
+func chapterURLHasURLOptions(_ value: String?) -> Bool {
+    guard let raw = trimmedNonEmptyString(value) else { return false }
+    return LegadoURLOptionSplitter.splitRawURLOptions(raw).options != nil
+}
+
+/// Identity with Legado URL options removed. Only for matching legacy
+/// progress that was persisted after the options suffix was stripped;
+/// callers must require an unambiguous (single) candidate, because
+/// same-path chapters distinguished only by request options collapse
+/// to the same key here.
+func legacyStrippedChapterURLMatchText(_ value: String?) -> String {
+    guard let raw = trimmedNonEmptyString(value) else { return "" }
+    return normalizedChapterURLMatchText(LegadoURLOptionSplitter.splitRawURLOptions(raw).url)
+}
+
+/// Strict chapter identity. Legado URL options are part of the identity:
+/// the same path with different options (POST method/body, headers, js…)
+/// can be a different chapter or catalog page, so they must not be dropped
+/// here. Legacy progress stored without the options suffix is handled by
+/// the unambiguous fallback in `ChapterCatalogSnapshot.firstProgressMatch`.
 func normalizedChapterURLMatchText(_ value: String?) -> String {
     guard let trimmed = trimmedNonEmptyString(value) else { return "" }
     guard var components = URLComponents(string: trimmed) else {

@@ -112,11 +112,19 @@ struct XBSKernelService: XBSKernelExecuting {
         source: XBSSource,
         normalized: NormalizedBookSource,
         keyword: String,
-        page: Int
+        page: Int,
+        usesKeywordPrefilter: Bool
     ) async throws -> ([SearchBookItem], SourceRunReport) {
         guard let config = source.action(.searchBook) else { throw XBSKernelError.actionMissing("搜索") }
         let params = XBSParserParams(actionID: .searchBook, keyWord: keyword, pageIndex: page)
-        let (output, report) = try await perform(config, source: source, normalized: normalized, params: params, requestURL: nil)
+        let (output, report) = try await perform(
+            config,
+            source: source,
+            normalized: normalized,
+            params: params,
+            requestURL: nil,
+            usesKeywordPrefilter: usesKeywordPrefilter
+        )
         return (books(from: output.value, source: source, normalized: normalized), report)
     }
 
@@ -272,8 +280,17 @@ struct XBSKernelService: XBSKernelExecuting {
         let dict = output.value as? [String: Any] ?? [:]
         var raw = XBSKernelService.text(dict["content"]) ?? ""
         if source.sourceType == "comic" {
-            raw = Self.comicContent(dict["content"] as? String ?? raw,
-                                    baseURL: output.finalURL ?? inputURL, sourceURL: source.sourceUrl)
+            let contentString = dict["content"] as? String ?? raw
+            // 内置离线漫画示例使用包内 data:image/jpeg 图片，直接保留原始 <img> 标签交由漫画清单管线短路解码，
+            // 不改变任何普通香色漫画书源的 http(s) 解析规则。
+            if normalized.alias == BuiltinSampleKind.comic.alias,
+               source.sourceUrl == BuiltinSampleKind.comic.sourceURL,
+               contentString.localizedCaseInsensitiveContains("data:image/") {
+                raw = Self.comicManifestMarker + contentString
+            } else {
+                raw = Self.comicContent(contentString,
+                                        baseURL: output.finalURL ?? inputURL, sourceURL: source.sourceUrl)
+            }
         } else if source.sourceType == "video", raw.isEmpty {
             // 视频源的 JSParser 不返回 content，而是把媒体地址放在 url/httpHeaders 键里
             // （对应原版 VideoReadPlayerCon.lpNetWorkDelegateQueryFinish: 直接消费结果字典的行为）。
@@ -316,7 +333,8 @@ struct XBSKernelService: XBSKernelExecuting {
         normalized: NormalizedBookSource,
         params: XBSParserParams,
         requestURL: String?,
-        pageLimit: Int? = nil
+        pageLimit: Int? = nil,
+        usesKeywordPrefilter: Bool = true
     ) async throws -> (XBSActionOutput, SourceRunReport) {
         let (outcome, report) = try await performOutcome(
             config,
@@ -324,7 +342,8 @@ struct XBSKernelService: XBSKernelExecuting {
             normalized: normalized,
             params: params,
             requestURL: requestURL,
-            pageLimit: pageLimit
+            pageLimit: pageLimit,
+            usesKeywordPrefilter: usesKeywordPrefilter
         )
         guard let output = outcome.output else {
             throw XBSActionError.invalidResponse(outcome.invalidResponseReason ?? "没有返回数据")
@@ -338,7 +357,8 @@ struct XBSKernelService: XBSKernelExecuting {
         normalized: NormalizedBookSource,
         params: XBSParserParams,
         requestURL: String?,
-        pageLimit: Int? = nil
+        pageLimit: Int? = nil,
+        usesKeywordPrefilter: Bool = true
     ) async throws -> (XBSActionOutcome, SourceRunReport) {
         let started = Date()
         let owner = XBSSourcePartition.cookieKey(sourceUrl: normalized.sourceUrl, alias: normalized.alias)
@@ -368,7 +388,14 @@ struct XBSKernelService: XBSKernelExecuting {
         sourceTransport.anonymousCopy = copy
         let pipeline = XBSActionPipeline(transport: sourceTransport, cookieOwnerKey: owner, fileRoot: sourceRoot,
                                          anonymousSession: anonymousSession)
-        let outcome = try await pipeline.runOutcome(config: config, source: source, params: params, js: session, pageLimit: pageLimit)
+        let outcome = try await pipeline.runOutcome(
+            config: config,
+            source: source,
+            params: params,
+            js: session,
+            pageLimit: pageLimit,
+            usesKeywordPrefilter: usesKeywordPrefilter
+        )
         var messageParts = ["pages=\(outcome.diagnostics.pages)"]
         if config.actionID == .chapterList, outcome.diagnostics.stoppedAtPageLimit {
             messageParts.append("partial=page-cap")

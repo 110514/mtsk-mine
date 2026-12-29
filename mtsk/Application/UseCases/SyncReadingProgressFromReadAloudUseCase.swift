@@ -73,7 +73,14 @@ struct SyncReadingProgressFromReadAloudUseCase {
         )
         try await progressRepository.save(synced)
         await MainActor.run {
-            NotificationCenter.default.post(name: .bookshelfDidChange, object: nil)
+            LastActualReadingStore.shared.record(
+                bookID: existing.bookID,
+                sourceID: locator.sourceID,
+                mediaKind: "text",
+                isLocal: false,
+                lastReadAt: listening.updatedAt
+            )
+            BookshelfChangeEvent.post(.progressUpdated(bookID: existing.bookID))
         }
         return true
     }

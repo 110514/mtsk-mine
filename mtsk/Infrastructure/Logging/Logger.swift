@@ -133,6 +133,41 @@ final class AppLogger: ObservableObject {
         osLogger.debug("[\(category.rawValue, privacy: .public)] \(message, privacy: .public)")
     }
 
+    enum RuntimeLogResetError: LocalizedError {
+        case persistentWriterUnavailable
+
+        var errorDescription: String? {
+            switch self {
+            case .persistentWriterUnavailable:
+                return "运行日志持久化写入器不可用"
+            }
+        }
+    }
+
+    /// 清空当前实例的本机运行日志（内存缓冲、去重窗口与 4 个运行日志分片），
+    /// 并在串行 `persistenceQueue` 上确立重置边界，随后继续正常记录新日志。
+    func resetRuntimeLogs() async throws {
+        guard let writer = persistentWriter else {
+            throw RuntimeLogResetError.persistentWriterUnavailable
+        }
+        entries.removeAll()
+        let queue = persistenceQueue
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            runtimeDedupLock.lock()
+            runtimeDedup.removeAll()
+            queue.async {
+                do {
+                    try writer.reset()
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+            runtimeDedupLock.unlock()
+        }
+        log("runtime logs reset", category: .diagnostic, level: .info)
+    }
+
     /// Compatibility forwarder for existing string-category call sites.
     /// New code should use the `LogCategory` overload directly.
     func log(_ message: String, category: String, storeInMemory: Bool = true) {
@@ -168,10 +203,10 @@ final class AppLogger: ObservableObject {
         let dedupKey = "\(logCategory.rawValue):\(truncated.prefix(120))"
 
         runtimeDedupLock.lock()
+        defer { runtimeDedupLock.unlock() }
         if var entry = runtimeDedup[dedupKey], now.timeIntervalSince(entry.windowStart) < 1.0 {
             entry.suppressed += 1
             runtimeDedup[dedupKey] = entry
-            runtimeDedupLock.unlock()
             return
         }
         var flushed: [(message: String, category: LogCategory, level: LogLevel, suppressed: Int)] = []
@@ -191,7 +226,6 @@ final class AppLogger: ObservableObject {
             windowStart: now,
             suppressed: 0
         )
-        runtimeDedupLock.unlock()
 
         persistRuntime(message: truncated, category: logCategory, level: level)
         for item in flushed {
@@ -749,6 +783,29 @@ private final class DiagnosticLogWriter: @unchecked Sendable {
         } catch {
             // Retry opening on the next event, matching the old per-line recovery behavior.
             close()
+        }
+    }
+
+    func reset() throws {
+        close()
+        var firstError: Error?
+        for shardURL in AppLogger.shardURLs(in: directory) {
+            do {
+                try FileManager.default.removeItem(at: shardURL)
+            } catch let error as NSError
+                where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {
+                continue
+            } catch let error as NSError
+                where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+                continue
+            } catch {
+                if firstError == nil {
+                    firstError = error
+                }
+            }
+        }
+        if let firstError {
+            throw firstError
         }
     }
 

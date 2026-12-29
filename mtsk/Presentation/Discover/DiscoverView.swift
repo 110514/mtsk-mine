@@ -6,15 +6,16 @@
 //
 
 import SwiftUI
+import UIKit
 
-struct DiscoverView<Detail: View>: View {
+struct DiscoverView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @EnvironmentObject private var container: DependencyContainer
     @EnvironmentObject private var authCoordinator: SourceAuthenticationCoordinator
     @ObservedObject var viewModel: DiscoverViewModel
     @State private var activeLoadTask: Task<Void, Never>?
     @State private var availableWidth: CGFloat = WindowMetrics.current.width
+    @State private var categoryBoundaryX: CGFloat?
     @State private var categoryLayoutCache = DiscoverCategoryLayoutCache()
     @State private var highlightCache = DiscoverHighlightCache()
     @State private var isCategoriesExpanded = false
@@ -22,14 +23,20 @@ struct DiscoverView<Detail: View>: View {
     @State private var isControlsSheetPresented = false
     @State private var pendingExploreControl: ExploreControlSelection?
     @State private var sourceSheetAlias: String?
-    @State private var settingsSourceAlias: String?
-    /// 灯下发现页的缓存代次：下拉刷新、登录面板关闭后加一，让精选 / 分类 / 榜单重新取数。
-    @State private var dengxiaReloadKey = 0
+    @State private var sourceSheetUsesDiscoverResume = false
+    @AppStorage(DiscoverDisplayModePreference.discoverModeStorageKey)
+    private var discoverDisplayModeRaw = DiscoverDisplayModePreference.followTheme.rawValue
     let bottomSafeAreaInset: CGFloat
+    /// 沉浸式顶部内边距：内容顶到屏幕最上沿后，初始内容靠它让开状态栏 + 透明顶栏。0 = 旧布局。
+    let topContentInset: CGFloat
     let onManageSources: () -> Void
-    let onOpenSourceSettings: (String) -> Void
     let onSearch: (String, String?) -> Void
-    let detailFactory: (SearchBookItem) -> Detail
+    let onSelectBook: (SearchBookItem) -> Void
+    /// 精选/分类卡进入某个入口的完整列表页。iOS 16.x（path 驱动根栈）经根路由值注册推入，
+    /// 其余系统由 `DiscoverCollections` 用页面内目的地推送，不会调用。
+    let onOpenCollectionList: (DiscoverFilterEntry) -> Void
+    /// 沉浸式标题栏：放在滚动内容最上方，随内容一起滚走（玻璃开启时由根视图传入）。
+    let scrollHeader: AnyView?
 
     private var accent: Color { appearance.accent }
     /// 筛选区超过这么多行才折叠（香色默认全部展开）。
@@ -38,54 +45,51 @@ struct DiscoverView<Detail: View>: View {
     init(
         viewModel: DiscoverViewModel,
         bottomSafeAreaInset: CGFloat,
+        topContentInset: CGFloat = 0,
         onManageSources: @escaping () -> Void,
-        onOpenSourceSettings: @escaping (String) -> Void,
         onSearch: @escaping (String, String?) -> Void,
-        detailFactory: @escaping (SearchBookItem) -> Detail
+        onSelectBook: @escaping (SearchBookItem) -> Void,
+        onOpenCollectionList: @escaping (DiscoverFilterEntry) -> Void,
+        scrollHeader: AnyView? = nil
     ) {
         self.viewModel = viewModel
         self.bottomSafeAreaInset = bottomSafeAreaInset
+        self.topContentInset = topContentInset
         self.onManageSources = onManageSources
-        self.onOpenSourceSettings = onOpenSourceSettings
         self.onSearch = onSearch
-        self.detailFactory = detailFactory
+        self.onSelectBook = onSelectBook
+        self.onOpenCollectionList = onOpenCollectionList
+        self.scrollHeader = scrollHeader
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if appearance.showsSourceBar { blackHoleSourceBar }
-            // 图书瀑布流列表与流式分类容器 (可完整原生滑动，绝不锁屏)
-            ScrollView {
-                Group {
-                    if appearance.usesCuratedHome {
-                        DengxiaDiscoverHome(
-                            viewModel: viewModel,
-                            sourceName: currentSourceName,
-                            detailFactory: detailFactory,
-                            onSwitchSource: { viewModel.isSourceSheetPresented = true },
-                            onOpenSourceSettings: { alias in
-                                settingsSourceAlias = alias
-                                onOpenSourceSettings(alias)
-                            },
-                            onOpenControls: viewModel.selectedSource != nil && !viewModel.exploreControls.isEmpty
-                                ? { isControlsSheetPresented = true } : nil,
-                            notice: viewModel.exploreControlNotice,
-                            reloadKey: dengxiaReloadKey
+        // 图书瀑布流列表与流式分类容器 (可完整原生滑动，绝不锁屏)
+        // 根直接是 ScrollView，系统标签栏才能识别主滚动视图并在滚动时最小化。
+        ScrollView {
+            if let scrollHeader {
+                scrollHeader
+                    .padding(.top, topContentInset)
+                    .environment(
+                        \.discoverDockHeaderTrailingMaxWidth,
+                        DiscoverHeaderPolicy.dockTrailingMaxWidth(
+                            containerWidth: availableWidth,
+                            horizontalPadding: 24,
+                            categoryBoundaryX: categoryBoundaryX
                         )
-                    } else {
-                        discoverContent
-                    }
-                }
+                    )
+            }
+            discoverContent
+                .padding(.top, scrollHeader == nil ? topContentInset : 0)
                 .padding(.bottom, bottomSafeAreaInset)
-            }
-            .ignoresSafeArea(.container, edges: .bottom)
-            .accessibilityIdentifier("discover.scroll")
-            .scrollViewRefreshable {
-                await viewModel.refreshCurrentSource()
-                dengxiaReloadKey += 1
-            }
         }
-        .background(appearance.hasTransparentPageBackground ? Color.clear : InkPaper.pageCanvas)
+        .coordinateSpace(name: DiscoverScrollCoordinateSpace.name)
+        .ignoresSafeArea(.container, edges: scrollHeader == nil ? .bottom : Edge.Set([.top, .bottom]))
+        .hideTopScrollEdgeWhenImmersive(topContentInset > 0)
+        .accessibilityIdentifier("discover.scroll")
+        .scrollViewRefreshable {
+            await viewModel.refreshCurrentSource()
+        }
+        .background(pageBackground)
         .background(
             GeometryReader { geo in
                 Color.clear.preference(key: DiscoverWidthPreferenceKey.self, value: geo.size.width)
@@ -96,15 +100,18 @@ struct DiscoverView<Detail: View>: View {
                 availableWidth = newWidth
             }
         }
-        .task {
-            if let settingsSourceAlias, settingsSourceAlias == viewModel.selectedSource?.alias {
-                self.settingsSourceAlias = nil
-                await viewModel.refreshCurrentSource()
-                dengxiaReloadKey += 1
-            } else {
-                settingsSourceAlias = nil
-                await viewModel.activateAndLoadIfNeeded()
+        .onPreferenceChange(DiscoverCategoryBoundaryPreferenceKey.self) { newX in
+            switch (categoryBoundaryX, newX) {
+            case (let old?, let next?):
+                if abs(old - next) > 0.5 { categoryBoundaryX = next }
+            case (nil, nil):
+                break
+            default:
+                categoryBoundaryX = newX
             }
+        }
+        .task {
+            await viewModel.activateAndSyncAfterAppear()
         }
         .onDisappear {
             activeLoadTask?.cancel()
@@ -116,14 +123,30 @@ struct DiscoverView<Detail: View>: View {
             expandedCategoryDimensions.removeAll()
         }
         .onChangeCompat(of: authCoordinator.pending?.source.alias) { alias in
-            // 登录面板里的「书源设置」等按钮会改源变量；面板关闭后按新设置重新生成发现分类。
-            if alias != nil {
-                sourceSheetAlias = alias
-            } else if let closed = sourceSheetAlias {
+            guard !viewModel.isDeactivated else {
                 sourceSheetAlias = nil
-                guard closed == viewModel.selectedSource?.alias else { return }
-                startLoad { await viewModel.refreshCurrentSource() }
-                dengxiaReloadKey += 1
+                sourceSheetUsesDiscoverResume = false
+                return
+            }
+            // 登录面板里的「书源设置」等按钮会改源变量；仅在实际发生变更时重新生成发现分类。
+            if let alias {
+                sourceSheetAlias = alias
+                sourceSheetUsesDiscoverResume = authCoordinator.pending?.intent?.action?.kind == .reloadDiscoverEntry
+                viewModel.beginAuthSheetObservation(for: alias)
+            } else if let closed = sourceSheetAlias {
+                let usesDiscoverResume = sourceSheetUsesDiscoverResume
+                sourceSheetAlias = nil
+                sourceSheetUsesDiscoverResume = false
+                if usesDiscoverResume,
+                   closed == viewModel.selectedSource?.alias,
+                   authCoordinator.phase != .idle {
+                    // 发现页直接登录成功时由 `.reloadDiscoverEntry` 恢复动作负责刷新一次，避免重复请求。
+                    viewModel.clearAuthSheetObservation(for: closed)
+                    return
+                }
+                if viewModel.consumeAuthSheetRefreshIfNeeded(closedSourceAlias: closed) {
+                    startLoad { await viewModel.refreshCurrentSource() }
+                }
             }
         }
         .sheet(isPresented: $isControlsSheetPresented, onDismiss: runPendingExploreControl) {
@@ -136,24 +159,13 @@ struct DiscoverView<Detail: View>: View {
 
     private var discoverContent: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if appearance.placesTabBarAboveSourceActions { topTabBar }
             sourceActionBar
-            XBSCommunityEntryBar(alias: viewModel.selectedSource?.alias, detailFactory: detailFactory)
-            if !appearance.placesTabBarAboveSourceActions { topTabBar }
-
-            if let notice = viewModel.exploreControlNotice {
+            XBSCommunityEntryBar(alias: viewModel.selectedSource?.alias, onSelectBook: onSelectBook)
+            if let notice = visibleExploreControlNotice {
                 DiscoverSourceNotice(text: notice)
                     .padding(.horizontal, AppSpacing.standard)
                     .padding(.top, AppSpacing.small)
                     .onTapGesture { viewModel.clearExploreControlNotice() }
-            }
-
-            if !viewModel.activeEntries.isEmpty,
-               !viewModel.sourceActionTabs.isEmpty || !appearance.canShowEntriesAsTabs || !showsEntriesAsTabs {
-                categoryFlowLayout
-                Divider()
-                    .overlay(Color(.separator).opacity(0.3))
-                    .inkHairlineIfRefined()
             }
 
             if let hintText = userFacingHintText {
@@ -162,14 +174,74 @@ struct DiscoverView<Detail: View>: View {
                     .padding(.top, 10)
             }
 
-            if appearance.showsNoSourcePrompt, viewModel.selectedSource == nil, !viewModel.isLoading, viewModel.items.isEmpty {
+            if let mirrorNotice = viewModel.mirrorNotice, !mirrorNotice.isEmpty {
+                DiscoverSourceNotice(text: mirrorNotice)
+                    .padding(.horizontal, AppSpacing.standard)
+                    .padding(.top, 10)
+                    .onTapGesture { viewModel.clearMirrorNotice() }
+            }
+
+            if viewModel.selectedSource == nil, !viewModel.isLoading, viewModel.items.isEmpty,
+               viewModel.errorMessage == nil {
                 AppPageStateView(kind: .empty, title: String(localized: "未选择书源"), systemImage: "books.vertical",
                                  actionTitle: String(localized: "管理书源"), action: onManageSources)
                     .padding(.top, 28)
+            } else if prefersCurated && canBrowseCollections {
+                DiscoverCollections(
+                    viewModel: viewModel,
+                    sourceName: currentSourceName,
+                    onSelectBook: onSelectBook,
+                    reloadKey: viewModel.curatedReloadRevision,
+                    onOpenCollectionList: onOpenCollectionList
+                ) {
+                    if placesActionsInlineInCollections {
+                        discoverControlsTrigger { _, activeSummary in
+                            DiscoverDengxiaControlsLabel(activeSummary: activeSummary)
+                        }
+                    }
+                }
             } else {
+                topTabBar
+                    .reservesHomeSwipe()
+                if !viewModel.activeEntries.isEmpty {
+                    categoryFlowLayout
+                    // 透明页面底（灯下）不画整行分隔线，免得在山水底上出现接缝。
+                    if !appearance.hasTransparentPageBackground {
+                        Divider().overlay(Color(.separator).opacity(0.3)).inkHairlineIfRefined()
+                    }
+                }
                 bookFeed
             }
         }
+    }
+
+    private var canBrowseCollections: Bool {
+        !viewModel.categoryEntries.isEmpty || !viewModel.rankingEntries.isEmpty || !viewModel.dataEntries.isEmpty
+    }
+
+    private var resolvedDiscoverDisplayMode: DiscoverDisplayMode {
+        if UserDefaults.standard.object(forKey: DiscoverDisplayModePreference.discoverModeStorageKey) != nil {
+            return DiscoverDisplayModePreference.fromRaw(discoverDisplayModeRaw)
+                .resolved(themeDefault: ThemePresentationDefaults.active.discoverDisplayMode)
+        }
+        return DiscoverDisplayModePreference.resolved(
+            in: .standard,
+            themeDefault: ThemePresentationDefaults.active.discoverDisplayMode
+        )
+    }
+
+    private var prefersCurated: Bool {
+        resolvedDiscoverDisplayMode == .curated
+    }
+
+    private var placesActionsInlineInCollections: Bool {
+        prefersCurated
+            && canBrowseCollections
+            && DiscoverCollectionsLayout.hasMultipleTabs(
+                categoryEntries: viewModel.categoryEntries,
+                rankingEntries: viewModel.rankingEntries,
+                dataEntries: viewModel.dataEntries
+            )
     }
 
     private var bookFeed: some View {
@@ -180,114 +252,70 @@ struct DiscoverView<Detail: View>: View {
             emptyMessage: emptyFeedMessage,
             isLoadingMore: viewModel.isLoadingMore,
             canLoadMore: viewModel.canLoadMore,
-            detailFactory: detailFactory,
             onLoadMore: { await viewModel.loadMore() },
             onReachEnd: { await viewModel.loadMoreIfNeeded(currentItem: $0) },
             onRetry: { startLoad { await viewModel.retryCurrentEntry() } },
             secondaryActionTitle: String(localized: "尝试其他书源"),
-            onSecondaryAction: { viewModel.isSourceSheetPresented = true }
+            onSecondaryAction: { viewModel.isSourceSheetPresented = true },
+            onSelectBook: onSelectBook
         )
         .id(viewModel.bookListIdentity)
         .padding(.top, AppSpacing.xSmall)
         .padding(.bottom, AppSpacing.large)
     }
 
-    private var blackHoleSourceBar: some View {
-        let source = viewModel.selectedSource
-        return HStack(spacing: 12) {
-            Button {
-                viewModel.isSourceSheetPresented = true
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "books.vertical")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(InkPaper.accent)
-                        .frame(width: 36, height: 36)
-                        .background(InkPaper.accentSoft, in: RoundedRectangle(cornerRadius: 9))
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        if source != nil {
-                            Text("当前书源").appFont(size: 11).foregroundStyle(InkPaper.inkSecondary)
-                        }
-                        Text(source == nil ? String(localized: "选择书源") : currentSourceName)
-                            .appFont(size: 16, weight: .semibold)
-                            .foregroundStyle(InkPaper.ink)
-                            .lineLimit(1)
-                    }
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(InkPaper.accent)
-                }
-                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(AppPressableButtonStyle())
-            .accessibilityHint("切换书源")
-            .accessibilityIdentifier("discover.source.\(source?.alias ?? "none")")
-
-            DiscoverSourceLoginButton(source: source, container: container,
-                                      viewModel: viewModel, authCoordinator: authCoordinator) { source in
-                HStack(spacing: 6) {
-                    Image(systemName: "person.crop.circle").accessibilityHidden(true)
-                    SourceLoginStatusLabel(source: source, compact: true)
-                }
-                .appFont(size: 13, weight: .medium)
-                .foregroundStyle(InkPaper.accent)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Capsule().fill(InkPaper.accentSoft))
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-                .layoutPriority(1)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
-        .background(RoundedRectangle(cornerRadius: 13).fill(InkPaper.surface))
-        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(InkPaper.hairline, lineWidth: 1).allowsHitTesting(false))
-        .padding(.horizontal, AppSpacing.standard)
-        .padding(.vertical, 8)
-    }
-
-    /// 登录入口在顶栏（替代原「切换」按钮，点书源名即可切换），书源详情移到书源管理；
-    /// 这里只剩书源自带的筛选控件，没有控件就整条不显示。
+    /// 书源切换、登录与书源设置均已由统一发现顶栏承接；正文顶部仅在存在源筛选且未并入标签行时展示筛选入口。
     @ViewBuilder
     private var sourceActionBar: some View {
-        if viewModel.selectedSource != nil, !viewModel.exploreControls.isEmpty {
-            HStack(spacing: AppSpacing.standard) {
-                Button {
-                    AppHaptics.selection()
-                    isControlsSheetPresented = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "slider.horizontal.3")
-                        Text(controlsSummary)
-                            .lineLimit(1)
+        if viewModel.selectedSource != nil, !placesActionsInlineInCollections, !viewModel.exploreControls.isEmpty {
+            switch appearance {
+            case .dengxia:
+                DiscoverDengxiaTrailingActions {
+                    discoverControlsTrigger { _, activeSummary in
+                        DiscoverDengxiaControlsLabel(activeSummary: activeSummary)
                     }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
                 }
-                .accessibilityIdentifier("discover.source.controls")
-                Spacer(minLength: 0)
+            case .classic, .ink, .yelan:
+                DiscoverStandardSourceActionBar(
+                    accent: accent,
+                    showsDivider: !(prefersCurated && canBrowseCollections)
+                ) {
+                    discoverControlsTrigger { summary, _ in
+                        DiscoverStandardControlsLabel(summary: summary)
+                    }
+                }
             }
-            .appFont(size: 14, weight: .medium)
-            .foregroundStyle(accent)
-            .buttonStyle(AppPressableButtonStyle())
-            .padding(.horizontal, AppSpacing.standard)
-            Divider()
         }
     }
 
-    /// 入口上显示当前已选条件，例如「男频 · 小说 · 聚合搜索」；没有可摘要的值就只显示「筛选」。
-    private var controlsSummary: String {
+    @ViewBuilder
+    private func discoverControlsTrigger<Label: View>(
+        @ViewBuilder label: (_ summary: String, _ activeSummary: String?) -> Label
+    ) -> some View {
+        if !viewModel.exploreControls.isEmpty {
+            let activeSummary = activeControlsSummary
+            let summary = activeSummary ?? String(localized: "筛选")
+            Button {
+                AppHaptics.selection()
+                isControlsSheetPresented = true
+            } label: {
+                label(summary, activeSummary)
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .accessibilityLabel("筛选")
+            .accessibilityValue(Text(summary))
+            .accessibilityIdentifier("discover.source.controls")
+        }
+    }
+
+    /// 当前已选条件的简短摘要，例如「男频 · 小说 · 聚合搜索」；没有可摘要的值时为 nil。
+    private var activeControlsSummary: String? {
         let values = viewModel.exploreControls
             .filter { $0.kind == .select || $0.kind == .toggle }
             .compactMap { $0.displayValue(infoMap: viewModel.exploreInfo) }
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        guard !values.isEmpty else { return String(localized: "筛选") }
+        guard !values.isEmpty else { return nil }
         return values.prefix(3).joined(separator: " · ")
     }
 
@@ -356,45 +384,51 @@ struct DiscoverView<Detail: View>: View {
     @ViewBuilder
     private var topTabBar: some View {
         let tabs = resolveTopTabs()
-        if !tabs.isEmpty, appearance.tabBarStyle == .accentUnderline {
-            blackHoleTopTabBar(tabs)
-        } else if !tabs.isEmpty, appearance.tabBarStyle != .classicUnderline {
-            inkTopTabBar(tabs)
-        } else if !tabs.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 26) {
-                    ForEach(tabs) { tab in
-                        Button {
-                            AppHaptics.selection()
-                            tab.action()
-                        } label: {
-                            VStack(spacing: 6) {
-                                Text(tab.title)
-                                    .appFont(size: 16)
-                                    .foregroundStyle(tab.isSelected ? accent : Color.primary)
-                                    .animation(AppMotion.fast, value: tab.isSelected)
-
-                                // 香色频道指示条：短粗红橙条
-                                Capsule()
-                                    .fill(accent)
-                                    .frame(width: 13, height: 3)
-                                    .opacity(tab.isSelected ? 1 : 0)
-                                    .scaleEffect(x: tab.isSelected ? 1 : 0.2, y: 1)
-                                    .animation(AppMotion.standard, value: tab.isSelected)
-                            }
-                            .frame(minHeight: 36)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(tab.isSelected ? .isSelected : [])
-                        .accessibilityIdentifier("discover.\(tab.id)")
-                    }
+        if !tabs.isEmpty {
+            VStack(spacing: 0) {
+                if appearance.tabBarStyle != .classicUnderline {
+                    inkTopTabBar(tabs)
+                } else {
+                    classicTopTabBar(tabs)
+                    Divider()
+                        .overlay(Color(.separator).opacity(0.35))
                 }
-                .padding(.horizontal, AppSpacing.standard)
-                .padding(.top, 6)
             }
-            Divider()
-                .overlay(Color(.separator).opacity(0.35))
+        }
+    }
+
+    private func classicTopTabBar(_ tabs: [DiscoverTopTabItem]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 26) {
+                ForEach(tabs) { tab in
+                    Button {
+                        AppHaptics.selection()
+                        tab.action()
+                    } label: {
+                        VStack(spacing: 6) {
+                            Text(tab.title)
+                                .appFont(size: 16)
+                                .foregroundStyle(tab.isSelected ? accent : Color.primary)
+                                .animation(AppMotion.fast, value: tab.isSelected)
+
+                            // 香色频道指示条：短粗红橙条
+                            Capsule()
+                                .fill(accent)
+                                .frame(width: 13, height: 3)
+                                .opacity(tab.isSelected ? 1 : 0)
+                                .scaleEffect(x: tab.isSelected ? 1 : 0.2, y: 1)
+                                .animation(AppMotion.standard, value: tab.isSelected)
+                        }
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(tab.isSelected ? .isSelected : [])
+                    .accessibilityIdentifier("discover.\(tab.id)")
+                }
+            }
+            .padding(.horizontal, AppSpacing.standard)
+            .padding(.top, 6)
         }
     }
 
@@ -493,7 +527,7 @@ struct DiscoverView<Detail: View>: View {
             selected: viewModel.selectedEntry,
             entries: viewModel.activeEntries
         )
-        if appearance == .classic || appearance == .ink {
+        if appearance.usesGroupedCategoryFlow {
             VStack(alignment: .leading, spacing: AppSpacing.xSmall) {
                 ForEach(layout.dimensions) { dimension in
                     categoryDimension(dimension, highlightedIDs: highlightedIDs, groupTails: layout.tails)
@@ -533,6 +567,7 @@ struct DiscoverView<Detail: View>: View {
                         }
                         .padding(.horizontal, 7)
                     }
+                    .reservesHomeSwipe()
                     if dimension.rows.count > 1 {
                         categoryExpansionButton(dimension.id, expanded: false)
                     }
@@ -569,11 +604,11 @@ struct DiscoverView<Detail: View>: View {
             } label: {
                 Text(entry.label)
                     .font(.system(size: CategoryFlowMetrics.fontSize,
-                                  weight: appearance == .ink && isSelected ? .semibold : .regular))
+                                  weight: appearance.highlightsSelectedCategory && isSelected ? .semibold : .regular))
                     .foregroundStyle(isSelected ? accent : Color.skin(.filterText))
                     .lineLimit(1)
                     .background {
-                        if appearance == .ink, isSelected {
+                        if appearance.highlightsSelectedCategory, isSelected {
                             Capsule(style: .continuous)
                                 .fill(InkPaper.accentSoft)
                                 .padding(.horizontal, -7)
@@ -618,9 +653,10 @@ struct DiscoverView<Detail: View>: View {
             if isLargeList {
                 Menu {
                     ForEach(viewModel.activeEntries) { entry in
-                        Button { handleFilterEntrySelection(entry.id) } label: {
-                            if highlightedIDs.contains(entry.id) { Label(entry.label, systemImage: "checkmark") }
-                            else { Text(entry.label) }
+                        Toggle(isOn: .radio(isOn: highlightedIDs.contains(entry.id)) {
+                            handleFilterEntrySelection(entry.id)
+                        }) {
+                            Text(entry.label)
                         }
                     }
                 } label: {
@@ -656,7 +692,7 @@ struct DiscoverView<Detail: View>: View {
                         Image(systemName: isCategoriesExpanded ? "chevron.up" : "chevron.down")
                             .font(.system(size: 10, weight: .semibold))
                     }
-                    .foregroundStyle(XiangseStyle.filterText)
+                    .foregroundStyle(Color.skin(.filterText))
                     .padding(.vertical, 2)
                     .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
@@ -666,47 +702,18 @@ struct DiscoverView<Detail: View>: View {
         }
         .padding(.horizontal, AppSpacing.standard)
         .padding(.vertical, 14)
-        .background(InkPaper.pageCanvas)
+        // 不铺底：页面底由 DiscoverView 按主题统一提供（灯下透明，透出山水宣纸底），避免出现色块。
     }
 
-    /// 发现页外观（频道栏样式、强调色、是否用精选首页等），取值见 AppComponentAppearanceKinds.swift。
+    /// 发现页外观（频道栏样式、强调色等），取值见 AppComponentAppearanceKinds.swift。
     private var appearance: DiscoverAppearanceKind { DiscoverAppearanceKind.active }
+    /// 发现页页面底：灯下等透明底主题不铺色（透出首页的山水宣纸底），其余主题铺当前色板的页面画布。
+    private var pageBackground: Color {
+        appearance.hasTransparentPageBackground ? Color.clear : InkPaper.pageCanvas
+    }
     /// 灯下频道栏：纯文字，选中项墨色、其余淡灰。
     private var plainTextTabs: Bool { appearance.tabBarStyle == .plainText }
 
-    private func blackHoleTopTabBar(_ tabs: [DiscoverTopTabItem]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 12) {
-                ForEach(tabs) { tab in
-                    Button {
-                        AppHaptics.selection()
-                        tab.action()
-                    } label: {
-                        Text(tab.title)
-                            .appFont(size: 15, weight: tab.isSelected ? .semibold : .regular)
-                            .foregroundStyle(tab.isSelected ? InkPaper.accent : InkPaper.inkSecondary)
-                            .padding(.horizontal, 8)
-                            .frame(minHeight: 44)
-                            .overlay(alignment: .bottom) {
-                                if tab.isSelected {
-                                    Capsule().fill(InkPaper.accent).frame(width: 18, height: 2)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(tab.isSelected ? .isSelected : [])
-                    .accessibilityIdentifier("discover.\(tab.id)")
-                }
-            }
-            .padding(.horizontal, AppSpacing.standard)
-        }
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(InkPaper.hairline).frame(height: 0.5).allowsHitTesting(false)
-        }
-    }
-
-    /// 新版频道栏：横向胶囊，选中项墨色实底白字，切换时滑块弹簧移动。
     private func inkTopTabBar(_ tabs: [DiscoverTopTabItem]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: plainTextTabs ? 2 : 8) {
@@ -763,6 +770,19 @@ struct DiscoverView<Detail: View>: View {
         return String(localized: "这个书源还没有可浏览的分类。")
     }
 
+    private var visibleExploreControlNotice: String? {
+        guard let raw = viewModel.exploreControlNotice?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              !SourceUserFacingMessage.isTechnicalDiagnostic(raw) else {
+            return nil
+        }
+        if viewModel.items.isEmpty, let error = viewModel.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !error.isEmpty, raw == error || raw.contains(error) || error.contains(raw) {
+            return nil
+        }
+        return raw
+    }
+
     private var userFacingHintText: String? {
         guard let resolution = viewModel.sourceResolution, resolution.fallbackApplied else {
             return nil
@@ -801,6 +821,145 @@ struct DiscoverView<Detail: View>: View {
     }
 }
 
+/// 发现页加载内容时保留正在展示的原生菜单，只有切换书源时更新操作项。
+struct DiscoverHeaderMenu: UIViewRepresentable {
+    let viewModel: DiscoverViewModel
+    let sourceAlias: String?
+    let openSettings: (String) -> Void
+    let manageSources: () -> Void
+
+    func makeUIView(context: Context) -> MenuButton {
+        let button = MenuButton(frame: .zero)
+        let configuration = UIImage.SymbolConfiguration(pointSize: 15.5, weight: .semibold)
+        button.setImage(UIImage(systemName: "ellipsis", withConfiguration: configuration), for: .normal)
+        button.showsMenuAsPrimaryAction = true
+        button.accessibilityLabel = String(localized: "更多操作")
+        button.accessibilityIdentifier = "discover.header.more"
+        return button
+    }
+
+    func updateUIView(_ button: MenuButton, context: Context) {
+        button.tintColor = UIColor(InkPaper.primaryText)
+        guard button.menu == nil || button.sourceAlias != sourceAlias else { return }
+        button.sourceAlias = sourceAlias
+        var items: [UIMenuElement] = []
+        if let sourceAlias {
+            let settings = UIAction(title: String(localized: "书源设置"), image: UIImage(systemName: "gearshape")) { [weak button] _ in
+                button?.onMenuClosing {
+                    // 退出 UIKit 菜单回调后再推入，避免导航继承菜单收起的动画事务。
+                    DispatchQueue.main.async {
+                        guard let source = viewModel.selectedSource, source.alias == sourceAlias else { return }
+                        viewModel.beginSettingsRoundTrip(for: source)
+                        openSettings(sourceAlias)
+                    }
+                }
+            }
+            settings.accessibilityIdentifier = "discover.source.settings"
+            items.append(settings)
+        }
+        items.append(UIAction(title: String(localized: "切换书源"), image: UIImage(systemName: "arrow.left.arrow.right")) { [weak button] _ in
+            button?.onMenuClosing { viewModel.isSourceSheetPresented = true }
+        })
+        if sourceAlias != nil {
+            items.append(UIAction(title: String(localized: "刷新书源"), image: UIImage(systemName: "arrow.clockwise")) { _ in
+                Task { await viewModel.refreshCurrentSource() }
+            })
+        }
+        let manage = UIAction(title: String(localized: "管理书源"), image: UIImage(systemName: "books.vertical")) { [weak button] _ in
+            button?.onMenuClosing {
+                DispatchQueue.main.async {
+                    manageSources()
+                }
+            }
+        }
+        items.append(UIMenu(options: .displayInline, children: [manage]))
+        button.menu = UIMenu(children: items)
+    }
+
+    final class MenuButton: UIButton {
+        var sourceAlias: String?
+        private var presentingMenu = false
+        private var pendingAction: (() -> Void)?
+
+        func onMenuClosing(_ action: @escaping () -> Void) {
+            if presentingMenu { pendingAction = action } else { action() }
+        }
+
+        override func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction, willDisplayMenuFor configuration: UIContextMenuConfiguration,
+            animator: (any UIContextMenuInteractionAnimating)?
+        ) {
+            presentingMenu = true
+            super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
+        }
+
+        override func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction, willEndFor configuration: UIContextMenuConfiguration,
+            animator: (any UIContextMenuInteractionAnimating)?
+        ) {
+            super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
+            // UIKit 开始收起菜单后即可交给根路由，避免串行播放两段完整转场。
+            presentingMenu = false
+            let action = pendingAction
+            pendingAction = nil
+            action?()
+        }
+    }
+}
+
+enum DiscoverScrollCoordinateSpace {
+    static let name = "discover.scroll.coordinateSpace"
+}
+
+struct DiscoverCategoryBoundaryPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat? = nil
+    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
+        if let next = nextValue() { value = next }
+    }
+}
+
+private struct DiscoverDockHeaderTrailingMaxWidthKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
+extension EnvironmentValues {
+    var discoverDockHeaderTrailingMaxWidth: CGFloat? {
+        get { self[DiscoverDockHeaderTrailingMaxWidthKey.self] }
+        set { self[DiscoverDockHeaderTrailingMaxWidthKey.self] = newValue }
+    }
+}
+
+/// 发现页顶栏与无悬浮栏切页的行为策略（集中决策，便于单测验证）。
+enum DiscoverHeaderPolicy {
+    /// 仅移除装饰符号与首尾空白，实际截断交由顶栏可用宽度与系统尾省略号决定。
+    static func sourceLabel(_ name: String) -> String {
+        name.replacingOccurrences(of: "🦁", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 悬浮顶栏模式下右侧（书源胶囊 + 工具组）的最大可用宽度，使书源名左边界不超过下方「分类」的「分」位置。
+    static func dockTrailingMaxWidth(
+        containerWidth: CGFloat,
+        horizontalPadding: CGFloat = 24,
+        categoryBoundaryX: CGFloat?
+    ) -> CGFloat? {
+        guard containerWidth > 0, let categoryBoundaryX, categoryBoundaryX > 0 else { return nil }
+        let available = containerWidth - horizontalPadding - categoryBoundaryX
+        return available > 0 ? available : nil
+    }
+
+    /// 顶栏是否展示搜索按钮：
+    /// - 无底部悬浮栏时常驻展示（否则发现页无快捷搜索入口）；
+    /// - 开启底部悬浮栏时，仅在用户手动关闭底栏搜索按钮后自动补位，避免与底栏重复。
+    static func showsSearchButton(isDockMode: Bool, dockHasSearch: Bool) -> Bool {
+        !isDockMode || !dockHasSearch
+    }
+
+    /// 无悬浮栏模式下切入发现页是否启用不透明右滑推入（减弱动态效果时改用零重影瞬切）。
+    static func usesOpaqueTrailingSlide(isStandaloneLegacy: Bool, reduceMotion: Bool) -> Bool {
+        isStandaloneLegacy && !reduceMotion
+    }
+}
 private struct DiscoverWidthPreferenceKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -815,12 +974,19 @@ private enum CategoryFlowMetrics {
     static let lineHeight: CGFloat = 28
 }
 
-private extension View {
-    /// iOS 16+ 用半屏/全屏两档；iOS 15 保持系统默认的全屏弹窗。
+extension View {
+    /// iOS 16+ 用半屏/全屏两档（可选拖拽指示条）；iOS 16.4+ 启用列表优先滚动与不透明主题画布，
+    /// 避免半屏档位下拖拽冲突及底层封面实时玻璃模糊掉帧；iOS 15 保持系统默认的全屏弹窗。
     @ViewBuilder
-    func discoverSheetDetents() -> some View {
-        if #available(iOS 16.0, *) {
+    func discoverSheetDetents(showsDragIndicator: Bool = false) -> some View {
+        if #available(iOS 16.4, *) {
             presentationDetents([.medium, .large])
+                .presentationDragIndicator(showsDragIndicator ? .visible : .automatic)
+                .presentationContentInteraction(.scrolls)
+                .presentationBackground(InkPaper.groupedCanvas)
+        } else if #available(iOS 16.0, *) {
+            presentationDetents([.medium, .large])
+                .presentationDragIndicator(showsDragIndicator ? .visible : .automatic)
         } else {
             self
         }
@@ -829,11 +995,6 @@ private extension View {
 
 /// 发现页的书源登录入口（顶栏按钮使用）：登录完成后重新加载当前发现分类。
 enum DiscoverSourceLogin {
-    @MainActor
-    static func hasLoginEntry(for storedSource: StoredSource, container: DependencyContainer) -> Bool {
-        hasLoginEntry(for: storedSource, accessActionService: container.legadoAccessActionService)
-    }
-
     nonisolated static func hasLoginEntry(
         for storedSource: StoredSource,
         accessActionService: LegadoAccessActionService

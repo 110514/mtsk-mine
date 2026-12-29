@@ -10,8 +10,8 @@ import UniformTypeIdentifiers
 import UIKit
 
 struct SiteManagerReplicaView: View {
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @EnvironmentObject private var container: DependencyContainer
     @ObservedObject var viewModel: SourceLibraryViewModel
 
     @State private var filterState: SiteReplicaStateFilter = .all
@@ -22,11 +22,16 @@ struct SiteManagerReplicaView: View {
     @State private var isImportMenuPresented = false
     @State private var isLocalFilePickerPresented = false
     @State private var isURLImportPresented = false
+    @State private var isQRScannerPresented = false
+    @State private var hasClipboardURLHint = false
+    @State private var dismissedClipboardBanner = false
     @State private var importURLText = ""
     @State private var isImportPreviewPresented = false
     @State private var isEditingList = false
     @State private var selectedSourceIDs: Set<String> = []
     @State private var toastMessage: String?
+    @State private var toastTask: Task<Void, Never>?
+    @State private var suppressedNoticeID: String?
     @State private var exportDocument: SourceExportDocument?
     /// 还没弹出保存的导出文件（选了两种书源时有两个，一个接一个弹）。
     @State private var exportQueue: [SourceExportFile] = []
@@ -36,8 +41,19 @@ struct SiteManagerReplicaView: View {
     @State private var deleteConfirmation: SiteDeleteConfirmation?
     @State private var selectedDetailSource: StoredSource?
     @State private var isCheckSheetPresented = false
+    @State private var isSourceDebuggerPresented = false
     @State private var isDisableSearchFailingConfirmPresented = false
     @State private var isDisableRedundantMirrorsConfirmPresented = false
+    @State private var filterGroup: SiteReplicaGroupFilter = .all
+    @State private var isGroupEditPresented = false
+    /// 当前正在批量设置分组的书源；详情页单源编辑走它自己的 sheet。
+    @State private var groupEditTargets: [SourceSummary] = []
+    /// 每次打开分组弹层换一个标识，保证弹层内勾选/新建草稿状态不沿用上一次。
+    @State private var groupEditorSessionID = UUID()
+    /// 本次停留在本页期间新导入的书源：分区内置顶下方第一项 + 绿色「新增」标签，退出页面即丢弃。
+    @State private var newImportAliases: Set<String> = []
+    /// 右侧悬浮索引栏点按后的滚动目标。
+    @State private var tableScrollRequest: SiteManagerTableScrollRequest?
     @State private var pinnedTopIDs: Set<String> = {
         let saved = UserDefaults.standard.stringArray(forKey: "site_manager_pinned_top_ids") ?? []
         return Set(saved)
@@ -45,78 +61,128 @@ struct SiteManagerReplicaView: View {
 
     var body: some View {
         let snapshot = listSnapshot
+        let visibleSelected = visibleSelectedSources(in: snapshot.filteredSources)
+        let visibleSelectedCount = visibleSelected.count
+        let indexEntries = Self.indexEntries(for: snapshot.sections)
+        let showsIndexBar = !isEditingList && indexEntries.count > 1
 
         ZStack(alignment: .bottom) {
-            InkPaper.groupedCanvas
-                .ignoresSafeArea()
+            // iOS 16 上 ignoresSafeArea 铺底叠在根 GeometryReader 内会形成 AttributeGraph 布局环，
+            // iOS 17+ 全屏铺底；iOS 16 只铺安全区内底色，避免与根容器形成布局依赖环。
+            if #available(iOS 17.0, *) {
+                InkPaper.groupedCanvas
+                    .ignoresSafeArea()
+            } else {
+                InkPaper.groupedCanvas
+            }
 
             VStack(spacing: 0) {
-                SiteManagerHeader(
-                    totalCount: snapshot.displayedSiteCount,
-                    // 与 totalCount 同一范围（当前搜索 / 启用筛选后的结果），不会出现「共 2 个 · 已启用 169」。
-                    enabledCount: snapshot.filteredSources.reduce(0) { $0 + ($1.isEnabled ? 1 : 0) },
-                    onBack: { dismiss() },
-                    onImport: { isImportMenuPresented = true },
-                    moreMenu: { siteMoreMenuContent }
-                )
-
                 // 宽屏上过滤栏与列表一起限制宽度并居中；手机上无变化。
                 VStack(spacing: 0) {
+                    if hasClipboardURLHint && !dismissedClipboardBanner {
+                        HStack(spacing: 10) {
+                            Image(systemName: "link.badge.plus")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(InkPaper.accent)
+                            Text("检测到剪贴板有链接，点击一键导入书源")
+                                .appFont(size: 12.5, weight: .medium)
+                                .foregroundStyle(InkPaper.ink)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Button("导入") {
+                                importFromClipboard()
+                            }
+                            .appFont(size: 12.5, weight: .semibold)
+                            .foregroundStyle(InkPaper.accent)
+                            Button {
+                                dismissClipboardHint()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(InkPaper.inkTertiary)
+                                    .frame(width: 24, height: 24)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(InkPaper.accentSoft)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
+                    }
+
                     SiteManagerFilterPanel(
                         filterState: $filterState,
                         filterFormat: $filterFormat,
-                        formatCounts: projectionCache.formatCounts(
-                            owner: ObjectIdentifier(viewModel), revision: viewModel.sourcesRevision,
-                            sources: viewModel.sources, state: filterState, query: appliedSearchText
-                        ),
+                        filterGroup: $filterGroup,
+                        availableGroups: viewModel.sourceGroups,
+                        hasUngroupedSources: viewModel.hasUngroupedSources,
+                        formatCounts: snapshot.formatCounts,
+                        libraryFormatCounts: snapshot.libraryFormatCounts,
                         searchText: $searchText,
                         isEditingList: isEditingList,
-                        selectedCount: selectedSourceIDs.count,
-                        onExitEditing: {
-                            withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
-                                isEditingList = false
-                                selectedSourceIDs.removeAll()
-                            }
-                        }
+                        selectedCount: visibleSelectedCount
                     )
+
+                    // 提示条放进列表上方的布局流里，不再压在最底部遮挡书源行。
+                    if toastMessage == nil, let notice = viewModel.notice, notice.id != suppressedNoticeID {
+                        AppNoticeView(notice: notice)
+                            .padding(.horizontal, AppSpacing.standard)
+                            .padding(.vertical, AppSpacing.xSmall)
+                            .transition(.opacity)
+                    }
 
                     if snapshot.displayedSiteCount == 0 && viewModel.sources.isEmpty {
                         emptySourceState
                     } else {
-                        SiteManagerTableView(
-                            sections: snapshot.sectionModels,
-                            isEditingList: isEditingList,
-                            selectedSourceIDs: selectedSourceIDs,
-                            pinnedTopIDs: pinnedTopIDs,
-                            searchFailingAliases: viewModel.searchFailingAliases,
-                            bottomPadding: siteListBottomPadding,
-                            onTap: { summary in
-                                Task { selectedDetailSource = await viewModel.loadSource(summary) }
-                            },
-                            onToggleEnabled: { source in
-                                Task { await viewModel.setSourcesEnabled([source], enabled: !source.isEnabled) }
-                            },
-                            onLongPress: { source in
-                                if !isEditingList {
-                                    withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
-                                        isEditingList = true
-                                        selectedSourceIDs.insert(source.id)
-                                    }
+                        ZStack(alignment: .trailing) {
+                            SiteManagerTableView(
+                                sections: snapshot.sections,
+                                isEditingList: isEditingList,
+                                selectedSourceIDs: Set(visibleSelected.map(\.id)),
+                                pinnedTopIDs: pinnedTopIDs,
+                                searchFailingAliases: viewModel.searchFailingAliases,
+                                newlyImportedAliases: newImportAliases,
+                                reservesIndexSpace: showsIndexBar,
+                                scrollRequest: tableScrollRequest,
+                                bottomPadding: siteListBottomPadding,
+                                onTap: { summary in
+                                    Task { selectedDetailSource = await viewModel.loadSource(summary) }
+                                },
+                                onToggleEnabled: { source in
+                                    Task { await viewModel.setSourcesEnabled([source], enabled: !source.isEnabled) }
+                                },
+                                onEdit: { source in
+                                    enterEdit(source)
+                                },
+                                onCheck: { source in
+                                    Task { await viewModel.checkSource(source) }
+                                },
+                                onSetGroups: { source in
+                                    openGroupEditor(for: source)
+                                },
+                                onToggleTop: { source in
+                                    toggleToTop(for: source)
+                                },
+                                onShare: { source in
+                                    exportSources([source])
+                                },
+                                onDelete: { source in
+                                    requestDelete(sources: [source], title: "删除站点")
+                                },
+                                onToggleSelection: { source in
+                                    toggleSelection(for: source)
                                 }
-                            },
-                            onToggleTop: { source in
-                                toggleToTop(for: source)
-                            },
-                            onShare: { source in
-                                exportSources([source])
-                            },
-                            onDelete: { source in
-                                requestDelete(sources: [source], title: "删除站点")
-                            },
-                            onToggleSelection: { source in
-                                toggleSelection(for: source)
+                            )
+                            // 索引小字独立悬浮在列表上层，不被表头底色垫片遮挡。
+                            if showsIndexBar {
+                                SiteManagerIndexBar(entries: indexEntries) { section in
+                                    tableScrollRequest = SiteManagerTableScrollRequest(section: section)
+                                }
+                                .padding(.trailing, 2)
                             }
-                        )
+                        }
                     }
                 }
                 .appReadableListWidth()
@@ -126,6 +192,20 @@ struct SiteManagerReplicaView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .onAppear { presentExternalImportPreviewIfPending() }
             .onChangeCompat(of: viewModel.isExternalImportPreviewPending) { _ in presentExternalImportPreviewIfPending() }
+            // 观察 sourcesRevision 而非 sourceGroups：把最后一个未分组书源分进已有分组时
+            // 分组名列表不变，只有列表数据变了，观察分组名会漏掉这种情况。
+            .onChangeCompat(of: viewModel.sourcesRevision) { _ in
+                switch filterGroup {
+                case .group(let name) where !viewModel.sourceGroups.contains(name):
+                    // 清理到空的分组（批量或详情页编辑、删除成员等任何路径）不能继续留在筛选里。
+                    filterGroup = .all
+                case .ungrouped where !viewModel.hasUngroupedSources:
+                    // 筛「未分组」时把最后的未分组书源分完组或删掉，同样收回，不留空筛选。
+                    filterGroup = .all
+                default:
+                    break
+                }
+            }
             .sheet(isPresented: importPreviewPresentation) {
                 if let preview = viewModel.importPreview {
                     SourceImportPreviewSheet(
@@ -137,10 +217,10 @@ struct SiteManagerReplicaView: View {
                         },
                         onImport: { selectedAliases in
                             Task {
+                                let existingAliases = Set(viewModel.sources.map(\.alias))
                                 await viewModel.confirmImportPreview(selectedAliases: selectedAliases)
-                                if viewModel.importPreview == nil {
-                                    isImportPreviewPresented = false
-                                }
+                                newImportAliases.formUnion(Set(viewModel.sources.map(\.alias)).subtracting(existingAliases))
+                                if viewModel.importPreview == nil { isImportPreviewPresented = false }
                                 showToast(viewModel.notice?.message ?? "导入已完成")
                             }
                         }
@@ -149,7 +229,10 @@ struct SiteManagerReplicaView: View {
             }
             .sheet(item: $selectedDetailSource) { source in
                 CompatibleNavigationRoot {
-                    SourceDetailView(viewModel: viewModel.makeSourceDetailViewModel(source: source))
+                    SourceDetailView(
+                        viewModel: viewModel.makeSourceDetailViewModel(source: source),
+                        library: viewModel
+                    )
                         .toolbar {
                             ToolbarItem(placement: .navigationBarLeading) {
                                 Button("关闭") {
@@ -163,28 +246,43 @@ struct SiteManagerReplicaView: View {
             .sheet(isPresented: $isCheckSheetPresented) {
                 SiteCheckSheet(viewModel: viewModel, targets: currentCheckTargets)
             }
+            .sheet(isPresented: $isSourceDebuggerPresented) {
+                CompatibleNavigationRoot {
+                    SourceDebuggerSettingsPage(container: container, library: viewModel)
+                        .toolbar {
+                            ToolbarItem(placement: .navigationBarLeading) {
+                                Button("关闭") {
+                                    isSourceDebuggerPresented = false
+                                }
+                            }
+                        }
+                }
+            }
 
             if isEditingList {
-                SiteListBatchActionBar(
-                    selectedCount: snapshot.filteredSources.reduce(0) { count, source in
-                        count + (selectedSourceIDs.contains(source.id) ? 1 : 0)
-                    },
-                    totalCount: snapshot.filteredSources.count,
-                    isChecking: viewModel.isCheckingSources,
-                    checkProgress: viewModel.isCheckingSources ? viewModel.sourceCheckProgress : nil,
-                    onCancel: {
-                        withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
-                            isEditingList = false
-                            selectedSourceIDs.removeAll()
-                        }
-                    },
-                    onSelectAll: { selectAllFilteredSources() },
-                    onClearSelection: { clearSelectedSources() },
-                    onExport: { exportActionTargets() },
-                    onFlip: { invertFilteredSourceSelection() },
-                    onDelete: { requestDeleteSelectedSources() },
-                    onCheck: { checkActionTargets() }
-                )
+                VStack(spacing: AppSpacing.small) {
+                    SiteListBatchActionBar(
+                        selectedCount: visibleSelectedCount,
+                        totalCount: snapshot.filteredSources.count,
+                        enableCount: visibleSelected.reduce(0) { $0 + ($1.isEnabled ? 0 : 1) },
+                        disableCount: visibleSelected.filter(\.isEnabled).count,
+                        isChecking: viewModel.isCheckingSources,
+                        checkProgress: viewModel.isCheckingSources ? viewModel.sourceCheckProgress : nil,
+                        onDone: {
+                            exitEditingMode()
+                        },
+                        onSelectAll: { selectAllFilteredSources() },
+                        onClearSelection: { clearSelectedSources() },
+                        onEnable: { setEnabledForCurrentTargets(true) },
+                        onDisable: { setEnabledForCurrentTargets(false) },
+                        onGroups: { openGroupEditorForSelection() },
+                        onDelete: { requestDeleteSelectedSources() },
+                        onExport: { exportActionTargets() },
+                        onFlip: { invertFilteredSourceSelection() },
+                        onCheck: { checkActionTargets() },
+                        onInvert: { invertEnabledForTargets() }
+                    )
+                }
                 .padding(.horizontal, 10)
                 .padding(.bottom, 14)
                 .transition(.appMoveFade(edge: .bottom))
@@ -202,7 +300,42 @@ struct SiteManagerReplicaView: View {
         }
         .animation(AppMotion.overlay(reduceMotion: reduceMotion), value: isEditingList)
         .animation(AppMotion.overlay(reduceMotion: reduceMotion), value: viewModel.sourceCheckProgress != nil)
-        .hidesNavigationBarCompat()
+        .hidesNavigationBarCompat(
+            false,
+            allowsBackGesture: true,
+            backButtonAccessibilityIdentifier: SiteManagerNavigationTitle.backButtonAccessibilityIdentifier
+        )
+        .navigationBarTitleDisplayMode(.inline)
+        .immersiveNavigationBarCompat()
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                SiteManagerNavigationTitle(
+                    totalCount: snapshot.displayedSiteCount,
+                    // 与 totalCount 同一范围（当前搜索 / 启用筛选后的结果），不会出现「共 2 个 · 已启用 169」。
+                    enabledCount: snapshot.filteredSources.reduce(0) { $0 + ($1.isEnabled ? 1 : 0) }
+                )
+            }
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                SiteManagerImportToolbarButton(
+                    isImportPresented: $isImportMenuPresented,
+                    onScanQRCode: { dismissImportMenuThen { isQRScannerPresented = true } },
+                    onClipboardImport: { dismissImportMenuThen { importFromClipboard() } },
+                    onURLImport: { dismissImportMenuThen { isURLImportPresented = true } },
+                    onLocalFileImport: { dismissImportMenuThen { isLocalFilePickerPresented = true } }
+                )
+                Menu {
+                    siteMoreMenuContent(
+                        filteredSources: snapshot.filteredSources,
+                        visibleSelected: visibleSelected
+                    )
+                } label: {
+                    // 新版顶栏的图标都是无衬线描边图标，带圈的 ellipsis 在旁边显得是另一套。
+                    Image(systemName: AppSkinLayout.active.siteManager.isInk ? "ellipsis" : "ellipsis.circle")
+                }
+                .accessibilityLabel("更多")
+                .accessibilityIdentifier("source.more.button")
+            }
+        }
         .confirmationDialog(
             "禁用搜索屡次失败的站点",
             isPresented: $isDisableSearchFailingConfirmPresented,
@@ -233,29 +366,35 @@ struct SiteManagerReplicaView: View {
         } message: {
             Text(disableRedundantMirrorsMessage)
         }
-        .confirmationDialog("导入书源", isPresented: $isImportMenuPresented, titleVisibility: .visible) {
-            Button("从本地文件选择") {
-                isLocalFilePickerPresented = true
+        .sheet(isPresented: $isQRScannerPresented) {
+            SourceQRCodeScannerSheet { scannedText in
+                Task {
+                    showToast("正在解析二维码书源…")
+                    guard let parsed = await viewModel.importFromScannedText(scannedText) else { return }
+                    if parsed {
+                        presentImportPreviewAfterModalDismissal()
+                        showToast("已解析，请确认导入")
+                    } else {
+                        showToast(viewModel.notice?.message ?? "二维码书源解析失败")
+                    }
+                }
             }
-            Button("从 URL 导入") {
-                isURLImportPresented = true
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("本地文件会复制到 App 内读取，可直接从“文件”里的本机/下载目录选择，不需要先上传 iCloud。")
+        }
+        .onAppear {
+            probeClipboardForURL()
         }
         .sheet(isPresented: $isLocalFilePickerPresented) {
             LocalDocumentImportPicker(
                 allowedContentTypes: supportedImportTypes,
-                allowsMultipleSelection: false,
+                allowsMultipleSelection: true,
                 onPick: { result in
                     isLocalFilePickerPresented = false
                     switch result {
                     case .success(let urls):
-                        guard let url = urls.first else { return }
+                        guard !urls.isEmpty else { return }
                         Task {
-                            await viewModel.previewFileImport(at: url)
-                            if viewModel.importPreview != nil {
+                            guard let parsed = await viewModel.previewFileImports(at: urls) else { return }
+                            if parsed {
                                 presentImportPreviewAfterModalDismissal()
                                 showToast("已解析，请确认导入")
                             } else {
@@ -263,7 +402,6 @@ struct SiteManagerReplicaView: View {
                             }
                         }
                     case .failure(let error):
-                        viewModel.presentError(error.localizedDescription)
                         showToast(error.localizedDescription)
                     }
                 },
@@ -281,8 +419,8 @@ struct SiteManagerReplicaView: View {
                 },
                 onImport: {
                     Task {
-                        await viewModel.importFromURL(importURLText)
-                        if viewModel.importPreview != nil {
+                        guard let parsed = await viewModel.importFromURL(importURLText) else { return }
+                        if parsed {
                             isURLImportPresented = false
                             presentImportPreviewAfterModalDismissal()
                             showToast("已解析，请确认导入")
@@ -292,6 +430,26 @@ struct SiteManagerReplicaView: View {
                     }
                 }
             )
+        }
+        .sheet(isPresented: $isGroupEditPresented) {
+            SourceGroupEditSheet(
+                availableGroups: viewModel.sourceGroups,
+                initialSelected: SourceGroupTags.commonTags(among: groupEditTargets.map(\.group)),
+                targetCount: groupEditTargets.count,
+                onCancel: {
+                    isGroupEditPresented = false
+                },
+                onConfirm: { tags in
+                    isGroupEditPresented = false
+                    let targets = groupEditTargets
+                    Task {
+                        await viewModel.setSourceGroups(targets, groups: tags)
+                        showToast(viewModel.notice?.message ?? "分组已更新")
+                    }
+                }
+            )
+            // 每次打开都重建弹层状态，避免上一次的勾选/新建草稿串到下一次。
+            .id(groupEditorSessionID)
         }
         .fileExporter(
             isPresented: $isSourceExporterPresented,
@@ -340,13 +498,9 @@ struct SiteManagerReplicaView: View {
                 secondaryButton: .cancel(Text("取消"))
             )
         }
-        .overlay(alignment: .bottom) {
-            if let notice = viewModel.notice, notice.message != toastMessage {
-                AppNoticeView(notice: notice)
-                    .padding(.horizontal, AppSpacing.standard)
-                    .padding(.bottom, toastMessage == nil ? AppSpacing.small : 72)
-                    .allowsHitTesting(false)
-                    .transition(.appMoveFade(edge: .bottom))
+        .onChangeCompat(of: viewModel.notice?.id) { newID in
+            if newID == nil || newID != suppressedNoticeID {
+                suppressedNoticeID = nil
             }
         }
         .task { await viewModel.loadSources() }
@@ -364,20 +518,18 @@ struct SiteManagerReplicaView: View {
         }
     }
 
-    private struct ListSnapshot {
-        let filteredSources: SiteManagerSourceCollection
-        let sectionModels: [SiteManagerSectionModel]
-
-        var displayedSiteCount: Int {
-            filteredSources.count
-        }
+    private var listSnapshot: SiteManagerProjectionCache.Snapshot {
+        projectionCache.snapshot(
+            owner: ObjectIdentifier(viewModel), revision: viewModel.sourcesRevision,
+            sources: viewModel.sources, state: filterState, format: filterFormat,
+            group: filterGroup, query: appliedSearchText, pinned: pinnedTopIDs,
+            newlyImported: newImportAliases)
     }
 
-    private var listSnapshot: ListSnapshot {
-        let projection = projectionCache.project(
-            owner: ObjectIdentifier(viewModel), revision: viewModel.sourcesRevision,
-            sources: viewModel.sources, state: filterState, format: filterFormat, query: appliedSearchText, pinned: pinnedTopIDs)
-        return ListSnapshot(filteredSources: projection.sources, sectionModels: projection.sections)
+    private static func indexEntries(for sections: [SiteManagerSectionModel]) -> [SiteManagerIndexBar.Entry] {
+        sections.indices
+            .filter { $0 < SiteManagerSectionIndex.letters.count && !sections[$0].sources.isEmpty }
+            .map { SiteManagerIndexBar.Entry(section: $0, letter: SiteManagerSectionIndex.letter(for: $0)) }
     }
 
     private var supportedImportTypes: [UTType] {
@@ -417,16 +569,8 @@ struct SiteManagerReplicaView: View {
         Array(listSnapshot.filteredSources)
     }
 
-    private func makeFilteredSources() -> SiteManagerSourceCollection {
-        SiteManagerSourceCollection(viewModel.sources).filtering(state: filterState, format: filterFormat, query: searchText)
-    }
-
-    private func makeSectionModels(from sources: SiteManagerSourceCollection) -> [SiteManagerSectionModel] {
-        sources.sectionModels(pinnedTopIDs: pinnedTopIDs)
-    }
-
     private var siteListBottomPadding: CGFloat {
-        isEditingList ? 184 : 48
+        isEditingList ? 240 : 48
     }
 
     private var disableRedundantMirrorsMessage: String {
@@ -446,84 +590,96 @@ struct SiteManagerReplicaView: View {
     }
 
     @ViewBuilder
-    private var siteMoreMenuContent: some View {
-        Button {
-            exportActionTargets()
-        } label: {
-            Label("导出站点", systemImage: "square.and.arrow.up")
-        }
+    private func siteMoreMenuContent(
+        filteredSources: SiteManagerSourceCollection,
+        visibleSelected: [SourceSummary]
+    ) -> some View {
+        let exportTargets = isEditingList ? visibleSelected : Array(filteredSources)
 
-        Button {
-            isCheckSheetPresented = true
-        } label: {
-            Label("检测站点", systemImage: "checkmark.shield")
-        }
-
-        // 只在确实有这样的源时出现：大多数用户的菜单保持原样。
-        if !viewModel.enabledSearchFailingSources.isEmpty {
+        Group {
             Button {
-                isDisableSearchFailingConfirmPresented = true
+                exportActionTargets()
             } label: {
                 Label(
-                    "禁用失效站点（\(viewModel.enabledSearchFailingSources.count)）",
-                    systemImage: "exclamationmark.triangle"
+                    isEditingList ? "导出已选（\(exportTargets.count)）" : "导出站点",
+                    systemImage: "square.and.arrow.up"
                 )
             }
-        }
+            .disabled(exportTargets.isEmpty)
 
-        if !viewModel.redundantMirrorSources.isEmpty {
             Button {
-                isDisableRedundantMirrorsConfirmPresented = true
+                guard !isEditingList || !selectedRealSources.isEmpty else {
+                    showToast("请先选中书源")
+                    return
+                }
+                isCheckSheetPresented = true
             } label: {
                 Label(
-                    "整理重复站点（\(viewModel.redundantMirrorGroupCount) 组）",
-                    systemImage: "square.on.square"
+                    isEditingList ? "检测已选（\(visibleSelected.count)）" : "检测站点",
+                    systemImage: "checkmark.shield"
                 )
             }
-        }
+            .disabled(isEditingList && visibleSelected.isEmpty)
 
-        Button {
-            invertEnabledForTargets()
-        } label: {
-            Label("反转可用性", systemImage: "arrow.triangle.2.circlepath")
-        }
+            Button {
+                isSourceDebuggerPresented = true
+            } label: {
+                Label("书源调试", systemImage: "ladybug")
+            }
 
-        Button {
-            withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
-                isEditingList.toggle()
-                if !isEditingList {
-                    selectedSourceIDs.removeAll()
+            // 只在确实有这样的源时出现：大多数用户的菜单保持原样。
+            if !viewModel.enabledSearchFailingSources.isEmpty {
+                Button {
+                    isDisableSearchFailingConfirmPresented = true
+                } label: {
+                    Label(
+                        "禁用失效站点（\(viewModel.enabledSearchFailingSources.count)）",
+                        systemImage: "exclamationmark.triangle"
+                    )
                 }
             }
-        } label: {
-            Label(
-                isEditingList ? String(localized: "退出批量选择") : String(localized: "批量选择"),
-                systemImage: isEditingList ? "checkmark.circle.fill" : "checkmark.circle"
-            )
+
+            if !viewModel.redundantMirrorSources.isEmpty {
+                Button {
+                    isDisableRedundantMirrorsConfirmPresented = true
+                } label: {
+                    Label(
+                        "整理重复站点（\(viewModel.redundantMirrorGroupCount) 组）",
+                        systemImage: "square.on.square"
+                    )
+                }
+            }
         }
 
         Divider()
 
-        Button(role: .destructive) {
-            requestDeleteSelectedSources()
-        } label: {
-            Label("删除被选中站点", systemImage: "trash")
-        }
+        Group {
+            Button(role: .destructive) {
+                requestDeleteSelectedSources()
+            } label: {
+                Label(
+                    isEditingList ? "删除已选（\(visibleSelected.count)）" : "删除被选中站点",
+                    systemImage: "trash"
+                )
+            }
+            .disabled(!isEditingList || visibleSelected.isEmpty)
 
-        Button(role: .destructive) {
-            requestDeleteDisabledSources()
-        } label: {
-            Label("删除被禁用站点", systemImage: "trash.slash")
-        }
+            Button(role: .destructive) {
+                requestDeleteDisabledSources()
+            } label: {
+                Label("删除被禁用站点", systemImage: "trash.slash")
+            }
 
-        Button(role: .destructive) {
-            deleteConfirmation = SiteDeleteConfirmation(
-                title: "重置站点",
-                message: "将删除全部 \(viewModel.sources.count) 个站点并清除对应置顶状态。书架、阅读进度和已下载内容会保留；联网阅读需重新导入书源。此操作无法撤销。",
-                sourceIDs: Set(viewModel.sources.map(\.id))
-            )
-        } label: {
-            Label("重置站点", systemImage: "arrow.counterclockwise")
+            Button(role: .destructive) {
+                deleteConfirmation = SiteDeleteConfirmation(
+                    title: "删除全部书源",
+                    message: "将删除全部 \(viewModel.sources.count) 个书源并清除对应置顶状态。书架、阅读进度和已下载内容会保留；联网阅读需重新导入书源。此操作无法撤销。",
+                    sourceIDs: Set(viewModel.sources.map(\.id))
+                )
+            } label: {
+                Label("删除全部书源", systemImage: "trash")
+            }
+            .disabled(viewModel.sources.isEmpty)
         }
     }
 
@@ -552,22 +708,49 @@ struct SiteManagerReplicaView: View {
         UserDefaults.standard.set(Array(pinnedTopIDs), forKey: "site_manager_pinned_top_ids")
     }
 
-    private func invertEnabledForTargets() {
-        let targets: [SourceSummary]
-        if isEditingList && !selectedSourceIDs.isEmpty {
-            targets = viewModel.sources.filter { selectedSourceIDs.contains($0.id) }
-        } else {
-            targets = Array(listSnapshot.filteredSources)
+    private func exitEditingMode() {
+        withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
+            isEditingList = false
+            selectedSourceIDs.removeAll()
         }
+    }
+
+    private func visibleSelectedSources(in filtered: SiteManagerSourceCollection) -> [SourceSummary] {
+        filtered.filter { selectedSourceIDs.contains($0.id) }
+    }
+
+    private var currentAvailabilityTargets: [SourceSummary] {
+        isEditingList ? selectedRealSources : filteredSources
+    }
+
+    private func setEnabledForCurrentTargets(_ enabled: Bool) {
+        let targets = currentAvailabilityTargets.filter { $0.isEnabled != enabled }
         guard !targets.isEmpty else {
-            showToast("当前没有可操作的站点")
+            showToast(isEditingList ? "请先选中可操作的书源" : "当前筛选下没有可操作的书源")
             return
         }
         Task {
-            for source in targets {
-                await viewModel.setSourcesEnabled([source], enabled: !source.isEnabled)
+            await viewModel.setSourcesEnabled(targets, enabled: enabled)
+            showToast(enabled ? "已启用 \(targets.count) 个书源" : "已禁用 \(targets.count) 个书源")
+        }
+    }
+
+    private func invertEnabledForTargets() {
+        let targets = currentAvailabilityTargets
+        guard !targets.isEmpty else {
+            showToast(isEditingList ? "请先选中书源" : "当前没有可操作的书源")
+            return
+        }
+        let toEnable = targets.filter { !$0.isEnabled }
+        let toDisable = targets.filter(\.isEnabled)
+        Task {
+            if !toEnable.isEmpty {
+                await viewModel.setSourcesEnabled(toEnable, enabled: true)
             }
-            showToast("已反转 \(targets.count) 个站点的可用性")
+            if !toDisable.isEmpty {
+                await viewModel.setSourcesEnabled(toDisable, enabled: false)
+            }
+            showToast("已反转 \(targets.count) 个书源的可用性")
         }
     }
 
@@ -586,138 +769,11 @@ struct SiteManagerReplicaView: View {
     }
 
     private var selectedRealSources: [SourceSummary] {
-        selectedRealSources(in: filteredSources)
-    }
-
-    private func selectedRealSources(in sources: [SourceSummary]) -> [SourceSummary] {
-        sources.filter { selectedSourceIDs.contains($0.id) }
+        visibleSelectedSources(in: listSnapshot.filteredSources)
     }
 
     private var currentExportTargets: [SourceSummary] {
         isEditingList ? selectedRealSources : filteredSources
-    }
-
-    /// Single bottom container for check UI. Exactly one card renders from
-    /// the coordinator display state: parallel progress/toast/resume props
-    /// only feed content, never compete.
-    @ViewBuilder
-    private var checkDisplayCard: some View {
-        switch viewModel.checkDisplay {
-        case .idle:
-            EmptyView()
-        case .running, .paused, .cancelling:
-            if let checkProgress = viewModel.sourceCheckProgress {
-                VStack(spacing: AppSpacing.small) {
-                    Spacer()
-                    SiteCheckProgressBanner(progress: checkProgress)
-                        .padding(.horizontal, 14)
-                        .allowsHitTesting(false)
-                    HStack(spacing: AppSpacing.small) {
-                        if viewModel.isCheckPaused {
-                            Button("继续") { viewModel.resumeCheck() }
-                                .buttonStyle(SiteCheckControlButtonStyle())
-                            Button("取消", role: .cancel) { viewModel.cancelCheck() }
-                                .buttonStyle(SiteCheckControlButtonStyle())
-                        } else if !checkProgress.isFinished {
-                            Button("暂停") { viewModel.pauseCheck() }
-                                .buttonStyle(SiteCheckControlButtonStyle())
-                            Button("取消", role: .cancel) { viewModel.cancelCheck() }
-                                .buttonStyle(SiteCheckControlButtonStyle())
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 28)
-                }
-            }
-        case .completed(_, let passed, let failed, let timeout, let skipped, let cancelled, let disabled):
-            let total = passed + failed + timeout + skipped + cancelled
-            checkResultCard(
-                title: checkCompletionTitle(
-                    total: total, passed: passed, failed: failed,
-                    timeout: timeout, skipped: skipped, cancelled: cancelled,
-                    disabled: disabled
-                ),
-                primaryTitle: nil,
-                primaryAction: nil,
-                dismissTitle: "关闭"
-            )
-        case .cancelled(_, let done, let total):
-            checkResultCard(
-                title: "已取消检测（\(done)/\(total)）",
-                primaryTitle: "继续剩余",
-                primaryAction: {
-                    Task { await viewModel.resumePendingCheck() }
-                },
-                dismissTitle: "关闭"
-            )
-        case .resumable(_, let remaining):
-            checkResultCard(
-                title: viewModel.resumableCheckLine ?? "上次检测未完成（剩余 \(remaining) 个）",
-                primaryTitle: "继续",
-                primaryAction: {
-                    Task { await viewModel.resumePendingCheck() }
-                },
-                dismissTitle: "关闭"
-            )
-        }
-    }
-
-    private func checkCompletionTitle(
-        total: Int, passed: Int, failed: Int,
-        timeout: Int, skipped: Int, cancelled: Int, disabled: Int
-    ) -> String {
-        var segments = ["检测完成 \(total) 个", "通过 \(passed)", "失败 \(failed)"]
-        if timeout > 0 {
-            segments.append("超时 \(timeout)")
-        }
-        if skipped > 0 {
-            segments.append("跳过 \(skipped)")
-        }
-        if cancelled > 0 {
-            segments.append("取消 \(cancelled)")
-        }
-        var text = segments.joined(separator: "，")
-        if disabled > 0 {
-            text += "，已自动禁用 \(disabled) 个"
-        }
-        return text
-    }
-
-    private func checkResultCard(
-        title: String,
-        primaryTitle: String?,
-        primaryAction: (() -> Void)?,
-        dismissTitle: String
-    ) -> some View {
-        VStack {
-            Spacer()
-            HStack(spacing: 6) {
-                Text(title)
-                    .appFont(size: 12, weight: .semibold)
-                    .foregroundStyle(Color.primary)
-                    .lineLimit(3)
-                Spacer(minLength: 8)
-                if let primaryTitle, let primaryAction {
-                    Button(primaryTitle, action: primaryAction)
-                        .appFont(size: 12, weight: .semibold)
-                        .foregroundStyle(Color.teal)
-                }
-                Button(dismissTitle) { viewModel.dismissCheckDisplay() }
-                    .appFont(size: 12, weight: .semibold)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(Color(uiColor: .systemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .stroke(AppPalette.hairline, lineWidth: 0.5)
-            }
-            .appFloatingShadow()
-        }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 28)
     }
 
     private var currentCheckTargets: [SourceSummary] {
@@ -735,17 +791,21 @@ struct SiteManagerReplicaView: View {
     }
 
     private func selectAllFilteredSources() {
-        withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
-            selectedSourceIDs = Set(filteredSources.map(\.id))
-        }
-        if filteredSources.isEmpty {
+        let visibleIDs = filteredSources.map(\.id)
+        guard !visibleIDs.isEmpty else {
             showToast("当前筛选下没有可选择书源")
+            return
+        }
+        withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
+            selectedSourceIDs.formUnion(visibleIDs)
         }
     }
 
     private func clearSelectedSources() {
+        let visibleIDs = Set(filteredSources.map(\.id))
+        guard !visibleIDs.isEmpty else { return }
         withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
-            selectedSourceIDs.removeAll()
+            selectedSourceIDs.subtract(visibleIDs)
         }
     }
 
@@ -824,10 +884,41 @@ struct SiteManagerReplicaView: View {
         }
     }
 
+    /// 设置分组弹层入口：编辑态批量（已选书源）与长按菜单单源共用。
+    private func openGroupEditor(for targets: [SourceSummary]) {
+        guard !targets.isEmpty else {
+            showToast("请先选中要设置分组的书源")
+            return
+        }
+        groupEditTargets = targets
+        groupEditorSessionID = UUID()
+        isGroupEditPresented = true
+    }
+
+    private func openGroupEditorForSelection() {
+        openGroupEditor(for: selectedRealSources)
+    }
+
+    private func openGroupEditor(for source: SourceSummary) {
+        openGroupEditor(for: [source])
+    }
+
+    /// 长按菜单「选择」：进入编辑态并选中该书源。
+    private func enterEdit(_ source: SourceSummary) {
+        withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
+            isEditingList = true
+            selectedSourceIDs.insert(source.id)
+        }
+    }
+
     private func requestDeleteSelectedSources() {
+        guard isEditingList else {
+            showToast("请先长按并选中书源")
+            return
+        }
         let targets = selectedRealSources
         guard !targets.isEmpty else {
-            showToast("请先长按并选中书源")
+            showToast("请先选中书源")
             return
         }
         requestDelete(sources: targets, title: "删除被选中书源")
@@ -876,18 +967,81 @@ struct SiteManagerReplicaView: View {
     }
 
     private func showToast(_ message: String) {
+        if let currentNotice = viewModel.notice, currentNotice.message == message {
+            suppressedNoticeID = currentNotice.id
+        }
+        toastTask?.cancel()
         withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
             toastMessage = message
         }
 
-        Task {
+        toastTask = Task {
             try? await Task.sleep(nanoseconds: 1_900_000_000)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
                 withAnimation(AppMotion.overlay(reduceMotion: reduceMotion)) {
                     toastMessage = nil
                 }
             }
         }
+    }
+
+    /// 上次忽略剪贴板横幅时的剪贴板版本号：同一份内容不再重复提示，剪贴板变了（复制了新链接）才再弹。
+    private static let clipboardDismissedChangeCountKey = "site_manager_clipboard_dismissed_change_count"
+
+    /// 仅探测剪贴板中是否包含 URL，不读取剪贴板正文，在 iOS 16+ 上不会触发系统粘贴权限弹窗。
+    private func probeClipboardForURL() {
+        #if canImport(UIKit)
+        UIPasteboard.general.detectPatterns(for: [.probableWebURL]) { result in
+            DispatchQueue.main.async {
+                if case .success(let patterns) = result, patterns.contains(.probableWebURL) {
+                    let dismissedCount = UserDefaults.standard.object(forKey: Self.clipboardDismissedChangeCountKey) as? Int
+                    hasClipboardURLHint = dismissedCount != UIPasteboard.general.changeCount
+                } else {
+                    hasClipboardURLHint = false
+                }
+            }
+        }
+        #endif
+    }
+
+    /// 忽略当前这份剪贴板内容的提示：记下 changeCount，重新进入页面同一内容不再弹横幅。
+    private func dismissClipboardHint() {
+        #if canImport(UIKit)
+        UserDefaults.standard.set(UIPasteboard.general.changeCount, forKey: Self.clipboardDismissedChangeCountKey)
+        #endif
+        dismissedClipboardBanner = true
+    }
+
+    /// 先收起导入浮层，再执行动作（避免 popover 与后续 sheet 同时呈现）。
+    private func dismissImportMenuThen(_ action: @escaping () -> Void) {
+        isImportMenuPresented = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            action()
+        }
+    }
+
+    private func importFromClipboard() {
+        #if canImport(UIKit)
+        let validation = SourceImportLinkParser.validatedClipboardText(UIPasteboard.general.string)
+        guard let raw = validation.text else {
+            showToast(validation.errorMessage ?? "剪贴板为空")
+            return
+        }
+        dismissClipboardHint()
+        Task {
+            showToast("正在解析剪贴板书源…")
+            guard let parsed = await viewModel.importFromURL(raw) else { return }
+            if parsed {
+                presentImportPreviewAfterModalDismissal()
+                showToast("已解析，请确认导入")
+            } else {
+                showToast(viewModel.notice?.message ?? "剪贴板书源导入失败")
+            }
+        }
+        #else
+        showToast("当前平台不支持剪贴板导入")
+        #endif
     }
 }
 

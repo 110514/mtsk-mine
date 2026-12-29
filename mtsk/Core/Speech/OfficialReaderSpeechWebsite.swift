@@ -3,9 +3,7 @@ import DeviceCheck
 import Foundation
 
 actor OfficialReaderSpeechWebsite {
-    static let shared = OfficialReaderSpeechWebsite(
-        configurationURL: Bundle.main.object(forInfoDictionaryKey: "MTSKOfficialSpeechConfigurationURL") as? String
-    )
+    static let shared = OfficialReaderSpeechWebsite(configurationURL: nil)
     private static let keyIDDefaultsKey = "com.mtsk.speech.app-attest-key-id"
     private static let session = OfficialReaderSpeechGateway.makePrivateSession()
 
@@ -43,6 +41,12 @@ actor OfficialReaderSpeechWebsite {
         configURL = Self.parseConfigurationURL(configurationURL)
         self.transport = transport
     }
+
+    static func isConfigured() -> Bool { false }
+
+    static let unavailableInSelfBuiltMessage = String(
+        localized: "官方听书服务已移除。请使用系统语音或已配置的自定义语音。"
+    )
 
     private static func parseConfigurationURL(_ value: String?) -> URL? {
         guard let value,

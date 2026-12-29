@@ -295,25 +295,8 @@ final class LegadoRuleAnalyzer {
         let separators: String  // joined form, stable ordering
     }
 
-    /// Flush all caches. Call after processing a large batch to release memory.
-    func flushCaches() {
-        splitRuleCache.removeAll(keepingCapacity: false)
-        splitRuleCacheAccessStamps.removeAll(keepingCapacity: false)
-        splitRuleCacheAccessClock = 0
-        cssRuleCache.removeAll(keepingCapacity: false)
-        replaceRuleCache.removeAll(keepingCapacity: false)
-        xpathCache.removeAll(keepingCapacity: false)
-        cssResultCache.removeAll(keepingCapacity: false)
-        segmentCache.removeAll(keepingCapacity: false)
-        regexCache.removeAll(keepingCapacity: false)
-        javaGetterSourceRuleCache.removeAll(keepingCapacity: false)
-        putGetVariables.removeAll(keepingCapacity: false)
-        putGetVariableAccessStamps.removeAll(keepingCapacity: false)
-        putGetVariableAccessClock = 0
-    }
-
     /// Clears declarative @put values for one Android-like variable scope.
-    /// This is intentionally narrower than flushCaches(): a refreshed TOC
+    /// Parser caches stay reusable: a refreshed TOC
     /// chapter gets a new variable map, while parser caches remain reusable.
     func resetPutGetVariableScope(sourceKey: String) {
         let normalizedSourceKey = sourceKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -606,37 +589,6 @@ final class LegadoRuleAnalyzer {
             }
         }
         return currentNodes
-    }
-
-    /// Evaluates one `||` fallback candidate using Android Legado's rule
-    /// operators. `&&` concatenates independent branches, `%%` interleaves
-    /// branch results, and regex node rules retain their special sequential
-    /// `pattern&&field` traversal.
-    private func evaluateNodeCandidate(
-        _ candidate: String,
-        rootNode: LegadoRuleNode,
-        params: LegadoRuntimeParams,
-        parsingContext: LegadoRuleParsingContext
-    ) throws -> [LegadoRuleNode] {
-        // Android reserves `&&` inside a regex node (`:pattern&&field`) for
-        // match-to-field traversal. It is not the ordinary parallel operator,
-        // so keep this special form on the existing traversal adapter.
-        let trimmedCandidate = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedCandidate.hasPrefix(":") && trimmedCandidate.contains("&&") {
-            return try evaluateNodeAtom(
-                candidate,
-                rootNode: rootNode,
-                params: params,
-                parsingContext: parsingContext
-            )
-        }
-        let expression = ruleParser.parse(candidate, context: parsingContext)
-        return try evaluateNodeExpression(
-            expression,
-            rootNode: rootNode,
-            params: params,
-            parsingContext: parsingContext
-        )
     }
 
     private func evaluateNodeExpression(
@@ -2436,6 +2388,33 @@ final class LegadoRuleAnalyzer {
         return lines.joined(separator: " ")
     }
 
+    private static let legadoWrappedScriptCache: NSCache<JSRuntime.ScriptCacheKey, JSRuntime.ScriptCacheKey> = {
+        let cache = NSCache<JSRuntime.ScriptCacheKey, JSRuntime.ScriptCacheKey>()
+        cache.countLimit = 32
+        cache.totalCostLimit = 8 * 1_024 * 1_024
+        return cache
+    }()
+
+    private func cachedLegadoWrappedScript(
+        body: String,
+        executionContext: LegadoJavaExecutionContext,
+        usesSharedJSLib: Bool
+    ) -> String {
+        let cacheKey = JSRuntime.ScriptCacheKey("\(executionContext.rawValue)|\(usesSharedJSLib ? "1" : "0")|\(body)")
+        if let cached = Self.legadoWrappedScriptCache.object(forKey: cacheKey) {
+            return cached.text
+        }
+        let executable = makeLegadoExecutable(
+            body: body,
+            dictionary: [:],
+            executionContext: executionContext,
+            usesSharedJSLib: usesSharedJSLib
+        )
+        let wrapped = JSRuntime.ScriptCacheKey("@js:\nreturn \(executable)")
+        Self.legadoWrappedScriptCache.setObject(wrapped, forKey: cacheKey, cost: wrapped.text.utf8.count)
+        return wrapped.text
+    }
+
     private func makeLegadoExecutable(
         body: String,
         dictionary: [String: Any],
@@ -2585,7 +2564,9 @@ final class LegadoRuleAnalyzer {
         executionContext: LegadoJavaExecutionContext = .analyzeRule,
         useSharedJSLibRealm: Bool = true,
         refreshTocURL: ((String, String, [String: String]) -> String?)? = nil,
-        javaGetResponse: (([String: String]) throws -> [String: Any])? = nil
+        javaGetResponse: (([String: String]) throws -> [String: Any])? = nil,
+        javaWebSocket: ((String) throws -> String)? = nil,
+        javaSetResponseBase64: ((String, String?) throws -> Void)? = nil
     ) throws -> Any {
         let prepared = prepareLegadoEvaluation(
             script: rawScript,
@@ -2596,11 +2577,10 @@ final class LegadoRuleAnalyzer {
         let body = prepared.body
         let dictionary = prepared.dictionary
         let evaluationState = prepared.evaluationState
-        let executable = makeLegadoExecutable(
+        let wrappedScript = cachedLegadoWrappedScript(
             body: body,
-            dictionary: dictionary,
             executionContext: executionContext,
-            usesSharedJSLib: !(params.config["jsLib"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            usesSharedJSLib: (params.config["jsLib"] as? String).map { !JSRuntime.isBlank($0) } ?? false
         )
         let javascriptResult: Any? = {
             // Only a direct result.split(...) call requires Rhino's native
@@ -2643,7 +2623,7 @@ final class LegadoRuleAnalyzer {
             return result
         }()
         let output = try javaScriptRuntime.evaluateSync(
-            script: "@js:\nreturn \(executable)",
+            script: wrappedScript,
             config: params.config,
             params: dictionary,
             result: (javascriptResult != nil && !(javascriptResult is NSNull))
@@ -2756,6 +2736,8 @@ final class LegadoRuleAnalyzer {
                     try self.evaluateSourceLogin(from: params)
                 },
                 javaGetResponse: javaGetResponse,
+                javaWebSocket: javaWebSocket,
+                javaSetResponseBase64: javaSetResponseBase64,
                 batchContext: params.extras["batchContext"] as? BatchContentContext
             ),
             useSharedJSLibRealm: useSharedJSLibRealm
@@ -2792,7 +2774,7 @@ final class LegadoRuleAnalyzer {
     /// `source.login` wrapper puts back the globals this evaluation rebinds.
     /// The stored loginUrl is used: Rhino's NativeBaseSource ignores a rule
     /// assigning `source.loginUrl`.
-    func evaluateSourceLogin(from params: LegadoRuntimeParams) throws {
+    func evaluateSourceLogin(from params: LegadoRuntimeParams, formResult: [String: String]? = nil) throws {
         guard let loginJs = try Self.androidLoginJs(params.source.loginUrl),
               !loginJs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return
@@ -2839,7 +2821,7 @@ final class LegadoRuleAnalyzer {
         )
         _ = try evaluateLegadoJS(
             script: script,
-            result: nil,
+            result: formResult,
             params: loginParams,
             executionContext: .baseSource
         )
@@ -5370,73 +5352,6 @@ final class LegadoRuleAnalyzer {
         return "last() - \(abs(index) - 1)"
     }
 
-    private struct CSSSelectorToken {
-        let value: String
-        let directChild: Bool
-    }
-
-    private func tokenizeCSSSelector(_ selector: String) -> [CSSSelectorToken] {
-        var tokens: [CSSSelectorToken] = []
-        var buffer = ""
-        var bracketDepth = 0
-        var parenDepth = 0
-        var quote: Character?
-        var nextIsDirectChild = false
-
-        func flush() {
-            let value = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !value.isEmpty {
-                tokens.append(CSSSelectorToken(value: value, directChild: nextIsDirectChild))
-                nextIsDirectChild = false
-            }
-            buffer = ""
-        }
-
-        for ch in selector {
-            if let currentQuote = quote {
-                buffer.append(ch)
-                if ch == currentQuote {
-                    quote = nil
-                }
-                continue
-            }
-
-            if ch == "\"" || ch == "'" {
-                quote = ch
-                buffer.append(ch)
-                continue
-            }
-
-            switch ch {
-            case "[":
-                bracketDepth += 1
-                buffer.append(ch)
-            case "]":
-                bracketDepth = max(0, bracketDepth - 1)
-                buffer.append(ch)
-            case "(":
-                parenDepth += 1
-                buffer.append(ch)
-            case ")":
-                parenDepth = max(0, parenDepth - 1)
-                buffer.append(ch)
-            case ">" where bracketDepth == 0 && parenDepth == 0:
-                flush()
-                nextIsDirectChild = true
-            case " ", "\n", "\t", "\r":
-                if bracketDepth == 0 && parenDepth == 0 {
-                    flush()
-                } else {
-                    buffer.append(ch)
-                }
-            default:
-                buffer.append(ch)
-            }
-        }
-        flush()
-        return tokens
-    }
-
     private func extractJQueryPseudos(from rawToken: String) -> (baseToken: String, predicates: [String]) {
         var base = ""
         var predicates: [String] = []
@@ -5723,103 +5638,6 @@ final class LegadoRuleAnalyzer {
         return "concat(\(parts.joined(separator: #", "\"'\", "#)))"
     }
 
-    private func extractPutAnnotations(from rule: String) -> [PutAnnotation] {
-        var annotations: [PutAnnotation] = []
-        var searchStart = rule.startIndex
-        while searchStart < rule.endIndex,
-              let range = rule.range(of: "@put:{", range: searchStart..<rule.endIndex) {
-            let afterBrace = range.upperBound
-            guard let closeBrace = closingBalancedBrace(in: rule, from: afterBrace) else { break }
-            let body = String(rule[afterBrace..<closeBrace]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if let map = putAnnotationMap(from: body) {
-                for (key, value) in map where !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    annotations.append(PutAnnotation(key: key.trimmingCharacters(in: .whitespacesAndNewlines), presetValue: value))
-                }
-            } else if let colonIndex = body.firstIndex(of: ":") {
-                let key = String(body[..<colonIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let value = String(body[body.index(after: colonIndex)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !key.isEmpty {
-                    annotations.append(PutAnnotation(key: unquotedPutKey(key), presetValue: value))
-                }
-            } else {
-                if !body.isEmpty {
-                    annotations.append(PutAnnotation(key: unquotedPutKey(body), presetValue: nil))
-                }
-            }
-            searchStart = rule.index(after: closeBrace)
-        }
-        return annotations
-    }
-
-    private func putAnnotationMap(from body: String) -> [String: String]? {
-        let objectText = "{\(body)}"
-        guard let data = objectText.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        return object.reduce(into: [String: String]()) { partial, entry in
-            partial[entry.key] = stringValue(entry.value)
-        }
-    }
-
-    private func unquotedPutKey(_ key: String) -> String {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.count >= 2,
-           let first = trimmed.first,
-           let last = trimmed.last,
-           (first == "\"" && last == "\"" || first == "'" && last == "'") {
-            return String(trimmed.dropFirst().dropLast())
-        }
-        return trimmed
-    }
-
-    private func removePutAnnotations(from rule: String) -> String {
-        var result = rule
-        while let range = result.range(of: "@put:{") {
-            guard let closeBrace = closingBalancedBrace(in: result, from: range.upperBound) else {
-                break
-            }
-            let fullRange = range.lowerBound...closeBrace
-            result.removeSubrange(fullRange)
-        }
-        return result
-    }
-
-    private func closingBalancedBrace(in text: String, from bodyStart: String.Index) -> String.Index? {
-        var index = bodyStart
-        var depth = 0
-        var quote: Character?
-        var escaped = false
-
-        while index < text.endIndex {
-            let ch = text[index]
-            if let currentQuote = quote {
-                if escaped {
-                    escaped = false
-                } else if ch == "\\" {
-                    escaped = true
-                } else if ch == currentQuote {
-                    quote = nil
-                }
-                index = text.index(after: index)
-                continue
-            }
-
-            if ch == "\"" || ch == "'" || ch == "`" {
-                quote = ch
-            } else if ch == "{" {
-                depth += 1
-            } else if ch == "}" {
-                if depth == 0 {
-                    return index
-                }
-                depth -= 1
-            }
-            index = text.index(after: index)
-        }
-        return nil
-    }
-
     private func resolvedPutAnnotationValue(
         _ annotation: PutAnnotation,
         fallbackValue: String?,
@@ -5996,22 +5814,6 @@ final class LegadoRuleAnalyzer {
             return false
         }
         return parts.dropLast().contains { !$0.isEmpty }
-    }
-
-    private func splitTopLevelRule(_ rule: String) -> (parts: [String], operator: String?) {
-        let operators = ["&&", "||", "%%"]
-        var state = LegadoRuleScanState()
-        var index = rule.startIndex
-        while index < rule.endIndex {
-            if state.canSplit,
-               let matched = operators.first(where: { rule[index...].hasPrefix($0) }) {
-                let parts = splitRule(rule, separators: [matched])
-                return (parts.isEmpty ? [rule] : parts, matched)
-            }
-            state.consume(rule[index])
-            index = rule.index(after: index)
-        }
-        return ([rule], nil)
     }
 
     private func interleaveRuleResults<T>(_ groups: [[T]]) -> [T] {
@@ -6774,294 +6576,11 @@ final class LegadoRuleAnalyzer {
         return stringValue(value)
     }
 
-    private func extractPutKey(from output: String) -> String? {
-        guard output.hasPrefix("put:{"), output.hasSuffix("}") else { return nil }
-        let body = String(output.dropFirst(5).dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
-        if let colonIndex = body.firstIndex(of: ":") {
-            return String(body[..<colonIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return body
-    }
-
-    private func splitFallbackRule(_ rule: String) -> [String] {
-        if rule.lowercased().hasPrefix("@js:") {
-            let javaScriptRuleStart = rule.index(rule.startIndex, offsetBy: 4)
-            guard let separatorRange = firstInlineRuleFallbackSeparator(in: rule, from: javaScriptRuleStart) else {
-                return [rule]
-            }
-            let primary = "@js:\(String(rule[javaScriptRuleStart..<separatorRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines))"
-            let fallback = String(rule[separatorRange.upperBound...])
-            return [primary] + splitRule(fallback, separators: ["||"])
-        }
-        if rule.lowercased().hasPrefix("<js>"),
-           let closeRange = rule.range(of: "</js>", options: [.caseInsensitive]) {
-            guard let separatorRange = firstInlineRuleFallbackSeparator(in: rule, from: closeRange.upperBound) else {
-                return [rule]
-            }
-            let primary = String(rule[..<separatorRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let fallback = String(rule[separatorRange.upperBound...])
-            return [primary] + splitRule(fallback, separators: ["||"])
-        }
-        return splitRule(rule, separators: ["||"])
-    }
-
-    private func evaluateSequentialRule(
-        _ rule: String,
-        node: LegadoRuleNode,
-        params: LegadoRuntimeParams,
-        preferHTML: Bool,
-        state: LegadoRuleEvaluationState? = nil,
-        parsingContext: LegadoRuleParsingContext? = nil
-    ) throws -> [String]? {
-        guard let parts = sequentialRuleParts(from: rule) else {
-            return nil
-        }
-        var values: [String] = []
-        var currentNode = state.map {
-            LegadoRuleNode(
-                value: $0.result,
-                baseURL: $0.baseURL,
-                redirectURL: $0.redirectURL,
-                index: node.index
-            )
-        } ?? node
-
-        for part in parts {
-            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
-                continue
-            }
-            let previousResult = state.map { stringValue($0.result) } ?? values.joined(separator: "\n")
-            if isJavaScriptRule(trimmed) {
-                let expanded = try expandInlineJS(
-                    in: trimmed,
-                    node: currentNode,
-                    params: params,
-                    preferHTML: preferHTML,
-                    state: state
-                )
-                let output = try evaluateLegadoJS(
-                    script: expanded.value,
-                    result: previousResult,
-                    params: params,
-                    state: state
-                )
-                let text = stringValue(output).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !text.isEmpty || previousResult.isEmpty {
-                    values = text.isEmpty ? [] : [text]
-                }
-            } else {
-                values = try evaluateSequentialSourcePart(
-                    trimmed,
-                    node: currentNode,
-                    params: params,
-                    preferHTML: preferHTML,
-                    state: state,
-                    parsingContext: parsingContext
-                )
-            }
-            if let state {
-                state.setResult(values.count == 1 ? values[0] : values)
-                currentNode = LegadoRuleNode(
-                    value: state.result,
-                    baseURL: state.baseURL,
-                    redirectURL: state.redirectURL,
-                    index: node.index
-                )
-                continue
-            }
-            currentNode = LegadoRuleNode(
-                value: values.joined(separator: "\n"),
-                baseURL: currentNode.baseURL,
-                redirectURL: currentNode.redirectURL,
-                index: currentNode.index
-            )
-        }
-
-        return values
-    }
-
-    private func evaluateSequentialSourcePart(
-        _ rule: String,
-        node: LegadoRuleNode,
-        params: LegadoRuntimeParams,
-        preferHTML: Bool,
-        state: LegadoRuleEvaluationState? = nil,
-        parsingContext: LegadoRuleParsingContext? = nil
-    ) throws -> [String] {
-        for candidate in splitFallbackRule(rule) {
-            let expanded = try expandInlineJS(
-                in: candidate,
-                node: node,
-                params: params,
-                preferHTML: preferHTML,
-                state: state
-            )
-            let combination = splitTopLevelRule(expanded.value)
-            let values: [String]
-            switch combination.operator {
-            case "&&":
-                values = try combination.parts.flatMap { part in
-                    try evaluateSingleRule(
-                        part,
-                        node: node,
-                        params: params,
-                        preferHTML: preferHTML,
-                        state: state,
-                        parsingContext: parsingContext
-                    )
-                }
-            case "%%":
-                let groups = try combination.parts.map { part in
-                    try evaluateSingleRule(
-                        part,
-                        node: node,
-                        params: params,
-                        preferHTML: preferHTML,
-                        state: state,
-                        parsingContext: parsingContext
-                    )
-                }
-                switch parsingContext?.backend {
-                case .jsonPath:
-                    values = interleaveJSONPathRuleResults(groups)
-                case .jsoup:
-                    values = interleaveJSoupRuleResults(groups)
-                default:
-                    values = interleaveRuleResults(groups)
-                }
-            default:
-                values = try evaluateSingleRule(
-                    expanded.value,
-                    node: node,
-                    params: params,
-                    preferHTML: preferHTML,
-                    state: state,
-                    parsingContext: parsingContext
-                )
-            }
-            var normalizedValues = values
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            if normalizedValues.isEmpty, expanded.didExpand {
-                normalizedValues = [expanded.value]
-            }
-            if !normalizedValues.isEmpty {
-                return normalizedValues
-            }
-        }
-        return []
-    }
-
-    private func sequentialRuleParts(from rule: String) -> [String]? {
-        if let inlineParts = inlineJavaScriptSequentialRuleParts(from: rule) {
-            return inlineParts
-        }
-        guard rule.rangeOfCharacter(from: .newlines) != nil else {
-            return nil
-        }
-        let lines = rule.components(separatedBy: .newlines)
-        var parts: [String] = []
-        var currentLines: [String] = []
-        var currentIsJavaScript = false
-
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if currentLines.isEmpty {
-                currentLines = [line]
-                currentIsJavaScript = isJavaScriptRule(trimmed)
-                continue
-            }
-            if !currentIsJavaScript, sequentialRuleLineStartsNewPart(trimmed) {
-                parts.append(currentLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
-                currentLines = [line]
-                currentIsJavaScript = isJavaScriptRule(trimmed)
-            } else {
-                currentLines.append(line)
-            }
-        }
-        if !currentLines.isEmpty {
-            parts.append(currentLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        let normalizedParts = parts.filter { !$0.isEmpty }
-        return normalizedParts.count > 1 ? normalizedParts : nil
-    }
-
-    private func inlineJavaScriptSequentialRuleParts(from rule: String) -> [String]? {
-        var state = LegadoRuleScanState()
-        var index = rule.startIndex
-
-        while index < rule.endIndex {
-            let suffix = rule[index...]
-            if state.canSplit,
-               suffix.prefix(4).lowercased() == "@js:" {
-                let prefix = String(rule[..<index]).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !prefix.isEmpty else {
-                    return nil
-                }
-                return [
-                    prefix,
-                    String(suffix).trimmingCharacters(in: .whitespacesAndNewlines)
-                ]
-            }
-            if state.canSplit,
-               suffix.prefix(4).lowercased() == "<js>" {
-                let prefix = String(rule[..<index]).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !prefix.isEmpty,
-                      let closeRange = rule.range(
-                          of: "</js>",
-                          options: [.caseInsensitive],
-                          range: index..<rule.endIndex
-                      ) else {
-                    return nil
-                }
-                let scriptEnd = closeRange.upperBound
-                let script = String(rule[index..<scriptEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let remainder = String(rule[scriptEnd...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                return [prefix, script] + (remainder.isEmpty ? [] : [remainder])
-            }
-            state.consume(rule[index])
-            index = rule.index(after: index)
-        }
-
-        return nil
-    }
-
-    private func sequentialRuleLineStartsNewPart(_ trimmed: String) -> Bool {
-        guard !trimmed.isEmpty else {
-            return false
-        }
-        let lowered = trimmed.lowercased()
-        return isInlineLegadoRule(trimmed)
-            || lowered.hasPrefix("xpath:")
-            || lowered.hasPrefix("css:")
-            || lowered.hasPrefix("json:")
-            || lowered.hasPrefix("<js>")
-            || lowered.hasPrefix("js\n")
-    }
-
     private func isJavaScriptRule(_ rule: String) -> Bool {
         let lowered = rule.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return lowered.hasPrefix("@js:")
             || (lowered.hasPrefix("<js>") && lowered.hasSuffix("</js>"))
             || (lowered.hasPrefix("js\n") && lowered.hasSuffix("\n/js"))
-    }
-
-    private func firstInlineRuleFallbackSeparator(in rule: String, from start: String.Index) -> Range<String.Index>? {
-        var state = LegadoRuleScanState()
-        var index = start
-        while index < rule.endIndex {
-            if state.canSplit, rule[index...].hasPrefix("||") {
-                let separatorEnd = rule.index(index, offsetBy: 2)
-                let suffix = String(rule[separatorEnd...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if isInlineLegadoRule(suffix) {
-                    return index..<separatorEnd
-                }
-            }
-            state.consume(rule[index])
-            index = rule.index(after: index)
-        }
-        return nil
     }
 
     private func splitRule(_ rule: String, separators: [String]) -> [String] {
@@ -7075,17 +6594,6 @@ final class LegadoRuleAnalyzer {
         let final = parts.isEmpty ? [rule] : parts
         storeSplitRule(final, for: key)
         return final
-    }
-
-    private func splitNodeTraversalRule(_ rule: String) -> [String] {
-        let parts = splitRule(rule, separators: ["&&"])
-        guard parts.count == 1,
-              rule.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(":"),
-              rule.contains("&&") else {
-            return parts
-        }
-        let fallbackParts = splitRegexNodeTraversalRule(rule)
-        return fallbackParts.count > 1 ? fallbackParts : parts
     }
 
     private func splitRegexNodeTraversalRule(_ rule: String) -> [String] {
@@ -7184,10 +6692,6 @@ final class LegadoRuleAnalyzer {
         let result = (rule: base, replaceRule: LegadoReplaceRule(pattern: regex, replacement: replacement, replaceFirst: replaceFirst))
         cacheSet(result, for: rule, in: &replaceRuleCache)
         return result
-    }
-
-    private func splitKeepingEmpty(_ rule: String, separator: String) -> [String] {
-        splitRuleSegments(rule, separators: [separator], keepEmpty: true)
     }
 
     private func splitRuleSegments(_ rule: String, separators: [String], keepEmpty: Bool) -> [String] {
@@ -7548,7 +7052,7 @@ final class LegadoRuleAnalyzer {
         (function(__legadoBindings, __legadoPublicGlobal) {
           var __legadoPublicNames = [
             "key", "page", "index", "baseUrl", "book", "chapter", "chapters", "filters", "title",
-            "content", "src", "rssArticle", "nextChapterUrl", "speakText", "speakSpeed", "source", "requestInfo",
+            "content", "src", "rssArticle", "nextChapterUrl", "speakText", "speakSpeed", "voice", "source", "requestInfo",
             "responseUrl", "responseURL", "redirectUrl", "redirectURL", "queryInfo", "cookie", "cache",
             "java", "__legadoContentWasSet", "__legadoInitialResult",
             "__normalizeAndroidLegacyJSLib", "__promoteAndroidLegacyJSLibLexicals"
@@ -7613,6 +7117,9 @@ final class LegadoRuleAnalyzer {
         var speakSpeed = (__legadoRuntimeParams.speakSpeed !== undefined && __legadoRuntimeParams.speakSpeed !== null && isFinite(Number(__legadoRuntimeParams.speakSpeed)))
           ? Number(__legadoRuntimeParams.speakSpeed)
           : 10;
+        var voice = (__legadoRuntimeParams.voice !== undefined && __legadoRuntimeParams.voice !== null)
+          ? String(__legadoRuntimeParams.voice)
+          : "";
         if (Array.prototype.toArray === undefined) {
           Object.defineProperty(Array.prototype, "toArray", {
             value: function() { return this.slice(); },
@@ -11851,6 +11358,11 @@ final class LegadoRuleAnalyzer {
             if (u) _nativeOpenUrl(u, "image/*");
             return u;
           },
+          __browserUserAgent: function(value) {
+            if (!value) return "";
+            if (typeof value === "string") return value;
+            return String(value.userAgent || value.ua || "");
+          },
           showBrowser: function(url, html, js, options) {
             var u = String(url || "");
             if (u) u = __absoluteLegadoURL(u);
@@ -11862,24 +11374,24 @@ final class LegadoRuleAnalyzer {
             );
             return u || "";
           },
-          startBrowser: function(url, title) {
+          startBrowser: function(url, title, userAgent) {
             var u = __absoluteLegadoURL(url);
-            if (u) _nativeStartBrowser(u, String(title || ""));
+            if (u) _nativeStartBrowser(u, String(title || ""), this.__browserUserAgent(userAgent));
             return u;
           },
-          startBrowserDp: function(url, title) {
+          startBrowserDp: function(url, title, userAgent) {
             var u = __absoluteLegadoURL(url);
-            if (u) _nativeStartBrowser(u, String(title || ""));
+            if (u) _nativeStartBrowser(u, String(title || ""), this.__browserUserAgent(userAgent));
             return u;
           },
-          showReadingBrowser: function(url, title) {
+          showReadingBrowser: function(url, title, userAgent) {
             var u = __absoluteLegadoURL(url);
-            if (u) _nativeStartBrowser(u, String(title || ""));
+            if (u) _nativeStartBrowser(u, String(title || ""), this.__browserUserAgent(userAgent));
             return u;
           },
-          startBrowserAwait: function(url, title, refetchAfterSuccess) {
+          startBrowserAwait: function(url, title, refetchAfterSuccess, userAgent) {
             var u = __absoluteLegadoURL(url);
-            return __wrapLegadoResponse(_nativeStartBrowserAwait(u, String(title || ""), refetchAfterSuccess !== false));
+            return __wrapLegadoResponse(_nativeStartBrowserAwait(u, String(title || ""), refetchAfterSuccess !== false, this.__browserUserAgent(userAgent)));
           },
           getVerificationCode: function(imageUrl) {
             var u = __absoluteLegadoURL(imageUrl);
@@ -12382,6 +11894,7 @@ final class LegadoRuleAnalyzer {
           get nextChapterUrl() { return nextChapterUrl; }, set nextChapterUrl(value) { nextChapterUrl = value; },
           get speakText() { return speakText; }, set speakText(value) { speakText = value; },
           get speakSpeed() { return speakSpeed; }, set speakSpeed(value) { speakSpeed = value; },
+          get voice() { return voice; }, set voice(value) { voice = value; },
           get source() { return source; }, set source(value) { source = value; },
           get infoMap() { return infoMap; }, set infoMap(value) { infoMap = value; },
           get __exploreState() { return __exploreState; }, set __exploreState(value) { __exploreState = value; },
@@ -12421,6 +11934,7 @@ final class LegadoRuleAnalyzer {
           __legadoGlobal.baseUrl = baseUrl;
           __legadoGlobal.speakText = speakText;
           __legadoGlobal.speakSpeed = speakSpeed;
+          __legadoGlobal.voice = voice;
           if (typeof __legadoGlobal.__legadoBeginJSLibEvaluation !== "function") {
             __legadoGlobal.__legadoBeginJSLibEvaluation = function() {
               var keys = Object.getOwnPropertyNames(this);

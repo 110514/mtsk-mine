@@ -70,6 +70,35 @@ struct ReadAloudStartPlan: Equatable, Sendable {
     let resume: ReadAloudProgressEntry?
 }
 
+/// 听书恢复位置与当前阅读位置冲突时的处理结果。在线与本地阅读器共用同一套规则。
+enum ReadAloudPositionChoiceOutcome: Equatable, Sendable {
+    /// 按存储的听书进度继续（或本就没有冲突）。
+    case proceedStored
+    /// 弹选择卡让用户决定继续听还是从阅读位置听。
+    case ask
+    /// 改从当前阅读位置开始。
+    case startFromCurrent
+}
+
+enum ReadAloudPositionChoiceResolver {
+    /// 纯函数：只依赖启动计划、候选恢复进度、是否需要询问以及用户偏好。
+    /// `needsChoice` 由调用方用 `ReadAloudReadingPosition.needsChoice` 计算后传入。
+    static func outcome(
+        plan: ReadAloudStartPlan,
+        candidateResume: ReadAloudProgressEntry?,
+        needsChoice: Bool,
+        preference: ReadAloudPositionPreference
+    ) -> ReadAloudPositionChoiceOutcome {
+        guard plan.decision == .resumeStored || plan.decision == .resumePaused,
+              candidateResume != nil, needsChoice else { return .proceedStored }
+        switch preference {
+        case .ask: return .ask
+        case .lastListened: return .proceedStored
+        case .currentReading: return .startFromCurrent
+        }
+    }
+}
+
 /// 启动请求票据：代次 + 请求时的 bookID，用于丢弃过期异步结果（P1 stale-result）。
 struct ReadAloudStartTicket: Equatable, Sendable {
     let generation: UInt64

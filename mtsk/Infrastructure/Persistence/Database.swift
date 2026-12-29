@@ -48,11 +48,14 @@ actor Database {
     private static let readAloudAnchorMigrationID = "009_read_aloud_anchor_text"
     private static let bookshelfCatalogSummaryMigrationID = "010_bookshelf_catalog_summary"
     private static let bookAnnotationsMigrationID = "015_book_annotations"
+    private static let bookmarkAnchorMigrationID = "017_bookmark_content_anchor"
     /// 阅读统计 PR2：只加新表，记每天每本书每种媒介的阅读秒数。
     private static let readingDailyStatsMigrationID = "016_reading_daily_stats"
+    /// 推荐画像本地分类：只加新表，键为归一化书名+作者，老数据无分类时回退候选池反查。
+    private static let bookCategoryMigrationID = "018_book_category"
 
-    private let dbPointer: OpaquePointer?
-    private let unavailableMessage: String?
+    private var dbPointer: OpaquePointer?
+    private var unavailableMessage: String?
 
     init(filename: String = "mtsk.sqlite") {
         let url = Self.databaseURL(filename: filename)
@@ -89,12 +92,21 @@ actor Database {
         sqlite3_close(dbPointer)
     }
 
+    /// 全量重置先关闭数据库，防止旧连接在本地文件删除后继续写入。
+    func closeForAppReset() {
+        guard let pointer = dbPointer else { return }
+        sqlite3_exec(pointer, "PRAGMA wal_checkpoint(TRUNCATE);", nil, nil, nil)
+        sqlite3_close(pointer)
+        dbPointer = nil
+        unavailableMessage = "database closed for app reset"
+    }
+
     func execute(_ sql: String, bindings: [SQLiteValue] = []) throws {
         guard let dbPointer else {
             throw ReaderError.storageFailure(unavailableMessage ?? "database unavailable")
         }
 
-        try execute(SQLiteStatement(sql, bindings: bindings), dbPointer: dbPointer)
+        try Self.execute(SQLiteStatement(sql, bindings: bindings), dbPointer: dbPointer)
     }
 
     func executeTransaction(_ statements: [SQLiteStatement]) throws {
@@ -105,7 +117,7 @@ actor Database {
 
         try Self.withTransaction(dbPointer: dbPointer) {
             for statement in statements {
-                try execute(statement, dbPointer: dbPointer)
+                try Self.execute(statement, dbPointer: dbPointer)
             }
         }
     }
@@ -123,42 +135,21 @@ actor Database {
             throw ReaderError.storageFailure(unavailableMessage ?? "database unavailable")
         }
 
-        let statement = try Self.prepare(sql, dbPointer: dbPointer)
-        defer { sqlite3_finalize(statement) }
-        try Self.bind(bindings, to: statement)
+        return try Self.queryRows(SQLiteStatement(sql, bindings: bindings), dbPointer: dbPointer)
+    }
 
-        var rows: [[String: SQLiteValue]] = []
-        var stepResult = sqlite3_step(statement)
-        while stepResult == SQLITE_ROW {
-            var row: [String: SQLiteValue] = [:]
-            for index in 0 ..< sqlite3_column_count(statement) {
-                let name = String(cString: sqlite3_column_name(statement, index))
-                switch sqlite3_column_type(statement, index) {
-                case SQLITE_INTEGER:
-                    row[name] = .integer(sqlite3_column_int64(statement, index))
-                case SQLITE_FLOAT:
-                    row[name] = .double(sqlite3_column_double(statement, index))
-                case SQLITE_TEXT:
-                    if let text = sqlite3_column_text(statement, index) {
-                        row[name] = .text(String(cString: text))
-                    } else {
-                        row[name] = .null
-                    }
-                case SQLITE_BLOB:
-                    let bytes = sqlite3_column_blob(statement, index)
-                    let count = Int(sqlite3_column_bytes(statement, index))
-                    row[name] = .blob(bytes.map { Data(bytes: $0, count: count) } ?? Data())
-                default:
-                    row[name] = .null
-                }
-            }
-            rows.append(row)
-            stepResult = sqlite3_step(statement)
+    func hasAppliedMigration(_ id: String) throws -> Bool {
+        guard let dbPointer else {
+            throw ReaderError.storageFailure(unavailableMessage ?? "database unavailable")
         }
-        guard stepResult == SQLITE_DONE else {
-            throw ReaderError.storageFailure(lastErrorMessage(dbPointer))
-        }
-        return rows
+        return try Self.migrationApplied(id, dbPointer: dbPointer)
+    }
+
+    func markMigrationApplied(_ id: String) throws {
+        try execute(
+            "INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES (?, ?);",
+            bindings: [.text(id), .double(Date().timeIntervalSince1970)]
+        )
     }
 
     /// Guarded immediate transaction for transient source-switch replacement.
@@ -341,20 +332,19 @@ actor Database {
         _ command: SQLiteStatement,
         dbPointer: OpaquePointer
     ) throws -> [[String: SQLiteValue]] {
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(dbPointer, command.sql, -1, &statement, nil) == SQLITE_OK,
-              let statement else {
-            throw ReaderError.storageFailure(String(cString: sqlite3_errmsg(dbPointer)))
-        }
+        let statement = try prepare(command.sql, dbPointer: dbPointer)
         defer { sqlite3_finalize(statement) }
         try bind(command.bindings, to: statement)
 
         var rows: [[String: SQLiteValue]] = []
         var stepResult = sqlite3_step(statement)
+        if stepResult == SQLITE_DONE { return [] }
+        // 同一结果集的列名只需从 SQLite 转换一次。
+        let names = (0..<sqlite3_column_count(statement)).map { String(cString: sqlite3_column_name(statement, $0)) }
         while stepResult == SQLITE_ROW {
-            var row: [String: SQLiteValue] = [:]
-            for index in 0 ..< sqlite3_column_count(statement) {
-                let name = String(cString: sqlite3_column_name(statement, index))
+            var row = Dictionary<String, SQLiteValue>(minimumCapacity: names.count)
+            for (offset, name) in names.enumerated() {
+                let index = Int32(offset)
                 switch sqlite3_column_type(statement, index) {
                 case SQLITE_INTEGER:
                     row[name] = .integer(sqlite3_column_int64(statement, index))
@@ -610,6 +600,62 @@ actor Database {
                     dbPointer: dbPointer
                 )
             }
+
+            if try migrationApplied(bookCategoryMigrationID, dbPointer: dbPointer) == false {
+                try createBookCategoryTable(dbPointer: dbPointer)
+                try execute(
+                    "INSERT INTO schema_migrations (id, applied_at) VALUES ('\(bookCategoryMigrationID)', \(Date().timeIntervalSince1970));",
+                    dbPointer: dbPointer
+                )
+            }
+
+            // 新装和升级共用外层事务。旧书签保留 -1，首次打开时回填内容坐标。
+            if try migrationApplied(bookmarkAnchorMigrationID, dbPointer: dbPointer) == false {
+                try ensureColumnExists(
+                    dbPointer: dbPointer,
+                    table: "bookmarks",
+                    column: "utf16_offset",
+                    definition: "INTEGER NOT NULL DEFAULT -1"
+                )
+                try ensureColumnExists(
+                    dbPointer: dbPointer,
+                    table: "bookmarks",
+                    column: "anchor_quote",
+                    definition: "TEXT NOT NULL DEFAULT ''"
+                )
+                try ensureColumnExists(
+                    dbPointer: dbPointer,
+                    table: "bookmarks",
+                    column: "anchor_prefix",
+                    definition: "TEXT NOT NULL DEFAULT ''"
+                )
+                try ensureColumnExists(
+                    dbPointer: dbPointer,
+                    table: "bookmarks",
+                    column: "anchor_suffix",
+                    definition: "TEXT NOT NULL DEFAULT ''"
+                )
+                // 已锚定的书签按 (book, chapter, offset) 唯一；未锚定的旧记录不参与该约束。
+                try execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_bookmarks_anchor
+                    ON bookmarks(book_id, chapter_url, utf16_offset)
+                    WHERE utf16_offset >= 0;
+                    """,
+                    dbPointer: dbPointer
+                )
+                try execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_bookmarks_chapter_page
+                    ON bookmarks(book_id, chapter_url, page_index);
+                    """,
+                    dbPointer: dbPointer
+                )
+                try execute(
+                    "INSERT INTO schema_migrations (id, applied_at) VALUES ('\(bookmarkAnchorMigrationID)', \(Date().timeIntervalSince1970));",
+                    dbPointer: dbPointer
+                )
+            }
         }
     }
 
@@ -731,6 +777,19 @@ actor Database {
             """
             CREATE INDEX IF NOT EXISTS idx_book_annotations_book_updated
             ON book_annotations(book_id, chapter_index ASC, utf16_location ASC, updated_at DESC);
+            """,
+            dbPointer: dbPointer
+        )
+    }
+
+    private static func createBookCategoryTable(dbPointer: OpaquePointer) throws {
+        try execute(
+            """
+            CREATE TABLE IF NOT EXISTS book_category (
+                book_key TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            );
             """,
             dbPointer: dbPointer
         )
@@ -1006,6 +1065,7 @@ actor Database {
         )
 
         try createBookAnnotationsTable(dbPointer: dbPointer)
+        try createBookCategoryTable(dbPointer: dbPointer)
 
         // Lightweight migration for existing local databases (idempotent).
         try ensureColumnExists(
@@ -1138,10 +1198,6 @@ actor Database {
         return statement
     }
 
-    private func bind(_ bindings: [SQLiteValue], to statement: OpaquePointer) throws {
-        try Self.bind(bindings, to: statement)
-    }
-
     private static func bind(_ bindings: [SQLiteValue], to statement: OpaquePointer) throws {
         for (offset, value) in bindings.enumerated() {
             let index = Int32(offset + 1)
@@ -1165,14 +1221,6 @@ actor Database {
                 throw ReaderError.storageFailure("sqlite bind failed at index \(index)")
             }
         }
-    }
-
-    private func lastErrorMessage(_ dbPointer: OpaquePointer) -> String {
-        String(cString: sqlite3_errmsg(dbPointer))
-    }
-
-    private func execute(_ command: SQLiteStatement, dbPointer: OpaquePointer) throws {
-        try Self.execute(command, dbPointer: dbPointer)
     }
 
     private static func execute(_ command: SQLiteStatement, dbPointer: OpaquePointer) throws {

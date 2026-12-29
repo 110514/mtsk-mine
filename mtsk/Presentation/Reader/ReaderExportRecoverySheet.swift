@@ -18,6 +18,7 @@ struct ReaderExportScopeSheet: View {
                 Button("导出当前章节") { onSelect(true) }
                 Button("导出整本书") { onSelect(false) }
             }
+            .appSettingsSurface()
             .navigationTitle("导出范围")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -59,6 +60,7 @@ struct ReaderExportRecoverySheet: View {
                     }
                 }
             }
+            .appSettingsSurface()
             .navigationTitle("整本导出未完成")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

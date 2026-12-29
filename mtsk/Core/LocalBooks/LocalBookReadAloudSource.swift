@@ -4,8 +4,16 @@ import SwiftSoup
 
 /// Uses the existing session's chapter transitions and UTF-16 resume coordinates.
 enum LocalBookReadAloudSource {
-    static func bookID(for book: LocalBook) -> String { "local-book::" + book.id }
-    static func isLocalBookID(_ id: String) -> Bool { id.hasPrefix("local-book::") }
+    static let bookIDPrefix = "local-book::"
+    static func bookID(for book: LocalBook) -> String { bookIDPrefix + book.id }
+    static func isLocalBookID(_ id: String) -> Bool { id.hasPrefix(bookIDPrefix) }
+
+    /// 从听书会话的 bookID 取回本地书库里的书 ID；不是本地书返回 nil。
+    static func localBookID(from readAloudBookID: String) -> String? {
+        guard isLocalBookID(readAloudBookID) else { return nil }
+        let id = String(readAloudBookID.dropFirst(bookIDPrefix.count))
+        return id.isEmpty ? nil : id
+    }
 
     static func make(book: LocalBook, pdfPageCount: Int,
                      transform: ReadAloudTextTransform) -> RepositoryReadAloudChapterSource {

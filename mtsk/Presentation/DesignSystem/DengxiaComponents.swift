@@ -21,31 +21,44 @@ extension Dengxia {
 // MARK: - 山水底
 
 /// 整页底：一整张生成的宣纸（可带远山），固定不随内容滚动。深色模式只留极淡的纹理。
+/// 传入 `fixedSize` 时不套 `GeometryReader` 与 `.ignoresSafeArea()`，供无悬浮栏发现页滑入层安全复用。
 struct DengxiaBackdrop: View {
     @Environment(\.colorScheme) private var colorScheme
     var opacity: Double = 1
+    var fixedSize: CGSize? = nil
 
     var body: some View {
-        GeometryReader { proxy in
-            ZStack {
-                InkPaper.canvas
-                Image("DengxiaLandscape")
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: proxy.size.width, height: proxy.size.height, alignment: .bottom)
-                    .clipped()
-                    .opacity(colorScheme == .dark ? 0.08 : opacity)
-                    .blendMode(colorScheme == .dark ? .screen : .normal)
+        Group {
+            if let fixedSize {
+                canvas(size: fixedSize)
+            } else {
+                GeometryReader { proxy in
+                    canvas(size: proxy.size)
+                }
+                .ignoresSafeArea()
             }
         }
-        .ignoresSafeArea()
+        .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+
+    private func canvas(size: CGSize) -> some View {
+        ZStack {
+            InkPaper.canvas
+            Image("DengxiaLandscape")
+                .resizable()
+                .scaledToFill()
+                .frame(width: size.width, height: size.height, alignment: .bottom)
+                .clipped()
+                .opacity(colorScheme == .dark ? 0.08 : opacity)
+                .blendMode(colorScheme == .dark ? .screen : .normal)
+        }
     }
 }
 
 // MARK: - 布面书
 
-/// 没有封面的书：按书名稳定取一种低饱和布面色，竖排宋体书名、细框线、底部一个陶土小点。
+/// 没有封面的书：按书名稳定取一种低饱和布面色，竖排系统字体书名、细框线、底部一个陶土小点。
 /// 同一本书永远同一个颜色。
 struct DengxiaClothCover: View {
     let title: String?
@@ -98,7 +111,7 @@ struct DengxiaClothCover: View {
                 .padding(.trailing, unit * 0.07)
             if !name.isEmpty, horizontalTitle {
                 Text(name)
-                    .dengxiaChromeSerif(size: max(9, unit * 0.15), bold: true)
+                    .dengxiaChromeTitle(size: max(9, unit * 0.15), bold: true)
                     .foregroundStyle(ink)
                     .lineLimit(3)
                     .minimumScaleFactor(0.74)
@@ -116,7 +129,7 @@ struct DengxiaClothCover: View {
                         Text(String(ch))
                     }
                 }
-                .dengxiaChromeSerif(size: glyph, bold: true)
+                .dengxiaChromeTitle(size: glyph, bold: true)
                 .foregroundStyle(ink)
                 .lineLimit(1)
                 .padding(.top, unit * 0.18)
@@ -124,7 +137,7 @@ struct DengxiaClothCover: View {
             VStack(spacing: unit * 0.04) {
                 Spacer(minLength: 0)
                 if let author, !author.isEmpty, unit >= 90 {
-                    Text("\(author)　著").dengxiaChromeSerif(size: unit * 0.065)
+                    Text("\(author)　著").dengxiaChromeTitle(size: unit * 0.065)
                         .foregroundStyle(ink.opacity(0.8)).lineLimit(1)
                 }
                 if !horizontalTitle {
@@ -166,7 +179,7 @@ struct DengxiaCover: View {
 // MARK: - 封面大卡
 
 /// 封面完整、清晰地立在纸上，带柔和投影；
-/// 右侧（或下方）是墨色宋体书名、说明、进度线和陶土色按钮。不裁封面、不压暗、不铺深色底。
+/// 右侧（或下方）是墨色系统字体书名、说明、进度线和陶土色按钮。不裁封面、不压暗、不铺深色底。
 struct DengxiaHeroCard: View {
     let sourceID: String
     let coverURL: String?
@@ -194,10 +207,15 @@ struct DengxiaHeroCard: View {
                     .foregroundStyle(Dengxia.link)
                     .lineLimit(1)
                 Text(title)
-                    .dengxiaSerif(size: 24, bold: true)
+                    .dengxiaTitle(size: 24, bold: true)
                     .foregroundStyle(InkPaper.ink)
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.75)
+                    .modifier(AppTitleSafeRange(
+                        text: title,
+                        designSize: 24,
+                        weight: .semibold,
+                        preferredLines: 2,
+                        scaleFloor: 0.75
+                    ))
                     .padding(.top, 6)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
@@ -208,7 +226,7 @@ struct DengxiaHeroCard: View {
                 }
                 if let blurb, !blurb.isEmpty {
                     Text(blurb)
-                        .dengxiaSerif(size: 13.5)
+                        .dengxiaTitle(size: 13.5)
                         .foregroundStyle(InkPaper.ink.opacity(0.75))
                         .lineSpacing(4)
                         .lineLimit(3)
@@ -259,7 +277,7 @@ struct DengxiaGlassCard: ViewModifier {
     }
 }
 
-/// 宋体大标题 + 右侧小字（「默认书架 12 本」「新书强推 ›」）。
+/// 系统字体大标题 + 右侧小字（「默认书架 12 本」「新书强推 ›」）。
 struct DengxiaHeading: View {
     let title: String
     var count: String? = nil
@@ -268,7 +286,7 @@ struct DengxiaHeading: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             HStack(spacing: 4) {
-                Text(title).dengxiaSerif(size: 21, bold: true).foregroundStyle(InkPaper.ink).lineLimit(1)
+                Text(title).dengxiaTitle(size: 21, bold: true).foregroundStyle(InkPaper.ink).lineLimit(1)
                 if chevron {
                     Image(systemName: "chevron.right").font(.system(size: 13, weight: .bold))
                         .foregroundStyle(InkPaper.ink)

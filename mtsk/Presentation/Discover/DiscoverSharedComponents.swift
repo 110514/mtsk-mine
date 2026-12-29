@@ -184,117 +184,20 @@ struct DiscoverKeywordFlow: View {
     }
 }
 
-private struct DiscoverFilterDimension: Identifiable {
-    let id: String
-    let title: String
-    let entries: [DiscoverKeywordItem]
-}
-
-struct DiscoverFilterControls: View {
-    let entries: [DiscoverFilterEntry]
-    let selectedEntryID: String?
-    let onSelectEntry: (String) -> Void
-
-    @State private var selectedDimensionID: String?
-
-    private var dimensions: [DiscoverFilterDimension] {
-        var order: [String] = []
-        var grouped: [String: [DiscoverKeywordItem]] = [:]
-        var titles: [String: String] = [:]
-
-        for entry in entries {
-            let item = DiscoverKeywordItem(entry: entry)
-            if grouped[item.dimensionID] == nil {
-                order.append(item.dimensionID)
-                titles[item.dimensionID] = item.dimensionTitle
-            }
-            grouped[item.dimensionID, default: []].append(item)
-        }
-
-        return order.compactMap { id in
-            guard let items = grouped[id], !items.isEmpty else { return nil }
-            return DiscoverFilterDimension(
-                id: id,
-                title: titles[id] ?? String(localized: "分类"),
-                entries: items
-            )
-        }
-    }
-
-    private var activeDimensionID: String? {
-        if let selectedDimensionID,
-           dimensions.contains(where: { $0.id == selectedDimensionID }) {
-            return selectedDimensionID
-        }
-        if let selectedEntryID,
-           let selectedDimension = dimensions.first(where: { dimension in
-               dimension.entries.contains(where: { $0.id == selectedEntryID })
-           }) {
-            return selectedDimension.id
-        }
-        return dimensions.first?.id
-    }
-
-    private var activeEntries: [DiscoverKeywordItem] {
-        guard let activeDimensionID else { return [] }
-        return dimensions.first(where: { $0.id == activeDimensionID })?.entries ?? []
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: AppSpacing.compact) {
-            if dimensions.count > 1 {
-                DiscoverInlineTextFlow(
-                    items: dimensions.map { dimension in
-                        DiscoverInlineTextItem(
-                            id: dimension.id,
-                            label: dimension.title,
-                            isSelected: activeDimensionID == dimension.id
-                        )
-                    },
-                    onSelect: { dimensionID in
-                        selectedDimensionID = dimensionID
-                    }
-                )
-            }
-
-            DiscoverKeywordFlow(
-                entries: activeEntries,
-                selectedEntryID: selectedEntryID,
-                onSelectEntry: { entryID in
-                    if let dimension = dimensions.first(where: { $0.entries.contains(where: { $0.id == entryID }) }) {
-                        selectedDimensionID = dimension.id
-                    }
-                    onSelectEntry(entryID)
-                }
-            )
-        }
-        .onAppear {
-            if selectedDimensionID == nil {
-                selectedDimensionID = activeDimensionID
-            }
-        }
-        .onChangeCompat(of: selectedEntryID ?? "") { _ in
-            if let selectedEntryID,
-               let dimension = dimensions.first(where: { $0.entries.contains(where: { $0.id == selectedEntryID }) }) {
-                selectedDimensionID = dimension.id
-            }
-        }
-    }
-}
-
-struct DiscoverBookFeedSection<Destination: View>: View {
+struct DiscoverBookFeedSection: View {
     let items: [SearchBookItem]
     let isLoading: Bool
     let errorMessage: String?
     let emptyMessage: String
     let isLoadingMore: Bool
     let canLoadMore: Bool
-    let detailFactory: (SearchBookItem) -> Destination
     let onLoadMore: (() async -> Void)?
     let onReachEnd: ((SearchBookItem) async -> Void)?
     let onRetry: (() -> Void)?
     let secondaryActionTitle: String?
     let onSecondaryAction: (() -> Void)?
+    /// 由所属页面统一以全屏模态打开详情，列表本身不推进导航栈。
+    let onSelectBook: (SearchBookItem) -> Void
 
     var body: some View {
         Group {
@@ -326,23 +229,16 @@ struct DiscoverBookFeedSection<Destination: View>: View {
                 )
             } else {
                 VStack(spacing: 0) {
-                    LazyVGrid(columns: AppWideLayout.bookRowColumns, spacing: 0) {
+                    AppBookFeedGrid {
                         ForEach(items) { item in
                             VStack(spacing: 0) {
-                                NavigationLink {
-                                    detailFactory(item)
-                                } label: {
-                                    AppBookFeedRow(
-                                        item: item,
-                                        showsDescription: true
-                                    )
-                                }
-                                .buttonStyle(AppRowHighlightButtonStyle())
-                                .task(id: item.id) {
-                                    guard item.id == items.last?.id else { return }
-                                    guard let onReachEnd else { return }
-                                    await onReachEnd(item)
-                                }
+                                bookLink(for: item)
+                                    .buttonStyle(AppRowHighlightButtonStyle())
+                                    .task(id: item.id) {
+                                        guard item.id == items.last?.id else { return }
+                                        guard let onReachEnd else { return }
+                                        await onReachEnd(item)
+                                    }
 
                                 if item.id != items.last?.id {
                                     Divider()
@@ -377,6 +273,14 @@ struct DiscoverBookFeedSection<Destination: View>: View {
                     }
                 }
             }
+        }
+    }
+
+    private func bookLink(for item: SearchBookItem) -> some View {
+        Button {
+            onSelectBook(item)
+        } label: {
+            AppBookFeedRow(item: item, showsDescription: true)
         }
     }
 }

@@ -27,7 +27,9 @@ enum SpeechListeningQuickStart {
         allowsMultiple: Bool = true,
         allowsCustomThirdParty: Bool = true,
         allowsOfficial: Bool = true,
+        officialServiceConfigured: Bool = OfficialReaderSpeechWebsite.isConfigured(),
         defaultsForNewBooks: Defaults? = nil,
+        secureStore: any SecureCredentialStoring = KeychainCredentialStore.shared,
         isConsentGranted: (TTSProviderProfile) -> Bool
     ) -> TTSProviderProfile? {
         let fallback = configuration.listeningMode == nil && configuration.roles.isEmpty ? defaultsForNewBooks : nil
@@ -41,10 +43,18 @@ enum SpeechListeningQuickStart {
         case .customThirdParty:
             guard allowsCustomThirdParty else { return nil }
         case .official:
+            if !officialServiceConfigured {
+                return TTSProfileStore.fallbackProfileWhenOfficialUnavailable(
+                    in: profiles,
+                    allowsCustomThirdParty: allowsCustomThirdParty,
+                    secureStore: secureStore,
+                    isConsentGranted: isConsentGranted
+                )
+            }
             guard allowsOfficial else { return nil }
         }
         if let fallback { profile.voice = fallback.voice }
-        guard profile.isCredentialConfigurationComplete, isConsentGranted(profile) else { return nil }
+        guard profile.missingRequiredCredentials(from: secureStore).isEmpty, isConsentGranted(profile) else { return nil }
         return profile
     }
 
@@ -54,18 +64,21 @@ enum SpeechListeningQuickStart {
         let configuration = roles.configuration(for: bookID)
         let defaults = UserDefaults.standard.data(forKey: defaultsKey)
             .flatMap { try? JSONDecoder().decode(Defaults.self, from: $0) }
-        let allowsOfficial = SpeechAccessPolicy.hasUnlimitedOfficialListening()
-            || !OfficialListeningQuotaStore.shared.isExhausted()
+        let isOfficialConfigured = OfficialReaderSpeechWebsite.isConfigured()
+        let allowsOfficial = isOfficialConfigured
+            && (SpeechAccessPolicy.hasUnlimitedOfficialListening() || !OfficialListeningQuotaStore.shared.isExhausted())
         guard let profile = readyProfile(
             for: configuration,
             profiles: TTSProfileStore.shared.profiles,
             allowsMultiple: SpeechAccessPolicy.allowsMultiRole(),
             allowsCustomThirdParty: SpeechAccessPolicy.allowsCustomThirdPartyTTS(),
             allowsOfficial: allowsOfficial,
+            officialServiceConfigured: isOfficialConfigured,
             defaultsForNewBooks: defaults,
             isConsentGranted: { CloudTTSConsentStore.shared.isGranted(for: $0) }
         ) else { return nil }
-        if configuration.listeningMode == nil, let defaults {
+        if configuration.listeningMode == nil, let defaults,
+           !(defaults.profileID == OfficialTTSConfig.profileID && !isOfficialConfigured) {
             do {
                 switch defaults.mode {
                 case .single: try roles.selectSingleVoice(profile, for: bookID)
@@ -76,6 +89,20 @@ enum SpeechListeningQuickStart {
             }
         }
         return profile
+    }
+
+    /// 听书入口共用判断：这本书选过模式和服务且仍可用时先启用上次服务并直接开播。
+    /// 返回 true 表示已处理启动，调用方不用再弹听书设置页。在线与本地阅读器共用。
+    @MainActor
+    static func startIfReady(
+        bookID: String,
+        selectProfile: (TTSProviderProfile) -> Void,
+        onStart: () -> Void
+    ) -> Bool {
+        guard let profile = readyProfile(forBook: bookID) else { return false }
+        selectProfile(profile)
+        onStart()
+        return true
     }
 }
 
@@ -129,6 +156,10 @@ struct SpeechListeningSetupView: View {
     @State private var count = 2
     @State private var voice = ""
     @State private var voices: [TTSVoice] = []
+    /// loginUi 预设音色下拉选中后执行 action 的串行任务（避免连续点选时旧动作覆盖新选择）。
+    @State private var pendingVoiceSelection: Task<Void, Error>?
+    /// 最近一次点选的令牌：被后续选择取代的旧任务不再回写 UI / 错误提示。
+    @State private var voiceSelectionToken = UUID()
     @State private var catalogReady = false
     @State private var draft: SpeechBookCastDraft?
     @State private var analysis: Task<Void, Never>?
@@ -155,17 +186,21 @@ struct SpeechListeningSetupView: View {
         _requestedMode = State(initialValue: requestedMode)
         let mode: SpeechListeningMode = SpeechAccessPolicy.allowsMultiRole() ? requestedMode : .single
         let allowsCustom = SpeechAccessPolicy.allowsCustomThirdPartyTTS()
-        _recognition = State(initialValue: saved.recognitionSource ?? .official)
+        let isOfficialConfigured = OfficialReaderSpeechWebsite.isConfigured()
+        _recognition = State(initialValue: SpeechRoleAISettings.resolvedRecognition(
+            requested: saved.recognitionSource,
+            settings: SpeechRoleAISettings.load(),
+            officialServiceConfigured: isOfficialConfigured
+        ))
         let selected = mode == .single ? saved.singleProfileID : saved.castProfileID
-        let savedProfile = selected.flatMap { id in TTSProfileStore.shared.profiles.first { $0.id == id && $0.isEnabled } }
-        let usableSavedID = savedProfile.flatMap { profile -> UUID? in
-            if profile.accessTier == .customThirdParty && !allowsCustom { return nil }
-            return profile.id
-        }
-        let defaultID = allowsCustom
-            ? (mode == .multiple ? TTSProviderProfile.defaultSystem.id : OfficialTTSConfig.profileID)
-            : TTSProviderProfile.defaultSystem.id
-        _profileID = State(initialValue: usableSavedID ?? defaultID)
+        let initialProfileID = TTSProfileStore.resolveBookProfileID(
+            savedID: selected,
+            mode: mode,
+            profiles: TTSProfileStore.shared.profiles,
+            officialServiceConfigured: isOfficialConfigured,
+            allowsCustomThirdParty: allowsCustom
+        )
+        _profileID = State(initialValue: initialProfileID)
     }
 
     private var mode: SpeechListeningMode { allowsMultiple ? requestedMode : .single }
@@ -208,6 +243,9 @@ struct SpeechListeningSetupView: View {
                 }
             }
             .task(id: "\(profileID)-\(reload)") { await loadVoices() }
+            .onChangeCompat(of: voice) { newVoice in
+                handleLoginUIVoiceSelection(newVoice)
+            }
             .onChange(of: mode) { _ in
                 cancelAnalysis()
                 audition.stop()
@@ -216,8 +254,16 @@ struct SpeechListeningSetupView: View {
                 showingRecognition = false
                 let saved = SpeechRoleStore.shared.configuration(for: request.bookID)
                 let id = mode == .single ? saved.singleProfileID : saved.castProfileID
-                if let id, profiles.profiles.contains(where: { $0.id == id && $0.isEnabled }) { profileID = id }
-                else if mode == .multiple, saved.singleProfileID == nil { profileID = TTSProviderProfile.defaultSystem.id }
+                let isOfficialConfigured = OfficialReaderSpeechWebsite.isConfigured()
+                if id != nil || (mode == .multiple && saved.singleProfileID == nil) {
+                    profileID = TTSProfileStore.resolveBookProfileID(
+                        savedID: id,
+                        mode: mode,
+                        profiles: profiles.profiles,
+                        officialServiceConfigured: isOfficialConfigured,
+                        allowsCustomThirdParty: allowsCustomThirdParty
+                    )
+                }
                 reload += 1
             }
             .onReceive(SpeechRoleStore.shared.changes) { id in
@@ -697,7 +743,9 @@ struct SpeechListeningSetupView: View {
         card {
             menuRow("识别方式", value: recognitionTitle, identifier: "listening.recognizer") {
                 Picker("识别方式", selection: $recognition) {
-                    Text("官方 AI").tag(SpeechBookRecognition.official)
+                    if OfficialReaderSpeechWebsite.isConfigured() {
+                        Text("官方 AI").tag(SpeechBookRecognition.official)
+                    }
                     Text("本地识别").tag(SpeechBookRecognition.local)
                     Text("自定义大模型").tag(SpeechBookRecognition.custom)
                 }
@@ -808,7 +856,7 @@ struct SpeechListeningSetupView: View {
         card {
             menuRow("语音服务", value: profile?.name ?? String(localized: "请选择"), identifier: "listening.engine") {
                 Picker("语音引擎", selection: $profileID) {
-                    ForEach(profiles.profiles.filter(\.isEnabled)) { item in
+                    ForEach(profiles.profiles.filter { $0.isEnabled && (!$0.isOfficial || OfficialReaderSpeechWebsite.isConfigured()) }) { item in
                         let locked = item.accessTier == .customThirdParty && !allowsCustomThirdParty
                         Text(locked ? "\(item.name)（Pro）" : item.name).tag(item.id)
                     }
@@ -828,7 +876,7 @@ struct SpeechListeningSetupView: View {
                     }
                 } label: {
                     HStack(spacing: AppSpacing.small) {
-                        Text("非 Pro 版本仅支持 iOS 系统语音及官方模型试听")
+                        Text("免费使用 iOS 系统语音")
                             .appFont(size: 13)
                             .foregroundStyle(InkPaper.secondaryText)
                             .multilineTextAlignment(.leading)
@@ -890,7 +938,7 @@ struct SpeechListeningSetupView: View {
                     .padding(.horizontal, AppSpacing.standard)
                 }
             }
-            if !isSelectedProfileLockedCustom && !catalogReady && profile?.isOfficial == true {
+            if !isSelectedProfileLockedCustom && !catalogReady && profile?.isOfficial == true && OfficialReaderSpeechWebsite.isConfigured() {
                 rowDivider()
                 if message == nil {
                     HStack(spacing: AppSpacing.small) {
@@ -995,6 +1043,10 @@ struct SpeechListeningSetupView: View {
         do {
             let list: [TTSVoice]
             if profile.isOfficial {
+                guard OfficialReaderSpeechWebsite.isConfigured() else {
+                    message = OfficialReaderSpeechWebsite.unavailableInSelfBuiltMessage
+                    return
+                }
                 let config = try await OfficialReaderSpeechGateway.shared.configuration(refresh: reload > 0)
                 guard config.catalog.officialServiceEnabled else { throw OfficialReaderSpeechError.unavailable }
                 list = config.catalog.voices.map { TTSVoice(id: $0.id, name: $0.id, language: $0.language, gender: $0.gender, description: $0.castingHint) }
@@ -1009,13 +1061,86 @@ struct SpeechListeningSetupView: View {
             }
             try Task.checkCancellation()
             guard self.profileID == profile.id else { return }
+            if profile.kind == .httpTTS {
+                let httpProvider = HTTPTTSProvider(profile: profile)
+                if !httpProvider.loginUIVoiceOptions.isEmpty {
+                    // 下拉选中项以已落盘的 preset 为准（如登录页选了"说书人 · 温柔"→ 勾在"说书人"）。
+                    voice = httpProvider.selectedLoginUIVoiceID(preferring: last ?? profile.voice) ?? ""
+                }
+            }
             voices = list
             catalogReady = true
         } catch { if !Task.isCancelled { message = error.localizedDescription } }
     }
 
+    /// loginUi 预设音色下拉选中：执行对应 action（如 p2()）并把源级变量落盘，
+    /// 同步更新语音包的 voice 标签（缓存键随音色变化）。无 loginUi 按钮的包不触发。
+    @MainActor
+    private func handleLoginUIVoiceSelection(_ newVoice: String) {
+        guard mode == .single, let profile, profile.kind == .httpTTS else { return }
+        let provider = HTTPTTSProvider(profile: profile)
+        let options = provider.loginUIVoiceOptions
+        guard let option = options.first(where: { $0.id == newVoice }) else { return }
+        let persisted = provider.selectedLoginUIVoiceID()
+        guard LoginUIVoiceSelectionCoordinator.shouldEnqueue(
+            target: option.id,
+            persisted: persisted,
+            hasInFlight: pendingVoiceSelection != nil
+        ) else { return }
+        let profileID = profile.id
+        let token = UUID()
+        voiceSelectionToken = token
+        let task = Task { @MainActor in
+            let label = try await provider.selectLoginUIVoiceSerialized(option.id) ?? option.name
+            guard voiceSelectionToken == token else { return }
+            pendingVoiceSelection = nil
+            if let current = profiles.profiles.first(where: { $0.id == profileID }), current.voice != label {
+                var updated = current
+                updated.voice = label
+                profiles.updateVoicePackProfile(updated)
+            }
+        }
+        pendingVoiceSelection = task
+        Task { @MainActor in
+            do {
+                try await task.value
+            } catch {
+                guard voiceSelectionToken == token else { return }
+                pendingVoiceSelection = nil
+                // 切换失败：恢复显示为已持久化的旧音色并提示错误，不静默成功。
+                if let persisted = provider.selectedLoginUIVoiceID(), persisted != voice {
+                    voice = persisted
+                }
+                message = error.localizedDescription
+            }
+        }
+    }
+
+    @MainActor
+    private func finishPlay(_ selectedInput: TTSProviderProfile, resolvedVoice: String?) {
+        var selected = selectedInput
+        do {
+            if mode == .single {
+                selected.voice = resolvedVoice ?? voice
+                try SpeechRoleStore.shared.selectSingleVoice(selected, for: request.bookID)
+            } else if let draft {
+                try draft.confirm(in: .shared)
+            } else {
+                try SpeechRoleStore.shared.selectCastProfile(selected, for: request.bookID)
+            }
+            profiles.selectProfile(selected)
+            if rememberForNewBooks {
+                let defaults = SpeechListeningQuickStart.Defaults(mode: mode, profileID: selected.id, voice: selected.voice)
+                if let data = try? JSONEncoder().encode(defaults) {
+                    UserDefaults.standard.set(data, forKey: SpeechListeningQuickStart.defaultsKey)
+                }
+            }
+            onStart()
+        } catch { message = error.localizedDescription }
+    }
+
     @MainActor private func perform(_ action: Action) {
-        guard var selected = profile else { return }
+        guard let selected = profile else { return }
         if mode == .multiple, !SpeechAccessPolicy.allowsMultiRole() {
             paywallFeature = .multiRoleListening
             return
@@ -1047,33 +1172,44 @@ struct SpeechListeningSetupView: View {
             return
         }
         if action == .play {
-            do {
-                if mode == .single {
-                    selected.voice = voice
-                    try SpeechRoleStore.shared.selectSingleVoice(selected, for: request.bookID)
-                } else if let draft {
-                    try draft.confirm(in: .shared)
-                } else {
-                    try SpeechRoleStore.shared.selectCastProfile(selected, for: request.bookID)
-                }
-                profiles.selectProfile(selected)
-                if rememberForNewBooks {
-                    let defaults = SpeechListeningQuickStart.Defaults(mode: mode, profileID: selected.id, voice: selected.voice)
-                    if let data = try? JSONEncoder().encode(defaults) {
-                        UserDefaults.standard.set(data, forKey: SpeechListeningQuickStart.defaultsKey)
+            if mode == .single, selected.kind == .httpTTS {
+                let provider = HTTPTTSProvider(profile: selected)
+                if !provider.loginUIVoiceOptions.isEmpty {
+                    let pending = pendingVoiceSelection
+                    let targetVoice = voice
+                    Task { @MainActor in
+                        do {
+                            try await pending?.value
+                            let provider = HTTPTTSProvider(profile: selected)
+                            let optionID = provider.selectedLoginUIVoiceID(preferring: targetVoice) ?? targetVoice
+                            if !optionID.isEmpty, provider.selectedLoginUIVoiceID() != optionID {
+                                try await provider.selectLoginUIVoiceSerialized(optionID)
+                            }
+                            let label = provider.currentLoginUIVoiceLabel() ?? (optionID.isEmpty ? nil : optionID)
+                            finishPlay(selected, resolvedVoice: label)
+                        } catch {
+                            // 音色切换失败：只提示错误，不用旧音色自动开始播放。
+                            message = error.localizedDescription
+                        }
                     }
+                    return
                 }
-                onStart()
-            } catch { message = error.localizedDescription }
+            }
+            finishPlay(selected, resolvedVoice: nil)
             return
         }
         var settings = SpeechRoleAISettings.load()
-        settings.useOfficialGateway = recognition == .official
-        guard recognition != .custom || settings.url != nil else { message = "请先配置角色分析接口。"; return }
-        settings.consentFingerprint = settings.fingerprint
-        let allowedRecipient = settings.fingerprint
+        let isOfficialConfigured = OfficialReaderSpeechWebsite.isConfigured()
+        let method = SpeechRoleAISettings.resolvedRecognition(
+            requested: recognition,
+            settings: settings,
+            officialServiceConfigured: isOfficialConfigured
+        )
+        settings.useOfficialGateway = method == .official
+        guard method != .custom || settings.url != nil else { message = "请先配置角色分析接口。"; return }
+        settings.consentFingerprint = settings.effectiveFingerprint(officialServiceConfigured: isOfficialConfigured)
+        let allowedRecipient = settings.effectiveFingerprint(officialServiceConfigured: isOfficialConfigured)
         let targets = indices
-        let method = recognition
         let base = selected
         status = "正在读取章节…"
         analysis = Task { @MainActor in

@@ -2,10 +2,11 @@ import Foundation
 
 struct KeychainLifetimeEntitlementRecordStore: LifetimeEntitlementRecordStore {
     private let keychain: KeychainCredentialStore
-    private let account = "pro-lifetime.v1"
+    private let account: String
 
-    init(service: String = "com.mtsk.purchases.production") {
+    init(service: String = "com.mtsk.purchases.production", account: String = "pro-lifetime.v1") {
         keychain = KeychainCredentialStore(service: service)
+        self.account = account
     }
 
     func load() throws -> Data? {

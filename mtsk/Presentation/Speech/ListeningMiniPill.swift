@@ -21,8 +21,13 @@ enum ListeningPillEdge: String {
 struct ListeningMiniPillContent {
     var bookTitle: String
     var chapterOrdinal: Int
+    /// 真实章节标题（如「第349章 …」）。目录前面有版权页等条目时序号会比章号大，
+    /// 胶囊优先显示标题与播放页一致；标题为空才退回序号。
+    var chapterTitle: String = ""
     var sourceID: String
     var coverURL: String
+    /// 与书架页同一张的本地封面文件（自定义/缓存），没有远程地址的本地书也靠它取图。
+    var coverLocalPath: String? = nil
     var coverImage: UIImage?
     /// 封面占位图的书籍类型（有声书传 "audio"）。
     var coverSourceType: String?
@@ -38,6 +43,19 @@ struct ListeningMiniPillContent {
     var displayTitle: String {
         let trimmed = bookTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? String(localized: "听书") : trimmed
+    }
+
+    var displayChapterLabel: String {
+        displayChapterLabel(locale: .current)
+    }
+
+    func displayChapterLabel(locale: Locale) -> String {
+        let trimmed = chapterTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.isEmpty else { return trimmed }
+        // 空标题回退走现有本地化格式，英文界面显示 Chapter N，不退回中文。
+        let language = Bundle.preferredLocalizations(from: Bundle.main.localizations, forPreferences: [locale.identifier]).first
+        let bundle = language.flatMap { Bundle.main.path(forResource: $0, ofType: "lproj") }.flatMap(Bundle.init(path:)) ?? .main
+        return String(localized: "第 \(chapterOrdinal) 章", bundle: bundle, locale: locale)
     }
 }
 
@@ -236,7 +254,7 @@ struct ListeningMiniPill: View {
             AppBookCoverView(
                 sourceID: content.sourceID,
                 coverURL: content.coverURL,
-                localPath: nil,
+                localPath: content.coverLocalPath,
                 title: content.displayTitle,
                 sourceType: content.coverSourceType,
                 preset: .custom(width: Self.coverDiameter, height: Self.coverDiameter, cornerRadius: Self.coverDiameter / 2)
@@ -247,7 +265,10 @@ struct ListeningMiniPill: View {
     }
 
     private var titleButton: some View {
-        Button {
+        // 本地化回退要走一次 Bundle 查找（preferredLocalizations + lproj），
+        // Text 与无障碍标签共用同一份结果，省掉每次渲染的第二次查找。
+        let chapterLabel = content.displayChapterLabel
+        return Button {
             AppHaptics.light()
             content.onOpenPlayer()
         } label: {
@@ -256,7 +277,7 @@ struct ListeningMiniPill: View {
                     .appChromeFont(size: 13, weight: .semibold)
                     .foregroundStyle(ReadingChromeStyle.onChrome(0.92))
                     .lineLimit(1)
-                Text("第 \(content.chapterOrdinal) 章")
+                Text(chapterLabel)
                     .appChromeFont(size: 11)
                     .monospacedDigit()
                     .foregroundStyle(ReadingChromeStyle.secondaryText)
@@ -267,7 +288,7 @@ struct ListeningMiniPill: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("《\(content.displayTitle)》第 \(content.chapterOrdinal) 章")
+        .accessibilityLabel("《\(content.displayTitle)》\(chapterLabel)")
         .accessibilityHint("打开听书播放页，拖向屏幕边缘可收起")
         .contextMenu {
             Button("收起听书悬浮窗", systemImage: "rectangle.compress.vertical") {

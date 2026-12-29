@@ -15,6 +15,102 @@ struct QueuedAudioSegment: Equatable, Sendable {
     let fileURL: URL
 }
 
+/// TTS 队列被系统意外暂停时的自动续播记账。
+///
+/// 同一段音频只允许在没有实际推进时自动续播一次，避免系统持续暂停时
+/// 形成 play/pause 循环；已经正常播过一段距离后再次意外暂停，或切到
+/// 下一段时，重新允许续播。手动恢复与 seek 会重置记账。
+struct QueueUnexpectedPauseRecoveryPolicy: Equatable {
+    private var lastItemID: ObjectIdentifier?
+    private var lastAttemptPlaybackTime: TimeInterval = 0
+
+    mutating func shouldAttemptRecovery(itemID: ObjectIdentifier, playbackTime: TimeInterval) -> Bool {
+        let time = max(playbackTime, 0)
+        if lastItemID == itemID, time - lastAttemptPlaybackTime < 2 {
+            return false
+        }
+        lastItemID = itemID
+        lastAttemptPlaybackTime = time
+        return true
+    }
+
+    mutating func reset() {
+        lastItemID = nil
+        lastAttemptPlaybackTime = 0
+    }
+}
+
+/// 一次起播/续播后的有界确认检查结论。
+///
+/// `playImmediately` 没有成功改变状态时，队列可能一直停在 `.paused`
+/// 且不再发 `timeControlStatus` 通知，耗尽分支也就没有机会执行。
+/// 确认检查只认同一世代、同一 queue/item、仍有播放意图的实时状态：
+/// 正常等待缓冲（`.waitingToPlayAtSpecifiedRate`）和已经实际推进的都不清理；持续 paused
+/// 且无推进的才结算为暂停；播放器声称在播但时间还没动（`.observing`）继续观察，
+/// 不当作已经起播成功。期间用户暂停、seek、换章或停止会让旧
+/// 检查失效（世代变化或播放意图已取消），不重复通知。
+enum QueueRecoveryConfirmationOutcome: Equatable {
+    case stale
+    case waiting
+    /// 播放器既没暂停也没有等待理由，但时间还没推进：继续观察，不提前结束。
+    case observing
+    case progressed
+    case settlePaused
+}
+
+enum QueueRecoveryConfirmationPolicy {
+    /// 轮询间隔：比原来的固定 1.5 秒更密，真卡死能更早结算。
+    static let checkInterval: TimeInterval = 0.4
+    /// 观察总预算：等满这么久仍无推进就结算，避免会话一直假装在播。
+    static let stallBudget: TimeInterval = 8
+    /// 连续多少次「无等待理由 + paused + 无推进」才结算，避免单次采样抖动。
+    static let idleChecksToSettle = 2
+
+    /// 观察节奏：生产用上面的默认值，测试可注入更短的间隔与预算。
+    struct Timing: Equatable {
+        var checkInterval: TimeInterval = QueueRecoveryConfirmationPolicy.checkInterval
+        var stallBudget: TimeInterval = QueueRecoveryConfirmationPolicy.stallBudget
+    }
+
+    static func shouldSettle(idleChecks: Int) -> Bool {
+        idleChecks >= idleChecksToSettle
+    }
+
+    static func isBudgetExhausted(waited: TimeInterval, budget: TimeInterval = stallBudget) -> Bool {
+        waited >= budget
+    }
+
+    static func outcome(
+        isCurrentGeneration: Bool,
+        isSameQueueItem: Bool,
+        wantsPlayback: Bool,
+        isPaused: Bool,
+        isWaiting: Bool,
+        hasWaitReason: Bool = false,
+        startPlaybackTime: TimeInterval,
+        currentPlaybackTime: TimeInterval
+    ) -> QueueRecoveryConfirmationOutcome {
+        guard isCurrentGeneration, isSameQueueItem, wantsPlayback else { return .stale }
+        // 已经实际推进过：不管此刻是否在缓冲都不再结算（保持「推进即清理」语义）。
+        if currentPlaybackTime - startPlaybackTime >= 0.25 { return .progressed }
+        // 还有等待理由（条目未就绪 / 缓冲空 / 系统自己在等）：慢起播不是假播放。
+        if isWaiting || hasWaitReason { return .waiting }
+        // 既没暂停也没有等待理由，但时间没动：播放器声称在播却没推进。
+        // 不能当成功提前退出（会丢掉后续的保护），继续观察直到真正推进或预算耗尽。
+        return isPaused ? .settlePaused : .observing
+    }
+}
+
+/// 锁屏/控制中心显示的播放速率。iOS 按这个速率决定显示播放还是暂停按钮：
+/// 只要播放意图或播放器实际状态任一表明正在出声，就不能写 0，否则声音在播、
+/// 控制中心却停在暂停，点播放又会因会话已是 playing 被当成无操作。
+/// 两者都为假时才写 0；意图为真但播放器短暂缓冲/切段时保持原速率，避免按钮闪烁。
+enum NowPlayingRatePolicy {
+    static func rate(wantsPlayback: Bool, isActuallyPlaying: Bool, currentRate: Float) -> Double {
+        (wantsPlayback || isActuallyPlaying) ? Double(currentRate) : 0.0
+    }
+}
+
 enum AudioPlaybackRemoteCommand: Sendable {
     case play
     case pause
@@ -124,6 +220,11 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
     private var queueCurrentItemObservation: NSKeyValueObservation?
     private var queueTimeControlObservation: NSKeyValueObservation?
     private var queueItemStatusObservations: [ObjectIdentifier: NSKeyValueObservation] = [:]
+    private var queueUnexpectedPauseRecovery = QueueUnexpectedPauseRecoveryPolicy()
+    private var queueRecoveryConfirmationTask: Task<Void, Never>?
+    private var queueRecoveryConfirmationGeneration = 0
+    /// 观察节奏：生产用策略默认值，测试可注入更短的间隔与预算。
+    var queueRecoveryTiming = QueueRecoveryConfirmationPolicy.Timing()
     private lazy var speechSynthesizer: AVSpeechSynthesizer = {
         let synth = AVSpeechSynthesizer()
         synth.delegate = self
@@ -316,12 +417,17 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
             onPlaybackPausedExternally?()
         case .ended:
             defer { wasPlayingBeforeInterruption = false }
-            if let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
-                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-                if options.contains(.shouldResume), wasPlayingBeforeInterruption {
-                    // 不直接恢复业务状态：由 Session 按 phase 决策（审计 P1）
-                    onPlaybackShouldResumeExternally?()
-                }
+            let shouldResumeOption = (userInfo[AVAudioSessionInterruptionOptionKey] as? UInt)
+                .map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? false
+            // 中断结束此前不留日志，诊断里只见 began、声音却已恢复时无从区分
+            // 是系统允许自动恢复、用户手动恢复，还是播放器自行续播。
+            onDiagnosticEvent?(
+                "audioInterruptionEnded shouldResume=\(shouldResumeOption) wasPlaying=\(wasPlayingBeforeInterruption)",
+                .info
+            )
+            if shouldResumeOption, wasPlayingBeforeInterruption {
+                // 不直接恢复业务状态：由 Session 按 phase 决策（审计 P1）
+                onPlaybackShouldResumeExternally?()
             }
         @unknown default:
             break
@@ -393,12 +499,14 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
         self.currentQueueItem = item
         self.currentQueueDuration = duration
         self.upcomingQueueEntries = []
+        self.queueUnexpectedPauseRecovery.reset()
         self.isSystemSpeechActive = false
         observeQueueCurrentItem(player)
         observeQueueTimeControl(player)
 
         player.playImmediately(atRate: rate)
         self.isPlaying = true
+        scheduleQueueRecoveryConfirmation()
     }
 
     func syncQueuedAudioFiles(_ upcoming: [QueuedAudioSegment]) {
@@ -488,37 +596,262 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
 
     private func handleUnexpectedQueuePause(_ queue: AVQueuePlayer) {
         guard let current = currentQueueItem else { return }
-        if queue.currentItem == nil {
+        guard let queueItem = queue.currentItem else {
             onDiagnosticEvent?("queueTimeControlPausedAtDrain", .warning)
             handleCurrentQueueItemFinished(id: ObjectIdentifier(current), observedNextID: nil)
             return
         }
-        if queue.currentItem === current {
-            if current.status == .failed {
-                let error = current.error ?? TTSServiceError.synthesisFailed("音频队列播放失败")
-                handleQueueItemFailed(itemID: ObjectIdentifier(current), error: error)
-                return
-            }
-            let dur = duration
-            if dur > 0, currentTime >= max(dur - 0.15, 0) {
-                onDiagnosticEvent?(
-                    "queueTimeControlPausedNearEnd time=\(String(format: "%.2f", currentTime)) dur=\(String(format: "%.2f", dur))",
-                    .warning
+        if queueItem !== current {
+            // 队列已经自动推进到下一段，只是段切换回调还没结算：
+            // 走既有推进路径，它会同步当前段并在暂停时重新起播。
+            if let next = upcomingQueueEntries.first, next.item === queueItem {
+                onDiagnosticEvent?("queueUnexpectedPauseAfterAdvance", .warning)
+                handleCurrentQueueItemFinished(
+                    id: ObjectIdentifier(current),
+                    observedNextID: ObjectIdentifier(queueItem)
                 )
-                handleCurrentQueueItemFinished(id: ObjectIdentifier(current), observedNextID: nil)
+            } else {
+                // 队列里播的不是会话以为的当前段，继续 play 只会串段；
+                // 把状态同步成暂停，交给用户明确恢复。
+                onDiagnosticEvent?("queueUnexpectedPauseItemMismatch", .warning)
+                isPlaying = false
+                onPlaybackPausedExternally?()
+            }
+            return
+        }
+        if current.status == .failed {
+            let error = current.error ?? TTSServiceError.synthesisFailed("音频队列播放失败")
+            handleQueueItemFailed(itemID: ObjectIdentifier(current), error: error)
+            return
+        }
+        let dur = duration
+        if dur > 0, currentTime >= max(dur - 0.15, 0) {
+            onDiagnosticEvent?(
+                "queueTimeControlPausedNearEnd time=\(String(format: "%.2f", currentTime)) dur=\(String(format: "%.2f", dur))",
+                .warning
+            )
+            handleCurrentQueueItemFinished(id: ObjectIdentifier(current), observedNextID: nil)
+            return
+        }
+        if current.status == .unknown {
+            // 新段刚入队时 playImmediately 可能在条目就绪前被系统丢弃；
+            // 等 status 变为 readyToPlay 时由 handleQueueItemReady 起播，
+            // 这里不消耗自动续播机会，也不把状态误报成暂停。
+            onDiagnosticEvent?("queueUnexpectedPauseWaitingReady", .warning)
+            scheduleQueueRecoveryConfirmation()
+            return
+        }
+        guard queueUnexpectedPauseRecovery.shouldAttemptRecovery(
+            itemID: ObjectIdentifier(current),
+            playbackTime: currentTime
+        ) else {
+            // 自动续播后没推进又被暂停：不再循环重试，同步成暂停状态，
+            // 锁屏/耳机/界面上的明确播放才能恢复。
+            onDiagnosticEvent?(
+                "queueUnexpectedPauseRecoveryExhausted status=\(current.status.rawValue) time=\(String(format: "%.2f", currentTime)) dur=\(String(format: "%.2f", dur))",
+                .warning
+            )
+            isPlaying = false
+            onPlaybackPausedExternally?()
+            return
+        }
+        onDiagnosticEvent?(
+            "queueUnexpectedPauseRecovering status=\(current.status.rawValue) time=\(String(format: "%.2f", currentTime)) dur=\(String(format: "%.2f", dur))",
+            .warning
+        )
+        ensureAudioSessionActive()
+        if #available(iOS 16.0, *) {
+            queue.defaultRate = currentRate
+        }
+        queue.playImmediately(atRate: currentRate)
+        scheduleQueueRecoveryConfirmation()
+    }
+
+    private func handleQueueItemReady(itemID: ObjectIdentifier) {
+        guard isPlaying,
+              let queue = queuePlayer,
+              let current = currentQueueItem,
+              ObjectIdentifier(current) == itemID,
+              queue.currentItem === current,
+              queue.timeControlStatus == .paused else { return }
+        onDiagnosticEvent?("queueReadyResume", .warning)
+        ensureAudioSessionActive()
+        if #available(iOS 16.0, *) {
+            queue.defaultRate = currentRate
+        }
+        queue.playImmediately(atRate: currentRate)
+        scheduleQueueRecoveryConfirmation()
+    }
+
+    /// 起播/续播后的确认：按 `queueRecoveryTiming.checkInterval` 轮询，
+    /// 用「等待理由 + 推进证据」判定，不再靠固定 1.5 秒的一次性采样。
+    /// - 有等待理由（条目未就绪 / 缓冲空 / 系统在等）→ 继续观察，不结算；
+    /// - 播放器声称在播但时间没动（`.observing`）→ 继续观察，不提前结束；
+    /// - 无等待理由、持续 paused 且无推进，连续达到 `idleChecksToSettle` 次 → 结算为暂停；
+    /// - 等满 `queueRecoveryTiming.stallBudget` 仍无推进 → 也结算，避免会话一直假装在播；
+    /// - 有推进，或世代 / 条目已变 → 立即结束观察。
+    private func scheduleQueueRecoveryConfirmation() {
+        guard let queue = queuePlayer, let current = currentQueueItem else { return }
+        cancelQueueRecoveryConfirmation()
+        queueRecoveryConfirmationGeneration += 1
+        let generation = queueRecoveryConfirmationGeneration
+        let queueID = ObjectIdentifier(queue)
+        let itemID = ObjectIdentifier(current)
+        let startPlaybackTime = currentTime
+        let timing = queueRecoveryTiming
+        queueRecoveryConfirmationTask = Task { @MainActor [weak self] in
+            var waited: TimeInterval = 0
+            var idleChecks = 0
+            var loggedWaiting = false
+            var loggedObserving = false
+            while !QueueRecoveryConfirmationPolicy.isBudgetExhausted(
+                waited: waited,
+                budget: timing.stallBudget
+            ) {
+                try? await Task.sleep(nanoseconds: UInt64(timing.checkInterval * 1_000_000_000))
+                waited += timing.checkInterval
+                guard !Task.isCancelled, let self else { return }
+                switch self.evaluateQueueRecovery(
+                    generation: generation,
+                    queueID: queueID,
+                    itemID: itemID,
+                    startPlaybackTime: startPlaybackTime
+                ) {
+                case .stale, .progressed:
+                    return
+                case .waiting:
+                    idleChecks = 0
+                    if !loggedWaiting {
+                        loggedWaiting = true
+                        self.onDiagnosticEvent?("queueRecoveryConfirmationWaiting", .warning)
+                    }
+                case .observing:
+                    // 播放器声称在播但时间没动：既不当成功也不结算，继续观察。
+                    idleChecks = 0
+                    if !loggedObserving {
+                        loggedObserving = true
+                        self.onDiagnosticEvent?("queueRecoveryConfirmationObserving", .info)
+                    }
+                case .settlePaused:
+                    idleChecks += 1
+                    if QueueRecoveryConfirmationPolicy.shouldSettle(idleChecks: idleChecks) {
+                        self.settleQueueRecoveryPaused(
+                            reason: "idle",
+                            generation: generation,
+                            queueID: queueID,
+                            itemID: itemID
+                        )
+                        return
+                    }
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            switch self.evaluateQueueRecovery(
+                generation: generation,
+                queueID: queueID,
+                itemID: itemID,
+                startPlaybackTime: startPlaybackTime
+            ) {
+            case .stale, .progressed:
                 return
+            case .waiting, .observing, .settlePaused:
+                self.settleQueueRecoveryPaused(
+                    reason: "budget",
+                    generation: generation,
+                    queueID: queueID,
+                    itemID: itemID
+                )
             }
         }
-        onDiagnosticEvent?("queueUnexpectedPause", .warning)
+    }
+
+    private func cancelQueueRecoveryConfirmation() {
+        queueRecoveryConfirmationGeneration += 1
+        queueRecoveryConfirmationTask?.cancel()
+        queueRecoveryConfirmationTask = nil
+    }
+
+    private func evaluateQueueRecovery(
+        generation: Int,
+        queueID: ObjectIdentifier,
+        itemID: ObjectIdentifier,
+        startPlaybackTime: TimeInterval
+    ) -> QueueRecoveryConfirmationOutcome {
+        let item = currentQueueItem
+        let isSameQueueItem = queuePlayer.map(ObjectIdentifier.init) == queueID
+            && item.map(ObjectIdentifier.init) == itemID
+            && queuePlayer?.currentItem === item
+        return QueueRecoveryConfirmationPolicy.outcome(
+            isCurrentGeneration: generation == queueRecoveryConfirmationGeneration,
+            isSameQueueItem: isSameQueueItem,
+            wantsPlayback: isPlaying,
+            isPaused: queuePlayer?.timeControlStatus == .paused,
+            isWaiting: queuePlayer?.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+            hasWaitReason: item.map { hasQueueWaitReason(for: $0) } ?? false,
+            startPlaybackTime: startPlaybackTime,
+            currentPlaybackTime: currentTime
+        )
+    }
+
+    /// 条目还在正常准备的信号：没就绪、缓冲空、或系统判断跟不上。
+    /// 这些情况下「没有推进」不代表 `playImmediately` 失败，不能结算成暂停。
+    private func hasQueueWaitReason(for item: AVPlayerItem) -> Bool {
+        if item.status == .unknown { return true }
+        if item.isPlaybackBufferEmpty { return true }
+        if !item.isPlaybackLikelyToKeepUp { return true }
+        return false
+    }
+
+    /// 把「假播放」结算成暂停：会话状态先置暂停，再真的停掉播放器。
+    ///
+    /// 结算可能发生在播放器还在 `.waitingToPlayAtSpecifiedRate` 或仍在播的时候（预算耗尽分支），
+    /// 这时播放器仍持有播放意图，缓冲完成后会自己出声；界面与锁屏却已经显示暂停。
+    /// 所以必须主动 `pause()`，并且**先**把 `isPlaying` 置 false：`timeControlStatus` 的观察
+    /// 回调要求 `isPlaying == true` 才走 `handleUnexpectedQueuePause`，这样主动 pause 不会
+    /// 触发第二轮「外部暂停」回调，状态也不会抖动。
+    private func settleQueueRecoveryPaused(
+        reason: String,
+        generation: Int,
+        queueID: ObjectIdentifier,
+        itemID: ObjectIdentifier
+    ) {
+        // 只对仍匹配本轮观察的播放器动手：世代或条目已变说明用户 / 队列已经接管，
+        // 这时再 pause 会停掉新一轮播放。
+        guard generation == queueRecoveryConfirmationGeneration,
+              let queue = queuePlayer,
+              ObjectIdentifier(queue) == queueID,
+              let current = currentQueueItem,
+              ObjectIdentifier(current) == itemID,
+              queue.currentItem === current else { return }
+        // 先失效本检查再通知，保证只结算一次。
+        cancelQueueRecoveryConfirmation()
+        let wasPlayerPaused = queue.timeControlStatus == .paused
+        isPlaying = false
+        if !wasPlayerPaused {
+            queue.pause()
+        }
+        onDiagnosticEvent?(
+            "queueRecoveryConfirmationSettledPaused reason=\(reason) playerPaused=\(wasPlayerPaused) status=\(current.status.rawValue) time=\(String(format: "%.2f", currentTime)) dur=\(String(format: "%.2f", duration))",
+            .warning
+        )
+        onPlaybackPausedExternally?()
     }
 
     private func observeQueueItemStatus(_ item: AVPlayerItem) {
         let itemID = ObjectIdentifier(item)
         let observation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
-            guard observedItem.status == .failed else { return }
-            let error = observedItem.error ?? TTSServiceError.synthesisFailed("音频队列播放失败")
-            Task { @MainActor [weak self] in
-                self?.handleQueueItemFailed(itemID: itemID, error: error)
+            switch observedItem.status {
+            case .failed:
+                let error = observedItem.error ?? TTSServiceError.synthesisFailed("音频队列播放失败")
+                Task { @MainActor [weak self] in
+                    self?.handleQueueItemFailed(itemID: itemID, error: error)
+                }
+            case .readyToPlay:
+                Task { @MainActor [weak self] in
+                    self?.handleQueueItemReady(itemID: itemID)
+                }
+            default:
+                break
             }
         }
         queueItemStatusObservations[itemID] = observation
@@ -554,6 +887,7 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
            observedNextID == ObjectIdentifier(next.item)
                || player.currentItem === next.item
                || player.items().contains(next.item) {
+            cancelQueueRecoveryConfirmation()
             upcomingQueueEntries.removeFirst()
             currentQueueItem = next.item
             currentQueueDuration = next.duration
@@ -563,6 +897,7 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
             if isPlaying, player.currentItem != nil {
                 if player.timeControlStatus == .paused {
                     player.playImmediately(atRate: currentRate)
+                    scheduleQueueRecoveryConfirmation()
                 } else {
                     player.rate = currentRate
                 }
@@ -633,6 +968,8 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
     }
 
     func resume() {
+        cancelQueueRecoveryConfirmation()
+        queueUnexpectedPauseRecovery.reset()
         ensureAudioSessionActive()
         if isSystemSpeechActive {
             if speechSynthesizer.isPaused {
@@ -656,6 +993,7 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
             }
             player.playImmediately(atRate: currentRate)
             isPlaying = true
+            scheduleQueueRecoveryConfirmation()
         } else if let player = audioPlayer, !player.isPlaying {
             player.play()
             isPlaying = true
@@ -663,6 +1001,7 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
     }
 
     func pause() {
+        cancelQueueRecoveryConfirmation()
         wasPlayingBeforeInterruption = false
         if isSystemSpeechActive {
             // 无论 synthesizer 是否已起音，只要时钟在走就冻结（pause 幂等，不重复累积）
@@ -705,6 +1044,8 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
         queueCurrentItemObservation = nil
         queueTimeControlObservation = nil
         queueItemStatusObservations.removeAll()
+        cancelQueueRecoveryConfirmation()
+        queueUnexpectedPauseRecovery.reset()
         upcomingQueueEntries.removeAll()
         currentQueueItem = nil
         currentQueueDuration = 0
@@ -720,6 +1061,8 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
     /// 时间 seek：仅对云音频有效；系统语音无真正的时间轴，此处为 no-op，
     /// 调用方应按 Cue 重新 speak（见 `ReadAloudSessionStore.seekToCue`，PR-B）。
     func seek(to position: TimeInterval) {
+        cancelQueueRecoveryConfirmation()
+        queueUnexpectedPauseRecovery.reset()
         if let player = queuePlayer, currentQueueItem != nil {
             let clamped = min(max(position, 0), max(duration, 0))
             let target = CMTime(seconds: clamped, preferredTimescale: 600)
@@ -843,6 +1186,19 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
 
     // MARK: - Remote Lockscreen Commands & Now Playing
 
+    /// 播放器实际是否在出声（区别于 `isPlaying` 播放意图标志）。
+    /// 中断/续播竞态下两者可能短暂不一致，锁屏状态以任一为真为准（见 NowPlayingRatePolicy）。
+    private var isActuallyPlaying: Bool {
+        if isSystemSpeechActive {
+            return speechSynthesizer.isSpeaking && !speechSynthesizer.isPaused
+        }
+        if let queuePlayer {
+            return queuePlayer.timeControlStatus == .playing
+                || queuePlayer.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        }
+        return audioPlayer?.isPlaying ?? false
+    }
+
     func updateNowPlaying(
         title: String,
         author: String,
@@ -855,7 +1211,11 @@ final class AudioPlaybackController: NSObject, AudioPlaybackControlling, AVAudio
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: author,
             MPMediaItemPropertyAlbumTitle: chapterTitle,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(currentRate) : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: NowPlayingRatePolicy.rate(
+                wantsPlayback: isPlaying,
+                isActuallyPlaying: isActuallyPlaying,
+                currentRate: currentRate
+            ),
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsedOverride ?? currentTime,
             MPMediaItemPropertyPlaybackDuration: max(durationOverride ?? duration, 1.0)
         ]
