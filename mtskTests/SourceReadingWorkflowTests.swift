@@ -330,15 +330,28 @@ final class SourceReadingWorkflowTests: XCTestCase {
 
     @MainActor
     func testLegadoJSONFixture() async throws {
+        try await verifyJSONFixture(usingJavaScriptObjects: false)
+    }
+
+    @MainActor
+    func testLegadoJavaScriptObjectFixture() async throws {
+        try await verifyJSONFixture(usingJavaScriptObjects: true)
+    }
+
+    @MainActor
+    private func verifyJSONFixture(usingJavaScriptObjects: Bool) async throws {
         func url(_ object: Any) throws -> String {
             "data:application/json;base64," + (try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])).base64EncodedString()
         }
         let text = "第一章正文 " + String(repeating: "长街尽头，传来几声悠远的钟声。", count: 16)
         let chapter = try url(["body": text])
-        let toc = try url(["items": [["title": "第一章", "link": chapter]]])
+        let entry = ["title": "第一章", "link": chapter]
+        let toc = usingJavaScriptObjects
+            ? try url(["items": [["meta": entry]]])
+            : try url(["items": [entry]])
         let detail = try url(["title": "样例", "toc": toc])
         let search = try url(["items": [["title": "样例", "link": detail]]])
-        let rule: [String: Any] = [
+        var rule: [String: Any] = [
             "bookSourceName": "离线阅读样例", "bookSourceUrl": "https://legado-workflow.example",
             "searchUrl": search, "enabled": true,
             "ruleSearch": ["bookList": "$.items", "name": "$.title", "bookUrl": "$.link"],
@@ -346,6 +359,20 @@ final class SourceReadingWorkflowTests: XCTestCase {
             "ruleToc": ["chapterList": "$.items", "chapterName": "$.title", "chapterUrl": "$.link"],
             "ruleContent": ["content": "$.body"]
         ]
+        if usingJavaScriptObjects {
+            rule["ruleSearch"] = ["bookList": "@js:JSON.parse(result).items", "name": "$.title",
+                                  "bookUrl": "@js:result.link"]
+            // No fallback title/link keys. A chapter-scoped value produced
+            // by the JS item rule must survive through the reader request.
+            rule["ruleToc"] = [
+                "chapterList": "@js:JSON.parse(result).items",
+                "chapterName": "@js:java.put('fixtureTitle', result.meta.title); result.meta.title",
+                "chapterUrl": "@json:$.meta.link"
+            ]
+            rule["ruleContent"] = [
+                "content": "@js:java.get('fixtureTitle') == '第一章' ? java.getString('$.body', JSON.parse(result)) : ''"
+            ]
+        }
         let payload = try JSONSerialization.data(withJSONObject: [rule], options: [.sortedKeys])
         try await verifySource(String(decoding: payload, as: UTF8.self), keyword: "样例", expected: "第一章正文")
     }
