@@ -16,7 +16,7 @@
 - [规则解析器](../mtsk/Core/SourceEngine/LegadoRuleGrammar.swift)保留显式 JSONPath 标记。对 JS 返回的对象，`meta.name` 依旧按完整键名查找，`$.meta.name` 和 `@json:$.meta.name` 读取嵌套路径，`@js:result.meta.name` 执行脚本。普通 JSON 文档、HTML 节点、数组和 JS 原生对象各自的来源标记不变。
 - [取值逻辑](../mtsk/Core/SourceEngine/LegadoRuleEngine.swift)由字段规则、`java.getString` 和 `java.getStringList` 共用。传入临时对象只影响这次取值，`java.setContent` 会更新后续取值的内容。保留原生对象只处理第一条子规则的语义。
 - [脚本边界扫描](../mtsk/Core/SourceEngine/LegadoScriptScanner.swift)只识别范围。字段与[请求 URL](../mtsk/Core/SourceEngine/LegadoAnalyzeURLRuntime.swift)共享 `<js>`、`@js:` 和 `{{…}}` 的定位，分别沿用字段替换顺序与 URL 占位符编码。JS 字符串、注释、正则和模板字符串里的标记不应切断外层脚本。JS 之外的 `##` 仍按原有分段规则替换。扫描器不执行脚本，也不承担完整 ECMAScript 语法校验。
-- 未闭合块不作为完整脚本分段。保留 XPath 中的 `//`、选择器中的引号和既有的 `@put` 参数解析。新增规则应先提供离线失败输入，避免按站点名称判断。
+- 未闭合块不作为完整脚本分段。在字段中保留 XPath 的 `//`，在 URL 模板中按 JS 行注释处理。允许脚本结尾注释后继续接脚本或字段。模板内部的引号、`@put` 和 `</js>` 不能改变外层规则。新增规则应先提供离线失败输入，避免按站点名称判断。
 
 ## 回归和回退
 

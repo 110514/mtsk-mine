@@ -5,31 +5,31 @@ import Foundation
 enum LegadoScriptScanner {
     typealias Span = (range: Range<String.Index>, body: Range<String.Index>)
 
-    static func templates(in text: String) -> [Span] {
+    static func templates(in text: String, inRequestURL: Bool = false) -> [Span] {
         var spans: [Span] = []
         var cursor = text.startIndex
         while let open = text.range(of: "{{", range: cursor..<text.endIndex),
-              let span = template(in: text, openingAt: open.lowerBound) {
+              let span = template(in: text, openingAt: open.lowerBound, inRequestURL: inRequestURL) {
             spans.append(span)
             cursor = span.range.upperBound
         }
         return spans
     }
 
-    static func template(in text: String, openingAt start: String.Index) -> Span? {
+    private static func template(in text: String, openingAt start: String.Index, inRequestURL: Bool = false) -> Span? {
         let body = text.index(start, offsetBy: 2)
         let first = text[body...].drop(while: \.isWhitespace)
         // A rule inside a field template may start with an XPath descendant
         // axis. Its slashes must not consume the terminator as a JS comment.
-        let selector = first.hasPrefix("//") || first.hasPrefix("$.") || first.hasPrefix("$[")
-            || (first.hasPrefix("@") && first.prefix(4).lowercased() != "@js:")
+        let selector = !inRequestURL && (first.hasPrefix("//") || first.hasPrefix("$.") || first.hasPrefix("$[")
+            || (first.hasPrefix("@") && first.prefix(4).lowercased() != "@js:"))
         guard let end = boundary(.template, in: text, from: body, selector: selector) else { return nil }
         return (start..<text.index(end, offsetBy: 2), body..<end)
     }
 
     /// Only top-level tags start a script. CSS attributes, request options
     /// and inline expressions can contain marker text of their own.
-    static func nextScript(in text: String, from start: String.Index) -> Span? {
+    static func nextScript(in text: String, from start: String.Index, inRequestURL: Bool = false) -> Span? {
         var quote: Character?
         var depth = 0
         var cursor = start
@@ -44,7 +44,9 @@ enum LegadoScriptScanner {
                     quote = nil
                 }
             } else if c == "'" || c == "\"" || c == "`" {
-                quote = c
+                // An apostrophe is an ordinary URL path character. Quotes
+                // inside selectors and request option objects still pair.
+                if c != "'" || !inRequestURL || depth > 0 { quote = c }
             } else if depth == 0 && (c == "<" || c == "@") {
                 let tag = text[i...].prefix(4).lowercased()
                 if tag == "@js:" {
@@ -56,7 +58,7 @@ enum LegadoScriptScanner {
                     return (i..<text.index(close, offsetBy: 5), body..<close)
                 }
             } else if c == "{", text[cursor...].first == "{" {
-                guard let span = template(in: text, openingAt: i) else { return nil }
+                guard let span = template(in: text, openingAt: i, inRequestURL: inRequestURL) else { return nil }
                 cursor = span.range.upperBound
             } else if c == "{" || c == "(" || c == "[" {
                 depth += 1
@@ -67,8 +69,28 @@ enum LegadoScriptScanner {
         return nil
     }
 
+    /// A template owns its nested rules. Its literals and comments must
+    /// never contribute @put annotations to the surrounding field.
+    static func nextPut(in text: String, from start: String.Index, javaScript: Bool) -> String.Index? {
+        var cursor = start
+        while let marker = text.range(of: "@put:{", options: .caseInsensitive, range: cursor..<text.endIndex) {
+            if javaScript { return boundary(.put, in: text, from: cursor) }
+            while let open = text.range(of: "{{", range: cursor..<marker.lowerBound) {
+                guard let span = template(in: text, openingAt: open.lowerBound) else { return nil }
+                cursor = span.range.upperBound
+                if cursor > marker.lowerBound { break }
+            }
+            if cursor <= marker.lowerBound { return marker.lowerBound }
+        }
+        return nil
+    }
+
     enum Boundary {
         case tag, template, replacement, put
+    }
+
+    private enum Token {
+        case operand, memberAccess, control, expressionStart
     }
 
     /// Scan just enough JS lexical structure to protect delimiter-like
@@ -79,12 +101,27 @@ enum LegadoScriptScanner {
         var depth = 0
         var quote: Character?
         var interpolations: [Int] = []
-        var allowsRegex = true
+        var previous = Token.expressionStart
+        var controlParentheses: [Bool] = []
+        var commentedClose: String.Index?
+        var scanTemplates = marker == .tag || marker == .put
         var inClass = false
         while cursor < text.endIndex {
             let i = cursor
             let c = text[i]
             text.formIndex(after: &cursor)
+            // Templates expand before JS execution. Their inner quotes
+            // cannot close a string in the surrounding script.
+            if scanTemplates, c == "{", text[cursor...].first == "{" {
+                if let span = template(in: text, openingAt: i) {
+                    cursor = span.range.upperBound
+                    if quote == nil { previous = .operand }
+                    continue
+                }
+                // Match templates(in:) on incomplete input and avoid
+                // rescanning every suffix of an unclosed template.
+                scanTemplates = false
+            }
             if let current = quote {
                 if c == "\\" {
                     if cursor < text.endIndex { text.formIndex(after: &cursor) }
@@ -93,20 +130,22 @@ enum LegadoScriptScanner {
                     depth += 1
                     text.formIndex(after: &cursor)
                     quote = nil
-                    allowsRegex = true
+                    previous = .expressionStart
                 } else if current == "/" && c == "[" {
                     inClass = true
                 } else if current == "/" && c == "]" {
                     inClass = false
                 } else if c == current && !inClass {
                     quote = nil
-                    allowsRegex = false
+                    previous = .operand
                 }
                 continue
             }
 
             if interpolations.isEmpty {
                 switch marker {
+                case .tag where c == "<" && commentedClose != nil && text[i...].prefix(4).lowercased() == "<js>":
+                    return commentedClose
                 case .tag where c == "<" && text[i...].prefix(5).lowercased() == "</js>",
                      .template where c == "}" && depth == 0 && text[cursor...].first == "}",
                      .replacement where c == "#" && text[cursor...].first == "#",
@@ -120,29 +159,32 @@ enum LegadoScriptScanner {
                 quote = c
             } else if c == "{" {
                 depth += 1
-                allowsRegex = true
+                previous = .expressionStart
             } else if c == "}" {
                 depth = max(0, depth - 1)
                 if interpolations.last == depth {
                     interpolations.removeLast()
                     quote = "`"
                 }
-                allowsRegex = false
+                previous = .operand
             } else if selector {
                 continue
             } else if c == "/" {
                 switch text[cursor...].first {
                 case "/":
-                    // Some legacy blocks omit the newline between a trailing
-                    // line comment and the closing tag. Only use this fallback
-                    // if there is no following line of executable script.
-                    if let newline = text[cursor...].firstIndex(where: \.isNewline) {
-                        cursor = newline
-                    } else if marker == .tag {
-                        return text.range(of: "</js>", options: [.caseInsensitive, .backwards],
-                                          range: cursor..<text.endIndex)?.lowerBound
-                    } else {
-                        return nil
+                    // A trailing comment may share a line with </js>.
+                    // Prefer a real close on the next line, but never
+                    // consume a subsequent script block as comment text.
+                    while cursor < text.endIndex && !text[cursor].isNewline {
+                        if marker == .tag, text[cursor] == "<" {
+                            if let commentedClose, text[cursor...].prefix(4).lowercased() == "<js>" {
+                                return commentedClose
+                            }
+                            if text[cursor...].prefix(5).lowercased() == "</js>" {
+                                commentedClose = cursor
+                            }
+                        }
+                        text.formIndex(after: &cursor)
                     }
                 case "*":
                     text.formIndex(after: &cursor)
@@ -150,8 +192,8 @@ enum LegadoScriptScanner {
                     cursor = end.upperBound
                 default:
                     // After an operand this is division, including "a / b".
-                    if allowsRegex { quote = "/" }
-                    allowsRegex = true
+                    if previous == .expressionStart { quote = "/" }
+                    previous = .expressionStart
                 }
             } else if c.isLetter || c == "_" || c == "$" {
                 while cursor < text.endIndex {
@@ -159,17 +201,32 @@ enum LegadoScriptScanner {
                     guard next.isLetter || next.isNumber || next == "_" || next == "$" else { break }
                     text.formIndex(after: &cursor)
                 }
-                switch text[i..<cursor] {
-                case "return", "throw", "case", "typeof", "void", "delete", "in", "of", "yield", "await":
-                    allowsRegex = true
-                default: allowsRegex = false
+                if previous == .memberAccess {
+                    previous = .operand
+                    continue
                 }
+                switch text[i..<cursor] {
+                case "if", "while", "for", "with", "switch", "catch":
+                    previous = .control
+                case "return", "throw", "case", "typeof", "void", "delete", "in", "of", "yield", "await":
+                    previous = .expressionStart
+                default: previous = .operand
+                }
+            } else if c == "(" {
+                controlParentheses.append(previous == .control)
+                previous = .expressionStart
+            } else if c == ")" {
+                // A control condition can be followed by a regex statement.
+                // A call or grouped expression can be followed by division.
+                previous = controlParentheses.popLast() == true ? .expressionStart : .operand
+            } else if c == "." {
+                previous = .memberAccess
             } else if (c == "+" || c == "-") && text[cursor...].first == c {
                 text.formIndex(after: &cursor)
             } else {
-                allowsRegex = !c.isNumber && c != ")" && c != "]" && c != "."
+                previous = (c.isNumber || c == "]") ? .operand : .expressionStart
             }
         }
-        return nil
+        return commentedClose
     }
 }

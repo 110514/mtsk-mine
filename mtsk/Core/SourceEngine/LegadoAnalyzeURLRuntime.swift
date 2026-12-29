@@ -954,7 +954,7 @@ struct LegadoAnalyzeURLRuntime {
                 || input.range(of: "@js:", options: .caseInsensitive) != nil else { return input }
         var result = input
         var start = input.startIndex
-        while let span = LegadoScriptScanner.nextScript(in: input, from: start) {
+        while let span = LegadoScriptScanner.nextScript(in: input, from: start, inRequestURL: true) {
             let prefix = input[start..<span.range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
             if !prefix.isEmpty {
                 result = prefix.replacingOccurrences(of: "@result", with: result)
@@ -984,7 +984,7 @@ struct LegadoAnalyzeURLRuntime {
     }
 
     private func expandInlineJavaScript(_ input: String, params: LegadoRuntimeParams) throws -> String {
-        let matches = LegadoScriptScanner.templates(in: input)
+        let matches = LegadoScriptScanner.templates(in: input, inRequestURL: true)
         guard !matches.isEmpty else { return input }
         var output = ""
         var cursor = input.startIndex

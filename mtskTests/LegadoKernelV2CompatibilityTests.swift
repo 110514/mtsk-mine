@@ -96,6 +96,8 @@ final class LegadoKernelV2CompatibilityTests: XCTestCase {
             ("https://kernel.example/{{ ({outer:{id:'x'}}).outer.id }}/{{page}}", "x/2"),
             ("https://kernel.example/{{ '@js:'.length }}/{{ '}}'.length }}", "4/2"),
             ("<js>'https://kernel.example/'</js><js>result + 'book'</js>", "book"),
+            ("https://kernel.example/{{ // }} ignored\n 'chapter' }}", "chapter"),
+            ("https://kernel.example/O'Reilly<js>'https://kernel.example/kept'</js>", "kept"),
             ("https://kernel.example/<js>result + '</js>'.length</js>", "5")
         ] {
             let request = try runtime.build(ruleURL: rule, source: params.source, baseURL: params.baseURL,
@@ -112,9 +114,6 @@ final class LegadoKernelV2CompatibilityTests: XCTestCase {
         XCTAssertEqual(parser.parseChain(xpath).first?.inlineExpressions.first?.raw, xpath)
         XCTAssertEqual(parser.parseChain("<js>unclosed").first?.backendRule, "<js>unclosed")
         XCTAssertEqual(parser.parseChain("@js:1 // end").first?.backendRule, "1 // end")
-        XCTAssertEqual(parser.parseChain("<js>result // end</js>$.value").map(\.mode), [.javaScript, .jsonPath])
-        let withComment = "<js>result // </js> ignored\n + 1</js>$.value"
-        XCTAssertEqual(parser.parseChain(withComment).first?.backendRule, "result // </js> ignored\n + 1")
     }
 
     func testNestedGetterPreservesOwnReplacementAndPutText() throws {
@@ -150,6 +149,65 @@ final class LegadoKernelV2CompatibilityTests: XCTestCase {
         }
         for text in ["{{ {", "{{ '}}", "{{ /* }}", "{{ `未闭合"] {
             XCTAssertTrue(LegadoScriptScanner.templates(in: text).isEmpty)
+        }
+    }
+
+    func testLineCommentDoesNotSwallowAdjacentScriptOrSelector() {
+        let parser = LegadoSourceRuleParser()
+        for separator in ["", "\n", "\r\n"] {
+            let block = "<js>result // note</js>" + separator
+            XCTAssertEqual(parser.parseChain(block + "$.title").map(\.mode), [.javaScript, .jsonPath])
+            let scripts = parser.parseChain(block + "<js>result + 2</js>")
+            XCTAssertEqual(scripts.map(\.backendRule), ["result // note", "result + 2"])
+        }
+        let comment = "<js>result // </js> ignored\n + 1</js>$.value"
+        XCTAssertEqual(parser.parseChain(comment).first?.backendRule, "result // </js> ignored\n + 1")
+    }
+
+    func testRegexAfterConditionalAndDivisionAfterCall() throws {
+        let parser = LegadoSourceRuleParser()
+        for body in [
+            "if (ok(result)) /##/.test(result); 'book'",
+            "if (result) /@put:{flag:1}/.test(result); 'book'",
+            "getCount(result) / 2", "obj.if(flag) / 2", "obj.return / 2"
+        ] {
+            let parsed = try XCTUnwrap(parser.parseChain("@js:" + body + "##old##new").first)
+            XCTAssertEqual(parsed.backendRule, body)
+            XCTAssertEqual(parsed.replacement?.pattern, "old")
+            XCTAssertTrue(parsed.putAnnotations.isEmpty)
+        }
+    }
+
+    func testInlineTemplateCannotWriteOuterRuleAnnotations() throws {
+        let body = #"{{ JSON.stringify({key:"@put:{inner:1}"}) + (1 /* @put:{note:2} */) }}"#
+        let rule = try XCTUnwrap(LegadoSourceRuleParser().parseChain(body + "@put:{outer:3}").first)
+        XCTAssertEqual(rule.putAnnotations.map(\.key), ["outer"])
+        XCTAssertEqual(rule.backendRule, body)
+        XCTAssertEqual(rule.inlineExpressions.first?.raw, body)
+    }
+
+    func testNestedQuotesDoNotEndTheOuterScriptOrCreateAnnotations() throws {
+        let params = try parameters()
+        let node = LegadoRuleNode(value: "text", baseURL: params.baseURL)
+        for literal in ["</js>", "@put:{inner:1}", "a##b"] {
+            let rule = "<js>'{{ '\(literal)' }}'</js>"
+            let chain = LegadoSourceRuleParser().parseChain(rule)
+            XCTAssertEqual(chain.count, 1)
+            XCTAssertTrue(try XCTUnwrap(chain.first).putAnnotations.isEmpty)
+            XCTAssertEqual(try analyzer.string(rule: rule, node: node, params: params), literal)
+        }
+    }
+
+    func testNativeItemWithAndWithoutExplicitStateUsesSameFieldSemantics() throws {
+        let params = try parameters()
+        let item = try XCTUnwrap(analyzer.nodes(
+            rule: "@js:[{'meta.name':'原键',meta:{name:'路径'}}]",
+            content: "html", baseURL: params.baseURL, params: params).first)
+        let state = LegadoRuleEvaluationState(content: item.value, baseURL: item.baseURL,
+                                              contentOrigin: item.contentOrigin)
+        for (rule, expected) in [("meta.name", "原键"), ("$.meta.name", "路径"), ("@js:result.meta.name", "路径")] {
+            XCTAssertEqual(try analyzer.string(rule: rule, node: item, params: params, state: state), expected)
+            XCTAssertEqual(try analyzer.string(rule: rule, node: item, params: params), expected)
         }
     }
 }

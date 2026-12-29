@@ -1086,13 +1086,8 @@ struct LegadoRuleParser {
     /// safer generic expression parser so malformed/nested annotations retain
     /// Android's first-closing-brace behavior.
     private func nextAndroidPut(in text: String, javaScript: Bool) -> (range: Range<String.Index>, body: String)? {
-        guard text.range(of: "@put:{", options: .caseInsensitive) != nil else { return nil }
         var searchStart = text.startIndex
-        while searchStart < text.endIndex {
-            let marker = javaScript
-                ? LegadoScriptScanner.boundary(.put, in: text, from: searchStart)
-                : text.range(of: "@put:{", options: .caseInsensitive, range: searchStart..<text.endIndex)?.lowerBound
-            guard let marker else { return nil }
+        while let marker = LegadoScriptScanner.nextPut(in: text, from: searchStart, javaScript: javaScript) {
             let bodyStart = text.index(marker, offsetBy: 6)
             guard let close = text[bodyStart...].firstIndex(of: "}") else { return nil }
             let end = text.index(after: close)
