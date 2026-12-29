@@ -1174,7 +1174,10 @@ final class MeViewModel: ObservableObject {
                 chapterCacheBytes: chapterCacheBytesValue,
                 speechCacheBytes: await speechCacheBytes
             )
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             actionMessage = String(localized: "统计信息刷新失败：\(error.localizedDescription)")
         }
     }
@@ -1370,7 +1373,10 @@ final class MeViewModel: ObservableObject {
                 )
             }
             selectedBookshelfExportIDs = Set(bookshelfExportItems.map(\.id))
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             actionMessage = String(localized: "读取书架导出列表失败：\(error.localizedDescription)")
         }
     }

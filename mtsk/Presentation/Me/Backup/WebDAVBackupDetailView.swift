@@ -53,23 +53,18 @@ struct WebDAVBackupDetailView: View {
         BackupRestoreMergeStrategy(rawValue: restoreStrategyRaw) ?? .keepNewer
     }
 
-    private var showsProBadge: Bool {
-        !container.entitlementStore.isUnlocked(.webDAVAutoSync)
-    }
-
     var body: some View {
         List {
             if !isConfigured {
-                inlineSetupSection
+                inlineSetupSection.inkListRowSurface()
             } else {
-                connectionSection
-                optionsSection
-                recordsSection
-                managementSection
+                connectionSection.inkListRowSurface()
+                optionsSection.inkListRowSurface()
+                recordsSection.inkListRowSurface()
+                managementSection.inkListRowSurface()
             }
         }
         .appSettingsSurface()
-        .tint(XiangseStyle.accent)
         .navigationTitle("WebDAV 备份")
         .navigationBarTitleDisplayMode(.inline)
         .immersiveNavigationBarCompat()
@@ -274,10 +269,8 @@ struct WebDAVBackupDetailView: View {
             } label: {
                 HStack(spacing: AppSpacing.compact) {
                     Label("立即备份", systemImage: "icloud.and.arrow.up")
-                    if showsProBadge {
-                        Spacer()
-                        PremiumFeatureBadge()
-                    }
+                    Spacer()
+                    PremiumLockedBadge(.webDAVAutoSync, gate: container.premiumGate)
                 }
             }
             .disabled(viewModel.isSyncingBackup || !isConfigured)
@@ -294,7 +287,10 @@ struct WebDAVBackupDetailView: View {
                 }
             )) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("自动备份")
+                    HStack(spacing: 6) {
+                        Text("自动备份")
+                        PremiumLockedBadge(.webDAVAutoSync, gate: container.premiumGate)
+                    }
                     if autoSync {
                         Text("每 \(intervalHours) 小时 · 由系统安排")
                             .font(.footnote)
@@ -597,7 +593,6 @@ private struct WebDAVServerEditorSheet: View {
                 }
             }
             .appSettingsSurface()
-            .tint(XiangseStyle.accent)
             .navigationTitle("服务器设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -716,7 +711,6 @@ private struct WebDAVRestorePreviewSheet: View {
                 }
             }
             .appSettingsSurface()
-            .tint(XiangseStyle.accent)
             .navigationTitle("恢复预览")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -797,7 +791,6 @@ private struct WebDAVConflictListView: View {
             }
         }
         .appSettingsSurface()
-        .tint(XiangseStyle.accent)
         .navigationTitle("查看冲突")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -876,7 +869,6 @@ private struct WebDAVActivityHistoryView: View {
             }
         }
         .appSettingsSurface()
-        .tint(XiangseStyle.accent)
         .navigationTitle("操作记录")
         .navigationBarTitleDisplayMode(.inline)
     }
