@@ -34,9 +34,10 @@ actor SQLiteDownloadStateRepository {
     }
 
     func saveFailure(_ error: String, book: DownloadManagementBook, chapterURL: String, chapterTitle: String) async throws {
+        // 列顺序与 key(_:_:) 的主键顺序一致：chapter_url 在前，其余列按表定义顺序追加。
         try await database.execute("""
             INSERT OR REPLACE INTO download_chapter_state
-            (kind, source_id, owner, detail_url, chapter_url, title, chapter_title, error, updated_at)
+            (kind, source_id, owner, chapter_url, detail_url, title, chapter_title, error, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
             """, bindings: key(book, chapterURL) + [
                 .text(book.detailURL), .text(book.title), .text(chapterTitle), .text(error),
