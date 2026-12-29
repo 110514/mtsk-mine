@@ -27,6 +27,7 @@ final class DependencyContainer: ObservableObject {
     func configureReadAloudSession(_ session: ReadAloudSessionStore) {
         session.diagnosticLogger = logger
         session.artworkLoader = playbackArtworkLoader
+        session.configureProviderEnvironment(environment)
         session.configureResumePersistence(
             progressRepository: readAloudProgressRepository,
             promoteToBookshelf: { [weak self] context, chapter in
