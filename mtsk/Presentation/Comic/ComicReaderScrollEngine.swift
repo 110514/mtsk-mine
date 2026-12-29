@@ -171,9 +171,13 @@ enum ComicScrollRow: Equatable {
 @MainActor
 protocol ComicReaderScrollEngineDelegate: AnyObject {
     func scrollEngineDidTapCenter(_ engine: ComicReaderScrollEngine)
-    /// 菜单显示时用户滑动滚动：先收起菜单，滚动照常由列表完成。
-    func scrollEngineDidBeginSwipe(_ engine: ComicReaderScrollEngine)
     func scrollEngine(_ engine: ComicReaderScrollEngine, didRequestChapter index: Int)
+    func scrollEngine(_ engine: ComicReaderScrollEngine, didUpdateSwipeHint state: ReaderSwipeGestureHintState?)
+    func scrollEngine(
+        _ engine: ComicReaderScrollEngine,
+        didTriggerSwipeGesture direction: ReaderSwipeDirection,
+        action: ReaderSwipeGestureAction
+    )
 }
 
 final class ComicScrollImageCell: UITableViewCell {
@@ -550,6 +554,19 @@ final class ComicReaderScrollEngine: UIViewController {
 
     /// 工具栏可见时点按正文收起（与小说容器同一交互）。
     var isChromeVisible = false
+    /// 工具栏收起且无面板遮挡时启用漫画四向自定义滑动手势。
+    var allowsCustomSwipeGestures = false {
+        didSet {
+            guard oldValue != allowsCustomSwipeGestures else { return }
+            customSwipeController.isEnabled = allowsCustomSwipeGestures
+        }
+    }
+    var supportedCustomSwipeActions: Set<ReaderSwipeGestureAction> = ReaderSwipeGestureConfiguration.comicOnlineSupportedActions {
+        didSet {
+            customSwipeController.supportedActions = supportedCustomSwipeActions
+        }
+    }
+    private let customSwipeController = ReaderCustomSwipeGestureController(scope: .comic)
     /// 漫画背景：图片以外的上下留白；表格和章节间隔都透出同一底色。
     var comicBackground: ComicBackgroundColor = .system {
         didSet {
@@ -647,6 +664,7 @@ final class ComicReaderScrollEngine: UIViewController {
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
         tap.delegate = self
         tableView.addGestureRecognizer(tap)
+        setupCustomSwipeGesture()
         nativeFooter.addTarget(self, action: #selector(requestNativeFooter), for: .touchUpInside)
         NotificationCenter.default.addObserver(self, selector: #selector(stopNativeRecovery), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateNativeRecovery), name: UIApplication.didBecomeActiveNotification, object: nil)
@@ -683,7 +701,6 @@ final class ComicReaderScrollEngine: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        NavigationBackGesture.requireBackGesturesToFail(for: tableView, in: self)
         isReaderOffscreen = false
         updateNativeRecovery()
         for case let cell as ComicScrollImageCell in tableView.visibleCells {
@@ -692,6 +709,32 @@ final class ComicReaderScrollEngine: UIViewController {
                 confirmDisplayedImageIfVisible(for: cell, at: nil)
             }
         }
+    }
+
+    private func setupCustomSwipeGesture() {
+        customSwipeController.isEnabled = allowsCustomSwipeGestures
+        customSwipeController.supportedActions = supportedCustomSwipeActions
+        customSwipeController.shouldReceiveTouch = { [weak self] touch in
+            guard let self else { return false }
+            if ReaderCustomSwipeGestureController.isControlTouch(touch) { return false }
+            if let touchView = touch.view, touchView === self.nativeFooter || touchView.isDescendant(of: self.nativeFooter) {
+                return false
+            }
+            return true
+        }
+        customSwipeController.shouldRequireFailureOfOther = { [weak self] other in
+            guard let self, let gestureView = other.view else { return false }
+            return gestureView === self.tableView || gestureView.isDescendant(of: self.tableView)
+        }
+        customSwipeController.onHintChange = { [weak self] hint in
+            guard let self else { return }
+            self.delegate?.scrollEngine(self, didUpdateSwipeHint: hint)
+        }
+        customSwipeController.onTrigger = { [weak self] direction, action in
+            guard let self else { return }
+            self.delegate?.scrollEngine(self, didTriggerSwipeGesture: direction, action: action)
+        }
+        customSwipeController.attach(to: view)
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -754,8 +797,6 @@ final class ComicReaderScrollEngine: UIViewController {
 
     /// 更新章节窗口，仅插入/删除变化的行，已显示的图片 cell 原样保留。
     func reload(rows: [ComicScrollRow], forNavigation: Bool = false) {
-        updateNativeFooter(for: rows)
-        defer { updateNativeRecovery() }
         if isScrolling, !forNavigation, !self.rows.isEmpty {
             // Keep the existing coordinate system for the entire gesture. Only
             // append later chapters now; prepends/removals wait for deceleration.
@@ -767,17 +808,30 @@ final class ComicReaderScrollEngine: UIViewController {
         applyRows(rows, mode: forNavigation ? .explicitNavigation : .preserveViewport)
     }
 
-    private func updateNativeFooter(for incoming: [ComicScrollRow]) {
-        let previous = nativeBoundary
-        let boundary = incoming.last.flatMap { row -> ComicScrollRow? in
+    private func resolvedNativeBoundary(for incoming: [ComicScrollRow]) -> ComicScrollRow? {
+        guard session?.usesNativeXBS == true else { return nil }
+        return incoming.last.flatMap { row -> ComicScrollRow? in
             switch row {
             case .bookEnd, .chapterStatus(_, false, _): return row
             default: return nil
             }
         }
-        nativeBoundary = session?.usesNativeXBS == true ? boundary : nil
-        if previous != nativeBoundary, let previous, let index = rows.firstIndex(of: previous) {
-            rowHeights[index] = nil
+    }
+
+    @discardableResult
+    private func updateNativeFooter(for incoming: [ComicScrollRow]) -> Bool {
+        let previous = nativeBoundary
+        nativeBoundary = resolvedNativeBoundary(for: incoming)
+        var invalidatedHeights = false
+        if previous != nativeBoundary {
+            if let previous, let index = rows.firstIndex(of: previous) {
+                rowHeights[index] = nil
+                invalidatedHeights = true
+            }
+            if let nativeBoundary, let index = rows.firstIndex(of: nativeBoundary) {
+                rowHeights[index] = nil
+                invalidatedHeights = true
+            }
         }
         guard let nativeBoundary else {
             if nativeFooter.superview != nil {
@@ -785,14 +839,16 @@ final class ComicReaderScrollEngine: UIViewController {
                 (tableView as? ComicFooterTableView)?.chapterFooter = nil
                 tableView.contentInset.bottom -= NativeComicChapterFooter.height
                 rowHeights.removeAll()
+                invalidatedHeights = true
             }
-            return
+            return invalidatedHeights
         }
         if nativeFooter.superview == nil {
             tableView.addSubview(nativeFooter)
             (tableView as? ComicFooterTableView)?.chapterFooter = nativeFooter
             tableView.contentInset.bottom += NativeComicChapterFooter.height
             rowHeights.removeAll()
+            invalidatedHeights = true
         }
         switch nativeBoundary {
         case .bookEnd(let chapter):
@@ -803,6 +859,7 @@ final class ComicReaderScrollEngine: UIViewController {
             pendingNativeChapter = nil
             nativeFooter.setPhase(finishedNativeChapter == chapter ? .finished : .idle)
         case .chapterStatus(let chapter, false, let state):
+            let previousFailed = failedNativeChapter
             if failedNativeChapter != chapter { failedNativeChapter = nil }
             if let requested = pendingNativeChapter, requested != chapter {
                 pendingNativeChapter = nil
@@ -823,6 +880,10 @@ final class ComicReaderScrollEngine: UIViewController {
                 failedNativeChapter = chapter
                 finishedNativeChapter = session?.isLastChapter(chapter) == true ? chapter : nil
             }
+            if previousFailed != failedNativeChapter, let index = rows.firstIndex(of: nativeBoundary) {
+                rowHeights[index] = nil
+                invalidatedHeights = true
+            }
             if finishedNativeChapter == chapter {
                 nativeFooter.setPhase(.finished)
             } else if pendingNativeChapter == chapter {
@@ -833,6 +894,7 @@ final class ComicReaderScrollEngine: UIViewController {
         default: break
         }
         tableView.setNeedsLayout()
+        return invalidatedHeights
     }
 
     @objc private func requestNativeFooter() {
@@ -893,7 +955,23 @@ final class ComicReaderScrollEngine: UIViewController {
     }
 
     private func applyRows(_ rows: [ComicScrollRow], mode: ComicRowsUpdateMode) {
-        guard rows != self.rows else { return }
+        defer { updateNativeRecovery() }
+        guard rows != self.rows else {
+            let hadFooter = nativeFooter.superview != nil
+            let invalidatedHeights = updateNativeFooter(for: self.rows)
+            if invalidatedHeights, !self.rows.isEmpty {
+                let footerChanged = (nativeFooter.superview != nil) != hadFooter
+                UIView.performWithoutAnimation {
+                    if footerChanged || tableView.window == nil || tableView.numberOfRows(inSection: 0) != self.rows.count {
+                        tableView.reloadData()
+                    } else {
+                        tableView.beginUpdates()
+                        tableView.endUpdates()
+                    }
+                }
+            }
+            return
+        }
         // UIKit's cancellation callbacks use the old index paths. Invalidate them
         // before changing the chapter window; visible callers remain independent.
         cancelPrefetches()
@@ -903,15 +981,6 @@ final class ComicReaderScrollEngine: UIViewController {
         defer { isRestoringPosition = wasRestoringPosition }
         let anchor = preservingPosition ? viewportAnchor() : nil
         let oldRows = self.rows
-        // Exclude rows with pending measured height changes (or all rows if a full
-        // height refresh was queued) so stale estimated heights are never carried over.
-        let invalidatedOldRows = heightRefreshNeedsRest ? IndexSet(oldRows.indices) : pendingHeightRows
-        let knownHeights: [String: CGFloat] = mode == .explicitNavigation
-            ? [:]
-            : Dictionary(uniqueKeysWithValues: oldRows.enumerated().compactMap { index, row in
-                guard !invalidatedOldRows.contains(index) else { return nil }
-                return rowHeights[index].map { (row.layoutID, $0) }
-            })
         let difference = rows.difference(from: oldRows)
         let removals = difference.removals.map { change -> IndexPath in
             if case .remove(let offset, _, _) = change { return IndexPath(row: offset, section: 0) }
@@ -921,30 +990,55 @@ final class ComicReaderScrollEngine: UIViewController {
             if case .insert(let offset, _, _) = change { return IndexPath(row: offset, section: 0) }
             preconditionFailure("Expected insertion")
         }
-        UIView.performWithoutAnimation {
+        let incomingNativeBoundary = resolvedNativeBoundary(for: rows)
+        let footerAttachmentChanged = (incomingNativeBoundary != nil) != (nativeFooter.superview != nil)
+        let canBatchUpdate = !oldRows.isEmpty
+            && mode != .explicitNavigation
+            && !footerAttachmentChanged
+            && tableView.window != nil
+            && tableView.numberOfRows(inSection: 0) == oldRows.count
+
+        let commitModel = {
+            // Exclude rows with pending measured height changes (or all rows if a full
+            // height refresh was queued) so stale estimated heights are never carried over.
+            let invalidatedOldRows = self.heightRefreshNeedsRest ? IndexSet(oldRows.indices) : self.pendingHeightRows
+            let knownHeights: [String: CGFloat] = mode == .explicitNavigation
+                ? [:]
+                : Dictionary(uniqueKeysWithValues: oldRows.enumerated().compactMap { index, row in
+                    guard !invalidatedOldRows.contains(index) else { return nil }
+                    return self.rowHeights[index].map { (row.layoutID, $0) }
+                })
             self.rows = rows
-            rowHeights = Dictionary(uniqueKeysWithValues: rows.enumerated().compactMap { index, row in
+            self.rowHeights = Dictionary(uniqueKeysWithValues: rows.enumerated().compactMap { index, row in
                 knownHeights[row.layoutID].map { (index, $0) }
             })
             switch mode {
             case .explicitNavigation:
-                needsHeightRefresh = false
-                heightRefreshNeedsRest = false
-                pendingHeightRows.removeAll()
+                self.needsHeightRefresh = false
+                self.heightRefreshNeedsRest = false
+                self.pendingHeightRows.removeAll()
             case .appendWhileScrolling, .preserveViewport:
                 // 行号换了，记下的待生效行号作废；needsHeightRefresh 保留，等滑动停下整体刷新。
-                if needsHeightRefresh { heightRefreshNeedsRest = true }
-                pendingHeightRows.removeAll()
+                if self.needsHeightRefresh { self.heightRefreshNeedsRest = true }
+                self.pendingHeightRows.removeAll()
             }
-            session?.retainScrollChapters(Set(rows.map(\.chapterIndex)))
-            if oldRows.isEmpty || mode == .explicitNavigation {
-                tableView.reloadData()
-            } else {
+            self.updateNativeFooter(for: rows)
+        }
+
+        UIView.performWithoutAnimation {
+            if canBatchUpdate {
+                // UIKit 在执行 performBatchUpdates 闭包前可能先 layoutBelowIfNeeded，
+                // 必须把数据源与行高/页脚边界切换放在闭包内部，确保预更新布局只读 oldRows。
                 tableView.performBatchUpdates {
+                    commitModel()
                     tableView.deleteRows(at: removals, with: .none)
                     tableView.insertRows(at: insertions, with: .none)
                 }
+            } else {
+                commitModel()
+                tableView.reloadData()
             }
+            session?.retainScrollChapters(Set(rows.map(\.chapterIndex)))
             tableView.layoutIfNeeded()
             restoreAnchor(anchor)
         }
@@ -1100,7 +1194,8 @@ final class ComicReaderScrollEngine: UIViewController {
     private func imageKey(chapterIndex: Int, page: ComicPage) -> NSString {
         let manifest = session?.manifest(chapterIndex: chapterIndex)
         let scope = session?.sourceBundle(chapterIndex: chapterIndex)?.authScope ?? ""
-        return "\(page.pageID)|\(manifest?.revision ?? "")|\(scope)|\(Int(imagePixelDimension))" as NSString
+        let refreshGen = session?.refreshGeneration(for: chapterIndex) ?? 0
+        return "\(page.pageID)|\(manifest?.revision ?? "")|\(scope)|\(refreshGen)|\(Int(imagePixelDimension))" as NSString
     }
 
     /// 底栏状态行背后是否偏暗：那一带正好是页面图片就按纸页，留白或章节边界则按漫画底色。
@@ -1250,9 +1345,6 @@ extension ComicReaderScrollEngine: UITableViewDelegate {
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        if isChromeVisible {
-            delegate?.scrollEngineDidBeginSwipe(self)
-        }
         requestedNextChapter = nil
         requestedPreviousChapter = nil
         triggeredFooterThisDrag = false

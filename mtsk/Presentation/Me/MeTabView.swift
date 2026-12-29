@@ -1270,15 +1270,33 @@ private struct BookshelfSettingsPage: View {
     /// 与阅读器面板共用同一个设置对象：默认值只在 `ComicReaderSettings.init` 一处定义，
     /// 这里不再逐个声明 `@AppStorage` 默认值（两处默认值曾经出现不一致）。
     @StateObject private var settings = ComicReaderSettings()
-    @AppStorage(ReaderPopGestureMode.comicPopGestureKey) private var popGestureType = ReaderPopGestureMode.guarded.rawValue
+
+    private var isScrollMode: Bool {
+        settings.pageTurn.isScroll
+    }
 
     var body: some View {
         Form {
-            Section {
-                ComicPopGesturePickerRow(selection: $popGestureType)
+            Section("四向手势") {
+                ReaderSwipeGestureSettingsSection(
+                    scope: .comic,
+                    style: .formSection,
+                    title: "滑动方向",
+                    availableActions: ComicReaderSettings.onlineSwipeActions,
+                    conflictNotice: { config in
+                        ReaderSwipeGesturePolicy.comicPagingConflictNotice(
+                            configuration: config,
+                            supportedActions: ReaderSwipeGestureConfiguration.comicOnlineSupportedActions,
+                            isScrollMode: isScrollMode
+                        )
+                    }
+                )
+            }
+
+            Section("缓存") {
                 Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.prefetchingEnabled),
                        isOn: $settings.prefetchingEnabled)
-                Text("提前加载后续页图片，翻页更顺滑（略增流量与内存）。")
+                Text(ComicReaderSettings.prefetchingDescription)
                     .font(.footnote).foregroundStyle(.secondary)
             }
             .inkListRowSurface()

@@ -362,6 +362,54 @@ actor ComicImagePipeline {
         return image
     }
 
+    /// 边读边缓存专用：仅拉取有效字节并落盘，不执行 UIImage 显示解码，也不挤占内存缓存。
+    /// 若磁盘已存在有效图片文件或属于本地资源，返回 `true`（命中磁盘）；新下载落盘返回 `false`。
+    /// 与前台 `load(_:)` 共享 `inFlightBytes` 字节任务与按源并发门，用户翻到在途页时直接合流不重复下载。
+    @discardableResult
+    func prefetchToDisk(_ request: ComicImageLoadRequest) async throws -> Bool {
+        try Task.checkCancellation()
+        if loadLocalResource(request) != nil {
+            return true
+        }
+        guard let built = ComicImageRequestBuilder.makeRequest(
+            resource: request.page.resource,
+            stableID: request.stableID,
+            context: request.requestContext,
+            sourceHeaders: request.sourceHeaders,
+            authScope: request.authScope,
+            cookieOwnerKey: request.cookieOwnerKey ?? request.legadoSource?.bookSourceUrl
+        ) else {
+            throw ComicImageError.invalidURL
+        }
+        let cacheKey = request.cacheKey
+        let ext = fileExtensionHint(request.page.resource.resolvedURL)
+        if await diskCache.verifyImageFile(forKey: cacheKey, fileExtension: ext) {
+            return true
+        }
+        let handle = bytesTaskHandle(
+            descriptor: built.descriptor,
+            request: request,
+            transport: transport,
+            bytesDecoder: bytesDecoder,
+            diskCache: diskCache,
+            gate: gate(for: request.sourceID),
+            cacheKey: cacheKey,
+            fileExtension: ext,
+            maxRetries: request.page.resource.isNativeUnavailablePage ? 0 : maxRetries
+        )
+        _ = try await sharedEffectiveBytes(
+            handle.task,
+            generation: handle.generation,
+            key: handle.key,
+            token: handle.waiterToken
+        )
+        guard await diskCache.verifyImageFile(forKey: cacheKey, fileExtension: ext) else {
+            Self.stageLog.debug("[comicImage] prefetchDiskVerifyFailed \(request.page.pageID, privacy: .public)")
+            throw ComicImageError.diskWriteFailed
+        }
+        return false
+    }
+
     private func performLoad(_ request: ComicImageLoadRequest) async throws -> UIImage {
         try Task.checkCancellation()
         // data:/file: 短路（无网络，但仍复用内存缓存，避免往返跨章预取重复 Base64 与 ImageIO 解码）。
