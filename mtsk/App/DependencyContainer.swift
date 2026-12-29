@@ -384,7 +384,7 @@ final class DependencyContainer: ObservableObject {
     ///
     /// 引擎的期限比规则脚本长得多：JS 源的 search / getChapters 等函数里自己发网络请求，
     /// 整个函数都在脚本内执行。各用例有自己的整体超时，取消也会一路传到这里。
-    lazy var jsSourceAwareRunner: SourceActionRunning = {
+    lazy var jsSourceAwareRunner: JSSourceActionRunner = {
         // 声明式链路先过准入闸门：它的规则脚本在调用线程上同步跑，不限并发会占满协作线程池
         // （搜索/换源卡死的根因，见 docs/KERNEL_MIGRATION_AND_HANG_AUDIT_2026-10-24.md）。
         // JS 源不进闸门——它们在 JSSourceExecution 的专用队列上执行。

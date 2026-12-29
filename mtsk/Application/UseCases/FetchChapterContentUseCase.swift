@@ -107,13 +107,14 @@ struct FetchChapterContentUseCase {
         sourceID: String,
         chapterURL: String,
         title: String? = nil,
-        nextChapterURL: String? = nil
+        nextChapterURL: String? = nil,
+        book: [String: String] = [:], chapterVariables: [String: String] = [:], chapterIndex: Int = 0
     ) async throws -> ([LegadoChapterReviewItem], SourceRunReport) {
         guard let source = try await sourceRepository.resolveBookSource(alias: sourceID) else {
             throw ReaderError.sourceNotFound(sourceID)
         }
-        let request = SourceChapterRequest(url: chapterURL, next: nextChapterURL, title: title, book: [:], variables: [:])
-        return try await workflow.reviews(source: source, request: request)
+        let request = SourceChapterRequest(url: chapterURL, next: nextChapterURL, title: title, book: book, variables: chapterVariables)
+        return try await workflow.reviews(source: source, request: request, chapterIndex: chapterIndex)
     }
 
     func execute(
