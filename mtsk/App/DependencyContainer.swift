@@ -468,10 +468,15 @@ final class DependencyContainer: ObservableObject {
         )
     }()
 
+    private lazy var sourceProbeWorkflow = SourceReadingWorkflow(
+        runner: jsSourceAwareRunner, environment: environment, cacheRepository: cacheRepository,
+        contentCleaner: contentCleaner
+    )
+
     lazy var sourceCheckService: SourceCheckService = {
         SourceCheckService(
             sourceRepository: sourceRepository,
-            runner: jsSourceAwareRunner,
+            workflow: sourceProbeWorkflow,
             timeout: 60
         )
     }()
@@ -479,7 +484,7 @@ final class DependencyContainer: ObservableObject {
     lazy var sourceCheckQuickService: SourceCheckService = {
         SourceCheckService(
             sourceRepository: sourceRepository,
-            runner: jsSourceAwareRunner,
+            workflow: sourceProbeWorkflow,
             defaultKeyword: "我的",
             timeout: 25,
             options: SourceCheckOptions(mode: .quick)
@@ -489,7 +494,7 @@ final class DependencyContainer: ObservableObject {
     lazy var sourceCheckReadingService: SourceCheckService = {
         SourceCheckService(
             sourceRepository: sourceRepository,
-            runner: jsSourceAwareRunner,
+            workflow: sourceProbeWorkflow,
             timeout: 45,
             options: SourceCheckOptions(mode: .reading)
         )
@@ -615,7 +620,7 @@ final class DependencyContainer: ObservableObject {
     lazy var replaySourceWorkflowUseCase: ReplaySourceWorkflowUseCase = {
         ReplaySourceWorkflowUseCase(
             sourceRepository: sourceRepository,
-            runner: jsSourceAwareRunner
+            workflow: sourceProbeWorkflow
         )
     }()
 
@@ -624,7 +629,7 @@ final class DependencyContainer: ObservableObject {
             port: 1123,
             logger: logger,
             repository: sourceRepository,
-            runner: jsSourceAwareRunner
+            workflow: sourceProbeWorkflow
         )
     }()
 
