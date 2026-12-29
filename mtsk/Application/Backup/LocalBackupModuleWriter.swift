@@ -417,13 +417,24 @@ struct LocalBackupModuleWriter {
                 report.summaryLines.append(line)
             }
         }
+        var insertedAliases: [String] = []
         for source in validated {
             if let local = localByAlias[source.alias], local.updatedAt > source.updatedAt {
                 skipped += 1
                 continue
             }
-            _ = try await sourceRepository.upsert(source)
+            if try await sourceRepository.upsert(source) {
+                insertedAliases.append(source.alias)
+            }
             count += 1
+        }
+        // 备份数组本身按手动顺序排列（生成时 fetchAll 按 custom_order 升序），
+        // 但 StoredSource 不带该列值。恢复到空库时按数组序重编号，
+        // 否则手动顺序在换机恢复后整体丢失；合并进已有书库时不碰本地顺序，
+        // 新源由 upsert 追加到末尾。
+        if localSources.isEmpty, insertedAliases.count > 1 {
+            let orders = SourceManualOrderPolicy.renumberedOrders(flattenedAliases: insertedAliases)
+            try? await sourceRepository.updateCustomOrders(orders)
         }
         if count == 0 && skipped == 0 {
             report.summaryLines.append(String(localized: "书源：合并 0 个"))
