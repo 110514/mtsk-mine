@@ -93,7 +93,7 @@ struct LocalBookReaderView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var chapter: Int
     @State private var progression: Double
-    @StateObject private var preferences = ReaderPreferencesStore()
+    @StateObject private var preferences: ReaderPreferencesStore
     @State private var viewportReader = ReaderViewportReader()
     @StateObject private var autoReadSession = ReaderAutoReadSession()
     @StateObject private var brightnessController = ReaderBrightnessController()
@@ -241,7 +241,22 @@ struct LocalBookReaderView: View {
     }
 
     private var effectiveReaderColorScheme: ColorScheme? {
-        preferences.sessionAppearanceOverride ?? readerSystemColorScheme
+        preferences.sessionAppearanceOverride
+            ?? readerSystemColorScheme
+            ?? ReaderSystemAppearanceResolver.currentDisplayColorScheme()
+    }
+
+    static func initialAppearanceBookID(
+        for book: LocalBook,
+        epubSpineLayout: EPUBPublicationParser.SpineLayout
+    ) -> String? {
+        let initialOriginalEPUB = book.format == .epub
+            && ((UserDefaults.standard.object(forKey: book.originalEPUBPreferenceKey) as? Bool) ?? epubSpineLayout.isEntirelyFixed)
+        let initialPDFMode = book.format == .pdf
+            ? (LocalPDFDisplayMode(rawValue: UserDefaults.standard.integer(forKey: book.pdfDisplayModePreferenceKey)) ?? .original)
+            : .original
+        let usesIsolated = (book.format == .pdf && initialPDFMode != .reflow) || initialOriginalEPUB
+        return usesIsolated ? nil : LocalBookReadAloudSource.bookID(for: book)
     }
 
     init(book: LocalBook, library: LocalBookLibrary, epubSpineLayout: EPUBPublicationParser.SpineLayout,
@@ -252,6 +267,13 @@ struct LocalBookReaderView: View {
         self.epubSpineLayout = epubSpineLayout
         _prefersOriginalEPUB = AppStorage(book.originalEPUBPreferenceKey)
         _pdfDisplayModeRaw = AppStorage(wrappedValue: LocalPDFDisplayMode.original.rawValue, book.pdfDisplayModePreferenceKey)
+        let initialAppearanceScope = Self.initialAppearanceBookID(for: book, epubSpineLayout: epubSpineLayout).map {
+            ReaderBookAppearanceScope(
+                bookID: $0,
+                systemIsDark: ReaderSystemAppearanceResolver.currentDisplayColorScheme() == .dark
+            )
+        }
+        _preferences = StateObject(wrappedValue: ReaderPreferencesStore(initialBookAppearanceScope: initialAppearanceScope))
         _paging = StateObject(wrappedValue: preloadedPaging ?? LocalBookPagingStore(book: book))
         let epubResume = book.format == .epub ? LocalEPUBResumePosition(book: book, root: Self.contentRoot(for: book, in: library)) : nil
         let offset = epubResume == nil ? book.textOffset : epubResume?.textOffset

@@ -209,6 +209,7 @@ struct XBSKernelService: XBSKernelExecuting {
         }
         let info = queryInfo(alias: normalized.alias, detailURL: inputURL, book: book)
         let detailURL = Self.text(info["detailUrl"])
+        let canonicalBookURL = Self.text(book["bookUrl"]) ?? detailURL ?? inputURL
         let params = XBSParserParams(actionID: .chapterList, queryInfo: info)
         let (output, report) = try await perform(config, source: source, normalized: normalized, params: params, requestURL: inputURL)
         let list = (output.value as? [String: Any])?["list"] as? [Any] ?? []
@@ -243,7 +244,7 @@ struct XBSKernelService: XBSKernelExecuting {
                 url: readerURL.isEmpty ? "\(inputURL)#volume-\(index)" : readerURL,
                 baseUrl: output.finalURL,
                 detailUrl: XBSKernelService.text(item["detailUrl"]),
-                bookUrl: inputURL,
+                bookUrl: canonicalBookURL,
                 index: index,
                 isVolume: readerURL.isEmpty,
                 ruleVariables: variables

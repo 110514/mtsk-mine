@@ -304,15 +304,41 @@ private struct ReaderSystemColorSchemeProbe: UIViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 refreshPending = false
-                guard let scene = window?.windowScene else { return }
-                let display = scene.screen.traitCollection.userInterfaceStyle
-                switch display == .unspecified ? scene.traitCollection.userInterfaceStyle : display {
-                case .dark: onChange?(.dark)
-                case .light: onChange?(.light)
-                default: break
-                }
+                guard let scene = window?.windowScene,
+                      let resolved = ReaderSystemAppearanceResolver.displayColorScheme(for: scene) else { return }
+                onChange?(resolved)
             }
         }
+    }
+}
+
+/// 读取当前物理屏幕的真实系统深浅色（穿透应用固定主题与状态栏强制反色），
+/// 供首帧阅读外观绑定、开书动画纸页与状态栏探测共用，避免首帧错读明暗导致闪白。
+@MainActor
+enum ReaderSystemAppearanceResolver {
+    static func displayColorScheme(for scene: UIWindowScene) -> ColorScheme? {
+        let display = scene.screen.traitCollection.userInterfaceStyle
+        let resolved = display == .unspecified ? scene.traitCollection.userInterfaceStyle : display
+        switch resolved {
+        case .dark: return .dark
+        case .light: return .light
+        default: return nil
+        }
+    }
+
+    static func currentDisplayColorScheme(in window: UIWindow? = nil) -> ColorScheme {
+        if let scene = window?.windowScene, let scheme = displayColorScheme(for: scene) {
+            return scheme
+        }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first { $0.activationState == .foregroundActive }
+            ?? scenes.first { $0.activationState == .foregroundInactive }
+            ?? scenes.first
+        if let activeScene, let scheme = displayColorScheme(for: activeScene) {
+            return scheme
+        }
+        let fallback = window?.traitCollection.userInterfaceStyle ?? UITraitCollection.current.userInterfaceStyle
+        return fallback == .dark ? .dark : .light
     }
 }
 

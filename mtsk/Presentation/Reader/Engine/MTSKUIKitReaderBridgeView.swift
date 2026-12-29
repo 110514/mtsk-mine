@@ -346,6 +346,24 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         // without calling `updateContent` (which would reset scroll offset).
         if requestedChapterChanged && isHostOnChapter && hostTextMatches {
             context.coordinator.requestedChapter = requestedChapter
+        } else if requestedChapterChanged,
+                  context.coordinator.requestedChapter.bookID == bookID,
+                  !isHostOnChapter,
+                  hostTextMatches,
+                  !pageRequestChanged,
+                  !jumpToLastPage,
+                  context.coordinator.navigationRevision == navigationRevision,
+                  host.currentSourceID == chapterSourceID,
+                  chapterURLMatches(host.currentChapterURL, chapterURL) {
+            // Catalog reconciliation updated the same chapter's ID/index without
+            // changing its text or title; update metadata in place instead of repaginating.
+            host.adoptReconciledChapterIdentity(
+                chapterID: chapterID,
+                chapterIndex: chapterIndex,
+                chapterURL: chapterURL,
+                totalChapterCount: totalChapterCount
+            )
+            context.coordinator.requestedChapter = requestedChapter
         }
         // A cached adjacent chapter still needs to become the displayed one.
         // Conversely, a gesture may advance the host while the store's anchor
@@ -505,11 +523,13 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         host.autoReadNavigation = autoReadNavigation
         autoReadNavigation?.session.attach(host)
         host.defersAdjacentPagination = defersAdjacentPagination
+        host.turnPageType = turnPageType
+        host.themeTextColor = resolvedTextColor
+        host.themeBackgroundColor = resolvedBgColor
         host.backgroundTheme = backgroundTheme
         host.onInlineAction = onInlineAction
         host.paragraphLayer = paragraphLayer
         host.inlineMediaViewFactory = inlineMediaViewFactory
-        host.turnPageType = turnPageType
         host.fontSize = fontSize
         host.lineSpacing = lineSpacing
         host.paragraphSpacing = paragraphSpacing
@@ -531,8 +551,6 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         host.verticalPadding = verticalPadding
         host.topMargin = topMargin
         host.bottomMargin = bottomMargin
-        host.themeTextColor = resolvedTextColor
-        host.themeBackgroundColor = resolvedBgColor
         host.isChromeVisible = isChromeVisible
         host.allowsSwipeUpExit = allowsSwipeUpExit
         host.allowsCustomSwipeGestures = allowsCustomSwipeGestures
