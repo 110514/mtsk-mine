@@ -97,6 +97,8 @@ final class LegadoKernelV2CompatibilityTests: XCTestCase {
             ("https://kernel.example/{{ '@js:'.length }}/{{ '}}'.length }}", "4/2"),
             ("<js>'https://kernel.example/'</js><js>result + 'book'</js>", "book"),
             ("https://kernel.example/{{ // }} ignored\n 'chapter' }}", "chapter"),
+            ("https://kernel.example/(path<js>'https://kernel.example/ok'</js>", "ok"),
+            ("https://kernel.example/?q=(foo@js:'https://kernel.example/found'", "found"),
             ("https://kernel.example/O'Reilly<js>'https://kernel.example/kept'</js>", "kept"),
             ("https://kernel.example/<js>result + '</js>'.length</js>", "5")
         ] {
@@ -168,6 +170,10 @@ final class LegadoKernelV2CompatibilityTests: XCTestCase {
         let parser = LegadoSourceRuleParser()
         for body in [
             "if (ok(result)) /##/.test(result); 'book'",
+            "if (true) {} /##/.test('x'); 'book'",
+            "if (ok) { if (ready) {} } else {} /##/.test(result); 'book'",
+            "try { work() } catch (e) {} finally {} /##/.test(result); 'book'",
+            "const value = {nested:{}} / 2", "({count: 4}) / 2",
             "if (result) /@put:{flag:1}/.test(result); 'book'",
             "getCount(result) / 2", "obj.if(flag) / 2", "obj.return / 2"
         ] {
@@ -176,6 +182,30 @@ final class LegadoKernelV2CompatibilityTests: XCTestCase {
             XCTAssertEqual(parsed.replacement?.pattern, "old")
             XCTAssertTrue(parsed.putAnnotations.isEmpty)
         }
+    }
+
+    func testScriptAfterLiteralURLParenthesisStillRespectsOptionsAndSelectors() throws {
+        let url = "https://kernel.example/search?q=(foo<js>result + '&page=' + page</js>"
+        let span = try XCTUnwrap(LegadoScriptScanner.nextScript(in: url, from: url.startIndex, inRequestURL: true))
+        XCTAssertEqual(String(url[span.body]), "result + '&page=' + page")
+        let options = #"https://kernel.example/(p,{"headers":{"X-Note":"<js>literal</js>"},"body":"@js:literal"}"#
+        XCTAssertNil(LegadoScriptScanner.nextScript(in: options, from: options.startIndex, inRequestURL: true))
+        let selector = "@css:div:contains(<js>literal</js>)@text"
+        XCTAssertNil(LegadoScriptScanner.nextScript(in: selector, from: selector.startIndex))
+    }
+
+    func testRegexAfterStatementBlockInScriptAndTemplate() throws {
+        let code = "if (true) {} /a?/.test('a'); 'ok'"
+        let rule = "<js>" + code + "</js>"
+        let parsed = try XCTUnwrap(LegadoSourceRuleParser().parseChain(rule).first)
+        XCTAssertEqual(parsed.mode, .javaScript)
+        XCTAssertEqual(parsed.backendRule, code)
+        let inline = "{{" + code + "}}"
+        XCTAssertEqual(LegadoScriptScanner.templates(in: inline).count, 1)
+        let params = try parameters()
+        let node = LegadoRuleNode(value: "text", baseURL: params.baseURL)
+        XCTAssertEqual(try analyzer.string(rule: rule, node: node, params: params), "ok")
+        XCTAssertEqual(try analyzer.string(rule: "@js:'" + inline + "'", node: node, params: params), "ok")
     }
 
     func testInlineTemplateCannotWriteOuterRuleAnnotations() throws {

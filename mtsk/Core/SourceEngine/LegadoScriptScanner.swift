@@ -60,9 +60,11 @@ enum LegadoScriptScanner {
             } else if c == "{", text[cursor...].first == "{" {
                 guard let span = template(in: text, openingAt: i, inRequestURL: inRequestURL) else { return nil }
                 cursor = span.range.upperBound
-            } else if c == "{" || c == "(" || c == "[" {
+            } else if c == "{" || (!inRequestURL && (c == "(" || c == "[")) {
+                // A raw URL path or query is not a selector. Only the
+                // request's option object and templates own nesting there.
                 depth += 1
-            } else if c == "}" || c == ")" || c == "]" {
+            } else if c == "}" || (!inRequestURL && (c == ")" || c == "]")) {
                 depth = max(0, depth - 1)
             }
         }
@@ -90,7 +92,11 @@ enum LegadoScriptScanner {
     }
 
     private enum Token {
-        case operand, memberAccess, control, expressionStart
+        case operand, memberAccess, control, expressionStart, statementStart
+    }
+
+    private enum Brace {
+        case expression, statement, interpolation
     }
 
     /// Scan just enough JS lexical structure to protect delimiter-like
@@ -98,10 +104,10 @@ enum LegadoScriptScanner {
     static func boundary(_ marker: Boundary, in text: String, from start: String.Index,
                          selector: Bool = false) -> String.Index? {
         var cursor = start
-        var depth = 0
+        var braces: [Brace] = []
         var quote: Character?
-        var interpolations: [Int] = []
-        var previous = Token.expressionStart
+        var interpolationDepth = 0
+        var previous = Token.statementStart
         var controlParentheses: [Bool] = []
         var commentedClose: String.Index?
         var scanTemplates = marker == .tag || marker == .put
@@ -126,8 +132,8 @@ enum LegadoScriptScanner {
                 if c == "\\" {
                     if cursor < text.endIndex { text.formIndex(after: &cursor) }
                 } else if current == "`", c == "$", text[cursor...].first == "{" {
-                    interpolations.append(depth)
-                    depth += 1
+                    braces.append(.interpolation)
+                    interpolationDepth += 1
                     text.formIndex(after: &cursor)
                     quote = nil
                     previous = .expressionStart
@@ -142,12 +148,12 @@ enum LegadoScriptScanner {
                 continue
             }
 
-            if interpolations.isEmpty {
+            if interpolationDepth == 0 {
                 switch marker {
                 case .tag where c == "<" && commentedClose != nil && text[i...].prefix(4).lowercased() == "<js>":
                     return commentedClose
                 case .tag where c == "<" && text[i...].prefix(5).lowercased() == "</js>",
-                     .template where c == "}" && depth == 0 && text[cursor...].first == "}",
+                     .template where c == "}" && braces.isEmpty && text[cursor...].first == "}",
                      .replacement where c == "#" && text[cursor...].first == "#",
                      .put where c == "@" && text[i...].prefix(6).lowercased() == "@put:{":
                     return i
@@ -158,15 +164,18 @@ enum LegadoScriptScanner {
             if c == "'" || c == "\"" || c == "`" {
                 quote = c
             } else if c == "{" {
-                depth += 1
-                previous = .expressionStart
+                // Remember what the closing brace finishes. A block after
+                // if/else permits a new statement, an object is an operand.
+                let block = previous == .statementStart || previous == .control
+                braces.append(block ? .statement : .expression)
+                previous = block ? .statementStart : .expressionStart
             } else if c == "}" {
-                depth = max(0, depth - 1)
-                if interpolations.last == depth {
-                    interpolations.removeLast()
+                let closed = braces.popLast()
+                if closed == .interpolation {
+                    interpolationDepth -= 1
                     quote = "`"
                 }
-                previous = .operand
+                previous = closed == .statement ? .statementStart : .operand
             } else if selector {
                 continue
             } else if c == "/" {
@@ -192,7 +201,7 @@ enum LegadoScriptScanner {
                     cursor = end.upperBound
                 default:
                     // After an operand this is division, including "a / b".
-                    if previous == .expressionStart { quote = "/" }
+                    if previous == .expressionStart || previous == .statementStart { quote = "/" }
                     previous = .expressionStart
                 }
             } else if c.isLetter || c == "_" || c == "$" {
@@ -208,6 +217,8 @@ enum LegadoScriptScanner {
                 switch text[i..<cursor] {
                 case "if", "while", "for", "with", "switch", "catch":
                     previous = .control
+                case "else", "do", "try", "finally":
+                    previous = .statementStart
                 case "return", "throw", "case", "typeof", "void", "delete", "in", "of", "yield", "await":
                     previous = .expressionStart
                 default: previous = .operand
@@ -218,7 +229,9 @@ enum LegadoScriptScanner {
             } else if c == ")" {
                 // A control condition can be followed by a regex statement.
                 // A call or grouped expression can be followed by division.
-                previous = controlParentheses.popLast() == true ? .expressionStart : .operand
+                previous = controlParentheses.popLast() == true ? .statementStart : .operand
+            } else if c == ";" {
+                previous = .statementStart
             } else if c == "." {
                 previous = .memberAccess
             } else if (c == "+" || c == "-") && text[cursor...].first == c {
