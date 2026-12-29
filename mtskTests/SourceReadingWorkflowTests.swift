@@ -151,12 +151,22 @@ final class SourceReadingWorkflowTests: XCTestCase {
                 let check = await SourceCheckService(sourceRepository: repo, workflow: workflow)
                     .checkAndUpdate(source: source, autoDisable: true)
                 XCTAssertEqual(check.outcome, .blocked, action)
+                let stages = ["search": "search", "detail": "search.detail", "list": "search.chapterList",
+                              "content": "search.chapterContent"]
+                XCTAssertEqual(check.stages.last?.stage, stages[action])
+                XCTAssertEqual(check.stages.last?.outcome, .blocked)
+                XCTAssertEqual(check.failureGroup, "访问受限")
                 XCTAssertNotEqual(check.didAutoDisable, true)
                 let replay = try await ReplaySourceWorkflowUseCase(sourceRepository: repo, workflow: workflow)
                     .execute(sourceAlias: source.alias, keyword: "样例")
                 XCTAssertEqual(replay.diagnostics.firstFailureStage, action)
                 XCTAssertEqual(replay.diagnostics.firstFailureCategory, .externalBlocked)
                 XCTAssertEqual(replay.overallOutcome, .blocked)
+                XCTAssertEqual(replay.diagnostics.firstFailureGroup, "访问受限")
+                XCTAssertEqual(replay.diagnostics.blockedStages, [action])
+                XCTAssertEqual(replay.diagnostics.failedStages, [action])
+                let later = replay.stages.drop(while: { $0.stage != action }).dropFirst()
+                XCTAssertTrue(later.allSatisfy { $0.outcome == .skipped && $0.failureGroup == nil })
             }
             let stored = try await repo.fetchSource(alias: source.alias)
             XCTAssertEqual(stored?.source.sourceGroup, source.source.sourceGroup)
@@ -177,10 +187,45 @@ final class SourceReadingWorkflowTests: XCTestCase {
             let replay = try await ReplaySourceWorkflowUseCase(sourceRepository: container.sourceRepository, workflow: workflow)
                 .execute(sourceAlias: source.alias, keyword: "样例")
             XCTAssertEqual(replay.diagnostics.firstFailureStage, "list")
+            XCTAssertEqual(replay.diagnostics.failedStages, ["list"])
+            XCTAssertEqual(replay.stages.last?.outcome, .skipped)
             let messages = try await debug("++" + WorkflowRunner.toc, container: container, source: source, runner: runner)
             XCTAssertTrue(messages.contains { $0.contains("目录为空") })
             let calls = await runner.calls
             XCTAssertTrue(calls.isEmpty)
+        }
+    }
+
+    func testLegadoDiscoveryResolvesMenuOnceAndPreservesDirectRequests() {
+        let request = "https://[2001:db8::1]/explore?filter=a::b"
+        let menu = "热门::https://workflow.example/hot\n推荐::\(request)"
+        XCTAssertEqual(LegadoSourceAdapter.parseExploreKinds(exploreURL: menu)?.last?.url, request)
+        XCTAssertEqual(LegadoSourceActionRunner.resolvedLineStyleExploreURL(menu, category: "推荐"), request)
+        for url in [request, "https://workflow.example/explore?filter=a::b", "/explore?filter=a::b",
+                    "@js:'https://workflow.example/list?q=a::b'"] {
+            XCTAssertNil(LegadoSourceAdapter.parseExploreKinds(exploreURL: url))
+            XCTAssertEqual(LegadoSourceActionRunner.resolvedLineStyleExploreURL(url, category: "推荐"), url)
+        }
+    }
+
+    @MainActor
+    func testDebugUsesConfiguredDiscoveryKeyAndPreservesColonsInDirectURLs() async throws {
+        try await withSource { container, source in
+            let runner = WorkflowRunner()
+            let action = try XCTUnwrap(source.normalized.bookWorld.first)
+            let commands = ["推荐::https://workflow.example/list",
+                            "++https://workflow.example/toc?id=a::b",
+                            "--https://workflow.example/page?id=x::y"]
+            for command in commands {
+                let messages = try await debug(command, container: container, source: source, runner: runner)
+                XCTAssertTrue(messages.contains { $0.contains("调试完成") }, command)
+            }
+            let discovery = await runner.discoveryKeys
+            XCTAssertEqual(discovery, [action.key])
+            let catalogs = await runner.catalogURLs
+            XCTAssertEqual(catalogs.last, "https://workflow.example/toc?id=a::b")
+            let calls = await runner.calls
+            XCTAssertEqual(calls.last?.url, "https://workflow.example/page?id=x::y")
         }
     }
 
@@ -335,6 +380,8 @@ private actor WorkflowRunner: SourceActionRunning, LegadoChapterRuleVariableCarr
     }
     private(set) var calls: [Call] = []
     private(set) var detailRequests: [String] = []
+    private(set) var discoveryKeys: [String] = []
+    private(set) var catalogURLs: [String] = []
     private let body: String
     private let tocURL: String?
     private let onlyVolume: Bool
@@ -366,7 +413,8 @@ private actor WorkflowRunner: SourceActionRunning, LegadoChapterRuleVariableCarr
     func runBookWorld(source: NormalizedBookSource, category: String, filterKey: String?, filterValue: String?,
                       extraFilters: [String: String], actionOverride: NormalizedSourceAction?,
                       pageIndex: Int) async throws -> ([SearchBookItem], SourceRunReport) {
-        try await runSearch(source: source, keyword: category, page: pageIndex)
+        discoveryKeys.append(category)
+        return try await runSearch(source: source, keyword: category, page: pageIndex)
     }
     func runBookDetail(source: NormalizedBookSource, inputURL: String,
                        book: [String: String]) async throws -> (BookDetailModel, SourceRunReport) {
@@ -376,6 +424,7 @@ private actor WorkflowRunner: SourceActionRunning, LegadoChapterRuleVariableCarr
     }
     func runChapterList(source: NormalizedBookSource, inputURL: String, book: [String: String],
                         runPreUpdateJs: Bool) async throws -> ([ChapterItem], SourceRunReport) {
+        catalogURLs.append(inputURL)
         let items = [
             ChapterItem(sourceID: source.alias, title: "卷一", url: "", index: 0, isVolume: true),
             ChapterItem(sourceID: source.alias, title: "第一章", url: Self.first, baseUrl: Self.base,

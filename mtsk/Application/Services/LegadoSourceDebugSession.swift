@@ -11,7 +11,7 @@
 //  Debug key semantics:
 //    absolute URL  → 详情页 + 目录 + 正文 链式调试
 //    "xxx::url"    → 发现页 (url 部分) 调试
-//    "++url"       → 仅目录页调试
+//    "++url"       → 目录 + 正文 链式调试
 //    "--url"       → 仅正文页调试
 //    other         → 搜索调试
 //
@@ -123,11 +123,6 @@ final class LegadoSourceDebugSession: @unchecked Sendable {
         if isAbsoluteURL(trimmedKey) {
             send("⇒开始访问详情页:\(trimmedKey)")
             await debugDetailChain(source: source, detailURL: trimmedKey)
-        } else if trimmedKey.contains("::") {
-            let components = trimmedKey.components(separatedBy: "::")
-            let url = components.count > 1 ? components[1] : ""
-            send("⇒开始访问发现页:\(url)")
-            await debugExploreChain(source: source, url: url)
         } else if trimmedKey.hasPrefix("++") {
             let url = String(trimmedKey.dropFirst(2))
             send("⇒开始访问目录页:\(url)")
@@ -137,6 +132,12 @@ final class LegadoSourceDebugSession: @unchecked Sendable {
             send("⇒开始访问正文页:\(url)")
             await debugContentChain(source: source, catalog: nil,
                 request: SourceChapterRequest(url: url, next: nil, title: nil, book: [:], variables: [:]))
+        } else if let separator = trimmedKey.range(of: "::") {
+            // 只切一次，保留分类请求中的 IPv6 地址和规则参数。++ / -- 直达命令优先。
+            let title = trimmedKey[..<separator.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            let url = trimmedKey[separator.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            send("⇒开始访问发现页:\(url)")
+            await debugExploreChain(source: source, title: title, url: url)
         } else {
             send("⇒开始搜索关键字:\(trimmedKey)")
             await debugSearchChain(source: source, keyword: trimmedKey)
@@ -188,10 +189,16 @@ final class LegadoSourceDebugSession: @unchecked Sendable {
         }
     }
 
-    private func debugExploreChain(source: StoredSource, url: String) async {
+    private func debugExploreChain(source: StoredSource, title: String, url: String) async {
         send("︾开始解析发现页")
         do {
-            let (items, _) = try await workflow.probeDiscovery(source: source, category: url)
+            // 各内核按分类键查找动作。遇到同名分类优先按配置的请求匹配，
+            // 仍允许旧客户端直接发送分类键，未匹配的动态条目交给原内核处理。
+            let actions = source.normalized.bookWorld
+            let matches = actions.keys.filter { !url.isEmpty && trimmedNonEmptyString(actions[$0]?.requestInfo) == url }
+            let key = matches.contains(title) ? title : matches.min()
+            let category = key ?? (actions[url] != nil || actions[title] == nil ? url : title)
+            let (items, _) = try await workflow.probeDiscovery(source: source, category: category)
             if let first = items.first {
                 send("︽发现页解析完成")
                 send("◇书籍总数:\(items.count)")

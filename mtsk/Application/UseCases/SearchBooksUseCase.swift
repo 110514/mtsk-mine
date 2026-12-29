@@ -1562,6 +1562,19 @@ struct SourceCheckService {
             lock.unlock()
         }
 
+        /// 拒绝访问会抛错，调用方只有在成功返回后才记录正常阶段。
+        /// 在这里记录真正中断的阶段，不保存登录地址等请求信息。
+        func run<T>(_ stage: String, _ operation: () async throws -> T) async throws -> T {
+            do {
+                return try await operation()
+            } catch {
+                if !Task.isCancelled, SourceExecutionOutcomeClassifier.classify(error) == .blocked {
+                    report(stage: stage, outcome: .blocked, message: "访问受限")
+                }
+                throw error
+            }
+        }
+
         func snapshot() -> [SourceCheckStageReport] {
             lock.lock()
             defer { lock.unlock() }
@@ -1705,7 +1718,9 @@ struct SourceCheckService {
 
         if runSearchFlow {
             if canSearch {
-                let searchOutput = try await workflow.probeSearch(source: source, keyword: keyword)
+                let searchOutput = try await collector.run("search") {
+                    try await workflow.probeSearch(source: source, keyword: keyword)
+                }
                 try Task.checkCancellation()
                 if let searchItem = searchOutput.0.first {
                     collector.report(stage: "search", outcome: .success)
@@ -1735,9 +1750,11 @@ struct SourceCheckService {
                 failureGroups.append("发现规则为空")
                 collector.report(stage: "discovery", outcome: .fail, message: "发现规则为空")
             } else {
-                let discoveryOutput = try await workflow.probeDiscovery(
-                    source: source, category: discoveryAction.category, action: discoveryAction.action
-                )
+                let discoveryOutput = try await collector.run("discovery") {
+                    try await workflow.probeDiscovery(
+                        source: source, category: discoveryAction.category, action: discoveryAction.action
+                    )
+                }
                 try Task.checkCancellation()
                 if let discoveryItem = discoveryOutput.0.first {
                     collector.report(stage: "discovery", outcome: .success)
@@ -1784,7 +1801,9 @@ struct SourceCheckService {
     ) async throws -> SourceCheckResult {
         let keyword = checkKeyword(for: source)
         if hasSearchRule(source) {
-            let output = try await workflow.probeSearch(source: source, keyword: keyword)
+            let output = try await collector.run("search") {
+                try await workflow.probeSearch(source: source, keyword: keyword)
+            }
             try Task.checkCancellation()
             if output.0.first != nil {
                 collector.report(stage: "search", outcome: .success)
@@ -1797,9 +1816,11 @@ struct SourceCheckService {
             collector.report(stage: "discovery", outcome: .fail, message: "发现规则为空")
             return failureResult(source: source, keyword: keyword, group: "发现规则为空", stages: collector.snapshot())
         }
-        let output = try await workflow.probeDiscovery(
-            source: source, category: discoveryAction.category, action: discoveryAction.action
-        )
+        let output = try await collector.run("discovery") {
+            try await workflow.probeDiscovery(
+                source: source, category: discoveryAction.category, action: discoveryAction.action
+            )
+        }
         try Task.checkCancellation()
         if output.0.first != nil {
             collector.report(stage: "discovery", outcome: .success)
@@ -1846,7 +1867,9 @@ struct SourceCheckService {
         guard options.checkInfo else {
             return []
         }
-        let probe = try await workflow.probeDetail(source: source, url: item.detailUrl, item: item)
+        let probe = try await collector.run("\(stagePrefix).detail") {
+            try await workflow.probeDetail(source: source, url: item.detailUrl, item: item)
+        }
         collector.report(stage: "\(stagePrefix).detail", outcome: .success)
         guard options.checkCategory, !isFileSource(source) else { return [] }
         guard !probe.catalog.url.isEmpty else {
@@ -1854,14 +1877,18 @@ struct SourceCheckService {
             return ["\(groupPrefix)目录失效"]
         }
 
-        let (chapters, _) = try await workflow.probeCatalog(source: source, context: probe.catalog)
+        let (chapters, _) = try await collector.run("\(stagePrefix).chapterList") {
+            try await workflow.probeCatalog(source: source, context: probe.catalog)
+        }
         guard let request = probe.catalog.firstRequest(in: chapters) else {
             collector.report(stage: "\(stagePrefix).chapterList", outcome: .fail, message: "目录为空")
             return ["\(groupPrefix)目录失效"]
         }
         collector.report(stage: "\(stagePrefix).chapterList", outcome: .success, message: "chapters=\(chapters.count)")
         guard options.checkContent else { return [] }
-        let (_, readable) = try await workflow.probeChapter(source: source, context: probe.catalog, request: request)
+        let (_, readable) = try await collector.run("\(stagePrefix).chapterContent") {
+            try await workflow.probeChapter(source: source, context: probe.catalog, request: request)
+        }
         guard readable else {
             collector.report(stage: "\(stagePrefix).chapterContent", outcome: .fail, message: "正文为空或不可读")
             return ["\(groupPrefix)正文失效"]
@@ -1952,7 +1979,7 @@ struct SourceCheckService {
             sourceName: source.source.sourceName,
             keyword: keyword,
             outcome: outcome,
-            failureGroup: group,
+            failureGroup: outcome == .blocked ? "访问受限" : group,
             stages: stages.isEmpty
                 ? [SourceCheckStageReport(stage: "check", outcome: outcome, message: error?.localizedDescription ?? group)]
                 : stages

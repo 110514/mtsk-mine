@@ -137,7 +137,7 @@ struct SourceReplayDiagnostics: Codable, Hashable {
     let blockedStages: [String]
 
     init(stages: [SourceWorkflowStageResult]) {
-        let failed = stages.filter { $0.outcome != .success }
+        let failed = stages.filter { $0.outcome == .fail || $0.outcome == .blocked }
         let firstFailure = failed.first
         self.firstFailureStage = firstFailure?.stage
         self.firstFailureOutcome = firstFailure?.outcome
@@ -238,7 +238,7 @@ struct ReplaySourceWorkflowUseCase {
                        secondURL: secondItem?.detailUrl, contentLength: nil, firstTwoURLContinuity: nil))
             guard let item = items.first else { return finish() }
 
-            pending = ("detail", "目录失效")
+            pending = ("detail", "详情失效")
             let probe = try await workflow.probeDetail(source: stored, url: item.detailUrl, item: item)
             record("detail", failure: probe.catalog.url.isEmpty ? "目录失效" : nil,
                    message: probe.catalog.url.isEmpty ? "detail 缺少 chapterListUrl" : nil, report: probe.report,
@@ -270,9 +270,10 @@ struct ReplaySourceWorkflowUseCase {
             if error is CancellationError || Task.isCancelled || (error as? URLError)?.code == .cancelled {
                 throw CancellationError()
             }
+            let outcome = SourceExecutionOutcomeClassifier.classify(error)
             stages.append(SourceWorkflowStageResult(
-                stage: pending.stage, outcome: SourceExecutionOutcomeClassifier.classify(error),
-                failureGroup: failureGroup(for: error, fallback: pending.group),
+                stage: pending.stage, outcome: outcome,
+                failureGroup: outcome == .blocked ? "访问受限" : failureGroup(for: error, fallback: pending.group),
                 message: error.sourceRuleDiagnosticMessage, report: nil, metrics: nil
             ))
         }
@@ -286,14 +287,10 @@ struct ReplaySourceWorkflowUseCase {
         stages: [SourceWorkflowStageResult]
     ) -> SourceWorkflowReplayReport {
         let existing = Dictionary(stages.map { ($0.stage, $0) }, uniquingKeysWith: { _, latest in latest })
-        let hasBlocked = stages.contains(where: { $0.outcome == .blocked })
-        let fallbackOutcome: SourceExecutionOutcome = hasBlocked ? .blocked : .fail
-        let upstreamFailureGroup = stages.first(where: { $0.outcome != .success })?.failureGroup
         let normalizedStages = Self.standardStages.map { stageID in
             existing[stageID] ?? SourceWorkflowStageResult(
                 stage: stageID,
-                outcome: fallbackOutcome,
-                failureGroup: upstreamFailureGroup,
+                outcome: .skipped,
                 message: "未执行（上游阶段未通过）",
                 report: nil,
                 metrics: nil
