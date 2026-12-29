@@ -138,6 +138,7 @@ protocol CacheRepositoryProtocol: Sendable {
     func cachedChapterIDs(sourceID: String, chapterIDs: [String]) async throws -> Set<String>
     func cachedChapterIDs(sourceID: String, chapters: [ChapterItem], fallbackBookURL: String?) async throws -> Set<String>
     func save(_ entry: ChapterCacheEntry) async throws
+    func markChaptersDownloaded(sourceID: String, chapters: [ChapterItem], fallbackBookURL: String?) async throws -> Set<String>
     func remove(sourceID: String, chapterURL: String) async throws
     func remove(sourceID: String, chapterURL: String, bookURL: String?) async throws
     func fetchChapterList(sourceID: String, chapterListURL: String) async throws -> ChapterListCacheEntry?
@@ -159,6 +160,10 @@ protocol CacheRepositoryProtocol: Sendable {
 }
 
 extension CacheRepositoryProtocol {
+    func markChaptersDownloaded(sourceID: String, chapters: [ChapterItem], fallbackBookURL: String?) async throws -> Set<String> {
+        try await cachedChapterIDs(sourceID: sourceID, chapters: chapters, fallbackBookURL: fallbackBookURL)
+    }
+
     func cachedChapterIDs(sourceID: String, chapters: [ChapterItem], fallbackBookURL: String?) async throws -> Set<String> {
         try await cachedChapterIDs(sourceID: sourceID, chapterIDs: chapters.map(\.id))
     }

@@ -799,6 +799,8 @@ struct RootView: View {
                 case .drawerMenuEditor:
                     DrawerMenuEditorView(customGroups: customGroups)
                         .hidesNavigationBarCompat(false)
+                case .downloadManagement(let book):
+                    downloadManagementRouteView(book: book)
                 case .search(let query, let scopeID):
                     searchRouteView(query: query, scopeID: scopeID)
                 case .discoverSourcePicker:
@@ -2248,6 +2250,8 @@ struct RootView: View {
             navigationCoordinator.present(.readingStats)
         case .cacheManagement:
             navigationCoordinator.present(.meDestination(.cacheManagement))
+        case .downloadManagement:
+            navigationCoordinator.present(.downloadManagement())
         case .themeManager:
             navigationCoordinator.present(.meExtra(.themeManager))
         }
@@ -3212,6 +3216,20 @@ struct RootView: View {
         )
     }
 
+    @ViewBuilder
+    private func downloadManagementRouteView(book: DownloadManagementBook?) -> some View {
+        if let book {
+            DownloadManagementBookView(service: container.downloadManagement, book: book)
+        } else {
+            DownloadManagementView(service: container.downloadManagement, pushBook: pathDrivenDownloadBookPush)
+        }
+    }
+
+    private var pathDrivenDownloadBookPush: ((DownloadManagementBook) -> Void)? {
+        guard RootNavigationMechanism.usesPathDrivenStack else { return nil }
+        return { navigationCoordinator.push(.downloadManagement(book: $0)) }
+    }
+
     private func makeBookDetailView(
         _ item: SearchBookItem,
         preferredBookID: String? = nil,
@@ -3244,7 +3262,8 @@ struct RootView: View {
                 AnyView(makeAuthorSearchView(author: author))
             },
             allowsRootFullScreenBack: allowsRootFullScreenBack,
-            presentsReadersFullScreen: presentsReadersFullScreen
+            presentsReadersFullScreen: presentsReadersFullScreen,
+            pushDownloadBook: presentsReadersFullScreen ? nil : pathDrivenDownloadBookPush
         )
     }
 

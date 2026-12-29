@@ -343,6 +343,13 @@ actor ComicOfflineManager {
                 tasks[key] = task
             }
         }
+        // 有效磁盘命中也能显式保存为离线。标记与页面文件同生共灭，自动隔离版本及账号。
+        for page in manifest.pages where tasks[key]?.pages[page.pageIndex] == .done {
+            guard activeGenerations[key] == generation, !Task.isCancelled else { return }
+            await pipeline.markDiskPageDownloaded(ComicImageLoadRequest.make(
+                page: page, manifest: manifest, bundle: bundle, maxPixelDimension: maxPixelDimension, priority: nil
+            ))
+        }
         // 章节完成后做一次容量裁剪（保护本书）。
         if let maxBytes, tasks[key]?.isComplete == true, activeGenerations[key] == generation {
             let shard = ComicImageCache.bookShard(sourceID: manifest.sourceID, bookID: manifest.bookID)

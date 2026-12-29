@@ -598,7 +598,7 @@ final class ComicReaderScrollEngine: UIViewController {
     private var restorePositionGeneration = 0
     private var heightUpdateScheduled = false
     private var needsHeightRefresh = false
-    /// 量出新高度、还没生效的行。滚动途中只能先更新全在可见区下方的那些（见 `flushDeferredLayout`）。
+    /// 量出新高度、还没生效的行。滚动途中先更新整行在阅读线以下的那些（见 `flushDeferredLayout`）。
     private var pendingHeightRows = IndexSet()
     /// 换过行之后 `pendingHeightRows` 已作废，之前没生效的高度只能等滑动停下整体刷新。
     private var heightRefreshNeedsRest = false
@@ -1058,17 +1058,19 @@ final class ComicReaderScrollEngine: UIViewController {
         }
         if needsHeightRefresh, isScrolling {
             // 拖动或惯性滑动中不能设 contentOffset：设了惯性会立刻停下，手指拖着时画面会跳。
-            // 变了高度的行全在可见区下方时，改它们的高度不影响可见内容的位置，可以马上生效；
-            // 有一行在可见区或上方就等滑动停下，再按锚点整体刷新（下面的分支）。
-            guard !heightRefreshNeedsRest,
-                  let lastVisibleRow = tableView.indexPathsForVisibleRows?.map(\.row).max(),
-                  let firstPendingRow = pendingHeightRows.first,
-                  firstPendingRow > lastVisibleRow else {
-                return
+            // 阅读线（视口顶边）以上不能动。已量出新高度的行只要整行在阅读线以下，
+            // 改高度只会推移阅读线下方的内容，可立即生效，页与页不必等滚动停止才拼合；
+            // 阅读线上方或压着阅读线的行仍等滚动停止，按锚点整体刷新（下面的分支）。
+            guard !heightRefreshNeedsRest else { return }
+            let viewportTopY = tableView.contentOffset.y + tableView.adjustedContentInset.top
+            let applicable = pendingHeightRows.filter { row in
+                rows.indices.contains(row)
+                    && tableView.rectForRow(at: IndexPath(row: row, section: 0)).minY >= viewportTopY + 0.5
             }
-            for row in pendingHeightRows { rowHeights[row] = nil }
-            pendingHeightRows.removeAll()
-            needsHeightRefresh = false
+            guard !applicable.isEmpty else { return }
+            for row in applicable { rowHeights[row] = nil }
+            pendingHeightRows.subtract(IndexSet(applicable))
+            if pendingHeightRows.isEmpty { needsHeightRefresh = false }
             UIView.performWithoutAnimation {
                 tableView.beginUpdates()
                 tableView.endUpdates()

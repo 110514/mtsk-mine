@@ -355,6 +355,7 @@ private struct ReaderScreen: View {
     @State private var chapterCacheTask: Task<Void, Never>?
     @State private var chapterCachePreparationError: String?
     @State private var chapterCacheRunID: UUID?
+    @State private var downloadPresenceToken = UUID()
     @State private var chapterCacheProgress: ReaderChapterCacheProgress?
     @State private var chapterCacheReport: ReaderChapterCacheReport?
     @State private var confirmsRemainingCache = false
@@ -1060,6 +1061,7 @@ private struct ReaderScreen: View {
                 return
             }
             isReaderVisible = false
+            container.downloadManagement.setReader(downloadPresenceToken, bookID: nil, kind: .novel)
             viewModel.invalidateActualReadingSession()
             autoReadSession.end()
             wallpaperActionTask?.cancel()
@@ -1122,6 +1124,7 @@ private struct ReaderScreen: View {
                                                         to: ReaderBookAppearanceScope.onlineBookID(newBookID))
             }
             readAloudTrackedBookID = newBookID
+            container.downloadManagement.setReader(downloadPresenceToken, bookID: newBookID, kind: .novel)
             migrateReadAloudAfterBookChange(from: oldBookID, to: newBookID)
             // 阅读统计 PR2：同一页面内换到另一本书（非换源），由协调器收尾旧书并按新书就绪状态重新计时。
             syncOnlineReadingSession()
@@ -1243,6 +1246,7 @@ private struct ReaderScreen: View {
             syncBookmarkState()
             viewModel.startAutoSave(intervalSeconds: 30)
             isReaderVisible = true
+            container.downloadManagement.setReader(downloadPresenceToken, bookID: viewModel.bookID, kind: .novel)
             viewModel.activateActualReadingSessionIfNeeded()
             syncOnlineReadingSession()
             if readAloudTrackedBookID == nil { readAloudTrackedBookID = viewModel.bookID }
@@ -6445,7 +6449,7 @@ private struct ReaderScreen: View {
                 return
             }
             let report = await ReaderChapterCacheBatch.run(
-                requests: requests, cachedIDs: { await useCase.cachedChapterIDs(for: $0) },
+                requests: requests, cachedIDs: { await useCase.markExistingOfflineChapters(for: $0) },
                 cache: { try await useCase.cacheForOfflineReading($0) }
             ) { progress in
                 if chapterCacheRunID == runID { chapterCacheProgress = progress }
