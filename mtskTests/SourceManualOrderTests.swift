@@ -173,6 +173,88 @@ final class SourceManualOrderTests: XCTestCase {
         XCTAssertEqual(nested["customOrder"] as? Int, 7)
     }
 
+    // MARK: - 备份恢复
+
+    /// 旧备份无手动排序标记：同分区 A（权重 100）、B（权重 1）custom_order 全 0，
+    /// 备份数组是 fetchAll 的 weight ASC（B→A）。恢复到空库不得固化反序，
+    /// custom_order 保持 0，管理页仍按 weight DESC 展示 A→B。
+    @MainActor
+    func testLegacyBackupRestoreToEmptyLibraryKeepsLegacyDisplayOrder() async throws {
+        let summaries = try await restoreSourcesToEmptyLibrary(
+            sources: [
+                makeStoredSource(alias: "b", rawJSON: "{}", weight: 1),
+                makeStoredSource(alias: "a", rawJSON: "{}", weight: 100)
+            ],
+            manualOrder: nil
+        )
+        XCTAssertEqual(summaries.map(\.customOrder), [0, 0], "无标记不重编号固化")
+        let sections = SiteManagerSourceCollection(summaries).sectionModels(pinnedTopIDs: [])
+        XCTAssertEqual(sections[1].sources.map(\.alias), ["a", "b"], "仍按 weight DESC 展示")
+    }
+
+    /// 真正手动排序过的备份带标记：恢复到空库后保持手动序（压过权重）。
+    @MainActor
+    func testManualOrderBackupRestoreToEmptyLibraryKeepsManualOrder() async throws {
+        let summaries = try await restoreSourcesToEmptyLibrary(
+            sources: [
+                makeStoredSource(alias: "a", rawJSON: "{}", weight: 100),
+                makeStoredSource(alias: "b", rawJSON: "{}", weight: 1)
+            ],
+            manualOrder: ["b", "a"]
+        )
+        let sections = SiteManagerSourceCollection(summaries).sectionModels(pinnedTopIDs: [])
+        XCTAssertEqual(sections[1].sources.map(\.alias), ["b", "a"], "保持手动顺序")
+        XCTAssertEqual(
+            Dictionary(uniqueKeysWithValues: summaries.map { ($0.alias, $0.customOrder) }),
+            ["b": 10, "a": 20]
+        )
+    }
+
+    @MainActor
+    private func restoreSourcesToEmptyLibrary(
+        sources: [StoredSource],
+        manualOrder: [String]?
+    ) async throws -> [SourceSummary] {
+        let suiteName = "SourceManualOrderTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let dbFilename = "manual-order-backup-\(UUID().uuidString).sqlite"
+        let directory = try XCTUnwrap(
+            FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        ).appendingPathComponent("mtsk")
+        defer {
+            for suffix in ["", "-wal", "-shm"] {
+                try? FileManager.default.removeItem(
+                    at: directory.appendingPathComponent(dbFilename + suffix)
+                )
+            }
+        }
+        let container = DependencyContainer(databaseFilename: dbFilename)
+        var payload = LocalBackupArchivePayload()
+        payload.sources = sources
+        payload.sourceManualOrder = manualOrder
+        var normalized = NormalizedLocalBackupData(payload: payload)
+        normalized.sourcesValidated = true
+        let prepared = PreparedLocalBackupRestore(
+            fileName: "test.mtskarchive",
+            exportedAt: Date(timeIntervalSince1970: 1_730_000_000),
+            sourceFormat: .archive,
+            descriptors: LocalBackupRestorePlanBuilder.buildDescriptors(for: normalized),
+            normalized: normalized
+        )
+        let writer = LocalBackupModuleWriter(
+            sourceRepository: container.sourceRepository,
+            progressRepository: container.progressRepository,
+            bookDataStore: container.backupBookDataStore,
+            saveSearchHistoryUseCase: SaveSearchHistoryUseCase(defaults: defaults),
+            localLibrary: nil,
+            userDefaults: defaults,
+            appearanceLibrary: nil
+        )
+        _ = await writer.restore(prepared: prepared, selectedItems: [.sources])
+        return try await container.sourceRepository.fetchSummaries()
+    }
+
     // MARK: - 换源层级
 
     func testAlternativeSourceOrderTierBelowScoresAboveWeight() {

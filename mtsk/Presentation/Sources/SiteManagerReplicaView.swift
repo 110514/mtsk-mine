@@ -924,8 +924,10 @@ struct SiteManagerReplicaView: View {
         Task {
             do {
                 let loaded = try await viewModel.loadSourcesForAction(sources)
+                // 只写真正手动排序过的值：未排序的 0 不写显式 customOrder，
+                // 避免再导入时被当成作者排在最前而固化顺序。
                 let customOrders = Dictionary(
-                    sources.map { ($0.alias, $0.customOrder) },
+                    sources.filter { $0.customOrder != 0 }.map { ($0.alias, $0.customOrder) },
                     uniquingKeysWith: { first, _ in first }
                 )
                 exportQueue = try SourceExportBuilder.files(

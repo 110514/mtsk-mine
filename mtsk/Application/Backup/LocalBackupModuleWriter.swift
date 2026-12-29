@@ -93,7 +93,7 @@ struct LocalBackupModuleWriter {
         // 3. 书源
         if validSelection.contains(.sources), let sources = payload.sources {
             await runModule(label: String(localized: "书源"), state: &state) { state in
-                try await restoreSources(sources, alreadyValidated: normalized.sourcesValidated, into: &state.report)
+                try await restoreSources(sources, manualOrder: payload.sourceManualOrder, alreadyValidated: normalized.sourcesValidated, into: &state.report)
             }
         }
 
@@ -398,6 +398,7 @@ struct LocalBackupModuleWriter {
 
     private func restoreSources(
         _ sources: [StoredSource],
+        manualOrder: [String]?,
         alreadyValidated: Bool,
         into report: inout LocalBackupRestoreReport
     ) async throws {
@@ -428,13 +429,19 @@ struct LocalBackupModuleWriter {
             }
             count += 1
         }
-        // 备份数组本身按手动顺序排列（生成时 fetchAll 按 custom_order 升序），
-        // 但 StoredSource 不带该列值。恢复到空库时按数组序重编号，
-        // 否则手动顺序在换机恢复后整体丢失；合并进已有书库时不碰本地顺序，
-        // 新源由 upsert 追加到末尾。
-        if localSources.isEmpty, insertedAliases.count > 1 {
-            let orders = SourceManualOrderPolicy.renumberedOrders(flattenedAliases: insertedAliases)
-            try? await sourceRepository.updateCustomOrders(orders)
+        // 只有备份明确带手动排序元数据（真正手动排序过）才在空库恢复时
+        // 按元数据顺序重编号。旧备份/未排序备份无标记：走原有语义，
+        // custom_order 保持 0、管理页按 weight DESC 展示——备份数组序是
+        // fetchAll 的 weight ASC，无条件固化会把未排序列表反序锁死。
+        // 合并进已有书库时不碰本地顺序，新源由 upsert 追加到末尾。
+        if localSources.isEmpty, let manualOrder, !manualOrder.isEmpty {
+            let inserted = Set(insertedAliases)
+            var ordered = manualOrder.filter { inserted.contains($0) }
+            ordered.append(contentsOf: insertedAliases.filter { !ordered.contains($0) })
+            if ordered.count > 1 {
+                let orders = SourceManualOrderPolicy.renumberedOrders(flattenedAliases: ordered)
+                try? await sourceRepository.updateCustomOrders(orders)
+            }
         }
         if count == 0 && skipped == 0 {
             report.summaryLines.append(String(localized: "书源：合并 0 个"))
