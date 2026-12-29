@@ -2047,6 +2047,8 @@ final class ReaderStore: ObservableObject {
         chapterReviewsMessage = nil
         isLoadingChapterReviews = true
         chapterReviewsKey = key
+        let book = readerBookReviewMetadata
+        let next = nextChapterURL(after: chapter)
         chapterReviewsTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -2054,7 +2056,8 @@ final class ReaderStore: ObservableObject {
                     sourceID: chapter.sourceID,
                     chapterURL: chapter.url,
                     title: chapter.title,
-                    nextChapterURL: self.nextChapterURL(after: chapter)
+                    nextChapterURL: next,
+                    book: book, chapterVariables: chapter.ruleVariables, chapterIndex: chapter.index
                 ).0
                 guard !Task.isCancelled else { return }
                 self.chapterReviews = reviews
