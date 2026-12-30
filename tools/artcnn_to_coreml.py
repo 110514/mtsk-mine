@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """Convert an ArtCNN ONNX luma model into a fixed-shape Core ML package.
 
-Run this on macOS, or through the `Convert ArtCNN to Core ML` GitHub Actions
-workflow. It does not build the app; it produces a .mlpackage, a metadata file,
-a numerical ONNX-vs-Core ML self-test, and synthetic sample outputs.
+coremltools 8 removed its ONNX frontend, so this script rebuilds the graph as a
+MIL program (Conv / Relu / Add / Mul / Sub / Clip / DepthToSpace) and converts
+that. ONNX Runtime supplies the reference, and the converted model is compared
+against it before anything is published.
+
+Run on macOS, or through the `Convert ArtCNN to Core ML` GitHub Actions
+workflow. This never builds the app: it emits a .mlpackage, metadata.json,
+checksums and synthetic sample inputs/outputs.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib
 import json
 import platform
 import shutil
@@ -19,6 +23,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
+
+SUPPORTED_OPS = {"Conv", "Relu", "Add", "Mul", "Sub", "Clip", "DepthToSpace", "Identity"}
 
 
 def sha256_file(path: Path) -> str:
@@ -41,7 +47,7 @@ def sha256_tree(root: Path) -> str:
 
 def import_or_exit(module: str):
     try:
-        return importlib.import_module(module)
+        return __import__(module, fromlist=["_"])
     except ImportError as exc:
         raise SystemExit(
             f"missing dependency '{module}': {exc}. "
@@ -59,7 +65,7 @@ def tensor_dims(value_info) -> list[int | None]:
     return dims
 
 
-def to_nchw(dims: list[int | None], tile: int) -> tuple[list[int], bool]:
+def fixed_nchw(dims: list[int | None], tile: int) -> tuple[list[int], bool]:
     dims = list(dims)
     if len(dims) == 2:
         dims = [1, 1] + dims
@@ -67,14 +73,28 @@ def to_nchw(dims: list[int | None], tile: int) -> tuple[list[int], bool]:
         dims = [1] + dims
     if len(dims) != 4:
         raise SystemExit(f"unsupported input rank {len(dims)}; expected 4D NCHW")
-    dynamic_spatial = dims[2] is None or dims[3] is None
-    fixed = [
-        dims[0] or 1,
-        dims[1] or 1,
-        dims[2] or tile,
-        dims[3] or tile,
-    ]
-    return fixed, dynamic_spatial
+    dynamic = dims[2] is None or dims[3] is None
+    return [dims[0] or 1, dims[1] or 1, dims[2] or tile, dims[3] or tile], dynamic
+
+
+def set_dims(value_info, dims: list[int]) -> None:
+    tensor_type = value_info.type.tensor_type
+    while len(tensor_type.shape.dim):
+        tensor_type.shape.dim.pop()
+    for size in dims:
+        dim = tensor_type.shape.dim.add()
+        dim.dim_value = int(size)
+
+
+def collect_shapes(graph) -> dict[str, list[int]]:
+    shapes: dict[str, list[int]] = {}
+    for value_info in list(graph.input) + list(graph.output) + list(graph.value_info):
+        dims = tensor_dims(value_info)
+        if dims and all(axis is not None for axis in dims):
+            shapes[value_info.name] = [int(axis) for axis in dims]
+    for initializer in graph.initializer:
+        shapes[initializer.name] = [int(axis) for axis in initializer.dims]
+    return shapes
 
 
 def make_sample(tile: int, channels: int) -> np.ndarray:
@@ -118,6 +138,162 @@ def run_coreml(model, input_name: str, output_name: str, array: np.ndarray) -> n
     return np.asarray(value, dtype=np.float32)
 
 
+def safe_name(text: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() else "_" for ch in text)
+    return cleaned.strip("_")[:60] or "tensor"
+
+
+def build_program(model_proto, *, tile: int, channels: int, input_name: str, output_name: str,
+                  ct, mb, nh):
+    """Rebuild the ONNX graph as a MIL program with fixed input shape."""
+    graph = model_proto.graph
+    weights = {item.name: nh.to_array(item).astype(np.float32) for item in graph.initializer}
+    shapes = collect_shapes(graph)
+
+    def attribute(node, name):
+        for item in node.attribute:
+            if item.name == name:
+                return item
+        return None
+
+    def ints(node, name, default):
+        item = attribute(node, name)
+        if item is None:
+            return list(default)
+        return [int(value) for value in item.ints]
+
+    def text(node, name, default):
+        item = attribute(node, name)
+        return default if item is None else item.s.decode()
+
+    def padding(node, weight_shape):
+        rank = len(shapes.get(node.input[1], weight_shape))
+        explicit = attribute(node, "pads")
+        if explicit is not None:
+            pads = [int(value) for value in explicit.ints]
+            begins, ends = pads[:rank], pads[rank:]
+        else:
+            auto_pad = text(node, "auto_pad", "NOTSET")
+            if auto_pad in ("NOTSET", "VALID"):
+                begins, ends = [0] * rank, [0] * rank
+            elif auto_pad in ("SAME_UPPER", "SAME_LOWER"):
+                source = shapes.get(node.input[0])
+                if source is None or len(source) != rank:
+                    raise SystemExit(f"{node.name}: missing input shape for {auto_pad} padding")
+                strides = ints(node, "strides", [1] * (rank - 2))
+                dilations = ints(node, "dilations", [1] * (rank - 2))
+                begins, ends = [], []
+                for axis in range(2, rank):
+                    kernel = weight_shape[axis]
+                    stride = strides[axis - 2]
+                    dilation = dilations[axis - 2]
+                    size = source[axis]
+                    output = -(-size // stride)
+                    total = max(0, (output - 1) * stride + (kernel - 1) * dilation + 1 - size)
+                    begin = total - total // 2 if auto_pad == "SAME_LOWER" else total // 2
+                    begins.append(begin)
+                    ends.append(total - begin)
+            else:
+                raise SystemExit(f"{node.name}: unsupported auto_pad {auto_pad}")
+        flat: list[int] = []
+        for begin, end in zip(begins, ends):
+            flat.extend([int(begin), int(end)])
+        return flat
+
+    @mb.program(input_specs=[mb.TensorSpec(shape=(1, channels, tile, tile))],
+                opset_version=ct.target.iOS15)
+    def program(x):
+        env = {input_name: x}
+        consts: dict[str, object] = {}
+
+        def get(name):
+            if name in env:
+                return env[name]
+            if name not in consts:
+                if name not in weights:
+                    raise SystemExit(f"tensor '{name}' is neither a graph value nor an initializer")
+                consts[name] = mb.const(val=weights[name], name="w_" + safe_name(name))
+            return consts[name]
+
+        for node in graph.node:
+            op_type = node.op_type
+            label = node.name or node.output[0]
+            inputs = [name for name in node.input if name]
+
+            if op_type == "Conv":
+                kernel = weights[node.input[1]]
+                bias = get(node.input[2]) if len(node.input) > 2 and node.input[2] else None
+                source = get(node.input[0])
+                pads = padding(node, list(kernel.shape))
+                if any(pads):
+                    source = mb.pad(x=source, pad=pads, mode="constant", constant_val=0.0)
+                group = attribute(node, "group")
+                env[node.output[0]] = mb.conv(
+                    x=source,
+                    weight=get(node.input[1]),
+                    bias=bias,
+                    strides=ints(node, "strides", [1, 1]),
+                    dilations=ints(node, "dilations", [1, 1]),
+                    groups=int(group.i) if group is not None else 1,
+                    pad_type="valid",
+                    name=safe_name(label),
+                )
+            elif op_type == "Relu":
+                env[node.output[0]] = mb.relu(x=get(node.input[0]), name=safe_name(label))
+            elif op_type in ("Add", "Mul", "Sub"):
+                combine = {"Add": mb.add, "Mul": mb.mul, "Sub": mb.sub}[op_type]
+                env[node.output[0]] = combine(
+                    x=get(node.input[0]), y=get(node.input[1]), name=safe_name(label)
+                )
+            elif op_type == "Clip":
+                low, high = -np.inf, np.inf
+                if len(node.input) > 1 and node.input[1]:
+                    low = float(weights[node.input[1]].reshape(-1)[0])
+                if len(node.input) > 2 and node.input[2]:
+                    high = float(weights[node.input[2]].reshape(-1)[0])
+                options = {"x": get(node.input[0]), "name": safe_name(label)}
+                if np.isfinite(low):
+                    options["alpha"] = low
+                if np.isfinite(high):
+                    options["beta"] = high
+                env[node.output[0]] = (
+                    mb.clip(**options) if len(options) > 2 else get(node.input[0])
+                )
+            elif op_type == "DepthToSpace":
+                block = attribute(node, "blocksize")
+                if block is None:
+                    raise SystemExit(f"{label}: DepthToSpace without blocksize")
+                size = int(block.i)
+                mode = text(node, "mode", "DCR")
+                if mode != "DCR":
+                    raise SystemExit(f"{label}: only DCR DepthToSpace is supported, got {mode}")
+                source = shapes.get(node.input[0])
+                if source is None or len(source) != 4:
+                    raise SystemExit(f"{label}: missing input shape for DepthToSpace")
+                _, channels_in, height, width = source
+                channels_out = channels_in // (size * size)
+                expanded = mb.reshape(
+                    x=get(node.input[0]), shape=[1, channels_out, size, size, height, width]
+                )
+                interleaved = mb.transpose(x=expanded, perm=[0, 1, 4, 2, 5, 3])
+                env[node.output[0]] = mb.reshape(
+                    x=interleaved,
+                    shape=[1, channels_out, height * size, width * size],
+                    name=safe_name(label),
+                )
+            elif op_type == "Identity":
+                env[node.output[0]] = get(node.input[0])
+            else:
+                raise SystemExit(
+                    f"unsupported op '{op_type}' in node '{label}'. "
+                    f"Supported: {', '.join(sorted(SUPPORTED_OPS))}"
+                )
+
+        return env[output_name]
+
+    return program
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--onnx", required=True, help="ArtCNN .onnx file")
@@ -128,23 +304,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-url", default="", help="upstream URL recorded in metadata")
     parser.add_argument("--max-abs-diff", type=float, default=0.05, help="self-test tolerance")
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="build and type-check the MIL program without exporting")
     args = parser.parse_args(argv)
 
-    if platform.system() != "Darwin":
-        print("warning: coremltools officially supports macOS; conversion may fail here", file=sys.stderr)
     if args.tile < 32 or args.tile % 16:
         raise SystemExit("--tile must be a multiple of 16 and at least 32")
 
     onnx_module = import_or_exit("onnx")
-    ort = import_or_exit("onnxruntime")
+    import onnx.numpy_helper as nh
     ct = import_or_exit("coremltools")
-    import_or_exit("PIL.Image")
+    from coremltools.converters.mil import Builder as mb
 
     onnx_path = Path(args.onnx).resolve()
     if not onnx_path.is_file():
         raise SystemExit(f"ONNX file not found: {onnx_path}")
-    out_dir = Path(args.output_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     model_proto = onnx_module.load(str(onnx_path))
     initializer_names = {item.name for item in model_proto.graph.initializer}
@@ -153,53 +327,79 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"expected one ONNX input, found {len(graph_inputs)}")
     if not model_proto.graph.output:
         raise SystemExit("ONNX model has no outputs")
+    op_types = {node.op_type for node in model_proto.graph.node}
+    unsupported = op_types - SUPPORTED_OPS
+    if unsupported:
+        raise SystemExit(f"unsupported ops: {', '.join(sorted(unsupported))}")
+
     input_info = graph_inputs[0]
     output_info = model_proto.graph.output[0]
     input_name = input_info.name
     output_name = output_info.name
-    shape, dynamic_spatial = to_nchw(tensor_dims(input_info), args.tile)
-    channels = shape[1]
-    if channels not in (1, 3):
-        raise SystemExit(f"only 1- or 3-channel models are supported, got {channels}")
-    tile = shape[2]
+    shape, dynamic_spatial = fixed_nchw(tensor_dims(input_info), args.tile)
+    if shape[1] not in (1, 3):
+        raise SystemExit(f"only 1- or 3-channel models are supported, got {shape[1]}")
     if shape[2] != shape[3]:
         raise SystemExit(f"only square tiles are supported, got {shape[2]}x{shape[3]}")
+    tile = shape[2]
     if tile != args.tile:
         raise SystemExit(
-            f"ONNX input is fixed at {tile}x{tile}; rerun with --tile {tile} "
-            "or convert a dynamic-shape model"
+            f"ONNX input is fixed at {tile}x{tile}; rerun with --tile {tile}"
         )
+    channels = shape[1]
+    output_shape = [shape[0], channels, tile * 2, tile * 2]
 
-    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-    rng = np.random.default_rng(20261230)
-    probe = rng.random(shape, dtype=np.float32)
-    reference = np.asarray(session.run(None, {input_name: probe})[0], dtype=np.float32)
-    if reference.ndim != 4 or reference.shape[1] != channels:
-        raise SystemExit(f"unexpected ONNX output shape {reference.shape}")
-    if reference.shape[2] % tile or reference.shape[3] % tile:
-        raise SystemExit(f"output {reference.shape} is not an integer multiple of {tile}")
-    scale_y = reference.shape[2] // tile
-    scale_x = reference.shape[3] // tile
-    if scale_x != scale_y:
-        raise SystemExit(f"non-uniform scale {scale_x}x{scale_y} is not supported")
+    static = onnx_module.ModelProto()
+    static.CopyFrom(model_proto)
+    set_dims(static.graph.input[0], shape)
+    set_dims(static.graph.output[0], output_shape)
+    try:
+        static = onnx_module.shape_inference.infer_shapes(static, strict_mode=False)
+    except Exception as exc:  # shape inference is best effort; missing shapes fail below
+        print(f"warning: shape inference failed: {exc}", file=sys.stderr)
+
+    print(f"model: {onnx_path.name} ({onnx_path.stat().st_size} bytes)")
+    print(f"input: {input_name} {shape} (dynamic spatial: {dynamic_spatial})")
+    print(f"output: {output_name} -> {output_shape}")
+    print(f"ops: {', '.join(sorted({n.op_type for n in static.graph.node}))}")
+
+    program = build_program(static, tile=tile, channels=channels, input_name=input_name,
+                            output_name=output_name, ct=ct, mb=mb, nh=nh)
+    main_function = program.functions["main"]
+    print(f"MIL ops: {len(main_function.operations)}")
+    for var in main_function.outputs:
+        print(f"MIL output {var.name}: {var.shape}")
+
+    if args.dry_run:
+        print("dry run: MIL program built and type-checked; nothing exported")
+        return 0
+
+    if platform.system() != "Darwin":
+        print(
+            "warning: exporting needs the macOS Core ML runtime; "
+            "run the conversion in the GitHub Actions workflow or on a Mac",
+            file=sys.stderr,
+        )
 
     precision = ct.precision.FLOAT16 if args.precision == "fp16" else ct.precision.FLOAT32
     target = getattr(ct.target, f"iOS{args.minimum_ios}", None)
     if target is None:
         raise SystemExit(f"coremltools has no deployment target iOS{args.minimum_ios}")
-    print(f"converting {onnx_path.name}: {input_name} {shape} -> {output_name} {list(reference.shape)} ({scale_x}x)")
+
+    print(f"converting to mlprogram, {args.precision}, iOS {args.minimum_ios}+")
     mlmodel = ct.convert(
-        str(onnx_path),
-        inputs=[ct.TensorType(name=input_name, shape=tuple(shape), dtype=np.float32)],
-        minimum_deployment_target=target,
+        program,
         convert_to="mlprogram",
+        minimum_deployment_target=target,
         compute_precision=precision,
     )
-
     spec = mlmodel.get_spec()
     coreml_input = spec.description.input[0].name if spec.description.input else input_name
     coreml_output = spec.description.output[0].name if spec.description.output else output_name
+    spec_output_shape = list(spec.description.output[0].type.multiArrayType.shape)
 
+    out_dir = Path(args.output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
     stem = onnx_path.stem
     package = out_dir / f"{stem}_{args.precision}_tile{tile}.mlpackage"
     if package.exists():
@@ -208,26 +408,28 @@ def main(argv: list[str] | None = None) -> int:
         shutil.rmtree(package)
     mlmodel.save(str(package))
 
-    ml_output = run_coreml(mlmodel, coreml_input, coreml_output, probe)
-    if ml_output.size != reference.size:
-        raise SystemExit(f"Core ML output {ml_output.shape} does not match ONNX {reference.shape}")
-    diff = np.abs(ml_output.reshape(reference.shape) - reference)
-    max_diff = float(diff.max())
-    mean_diff = float(diff.mean())
+    session = import_or_exit("onnxruntime").InferenceSession(
+        str(onnx_path), providers=["CPUExecutionProvider"]
+    )
+    sample = make_sample(tile, channels)
+    batch = sample[None, ...]
+    reference = np.asarray(session.run(None, {input_name: batch})[0], dtype=np.float32)
+    coreml_result = run_coreml(mlmodel, coreml_input, coreml_output, batch)
+    if coreml_result.size != reference.size:
+        raise SystemExit(f"Core ML output {coreml_result.shape} does not match ONNX {reference.shape}")
+    coreml_result = coreml_result.reshape(reference.shape)
+    diff = np.abs(coreml_result - reference)
+    max_diff, mean_diff = float(diff.max()), float(diff.mean())
     print(f"self-test max |ONNX - Core ML| = {max_diff:.6f}, mean = {mean_diff:.6f}")
     if max_diff > args.max_abs_diff:
         raise SystemExit(
             f"self-test failed: max diff {max_diff:.6f} > {args.max_abs_diff}; "
-            "check precision, input layout and normalization"
+            "check padding, DepthToSpace layout, Clip bounds and precision"
         )
 
-    sample = make_sample(tile, channels)
-    sample_batch = sample[None, ...]
-    onnx_sample = np.asarray(session.run(None, {input_name: sample_batch})[0], dtype=np.float32)
-    ml_sample = run_coreml(mlmodel, coreml_input, coreml_output, sample_batch).reshape(onnx_sample.shape)
     save_png(out_dir / "sample_input.png", sample)
-    save_png(out_dir / f"sample_onnx_x{scale_x}.png", onnx_sample)
-    save_png(out_dir / f"sample_coreml_x{scale_x}.png", ml_sample)
+    save_png(out_dir / "sample_onnx_x2.png", reference)
+    save_png(out_dir / "sample_coreml_x2.png", coreml_result)
 
     source_copy = out_dir / onnx_path.name
     if source_copy.resolve() != onnx_path.resolve():
@@ -252,16 +454,18 @@ def main(argv: list[str] | None = None) -> int:
             "input_name": input_name,
             "input_shape": shape,
             "output_name": output_name,
-            "output_shape": list(reference.shape),
+            "onnx_output_shape": output_shape,
             "channels": channels,
-            "scale": scale_x,
+            "scale": 2,
             "dynamic_spatial_input": dynamic_spatial,
             "tile": tile,
+            "bridge": "MIL program rebuilt from the ONNX graph",
         },
         "coreml": {
             "package": package.name,
             "input_name": coreml_input,
             "output_name": coreml_output,
+            "output_shape": spec_output_shape,
             "minimum_ios": args.minimum_ios,
             "convert_to": "mlprogram",
             "precision": args.precision,
@@ -269,19 +473,19 @@ def main(argv: list[str] | None = None) -> int:
         "versions": {
             "coremltools": getattr(ct, "__version__", "unknown"),
             "onnx": getattr(onnx_module, "__version__", "unknown"),
-            "onnxruntime": getattr(ort, "__version__", "unknown"),
+            "onnxruntime": getattr(import_or_exit("onnxruntime"), "__version__", "unknown"),
             "numpy": np.__version__,
         },
         "self_test": {
             "max_abs_diff": max_diff,
             "mean_abs_diff": mean_diff,
             "tolerance": args.max_abs_diff,
+            "sample": "synthetic gradient + checker tile",
         },
         "package_sha256": sha256_tree(package),
     }
     (out_dir / "metadata.json").write_text(
-        json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
+        json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
 
     checksum_lines = []

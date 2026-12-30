@@ -118,12 +118,25 @@ jobs:
             --minimum-ios 15 \
             --source-url "https://github.com/Artoriuz/ArtCNN/blob/${TAG}/ONNX/${MODEL}.onnx"
 
-      - name: Compile Core ML package
+      # 重新从磁盘加载 .mlpackage，确认序列化结果可用；coremlcompiler 的平台参数随 Xcode 版本变化，不在这里绑定。
+      - name: Verify saved package
         run: |
           set -euo pipefail
-          mkdir -p artifacts/compiled
-          xcrun coremlcompiler compile --platform iOS artifacts/coreml/*.mlpackage artifacts/compiled
-          find artifacts/compiled -maxdepth 2 -type d
+          python - <<'PY'
+          import glob
+          import coremltools as ct
+
+          paths = sorted(glob.glob("artifacts/coreml/*.mlpackage"))
+          if not paths:
+              raise SystemExit("no .mlpackage produced")
+          model = ct.models.MLModel(paths[0])
+          spec = model.get_spec()
+          print("package:", paths[0])
+          for item in spec.description.input:
+              print("input:", item.name, list(item.type.multiArrayType.shape))
+          for item in spec.description.output:
+              print("output:", item.name, list(item.type.multiArrayType.shape))
+          PY
 
       - name: Show metadata
         run: cat artifacts/coreml/metadata.json
