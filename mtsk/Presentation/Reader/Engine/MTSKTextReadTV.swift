@@ -98,6 +98,12 @@ public final class MTSKTextReadTV: UIView {
                                      bubbleSize: CGSize, leadingGap: CGFloat) -> CGRect {
         let x = glyphRect.maxX + 3 + leadingGap
         let width = min(bubbleSize.width, max(0, columnWidth - 2 - x))
+        // 真正满行（末字右侧不足 12pt）时不缩成零宽：改放本行左页边距的
+        // 独立位置，完整可见可点击，不盖正文也不越栏。
+        guard width >= 12 else {
+            return CGRect(x: 2, y: glyphRect.midY - bubbleSize.height / 2 - 1,
+                          width: 18, height: bubbleSize.height)
+        }
         return CGRect(x: x, y: glyphRect.midY - bubbleSize.height / 2 - 1,
                       width: width, height: bubbleSize.height)
     }

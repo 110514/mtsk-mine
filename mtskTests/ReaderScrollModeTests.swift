@@ -1192,3 +1192,30 @@ final class ParagraphBubbleLayoutTests: XCTestCase {
         XCTAssertEqual(frame.minX, glyph.maxX + 7)
     }
 }
+
+
+@MainActor
+final class ParagraphBubbleZeroSpaceTests: XCTestCase {
+    // 真正满行无余量：气泡改左页边距，显示区域存在且不越栏
+    func testZeroSpaceFallsBackToLeftMargin() {
+        let glyph = CGRect(x: 380, y: 100, width: 20, height: 24)
+        let frame = MTSKTextReadTV.paragraphBubbleFrame(
+            glyphRect: glyph, columnWidth: 402,
+            bubbleSize: CGSize(width: 18, height: 18), leadingGap: 0)
+        XCTAssertGreaterThanOrEqual(frame.width, 12)
+        XCTAssertGreaterThanOrEqual(frame.minX, 0)
+        XCTAssertLessThanOrEqual(frame.maxX, 400)
+    }
+
+    // 仅剩 1-5pt：同样走左页边距，不缩成零宽
+    func testTinySpaceFallsBackToLeftMargin() {
+        for glyphMaxX in [395.0, 397.0, 399.0] {
+            let glyph = CGRect(x: glyphMaxX - 20, y: 100, width: 20, height: 24)
+            let frame = MTSKTextReadTV.paragraphBubbleFrame(
+                glyphRect: glyph, columnWidth: 402,
+                bubbleSize: CGSize(width: 18, height: 18), leadingGap: 0)
+            XCTAssertGreaterThanOrEqual(frame.width, 12)
+            XCTAssertLessThanOrEqual(frame.maxX, 400)
+        }
+    }
+}
