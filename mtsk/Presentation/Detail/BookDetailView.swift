@@ -113,6 +113,8 @@ struct BookDetailView: View {
     private let pushDownloadBook: ((DownloadManagementBook) -> Void)?
     /// 本地书没有在线阅读器模型：点开始阅读或目录章节时交给书架层打开本地阅读器。
     private let onOpenLocalReader: ((LocalBook, ChapterItem?) -> Void)?
+    /// 从已打开的阅读器里弹出详情页时：点「继续阅读」或章节直接回到原阅读器，避免叠开第二个阅读器。
+    private let onResumeReading: ((ChapterItem?) -> Void)?
 
     private var detailCoverAnchorID: String { "detail:\(viewModel.bookID)" }
 
@@ -148,7 +150,8 @@ struct BookDetailView: View {
         allowsRootFullScreenBack: Bool = false,
         presentsReadersFullScreen: Bool = false,
         pushDownloadBook: ((DownloadManagementBook) -> Void)? = nil,
-        onOpenLocalReader: ((LocalBook, ChapterItem?) -> Void)? = nil
+        onOpenLocalReader: ((LocalBook, ChapterItem?) -> Void)? = nil,
+        onResumeReading: ((ChapterItem?) -> Void)? = nil
     ) {
         _viewModel = StateObject(wrappedValue: viewModel)
         self.autoPresentSourceSwitch = autoPresentSourceSwitch
@@ -158,6 +161,7 @@ struct BookDetailView: View {
         self.presentsReadersFullScreen = presentsReadersFullScreen
         self.pushDownloadBook = pushDownloadBook
         self.onOpenLocalReader = onOpenLocalReader
+        self.onResumeReading = onResumeReading
     }
 
     var body: some View {
@@ -1868,6 +1872,10 @@ struct BookDetailView: View {
 
     private func beginReading(at chapter: ChapterItem?, assignReader: @escaping (ActiveReader) -> Void) {
         cancelInlineEditing()
+        if let onResumeReading {
+            onResumeReading(chapter)
+            return
+        }
         if let localBook = viewModel.localBook {
             onOpenLocalReader?(localBook, chapter)
             return

@@ -43,7 +43,6 @@ struct LANReadingSheet: View {
 
     var body: some View {
         content
-            .tint(XiangseStyle.accent)
             .navigationTitle("局域网阅读")
             .navigationBarTitleDisplayMode(.inline)
             .hidesNavigationBarCompat(false)
