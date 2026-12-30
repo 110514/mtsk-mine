@@ -10,7 +10,7 @@
 import Foundation
 
 /// 一块固定尺寸推理在源图中的取样范围与回填位置（像素，左上原点）。
-struct ComicUpscaleTile: Equatable {
+struct ComicUpscaleTile: Equatable, Sendable {
     /// 这一块真正负责的源区域；相邻块在源像素上互不重叠。
     let coreX: Int
     let coreY: Int
@@ -27,7 +27,7 @@ struct ComicUpscaleTile: Equatable {
 }
 
 /// 整页增强的分块计划。同一计划同时服务取样、推理和回填。
-struct ComicUpscalePlan: Equatable {
+struct ComicUpscalePlan: Equatable, Sendable {
     /// 首发模型 ArtCNN C4F32/C4F16 是 2× 亮度模型。
     static let supportedScale = 2
     /// 固定输入边长；转换工作流按同一值生成 Core ML 模型。
