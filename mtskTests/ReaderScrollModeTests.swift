@@ -1219,3 +1219,17 @@ final class ParagraphBubbleZeroSpaceTests: XCTestCase {
         }
     }
 }
+
+
+@MainActor
+final class ParagraphBubbleCompactHeightTests: XCTestCase {
+    // 满行紧凑气泡高度不被缩到 1pt，点击区域完整
+    func testCompactFallbackKeepsHeight() {
+        let glyph = CGRect(x: 380, y: 100, width: 20, height: 24)
+        let frame = MTSKTextReadTV.paragraphBubbleFrame(
+            glyphRect: glyph, columnWidth: 402,
+            bubbleSize: CGSize(width: 1, height: 1), leadingGap: 0)
+        XCTAssertGreaterThanOrEqual(frame.width, 12)
+        XCTAssertGreaterThanOrEqual(frame.height, 18)
+    }
+}

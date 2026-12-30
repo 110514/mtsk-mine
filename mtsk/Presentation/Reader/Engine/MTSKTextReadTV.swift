@@ -101,8 +101,9 @@ public final class MTSKTextReadTV: UIView {
         // 真正满行（末字右侧不足 12pt）时不缩成零宽：改放本行左页边距的
         // 独立位置，完整可见可点击，不盖正文也不越栏。
         guard width >= 12 else {
-            return CGRect(x: 2, y: glyphRect.midY - bubbleSize.height / 2 - 1,
-                          width: 18, height: bubbleSize.height)
+            let height = max(bubbleSize.height, 18)
+            return CGRect(x: 2, y: glyphRect.midY - height / 2 - 1,
+                          width: 18, height: height)
         }
         return CGRect(x: x, y: glyphRect.midY - bubbleSize.height / 2 - 1,
                       width: width, height: bubbleSize.height)
@@ -140,7 +141,7 @@ public final class MTSKTextReadTV: UIView {
                 let attachment = ReaderInlineMediaAttachment(paragraphCount: label)
                 let fontSize = min(20, max(12, rect.height * 0.8))
                 let layout = ReaderInlineMedia.runLayout(for: attachment, fontSize: fontSize,
-                                                         maxWidth: max(available, 1), maxHeight: rect.height + 8)
+                                                         maxWidth: max(available, 18), maxHeight: rect.height + 8)
                 let bubble = layout.bubbleSize
                 let frame = Self.paragraphBubbleFrame(glyphRect: rect, columnWidth: bounds.width,
                                                       bubbleSize: bubble, leadingGap: layout.leadingGap)
