@@ -234,7 +234,7 @@ private struct ReaderScreen: View {
     @StateObject var viewModel: ReaderViewModel
     @StateObject private var uiStore = ReaderUIStore()
     @StateObject private var brightnessController = ReaderBrightnessController()
-    @StateObject private var readerPreferences = ReaderPreferencesStore()
+    @StateObject private var readerPreferences: ReaderPreferencesStore
     @State private var viewportReader = ReaderViewportReader()
     @StateObject private var autoReadSession = ReaderAutoReadSession()
     @ObservedObject private var appearance = ReaderAppearanceLibrary.shared
@@ -442,8 +442,32 @@ private struct ReaderScreen: View {
     private static let isPageEventLoggingEnabled = false
     #endif
 
+    private struct AppliedChapterIdentity: Equatable {
+        let bookID: String
+        let chapterID: String
+        let sourceID: String
+        let url: String
+        let contentRevision: String
+    }
+
+    @State private var lastAppliedChapterIdentity: AppliedChapterIdentity
+    @State private var hasAttemptedInitialLoad = false
+    @State private var hasRenderedFirstPage = false
+
     init(viewModel: ReaderViewModel) {
         _viewModel = StateObject(wrappedValue: viewModel)
+        let initialScope = ReaderBookAppearanceScope(
+            bookID: ReaderBookAppearanceScope.onlineBookID(viewModel.bookID),
+            systemIsDark: ReaderSystemAppearanceResolver.currentDisplayColorScheme() == .dark
+        )
+        _readerPreferences = StateObject(wrappedValue: ReaderPreferencesStore(initialBookAppearanceScope: initialScope))
+        _lastAppliedChapterIdentity = State(initialValue: AppliedChapterIdentity(
+            bookID: viewModel.bookID,
+            chapterID: viewModel.currentChapter.id,
+            sourceID: viewModel.currentChapter.sourceID,
+            url: viewModel.currentChapter.url,
+            contentRevision: viewModel.contentRevision
+        ))
     }
 
     private var barsHidden: Bool {
@@ -667,7 +691,9 @@ private struct ReaderScreen: View {
     }
 
     private var effectiveReaderColorScheme: ColorScheme? {
-        readerPreferences.sessionAppearanceOverride ?? readerSystemColorScheme
+        readerPreferences.sessionAppearanceOverride
+            ?? readerSystemColorScheme
+            ?? ReaderSystemAppearanceResolver.currentDisplayColorScheme()
     }
 
     private var bookAppearanceScope: ReaderBookAppearanceScope {
@@ -684,7 +710,7 @@ private struct ReaderScreen: View {
             AnyView(readerBody)
                 .zIndex(0)
                 .overlay(alignment: .top) {
-                    if catalogJumpTitle == nil && (viewModel.isLoading || scrollEdgeLoad != nil) && viewModel.content != nil && barsHidden && activePanel == nil && renderedPanel == nil {
+                    if catalogJumpTitle == nil && !isAwaitingFirstPageRender && (viewModel.isLoading || scrollEdgeLoad != nil) && viewModel.content != nil && barsHidden && activePanel == nil && renderedPanel == nil {
                         readerInlineLoadingOverlay
                     }
                 }
@@ -1114,6 +1140,8 @@ private struct ReaderScreen: View {
             isSuspended: typographyEditorSession != nil
         )
         .readerOnChange(of: viewModel.bookID) { newBookID in
+            hasRenderedFirstPage = false
+            hasAttemptedInitialLoad = viewModel.content != nil
             scrollEdgeLoad?.task.cancel()
             scrollEdgeLoad = nil
             pendingInPlaceAnchor = nil
@@ -1130,7 +1158,54 @@ private struct ReaderScreen: View {
             // 阅读统计 PR2：同一页面内换到另一本书（非换源），由协调器收尾旧书并按新书就绪状态重新计时。
             syncOnlineReadingSession()
         }
-        .readerOnChange(of: viewModel.currentChapter.id) { _ in
+        .readerOnChange(of: viewModel.contentRevision) { newRevision in
+            guard lastAppliedChapterIdentity.bookID == viewModel.bookID,
+                  lastAppliedChapterIdentity.chapterID == viewModel.currentChapter.id else { return }
+            lastAppliedChapterIdentity = AppliedChapterIdentity(
+                bookID: viewModel.bookID,
+                chapterID: viewModel.currentChapter.id,
+                sourceID: viewModel.currentChapter.sourceID,
+                url: viewModel.currentChapter.url,
+                contentRevision: newRevision
+            )
+        }
+        .readerOnChange(of: viewModel.currentChapter.id) { newChapterID in
+            let previous = lastAppliedChapterIdentity
+            lastAppliedChapterIdentity = AppliedChapterIdentity(
+                bookID: viewModel.bookID,
+                chapterID: newChapterID,
+                sourceID: viewModel.currentChapter.sourceID,
+                url: viewModel.currentChapter.url,
+                contentRevision: viewModel.contentRevision
+            )
+            let isSameChapterReconciliation = viewModel.content != nil
+                && previous.bookID == viewModel.bookID
+                && previous.chapterID != newChapterID
+                && previous.contentRevision == viewModel.contentRevision
+                && previous.sourceID == viewModel.currentChapter.sourceID
+                && chapterURLMatches(previous.url, viewModel.currentChapter.url)
+            if isSameChapterReconciliation {
+                // 后台目录对齐只补全了同一章的身份元数据（如旧缓存与新目录 bookUrl 差异），
+                // 原地同步显示键与上下文，避免卸载 ReaderRendererHost 或清空页码导致闪屏。
+                let expectedSuffix = "|\(viewModel.contentRevision)|\(effectiveFanjianMode)"
+                if readerDisplayKey.hasSuffix(expectedSuffix) {
+                    readerDisplayKey = readerTextUpdateKey
+                }
+                if currentPageLocationChapterID == previous.chapterID {
+                    currentPageLocationChapterID = newChapterID
+                }
+                if let visible = visibleChapterContext, visible.chapterID == previous.chapterID {
+                    visibleChapterContext = ReaderVisibleChapterContext(
+                        chapterID: newChapterID,
+                        chapterURL: viewModel.currentChapter.url,
+                        chapterTitle: viewModel.currentChapter.title,
+                        chapterIndex: viewModel.chapterIndex,
+                        sourceID: viewModel.currentChapter.sourceID
+                    )
+                }
+                syncBookmarkState()
+                return
+            }
             logReaderEvent("chapterChanged title=\(viewModel.currentChapter.title) index=\(viewModel.chapterIndex)")
             logReaderEvent("chapterChanged resetPageState")
             if let request = textNavigation.pending, request.chapterID != viewModel.currentChapter.id {
@@ -1549,6 +1624,9 @@ private struct ReaderScreen: View {
                             applyPendingBookmarkJump()
                         },
                         onPaginationComplete: { pageCount in
+                            if !hasRenderedFirstPage {
+                                hasRenderedFirstPage = true
+                            }
                             logReaderPageEvent("paginationReady totalPages=\(pageCount)")
                             viewModel.openingTrace?.mark("paginationReady", count: pageCount)
                         },
@@ -1592,38 +1670,22 @@ private struct ReaderScreen: View {
                     )
                     .ignoresSafeArea()
                     .accessibilityIdentifier("reader.content")
+                    .overlay {
+                        if isAwaitingFirstPageRender {
+                            readerInitialLoadingView
+                        }
+                    }
                     #if DEBUG
                     .overlay(alignment: .topLeading) { scrollTestProbe }
                     #endif
+                } else if !hasRenderedFirstPage {
+                    readerInitialLoadingView
                 } else {
                     ProgressView("正在转换文本…")
                         .tint(readerTextColor)
                 }
-            } else if viewModel.isLoading {
-                VStack(spacing: AppSpacing.large) {
-                    ProgressView("加载正文中…")
-                        .tint(readerTextColor)
-                    Button {
-                        presentSourceSwitchPanel()
-                    } label: {
-                        Text("换源")
-                            .appChromeFont(size: 14, weight: .medium)
-                            .foregroundStyle(readerTextColor)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 8)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(readerTextColor.opacity(0.08))
-                            )
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .stroke(readerTextColor.opacity(0.18), lineWidth: 1)
-                            )
-                    }
-                    .buttonStyle(AppPressableButtonStyle())
-                    .disabled(viewModel.isSwitchingSource)
-                    .accessibilityIdentifier("reader.loading.switch_source.button")
-                }
+            } else if isAwaitingInitialContent {
+                readerInitialLoadingView
             } else {
                 Text("暂无正文")
                     .foregroundStyle(readerSubTextColor)
@@ -1632,14 +1694,57 @@ private struct ReaderScreen: View {
         .foregroundStyle(readerTextColor)
     }
 
+    private var isAwaitingInitialContent: Bool {
+        viewModel.content == nil
+            && (viewModel.isLoading || (!hasAttemptedInitialLoad && viewModel.issue == nil && viewModel.errorMessage == nil))
+    }
+
+    private var isAwaitingFirstPageRender: Bool {
+        guard !hasRenderedFirstPage, catalogJumpPhase == nil, blockingIssue == nil,
+              let content = viewModel.content,
+              isDisplayedContentReady(for: content) else {
+            return false
+        }
+        return !displayedContent(from: content).isEmpty
+    }
+
+    private var readerInitialLoadingView: some View {
+        VStack(spacing: AppSpacing.large) {
+            ProgressView("加载正文中…")
+                .tint(readerTextColor)
+            Button {
+                presentSourceSwitchPanel()
+            } label: {
+                Text("换源")
+                    .appChromeFont(size: 14, weight: .medium)
+                    .foregroundStyle(readerTextColor)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 8)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(readerTextColor.opacity(0.08))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(readerTextColor.opacity(0.18), lineWidth: 1)
+                    )
+            }
+            .buttonStyle(AppPressableButtonStyle())
+            .disabled(viewModel.isSwitchingSource)
+            .accessibilityIdentifier("reader.loading.switch_source.button")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+    }
+
     private var readerChrome: some View {
         let topHeight = readerSafeAreaTopInset + ReadingChromeStyle.topBarHeight
         let bottomHeight = readerSafeAreaBottomInset + readerBottomBarLayout.height
         let showsFloatingActions = !barsHidden && activePanel == nil && catalogJumpPhase == nil
         let barsYield = barsHidden || activePanel == .catalog || renderedPanel == .catalog || catalogJumpPhase != nil
-        // Before the renderer is ready there is no center-tap handler to reveal
-        // chrome. Offer a quiet exit on the reading background while it loads.
-        let isRendererReady = viewModel.content.map { isDisplayedContentReady(for: $0) } ?? false
+        // Before the first page is rendered there is no visible text or center-tap
+        // surface to reveal chrome. Keep a quiet exit on the reading background while loading.
+        let isRendererReady = (viewModel.content.map { isDisplayedContentReady(for: $0) } ?? false) && !isAwaitingFirstPageRender
         let showsLoadingExit = barsHidden && activePanel == nil && renderedPanel == nil && blockingIssue == nil
             && catalogJumpPhase == nil && !isRendererReady
 
@@ -4574,6 +4679,9 @@ private struct ReaderScreen: View {
 
     private func handleVisiblePageSelection(_ selection: ReaderVisiblePageSelection) {
         guard selection.bookID == viewModel.bookID else { return }
+        if !hasRenderedFirstPage {
+            hasRenderedFirstPage = true
+        }
         liveScrollStatus.update(
             chapterTitle: selection.chapterTitle,
             chapterIndex: selection.chapterIndex,
@@ -6019,12 +6127,19 @@ private struct ReaderScreen: View {
     }
 
     private func runReaderLifecycleTask() async {
+        if viewModel.content != nil, readerDisplayKey == readerTextUpdateKey {
+            hasAttemptedInitialLoad = true
+            return
+        }
         logReaderEvent("task loadIfNeeded contentReady=\(viewModel.content != nil)")
         if viewModel.content == nil {
             if viewModel.openingTrace == nil {
                 viewModel.openingTrace = ReaderOpeningTrace(logger: container.logger)
             }
             await viewModel.load()
+        }
+        if !Task.isCancelled {
+            hasAttemptedInitialLoad = true
         }
         guard !Task.isCancelled, !didRequestReaderExit else { return }
         await updateReaderDisplayText()

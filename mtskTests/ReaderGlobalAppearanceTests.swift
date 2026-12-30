@@ -2134,4 +2134,127 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
         XCTAssertTrue(msg.contains("已恢复本地书籍笔记 1 条"), "Expected local note restore summary in: \(msg)")
         XCTAssertTrue(msg.contains("全局白天自定义背景"), "Expected global appearance fallback notice in: \(msg)")
     }
+
+    func testInitialBookAppearanceScopeBindsSynchronouslyWithoutDefaultThemeFallback() async throws {
+        let bookID = ReaderBookAppearanceScope.onlineBookID("book-sync-open")
+        let setupStore = ReaderPreferencesStore(defaults: defaults, premiumGate: nil)
+        setupStore.bindBookAppearance(to: ReaderBookAppearanceScope(bookID: bookID, systemIsDark: false))
+        var draft = try XCTUnwrap(try await setupStore.editBookAppearance(using: library))
+        draft.bookProfile.enabled = true
+        draft.bookProfile.mode = .night
+        try await setupStore.saveBookAppearance(draft)
+
+        let freshStore = ReaderPreferencesStore(
+            defaults: defaults,
+            premiumGate: nil,
+            initialBookAppearanceScope: ReaderBookAppearanceScope(bookID: bookID, systemIsDark: false)
+        )
+        XCTAssertTrue(freshStore.isPerBookAppearanceEnabled)
+        XCTAssertTrue(library.readingTheme(for: freshStore, systemScheme: .light).isDark)
+    }
+
+    func testHostAdoptReconciledChapterIdentityPreservesLayoutRevisionAndPage() throws {
+        let host = MTSKReaderEngineHostViewController()
+        host.requiresAttachedWindow = false
+        host.viewportInsets = UIEdgeInsets(top: 47, left: 0, bottom: 34, right: 0)
+        host.view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        host.fontSize = 20
+        host.lineSpacing = 10
+        host.paragraphSpacing = 14
+        host.horizontalPadding = 20
+        let body = String(repeating: "这是一段用于测试目录对齐后保持排版与页码不重置的较长正文内容。\n", count: 80)
+
+        host.updateContent(
+            text: body,
+            contentRevision: "rev-0",
+            chapterTitle: "第1章",
+            chapterIndex: 0,
+            chapterID: "src::detail::ch1",
+            chapterURL: "https://example.com/ch/1",
+            sourceID: "src",
+            totalChapterCount: 1
+        )
+        host.view.layoutIfNeeded()
+        XCTAssertGreaterThan(host.totalPagesCount, 1)
+
+        host.gotoPage(at: 1, animated: false)
+        let revisionBefore = host.layoutRevision
+
+        host.adoptReconciledChapterIdentity(
+            chapterID: "src::catalog::ch1",
+            chapterIndex: 5,
+            chapterURL: "https://example.com/ch/1",
+            totalChapterCount: 100
+        )
+
+        XCTAssertEqual(host.layoutRevision, revisionBefore)
+        XCTAssertEqual(host.currentPageIndex, 1)
+        XCTAssertEqual(host.currentChapterID, "src::catalog::ch1")
+        XCTAssertEqual(host.currentChapterIndex, 5)
+        XCTAssertEqual(host.totalChapterCount, 100)
+    }
+
+    func testPageContainerKeepsTransparentBackgroundUntilPagesAreInstalled() {
+        let container = MTSKReadPageContainer.create(turnPageType: 0)
+        container.themeBackgroundColor = .systemGreen
+        container.loadViewIfNeeded()
+
+        XCTAssertEqual(container.view.backgroundColor, .clear)
+
+        let model = MTSKPageViewModel(
+            chapterIndex: 0,
+            chapterTitle: "第1章",
+            chapterID: "ch-1",
+            chapterURL: "https://example.com/ch/1",
+            sourceID: "src",
+            pageIndex: 0,
+            totalPages: 1,
+            attributedString: NSAttributedString(string: "正文第一页")
+        )
+        container.setChapterPages(models: [model], chapterIndex: 0, initialPageIndex: 0, animated: false)
+        XCTAssertEqual(container.view.backgroundColor, .systemGreen)
+
+        container.themeBackgroundImage = UIImage()
+        XCTAssertEqual(container.view.backgroundColor, .clear)
+    }
+
+    func testScrollContainerReconcileIdentityKeepsTableSectionsConsistentWhenIndexChanges() {
+        let container = MTSKReadScrollContainer()
+        container.view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        container.loadViewIfNeeded()
+
+        let sliceA = MTSKReadScrollContainer.ChapterSlice(
+            chapterIndex: 0,
+            chapterID: "src::detail::ch1",
+            chapterTitle: "第1章",
+            slices: [MTSKTextSlice(attributedString: NSAttributedString(string: "第一章正文"), sourceUTF16Range: NSRange(location: 0, length: 5))],
+            heights: [600],
+            sourceID: "src",
+            chapterURL: "https://example.com/ch/1"
+        )
+        let sliceB = MTSKReadScrollContainer.ChapterSlice(
+            chapterIndex: 1,
+            chapterID: "src::detail::ch2",
+            chapterTitle: "第2章",
+            slices: [MTSKTextSlice(attributedString: NSAttributedString(string: "第二章正文"), sourceUTF16Range: NSRange(location: 0, length: 5))],
+            heights: [600],
+            sourceID: "src",
+            chapterURL: "https://example.com/ch/2"
+        )
+        container.setChapters([sliceA, sliceB], scrollToChapter: 0, initialPage: 0)
+        XCTAssertEqual(container.tableView.numberOfSections, 2)
+
+        container.reconcileCurrentChapterIdentity(
+            from: 0,
+            chapterID: "src::catalog::ch1",
+            chapterIndex: 5,
+            chapterURL: "https://example.com/ch/1"
+        )
+
+        XCTAssertEqual(container.chapters.count, 1)
+        XCTAssertEqual(container.tableView.numberOfSections, 1)
+        XCTAssertEqual(container.currentChapterIndex, 5)
+        XCTAssertEqual(container.chapters.first?.chapterID, "src::catalog::ch1")
+        XCTAssertEqual(container.chapters.first?.chapterIndex, 5)
+    }
 }

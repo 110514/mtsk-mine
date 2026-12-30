@@ -98,7 +98,9 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         didSet {
             if oldValue != turnPageType {
                 repaginationAnchorTextOffset = nil
-                rebuildContainers()
+                if isViewLoaded {
+                    rebuildContainers()
+                }
             }
         }
     }
@@ -188,6 +190,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
     }
 
     private func updateBackgroundSurface() {
+        guard isViewLoaded else { return }
         let image = renderedBackgroundImage()
         if view.backgroundColor != themeBackgroundColor { view.backgroundColor = themeBackgroundColor }
         backgroundImageView.image = image
@@ -1155,6 +1158,41 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         }
     }
 
+    /// 目录对齐仅更新同一章节的身份/序号元数据（正文与标题均未变化）时，原地同步宿主与子容器，
+    /// 避免重新排版和打断当前阅读位置。
+    func adoptReconciledChapterIdentity(
+        chapterID: String,
+        chapterIndex: Int,
+        chapterURL: String,
+        totalChapterCount: Int
+    ) {
+        let previousIndex = currentChapterIndex
+        let indexChanged = previousIndex != chapterIndex
+        currentChapterID = chapterID
+        currentChapterIndex = chapterIndex
+        currentChapterURL = chapterURL
+        self.totalChapterCount = totalChapterCount
+        resolvedChapterAnnotationsCache.removeAll()
+        if indexChanged {
+            cancelScrollAdjacentSlicing()
+            adjacentChapterPageModels.removeAll()
+            adjacentChapterSlices.removeAll()
+            adjacentChapterRevisions.removeAll()
+            retainedLeftChapterIndex = nil
+        }
+        pageContainer?.reconcileCurrentChapterIdentity(
+            chapterID: chapterID,
+            chapterIndex: chapterIndex,
+            chapterURL: chapterURL
+        )
+        scrollContainer?.reconcileCurrentChapterIdentity(
+            from: previousIndex,
+            chapterID: chapterID,
+            chapterIndex: chapterIndex,
+            chapterURL: chapterURL
+        )
+    }
+
     func seekToTextOffset(_ offset: Int) {
         repaginationAnchorTextOffset = nil
         pendingInitialTextOffset = max(0, offset)
@@ -1467,6 +1505,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
                 self.currentPageIndex = max(0, min(currentPageIndex, pageModels.count - 1))
             }
 
+            let isFirstLiveRender = requiresAttachedWindow && (pageContainer?.currentChapterPageModels.isEmpty ?? true)
             self.totalPagesCount = pageModels.count
             pageContainer?.setChapterPages(
                 models: pageModels,
@@ -1475,9 +1514,19 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
                 animated: false,
                 reason: .repagination
             )
-            sliceAdjacentChapters(for: containerSize)
             delegate?.readerHost(self, didCompletePaginationWithTotalPages: pageModels.count)
             refreshSpeechPositionAfterPagination()
+            if isFirstLiveRender {
+                // 首屏先让当前章第一页尽快落屏并撤除加载层，再在下一轮主循环补排邻章。
+                adjacentPaginationWasDeferred = !adjacentCandidates.isEmpty
+                let scheduledRevision = layoutRevision
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.layoutRevision == scheduledRevision, self.turnPageType != 3 else { return }
+                    self.sliceAdjacentChapters(for: self.view.bounds.size)
+                }
+            } else {
+                sliceAdjacentChapters(for: containerSize)
+            }
         }
     }
 

@@ -1796,7 +1796,8 @@ final class ReaderPreferencesStore: ObservableObject {
     init(
         defaults: UserDefaults = .standard,
         premiumGate: PremiumGate? = nil,
-        migrationSafeArea: UIEdgeInsets? = nil
+        migrationSafeArea: UIEdgeInsets? = nil,
+        initialBookAppearanceScope: ReaderBookAppearanceScope? = nil
     ) {
         _ = ReaderAppearanceLibrary.shared
         self.defaults = defaults
@@ -1909,6 +1910,12 @@ final class ReaderPreferencesStore: ObservableObject {
                 self.standardWallpaperCustomID = nil
                 self.standardWallpaperIndex = nil
             }
+        }
+        if let initialBookAppearanceScope {
+            bookAppearance = BookAppearance(
+                scope: initialBookAppearanceScope,
+                saved: loadBookAppearance(for: initialBookAppearanceScope.bookID)
+            )
         }
     }
 

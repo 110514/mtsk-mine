@@ -1950,7 +1950,10 @@ struct BookDetailView: View {
                                 category: "reader"
                             )
                             let anchorID = detailCoverAnchorID
-                            let animated = BookOpenAnimator.shared.open(bookID: anchorID) {
+                            let animated = BookOpenAnimator.shared.open(
+                                bookID: anchorID,
+                                appearanceBookID: ReaderBookAppearanceScope.onlineBookID(readerVM.bookID)
+                            ) {
                                 var transaction = Transaction()
                                 transaction.disablesAnimations = true
                                 withTransaction(transaction) { assignReader(.text(readerVM)) }
