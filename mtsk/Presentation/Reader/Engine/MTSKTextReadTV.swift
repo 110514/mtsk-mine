@@ -108,10 +108,11 @@ public final class MTSKTextReadTV: UIView {
                 guard let self, let layer, layer === self.paragraphLayer else { return }
                 layer.open(mark)
             }
-            // 气泡一律按「左边缘」紧跟末字右侧，不再按中心点钳制到右页边：
-            // 旧实现满行时把 38pt 宽按钮的中心钳到页边，按钮左缘会压住最后一个标点（右下角内容挤压）。
-            // 现在多出的宽度只向右侧页边距外延，绝不回退覆盖已排版的文字。
-            let rightLimit = min(bounds.maxX + 14, (superview?.bounds.maxX ?? frame.maxX) - frame.minX + 8)
+            // 气泡按「左边缘」紧跟末字右侧，满行时借用右侧页边距；
+            // 但右缘绝不超出屏幕：段末正好满行时旧实现允许外延到屏外 8pt，
+            // 两位数气泡会被屏幕边缘截掉一半。放不下时整体左移贴齐屏内右缘，
+            // 只可能轻压末尾标点的空白，不挤动已分页的文字。
+            let rightLimit = (superview?.bounds.maxX ?? frame.maxX) - frame.minX - 2
             let trailingGap: CGFloat = 3
             let available = max(28, rightLimit - (rect.maxX + trailingGap))
             let button: UIButton
@@ -123,7 +124,8 @@ public final class MTSKTextReadTV: UIView {
                 let layout = ReaderInlineMedia.runLayout(for: attachment, fontSize: fontSize,
                                                          maxWidth: available, maxHeight: rect.height + 8)
                 let bubble = layout.bubbleSize
-                let countButton = ReaderInlineMediaButton(frame: CGRect(x: rect.maxX + trailingGap + layout.leadingGap,
+                let countButton = ReaderInlineMediaButton(frame: CGRect(x: min(rect.maxX + trailingGap + layout.leadingGap,
+                                                                               rightLimit - bubble.width),
                                                                         y: rect.midY - bubble.height / 2 - 1,
                                                                         width: bubble.width, height: bubble.height))
                 countButton.commentColor = inlineMediaColor
@@ -142,7 +144,8 @@ public final class MTSKTextReadTV: UIView {
                 icon.tintColor = inlineMediaColor
                 let symbol = UIImage.SymbolConfiguration(pointSize: size, weight: .medium)
                 icon.setImage(UIImage(systemName: "ellipsis.bubble", withConfiguration: symbol), for: .normal)
-                icon.frame = CGRect(x: rect.maxX + trailingGap, y: rect.midY - height / 2 - 1,
+                icon.frame = CGRect(x: min(rect.maxX + trailingGap, rightLimit - width),
+                                    y: rect.midY - height / 2 - 1,
                                     width: width, height: height)
                 icon.addAction(UIAction { _ in open() }, for: .touchUpInside)
                 button = icon
