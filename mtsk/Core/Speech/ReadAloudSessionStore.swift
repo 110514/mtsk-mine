@@ -11,6 +11,29 @@ import Foundation
 import os
 import UIKit
 
+/// 会话与协调器共用的 Provider 工厂槽：装配层启动时注入环境后，播放与预取分支读取同一份。
+final class ReadAloudTTSProviderFactoryBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var factory: (TTSProviderProfile) -> any TTSProvider
+
+    init(_ factory: @escaping (TTSProviderProfile) -> any TTSProvider) {
+        self.factory = factory
+    }
+
+    func makeProvider(for profile: TTSProviderProfile) -> any TTSProvider {
+        lock.lock()
+        let current = factory
+        lock.unlock()
+        return current(profile)
+    }
+
+    func replace(with factory: @escaping (TTSProviderProfile) -> any TTSProvider) {
+        lock.lock()
+        self.factory = factory
+        lock.unlock()
+    }
+}
+
 enum ReadAloudSleepTimerOption: Int, CaseIterable, Identifiable, Sendable {
     case off = 0
     case minutes15 = 15
@@ -72,6 +95,13 @@ struct ReadAloudSpeechPosition: Equatable {
 @MainActor
 final class ReadAloudSessionStore: ObservableObject {
     static let shared = ReadAloudSessionStore()
+
+    /// 装配层注入运行环境：主播放与预取都经同一工厂槽按显式环境构造 Provider。
+    func configureProviderEnvironment(_ environment: AppEnvironment) {
+        providerFactoryBox.replace { profile in
+            TTSProviderFactory.makeProvider(for: profile, environment: environment)
+        }
+    }
 
     /// 阅读统计 PR2：只在真的出声时计时，暂停/缓冲/结束都不算。
     private var statsSessionHandle: ReadingSessionTracker.Handle?
@@ -403,7 +433,10 @@ final class ReadAloudSessionStore: ObservableObject {
     private let quotaStore: OfficialListeningQuotaStore
     private let premiumGateProvider: @MainActor () -> PremiumGate?
     private let uptimeProvider: () -> TimeInterval
-    private let providerFactory: (TTSProviderProfile) -> any TTSProvider
+    private let providerFactoryBox: ReadAloudTTSProviderFactoryBox
+    private var providerFactory: (TTSProviderProfile) -> any TTSProvider {
+        { [providerFactoryBox] profile in providerFactoryBox.makeProvider(for: profile) }
+    }
     private let directorFeatureFlagProvider: @Sendable () -> SpeechDirectorFeatureFlag.Configuration
     private let roleStore: SpeechRoleStore
     private let officialServiceConfiguredProvider: @Sendable () -> Bool
@@ -940,13 +973,15 @@ final class ReadAloudSessionStore: ObservableObject {
         self.profilesProvider = profilesProvider
         self.secureStore = secureStore
         self.consentStore = consentStore
+        let providerFactoryBox = ReadAloudTTSProviderFactoryBox(providerFactory)
+        self.providerFactoryBox = providerFactoryBox
         self.coordinator = ReadAloudCoordinator(
             cache: audioCache,
             officialGateway: officialGateway,
             targetBufferDuration: 90,
+            providerFactory: { profile in providerFactoryBox.makeProvider(for: profile) },
             officialServiceConfiguredProvider: resolvedOfficialConfigured
         )
-        self.providerFactory = providerFactory
         self.directorFeatureFlagProvider = directorFeatureFlagProvider
         self.roleStore = roleStore ?? .shared
         // 注入了播放控制器的（测试）用独立实例，避免并行用例互相让路。
@@ -1402,7 +1437,7 @@ final class ReadAloudSessionStore: ObservableObject {
                 directorFlag: directorFlag,
                 capabilityResolver: { segProfile in
                     let sameService = segProfile == profile || (segProfile.isOfficial && profile.isOfficial)
-                    return sameService ? provider.capabilities : TTSProviderFactory.makeProvider(for: segProfile).capabilities
+                    return sameService ? provider.capabilities : providerFactory(segProfile).capabilities
                 }
             )
             let upcomingHead = Array(upcoming.prefix(ReadAloudCoordinator.maximumPrefetchedSegments))

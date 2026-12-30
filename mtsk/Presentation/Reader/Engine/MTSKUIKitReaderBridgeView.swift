@@ -11,6 +11,7 @@ import UIKit
 
 struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
     let bookID: String
+    let environment: AppEnvironment
     let chapterID: String
     let chapterIndex: Int
     let chapterURL: String
@@ -92,6 +93,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
 
     init(
         bookID: String,
+        environment: AppEnvironment,
         chapterID: String,
         chapterIndex: Int,
         chapterURL: String,
@@ -171,6 +173,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         autoReadNavigation: ReaderAutoReadNavigation? = nil
     ) {
         self.bookID = bookID
+        self.environment = environment
         self.chapterID = chapterID
         self.chapterIndex = chapterIndex
         self.chapterURL = chapterURL
@@ -806,6 +809,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
                   host.presentedViewController == nil else { return }
             let onRead = parent.onReadFromSelection
             let screen = SpeechRoleSettingsView(bookID: parent.bookID, chapterText: text, selection: selection,
+                environment: parent.environment,
                 onRead: onRead.map { callback in { [weak host] selected in
                     host?.dismiss(animated: true) { callback(selected, text) }
                 } })
