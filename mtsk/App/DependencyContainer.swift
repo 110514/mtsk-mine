@@ -57,6 +57,7 @@ final class DependencyContainer: ObservableObject {
 
     let comicManifestRepository: SQLiteComicManifestRepository
     let comicReadingProgressRepository: SQLiteComicReadingProgressRepository
+    let downloadStateRepository: SQLiteDownloadStateRepository
     let bookExtraRepository: SQLiteBookExtraRepository
     let bookmarkRepository: SQLiteBookmarkRepository
     let bookAnnotationRepository: SQLiteBookAnnotationRepository
@@ -110,8 +111,19 @@ final class DependencyContainer: ObservableObject {
                 return LANOnlineReading(
                     cache: self.cacheRepository,
                     progress: self.progressRepository,
+                    sourceRepository: self.sourceRepository,
+                    coverStore: self.coverStore,
                     fetchList: self.fetchChapterListUseCase,
                     fetchContent: self.fetchChapterContentUseCase
+                )
+            },
+            makeComicReading: { [weak self] online in
+                guard let self else { return nil }
+                return LANComicReading(
+                    online: online,
+                    assembly: self.comicChapterAssembly,
+                    pipeline: self.comicImagePipeline,
+                    comicProgress: self.comicReadingProgressRepository
                 )
             },
             premiumGate: premiumGate
@@ -579,6 +591,31 @@ final class DependencyContainer: ObservableObject {
         ComicOfflineManager(pipeline: comicImagePipeline)
     }()
 
+    /// 漫画章节装配（清单 + 图片源包）：原生阅读、局域网阅读与下载管理共用同一份实现，
+    /// 鉴权作用域算法只有这里一处，换源或 Cookie 变化时三处同时跟随。
+    lazy var comicChapterAssembly = ComicChapterAssembly(
+        sourceRepository: sourceRepository,
+        cookieManager: cookieManager,
+        fetchComicChapter: fetchComicChapterUseCase
+    )
+
+    /// 下载管理：书架抽屉「下载管理」与单本详情「更多 → 下载管理」共用的应用层服务。
+    lazy var downloadManagement: DownloadManagementService = {
+        DownloadManagementService(
+            cache: cacheRepository,
+            progress: progressRepository,
+            sources: sourceRepository,
+            manifestRepository: comicManifestRepository,
+            stateRepository: downloadStateRepository,
+            fetchDetail: fetchBookDetailUseCase,
+            fetchCatalog: fetchChapterListUseCase,
+            fetchContent: fetchChapterContentUseCase,
+            assembly: comicChapterAssembly,
+            pipeline: comicImagePipeline,
+            offline: comicOfflineManager
+        )
+    }()
+
     /// manga PR-2：漫画章节清单获取（复用正文抓取，解析期关闭内联图片解码）。
     lazy var fetchComicChapterUseCase: FetchComicChapterUseCase = {
         FetchComicChapterUseCase(
@@ -682,6 +719,7 @@ final class DependencyContainer: ObservableObject {
         self.readAloudProgressRepository = SQLiteReadAloudProgressRepository(database: database)
         self.comicManifestRepository = SQLiteComicManifestRepository(database: database)
         self.comicReadingProgressRepository = SQLiteComicReadingProgressRepository(database: database, didSaveProgress: progressChanged)
+        self.downloadStateRepository = SQLiteDownloadStateRepository(database: database)
         self.bookExtraRepository = SQLiteBookExtraRepository(database: database)
         self.bookmarkRepository = SQLiteBookmarkRepository(database: database)
         self.bookAnnotationRepository = SQLiteBookAnnotationRepository(database: database, didSave: onReadingDataChange)

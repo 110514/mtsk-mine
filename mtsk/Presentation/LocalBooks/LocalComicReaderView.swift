@@ -4,7 +4,7 @@ import UIKit
 
 /// 纯图片 EPUB（漫画）的识别与页面列表。只读本书目录内的章节文件，不解码图片。
 enum LocalComicPages {
-    struct Page: Identifiable, Hashable {
+    struct Page: Identifiable, Hashable, Sendable {
         let id: Int
         let chapterIndex: Int
         let url: URL

@@ -3212,22 +3212,3 @@ struct ReaderTypographyDraftControls: View {
         }
     }
 }
-
-/// 小说页眉与漫画章节信息共用的可访问设置控件。
-struct ReaderHeaderTypographyControls: View {
-    @Binding var fontSize: Double
-    @Binding var fontWeight: Double
-    var title = "页眉章节标题"
-
-    var body: some View {
-        Stepper("\(title)字号：\(Int(ReaderPageHeaderStyle(fontSize: fontSize).fontSize))",
-                value: $fontSize, in: ReaderPageHeaderStyle.fontSizeRange, step: 1)
-            .accessibilityIdentifier("reader.header.fontSize")
-        Picker("\(title)字重", selection: $fontWeight) {
-            ForEach(-3...5, id: \.self) { weight in
-                Text(ReaderFontWeightResolver.weightDescription(for: Double(weight))).tag(Double(weight))
-            }
-        }
-        .accessibilityIdentifier("reader.header.fontWeight")
-    }
-}

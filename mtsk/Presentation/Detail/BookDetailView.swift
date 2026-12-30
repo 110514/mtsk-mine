@@ -100,6 +100,7 @@ struct BookDetailView: View {
     @State private var sourcePickerMode: SourceCoverPickerSheet.Mode?
     @State private var showsLocalInfoEditor = false
     @State private var activeAuthorSearch: AuthorSearchPresentation?
+    @State private var activeDownloadBook: DownloadManagementBook?
     @State private var pendingMatchNotice: String?
     @StateObject private var swipeBackGuard = SwipeBackGuard()
     private let autoPresentSourceSwitch: Bool
@@ -109,6 +110,7 @@ struct BookDetailView: View {
     private let authorSearchFactory: ((String) -> AnyView)?
     private let allowsRootFullScreenBack: Bool
     private let presentsReadersFullScreen: Bool
+    private let pushDownloadBook: ((DownloadManagementBook) -> Void)?
     /// 本地书没有在线阅读器模型：点开始阅读或目录章节时交给书架层打开本地阅读器。
     private let onOpenLocalReader: ((LocalBook, ChapterItem?) -> Void)?
 
@@ -145,6 +147,7 @@ struct BookDetailView: View {
         authorSearchFactory: ((String) -> AnyView)? = nil,
         allowsRootFullScreenBack: Bool = false,
         presentsReadersFullScreen: Bool = false,
+        pushDownloadBook: ((DownloadManagementBook) -> Void)? = nil,
         onOpenLocalReader: ((LocalBook, ChapterItem?) -> Void)? = nil
     ) {
         _viewModel = StateObject(wrappedValue: viewModel)
@@ -153,10 +156,21 @@ struct BookDetailView: View {
         self.authorSearchFactory = authorSearchFactory
         self.allowsRootFullScreenBack = allowsRootFullScreenBack
         self.presentsReadersFullScreen = presentsReadersFullScreen
+        self.pushDownloadBook = pushDownloadBook
         self.onOpenLocalReader = onOpenLocalReader
     }
 
     var body: some View {
+        if pushDownloadBook != nil {
+            presentedContent
+        } else {
+            presentedContent.compatibleNavigationDestination(item: $activeDownloadBook) { book in
+                DownloadManagementBookView(service: container.downloadManagement, book: book)
+            }
+        }
+    }
+
+    private var presentedContent: some View {
         bodyContent
             .ignoresSafeArea(.keyboard, edges: (isLocalBook || editingField != nil) ? .bottom : [])
             .overlay(alignment: .top) {
@@ -842,6 +856,21 @@ struct BookDetailView: View {
                 }
                 .accessibilityIdentifier("detail.local.matchInfo")
             } else {
+                if let detail = viewModel.detail, let book = downloadBook(for: detail) {
+                    Button {
+                        container.downloadManagement.register(
+                            book, detail: detail, chapters: viewModel.chapterListViewModel?.chapters ?? []
+                        )
+                        if let pushDownloadBook {
+                            pushDownloadBook(book)
+                        } else {
+                            activeDownloadBook = book
+                        }
+                    } label: {
+                        Label("下载管理", systemImage: "arrow.down.circle")
+                    }
+                    .accessibilityIdentifier("detail.downloadManagement.menuItem")
+                }
                 Section("书源阅读模式") {
                     ForEach(BookReadingModeOverride.allCases) { mode in
                         Toggle(isOn: .radio(isOn: viewModel.readingModeOverride == mode) {
@@ -877,6 +906,20 @@ struct BookDetailView: View {
         }
         .accessibilityLabel("更多")
         .accessibilityIdentifier("detail.more.menu")
+    }
+
+    private func downloadBook(for detail: BookDetailModel) -> DownloadManagementBook? {
+        let detailURL = detail.url ?? viewModel.item.detailUrl
+        guard !autoPresentSourceSwitch, !detailURL.isEmpty,
+              URLComponents(string: detailURL)?.fragment?.hasPrefix("bookWorld-") != true,
+              viewModel.supportsTextReader || viewModel.supportsComicReader else { return nil }
+        return DownloadManagementBook(
+            sourceID: detail.sourceID,
+            detailURL: detailURL,
+            title: detail.displayTitle,
+            bookID: viewModel.bookID,
+            kind: viewModel.supportsComicReader ? .comic : .novel
+        )
     }
 
     /// 封面在左；右侧从顶部起依次为：书名、作者、类别，各占一行。

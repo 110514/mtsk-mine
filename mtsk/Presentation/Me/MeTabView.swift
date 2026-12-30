@@ -962,49 +962,64 @@ private struct BookshelfSettingsPage: View {
     }
 }
 
-private struct ComicReaderSettingsPage: View {
+@MainActor private struct ComicReaderSettingsPage: View {
+    /// 与阅读器面板共用同一个设置对象：默认值只在 `ComicReaderSettings.init` 一处定义，
+    /// 这里不再逐个声明 `@AppStorage` 默认值（两处默认值曾经出现不一致）。
+    @StateObject private var settings = ComicReaderSettings()
     @AppStorage(ReaderPopGestureMode.comicPopGestureKey) private var popGestureType = ReaderPopGestureMode.guarded.rawValue
-    @AppStorage(ComicReaderSettings.Key.chapterFontSize) private var chapterFontSize = 15.0
-    @AppStorage(ComicReaderSettings.Key.chapterFontWeight) private var chapterFontWeight = 2.0
-    @AppStorage(ComicReaderSettings.Key.showChapterTitle) private var showChapterTitle = true
-    @AppStorage(ComicReaderSettings.Key.showPageProgress) private var showChapterProgress = true
-    @AppStorage(ComicReaderSettings.Key.showFullProgress) private var showBookProgress = false
-    @AppStorage(ComicReaderSettings.Key.fastScroll) private var fastScroll = false
-    @AppStorage(ComicReaderSettings.Key.showDividers) private var showDivider = false
-    @AppStorage(ComicReaderSettings.Key.showScrollIndicator) private var showScrollIndicator = false
-    @AppStorage(ComicReaderSettings.Key.comicBackground) private var comicBackground = ComicBackgroundColor.system
 
     var body: some View {
         Form {
             Section {
                 ComicPopGesturePickerRow(selection: $popGestureType)
+                Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.prefetchingEnabled),
+                       isOn: $settings.prefetchingEnabled)
+                Text("提前加载后续页图片，翻页更顺滑（略增流量与内存）。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+
+            Section("章节标题样式") {
+                Stepper(value: $settings.chapterFontSize,
+                        in: ReaderPageHeaderStyle.fontSizeRange,
+                        step: 1) {
+                    Text("字号 \(Int(settings.chapterHeaderStyle.fontSize))")
+                }
+                ComicChapterWeightGrid(
+                    weight: $settings.chapterFontWeight,
+                    titleColor: .secondary,
+                    fillColor: Color.primary.opacity(0.06)
+                )
             }
 
             Section("进度信息") {
-                Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.showChapterTitle), isOn: $showChapterTitle)
-                ReaderHeaderTypographyControls(fontSize: $chapterFontSize, fontWeight: $chapterFontWeight, title: String(localized: "章节标题"))
-                Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.showPageProgress), isOn: $showChapterProgress)
-                Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.showFullProgress), isOn: $showBookProgress)
+                Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.showChapterTitle), isOn: $settings.showChapterTitle)
+                Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.showPageProgress), isOn: $settings.showPageProgress)
+                Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.showFullProgress), isOn: $settings.showFullProgress)
             }
 
             Section(ComicReaderSettings.title(for: ComicReaderSettings.Key.comicBackground)) {
-                ComicBackgroundOptionsPicker(selection: $comicBackground)
+                ComicBackgroundPalettePicker(
+                    selection: $settings.comicBackground,
+                    captionColor: .secondary,
+                    ringColor: Color.primary.opacity(0.18),
+                    selectedTitleColor: .primary
+                )
                 Text(ComicReaderSettings.comicBackgroundDescription)
                     .font(.footnote).foregroundStyle(.secondary)
             }
 
             Section("滚动") {
-                Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.fastScroll), isOn: $fastScroll)
+                Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.fastScroll), isOn: $settings.fastScroll)
                 Text("开启后，松手滑行距离更长，适合快速浏览长条漫画。")
                     .font(.footnote).foregroundStyle(.secondary)
-                Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.showDividers), isOn: $showDivider)
-                Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.showScrollIndicator), isOn: $showScrollIndicator)
+                Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.showDividers), isOn: $settings.showDividers)
+                Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.showScrollIndicator), isOn: $settings.showScrollIndicator)
             }
         }
         .appSettingsSurface()
         .navigationTitle("漫画阅读")
         .pageLifecycleLog("ComicReaderSettingsPage") {
-            "fastScroll=\(fastScroll) showDivider=\(showDivider)"
+            "fastScroll=\(settings.fastScroll) showDivider=\(settings.showDividers)"
         }
     }
 }
