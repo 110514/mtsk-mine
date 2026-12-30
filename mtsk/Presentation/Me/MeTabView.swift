@@ -1292,13 +1292,6 @@ private struct BookshelfSettingsPage: View {
                     }
                 )
             }
-
-            Section("缓存") {
-                Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.prefetchingEnabled),
-                       isOn: $settings.prefetchingEnabled)
-                Text(ComicReaderSettings.prefetchingDescription)
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
             .inkListRowSurface()
 
             Section("章节标题样式") {
@@ -1312,6 +1305,13 @@ private struct BookshelfSettingsPage: View {
                     titleColor: .secondary,
                     fillColor: Color.primary.opacity(0.06)
                 )
+            }
+            .inkListRowSurface()
+
+            Section("缓存") {
+                Toggle(ComicReaderSettings.title(for: ComicReaderSettings.Key.prefetchingEnabled), isOn: $settings.prefetchingEnabled)
+                Text(ComicReaderSettings.prefetchingDescription)
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             .inkListRowSurface()
 
