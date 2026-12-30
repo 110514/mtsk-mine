@@ -50,6 +50,10 @@ enum ComicBatchCachePlanner {
 @MainActor
 final class ComicBatchCacheController: ObservableObject {
     typealias ChapterLoader = @MainActor @Sendable (Int) async throws -> (manifest: ComicChapterManifest, source: ComicImageSourceBundle)
+    typealias ChapterCacheRunner = @Sendable (
+        ReaderChapterCacheRequest,
+        @escaping @Sendable (String, Int, Int) -> Void
+    ) async throws -> Bool
 
     @Published private(set) var state = ComicBatchCacheState()
     @Published private(set) var statusText: String?
@@ -57,7 +61,11 @@ final class ComicBatchCacheController: ObservableObject {
     private var runID: UUID?
     private var batchTask: Task<Void, Never>?
     private var statusDismissTask: Task<Void, Never>?
-    private static let resultDisplayDuration: TimeInterval = 3
+    private let resultDisplayDuration: TimeInterval
+
+    init(resultDisplayDuration: TimeInterval = 3) {
+        self.resultDisplayDuration = resultDisplayDuration
+    }
 
     deinit {
         batchTask?.cancel()
@@ -68,6 +76,20 @@ final class ComicBatchCacheController: ObservableObject {
         requests: [ReaderChapterCacheRequest],
         offlineManager: ComicOfflineManager,
         loadChapter: @escaping ChapterLoader
+    ) {
+        start(requests: requests) { request, onDetail in
+            try await Self.cacheSingleChapter(
+                request: request,
+                offlineManager: offlineManager,
+                loadChapter: loadChapter,
+                onDetail: onDetail
+            )
+        }
+    }
+
+    func start(
+        requests: [ReaderChapterCacheRequest],
+        cacheChapter: @escaping ChapterCacheRunner
     ) {
         guard !state.isRunning else { return }
         guard !requests.isEmpty else {
@@ -84,6 +106,7 @@ final class ComicBatchCacheController: ObservableObject {
             guard let self else { return }
             defer {
                 if self.runID == currentRunID {
+                    self.runID = nil
                     self.state.isRunning = false
                     self.state.detailText = nil
                     self.batchTask = nil
@@ -100,15 +123,10 @@ final class ComicBatchCacheController: ObservableObject {
                 maxConcurrency: 1,
                 cachedIDs: { _ in [] },
                 cache: { request in
-                    try await Self.cacheSingleChapter(
-                        request: request,
-                        offlineManager: offlineManager,
-                        loadChapter: loadChapter,
-                        onDetail: onChapterDetail
-                    )
+                    try await cacheChapter(request, onChapterDetail)
                 },
                 onProgress: { [weak self] progress in
-                    guard let self, self.runID == currentRunID else { return }
+                    guard let self, self.runID == currentRunID, self.state.isRunning else { return }
                     self.state.progress = progress
                     if progress.total > 0 {
                         self.showStatus("正在缓存 \(progress.completed)/\(progress.total) 章")
@@ -184,7 +202,7 @@ final class ComicBatchCacheController: ObservableObject {
     }
 
     private func updateChapterDetail(runID: UUID, title: String, done: Int, total: Int) {
-        guard self.runID == runID else { return }
+        guard self.runID == runID, state.isRunning else { return }
         state.detailText = "正在缓存 \(title)（\(done)/\(total) 页）"
         if let progress = state.progress, progress.total > 0 {
             showStatus("正在缓存 \(progress.completed)/\(progress.total) 章 · \(done)/\(total) 页")
@@ -196,7 +214,7 @@ final class ComicBatchCacheController: ObservableObject {
     }
 
     private func showResult(_ text: String) {
-        setStatus(text, dismissAfter: Self.resultDisplayDuration)
+        setStatus(text, dismissAfter: resultDisplayDuration)
     }
 
     private func setStatus(_ text: String?, dismissAfter seconds: TimeInterval?) {

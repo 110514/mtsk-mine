@@ -437,6 +437,86 @@ final class ComicReaderNavigationTests: XCTestCase {
         XCTAssertEqual(secondReport.progress.failed, 0)
     }
 
+    func testComicBatchCacheControllerIgnoresLateDetailProgressAfterFinishAndCancel() async throws {
+        let chapters = [
+            ComicChapterDescriptor(index: 0, id: "c0", url: "https://example.com/c0", title: "第 1 话")
+        ]
+        let requests = ComicBatchCachePlanner.requests(
+            preset: .wholeBook,
+            currentChapterIndex: 0,
+            chapters: chapters,
+            sourceID: "source",
+            bookURL: "https://example.com/book"
+        )
+
+        // 1) 正常完成后投递同代迟到页进度：不得把完成提示换回“正在缓存…”，也不得取消自动消失计时。
+        let finishBox = LateDetailCallbackBox()
+        let finishController = ComicBatchCacheController(resultDisplayDuration: 0.25)
+        finishController.start(requests: requests) { _, onDetail in
+            await finishBox.store(onDetail)
+            return false
+        }
+
+        let finishDeadline = Date().addingTimeInterval(2)
+        while (finishController.state.isRunning || finishController.state.report == nil) && Date() < finishDeadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let finishReport = try XCTUnwrap(finishController.state.report)
+        XCTAssertFalse(finishController.state.isRunning)
+        XCTAssertEqual(finishController.statusText, finishReport.message)
+        XCTAssertNil(finishController.state.detailText)
+
+        let lateFinishDetail = try XCTUnwrap(await finishBox.callback())
+        lateFinishDetail("第 1 话", 2, 5)
+        await Task.yield()
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        XCTAssertEqual(finishController.statusText, finishReport.message)
+        XCTAssertNil(finishController.state.detailText)
+
+        let finishDismissDeadline = Date().addingTimeInterval(1.5)
+        while finishController.statusText != nil && Date() < finishDismissDeadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertNil(finishController.statusText)
+
+        // 2) 手动取消后投递同代迟到页进度：不得覆盖取消提示或打断自动消失计时。
+        let cancelBox = LateDetailCallbackBox()
+        let cancelController = ComicBatchCacheController(resultDisplayDuration: 0.25)
+        cancelController.start(requests: requests) { _, onDetail in
+            await cancelBox.store(onDetail)
+            try await Task.sleep(nanoseconds: 10_000_000_000)
+            return false
+        }
+
+        await cancelBox.waitUntilStored()
+        cancelController.cancel()
+
+        let cancelDeadline = Date().addingTimeInterval(2)
+        while (cancelController.state.isRunning || cancelController.state.report == nil) && Date() < cancelDeadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let cancelReport = try XCTUnwrap(cancelController.state.report)
+        XCTAssertTrue(cancelReport.wasCancelled)
+        XCTAssertFalse(cancelController.state.isRunning)
+        XCTAssertEqual(cancelController.statusText, cancelReport.message)
+        XCTAssertNil(cancelController.state.detailText)
+
+        let lateCancelDetail = try XCTUnwrap(await cancelBox.callback())
+        lateCancelDetail("第 1 话", 1, 5)
+        await Task.yield()
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        XCTAssertEqual(cancelController.statusText, cancelReport.message)
+        XCTAssertNil(cancelController.state.detailText)
+
+        let cancelDismissDeadline = Date().addingTimeInterval(1.5)
+        while cancelController.statusText != nil && Date() < cancelDismissDeadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertNil(cancelController.statusText)
+    }
+
     func testComicVisibleChromeRightSwipeHintMatchesSharedExitState() {
         var feedback = ReaderSwipeGestureFeedbackState()
         let config = ReaderSwipeGestureConfiguration.visibleChrome(allowsRightSwipeExit: true)
@@ -501,6 +581,27 @@ final class ComicReaderNavigationTests: XCTestCase {
             Set(visibleRows).isDisjoint(with: expectedRange),
             "裁剪顶部旧章后视口应保持在原锚点附近（期望范围 \(expectedRange)，实际 \(visibleRows)）"
         )
+    }
+}
+
+private actor LateDetailCallbackBox {
+    private var stored: (@Sendable (String, Int, Int) -> Void)?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func store(_ callback: @escaping @Sendable (String, Int, Int) -> Void) {
+        stored = callback
+        let pending = waiters
+        waiters.removeAll()
+        pending.forEach { $0.resume() }
+    }
+
+    func waitUntilStored() async {
+        if stored != nil { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func callback() -> (@Sendable (String, Int, Int) -> Void)? {
+        stored
     }
 }
 
