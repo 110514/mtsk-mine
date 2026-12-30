@@ -4130,8 +4130,6 @@ extension View {
         isNavigationRoot: Bool = false,
         keepsInvisibleBarOnRoot: Bool = false,
         fullScreenBack: FullScreenBackAction? = nil,
-        onEdgeBackDismiss: (() -> Void)? = nil,
-        onBackSwipeProgress: ((NavigationBackSwipeProgress?) -> Void)? = nil,
         backButtonAccessibilityIdentifier: String? = nil
     ) -> some View {
         // 模态弹窗根页（`isNavigationRoot && !keepsInvisibleBarOnRoot`）照旧真隐藏。
@@ -4151,8 +4149,6 @@ extension View {
                                           prefersHiddenBar: hidden,
                                           isNavigationRoot: isNavigationRoot,
                                           fullScreenBack: fullScreenBack,
-                                          onEdgeBackDismiss: onEdgeBackDismiss,
-                                          onBackSwipeProgress: onBackSwipeProgress,
                                           backButtonAccessibilityIdentifier: backButtonAccessibilityIdentifier)
                 }
         } else if #available(iOS 17.0, *) {
@@ -4162,8 +4158,6 @@ extension View {
                                           interactiveClose: interactiveClose, prefersHiddenBar: hidden,
                                           isNavigationRoot: isNavigationRoot,
                                           fullScreenBack: fullScreenBack,
-                                          onEdgeBackDismiss: onEdgeBackDismiss,
-                                          onBackSwipeProgress: onBackSwipeProgress,
                                           backButtonAccessibilityIdentifier: backButtonAccessibilityIdentifier)
                 }
         } else {
@@ -4173,8 +4167,6 @@ extension View {
                                           interactiveClose: interactiveClose, prefersHiddenBar: hidden,
                                           isNavigationRoot: isNavigationRoot,
                                           fullScreenBack: fullScreenBack,
-                                          onEdgeBackDismiss: onEdgeBackDismiss,
-                                          onBackSwipeProgress: onBackSwipeProgress,
                                           backButtonAccessibilityIdentifier: backButtonAccessibilityIdentifier)
                 }
         }
@@ -4186,8 +4178,6 @@ extension View {
                                           interactiveClose: interactiveClose, prefersHiddenBar: hidden,
                                           isNavigationRoot: isNavigationRoot,
                                           fullScreenBack: fullScreenBack,
-                                          onEdgeBackDismiss: onEdgeBackDismiss,
-                                          onBackSwipeProgress: onBackSwipeProgress,
                                           backButtonAccessibilityIdentifier: backButtonAccessibilityIdentifier)
                 }
         } else {
@@ -4197,8 +4187,6 @@ extension View {
                                           interactiveClose: interactiveClose, prefersHiddenBar: hidden,
                                           isNavigationRoot: isNavigationRoot,
                                           fullScreenBack: fullScreenBack,
-                                          onEdgeBackDismiss: onEdgeBackDismiss,
-                                          onBackSwipeProgress: onBackSwipeProgress,
                                           backButtonAccessibilityIdentifier: backButtonAccessibilityIdentifier)
                 }
         }
@@ -4211,8 +4199,6 @@ extension View {
                                        prefersHiddenBar: Bool = false,
                                        isNavigationRoot: Bool = false,
                                        fullScreenBack: FullScreenBackAction? = nil,
-                                       onEdgeBackDismiss: (() -> Void)? = nil,
-                                       onBackSwipeProgress: ((NavigationBackSwipeProgress?) -> Void)? = nil,
                                        backButtonAccessibilityIdentifier: String? = nil) -> some View {
         #if canImport(UIKit)
         NavigationBackGesture(isEnabled: isEnabled, onInterceptedBack: onInterceptedBack,
@@ -4220,8 +4206,6 @@ extension View {
                               prefersHiddenBar: prefersHiddenBar,
                               isNavigationRoot: isNavigationRoot,
                               fullScreenBack: fullScreenBack,
-                              onEdgeBackDismiss: onEdgeBackDismiss,
-                              onBackSwipeProgress: onBackSwipeProgress,
                               backButtonAccessibilityIdentifier: backButtonAccessibilityIdentifier)
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)

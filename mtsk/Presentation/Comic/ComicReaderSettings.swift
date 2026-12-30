@@ -4,18 +4,18 @@
 //
 //  PR-4：漫画阅读设置。与参考实现（StandarReader 2.56.1
 //  `dir_res/plist_settingComicRead.plist` + `plist_settingKeyInfo.plist`）
-//  键名、标题、默认值逐项对齐：
-//  - cr_popGestureType：漫画阅读时侧滑返回方式
+//  键名、标题、默认值逐项对齐，并接入独立四向手势（`comic.swipeGesture.*`）：
 //  - cr_showCpTitle：显示章节标题（default true）
 //  - cr_showPProgress：显示章节页进度（default true）
 //  - cr_showFProgress：显示全书百分比进度（default true，与文字阅读器 tr_showFProgress 的回落一致）
 //  - cr_fastS：快速滚动（default false）
 //  - cr_showS：显示分割线（default false）
 //  - cr_showSI：显示滚动条（default false）
-//  - comic_prefetchingEnabled：预加载开关（参考二进制内键，无 plist 条目，默认开）
+//  - comic_prefetchingEnabled：边读边自动缓存开关（默认开）
 //  - cr_pageType：翻页方式（滚动/平移/卡片），default 滚动
 //  - comic.pageTurn.reverseDirection：反转翻页方向（平移/卡片），default false
 //  - comic.background：漫画背景颜色（跟随系统/纯白/灰白/深灰/黑色），default 跟随系统
+//  - comic.swipeGesture.{up,down,left,right}：漫画四向拉动手势，default 均保持默认翻页/滚动
 //
 
 import Combine
@@ -46,11 +46,18 @@ import UIKit
         Key.fastScroll: "快速滚动",
         Key.showDividers: "显示分割线",
         Key.showScrollIndicator: "显示滚动条",
-        Key.prefetchingEnabled: "预加载",
+        Key.prefetchingEnabled: "边读边自动缓存",
         Key.comicBackground: "漫画背景",
     ]
 
     nonisolated static let comicBackgroundDescription = "图片以外的上下留白；平移、卡片翻页与圆角裁切使用同一颜色。"
+    nonisolated static let prefetchingDescription = "阅读时在后台渐进缓存本章后续页面与下一章，翻页更流畅。"
+    nonisolated static let onlineSwipeActions: [ReaderSwipeGestureAction] = ReaderSwipeGestureAction.allCases.filter {
+        $0 == .none || ReaderSwipeGestureConfiguration.comicOnlineSupportedActions.contains($0)
+    }
+    nonisolated static let localSwipeActions: [ReaderSwipeGestureAction] = ReaderSwipeGestureAction.allCases.filter {
+        $0 == .none || ReaderSwipeGestureConfiguration.comicLocalSupportedActions.contains($0)
+    }
 
     /// 设置项标题：漫画阅读设置面板与「我的 → 漫画阅读」设置页共用同一份文案。
     nonisolated static func title(for key: String) -> String {
@@ -127,69 +134,6 @@ import UIKit
 
 // MARK: - 设置面板
 
-/// 漫画阅读侧滑返回选项行，阅读器设置面板与「我的 → 漫画阅读」设置页共用。
-/// 两侧文本均强制单行与自适应轻缩放，避免长文案折成两行越过底部分割线。
-struct ComicPopGesturePickerRow: View {
-    @Binding var selection: Int
-    var usesChromeFont: Bool = false
-    var titleColor: Color = .primary
-    var valueColor: Color = .secondary
-
-    private var currentMode: ReaderPopGestureMode {
-        ReaderPopGestureMode(rawValue: selection) ?? .guarded
-    }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            titleLabel
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .layoutPriority(1)
-            Spacer(minLength: 6)
-            Menu {
-                Picker("阅读时侧滑返回", selection: $selection) {
-                    ForEach(ReaderPopGestureMode.allCases) { mode in
-                        Text(mode.title).tag(mode.rawValue)
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    valueLabel
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .foregroundStyle(valueColor)
-            }
-            .accessibilityLabel("阅读时侧滑返回方式")
-            .accessibilityValue(currentMode.title)
-        }
-    }
-
-    @ViewBuilder
-    private var titleLabel: some View {
-        if usesChromeFont {
-            Text("阅读时侧滑返回")
-                .appChromeFont(size: 15, weight: .medium)
-                .foregroundStyle(titleColor)
-        } else {
-            Text("阅读时侧滑返回")
-                .foregroundStyle(titleColor)
-        }
-    }
-
-    @ViewBuilder
-    private var valueLabel: some View {
-        if usesChromeFont {
-            Text(currentMode.title)
-                .appChromeFont(size: 15, weight: .regular)
-        } else {
-            Text(currentMode.title)
-        }
-    }
-}
-
 /// 漫画阅读设置面板的分页：主面板 + 三个二级页。
 /// 二级页的标题与返回按钮画在面板外壳（`ReaderPanelShell`）的标题栏上，页内不再重复标题栏。
 enum ComicSettingsPage: String, Hashable {
@@ -227,8 +171,6 @@ enum ComicSettingsPage: String, Hashable {
     var followsSystemBrightness: Bool = true
     var onBrightnessChange: (Double) -> Void = { _ in }
     var onFollowsSystemBrightnessChange: (Bool) -> Void = { _ in }
-
-    @AppStorage(ReaderPopGestureMode.comicPopGestureKey) private var popGestureType = ReaderPopGestureMode.guarded.rawValue
 
     private var accent: Color { ReaderSettingsStyle.accent }
     private var primaryText: Color { ReadingChromeStyle.onChrome(0.9) }
@@ -482,17 +424,22 @@ enum ComicSettingsPage: String, Hashable {
 
     private var morePage: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ComicPopGesturePickerRow(
-                selection: $popGestureType,
-                usesChromeFont: true,
-                titleColor: primaryText,
-                valueColor: accent
+            ReaderSwipeGestureSettingsSection(
+                scope: .comic,
+                style: .readerChrome,
+                title: "四向手势",
+                availableActions: ComicReaderSettings.onlineSwipeActions,
+                conflictNotice: { config in
+                    ReaderSwipeGesturePolicy.comicPagingConflictNotice(
+                        configuration: config,
+                        supportedActions: ReaderSwipeGestureConfiguration.comicOnlineSupportedActions,
+                        isScrollMode: settings.pageTurn.isScroll
+                    )
+                }
             )
-            .padding(.horizontal, AppSpacing.large)
-            .padding(.vertical, 10)
-            .frame(minHeight: 44)
+
             toggleRow(ComicReaderSettings.Key.prefetchingEnabled, isOn: $settings.prefetchingEnabled)
-            note("提前加载后续页图片，翻页更顺滑（略增流量与内存）。")
+            note(ComicReaderSettings.prefetchingDescription)
         }
     }
 

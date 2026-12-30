@@ -12,7 +12,8 @@ struct ComicChapterAssembly {
     func loadChapter(
         context: ComicLaunchContext,
         chapters: [ComicChapterDescriptor],
-        chapterIndex: Int
+        chapterIndex: Int,
+        forceRefresh: Bool = false
     ) async throws -> (manifest: ComicChapterManifest, source: ComicImageSourceBundle) {
         guard let descriptor = chapters.first(where: { $0.index == chapterIndex }) else {
             throw ReaderError.sourceNotFound("chapter \(chapterIndex)")
@@ -33,6 +34,7 @@ struct ComicChapterAssembly {
             chapterIndex: descriptor.index,
             title: descriptor.title,
             nextChapterURL: nextChapterURL,
+            forceRefresh: forceRefresh,
             bookContext: bookContext,
             chapterVariables: descriptor.ruleVariables
         )

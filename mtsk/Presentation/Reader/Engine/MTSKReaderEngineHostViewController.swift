@@ -763,79 +763,54 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
     public var allowsCustomSwipeGestures = false {
         didSet {
             guard oldValue != allowsCustomSwipeGestures else { return }
-            customSwipeGesture?.isEnabled = allowsCustomSwipeGestures
-            if !allowsCustomSwipeGestures {
-                customSwipeTracker.reset()
-                delegate?.readerHost(self, didUpdateSwipeHint: nil)
-            }
+            customSwipeController.isEnabled = allowsCustomSwipeGestures
         }
     }
     /// 当前阅读器支持执行的四向自定义动作集合（本地书籍可排除换源/书签等在线专属动作）。
-    public var supportedCustomSwipeActions: Set<ReaderSwipeGestureAction> = Set(ReaderSwipeGestureAction.allCases)
+    public var supportedCustomSwipeActions: Set<ReaderSwipeGestureAction> = Set(ReaderSwipeGestureAction.allCases) {
+        didSet {
+            customSwipeController.supportedActions = supportedCustomSwipeActions
+        }
+    }
     public var supportedSelectionMenuItems: Set<ReaderSelectionMenuItem> = Set(ReaderSelectionMenuItem.allCases) {
         didSet {
             pageContainer?.supportedSelectionMenuItems = supportedSelectionMenuItems
             scrollContainer?.supportedSelectionMenuItems = supportedSelectionMenuItems
         }
     }
-    private var customSwipeGesture: UIPanGestureRecognizer?
-    private var customSwipeTracker = ReaderSwipeGestureTracker()
-
-    private func activeCustomSwipeConfiguration() -> ReaderSwipeGestureConfiguration {
-        ReaderSwipeGestureConfiguration.current().filtering(supportedActions: supportedCustomSwipeActions)
-    }
+    private let customSwipeController = ReaderCustomSwipeGestureController(scope: .reader)
 
     private func setupCustomSwipeGesture() {
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleCustomSwipe(_:)))
-        pan.maximumNumberOfTouches = 1
-        pan.delegate = self
-        pan.isEnabled = allowsCustomSwipeGestures
-        view.addGestureRecognizer(pan)
-        customSwipeGesture = pan
-    }
-
-    @objc private func handleCustomSwipe(_ gesture: UIPanGestureRecognizer) {
-        guard allowsCustomSwipeGestures else {
-            if customSwipeTracker.lockedDirection != nil || customSwipeTracker.isCancelled {
-                customSwipeTracker.reset()
-                delegate?.readerHost(self, didUpdateSwipeHint: nil)
+        customSwipeController.isEnabled = allowsCustomSwipeGestures
+        customSwipeController.supportedActions = supportedCustomSwipeActions
+        customSwipeController.shouldReceiveTouch = { [weak self] touch in
+            guard let self else { return false }
+            return !self.hasActiveTextSelection && !ReaderInlineMedia.isControlTouch(touch)
+        }
+        customSwipeController.canBegin = { [weak self] in
+            self?.hasActiveTextSelection == false
+        }
+        customSwipeController.shouldRequireFailureOfOther = { [weak self] other in
+            guard let self,
+                  other !== self.swipeUpExitGesture,
+                  let gestureView = other.view else { return false }
+            if let pageView = self.pageContainer?.view, gestureView.isDescendant(of: pageView) {
+                return true
             }
-            return
+            if let scrollView = self.scrollContainer?.view, gestureView.isDescendant(of: scrollView) {
+                return true
+            }
+            return false
         }
-        let config = activeCustomSwipeConfiguration()
-        let translation = gesture.translation(in: view)
-        let velocity = gesture.velocity(in: view)
-
-        switch gesture.state {
-        case .began:
-            customSwipeTracker.reset()
-            let hint = customSwipeTracker.update(
-                translation: translation,
-                velocity: velocity,
-                configuration: config
-            )
-            delegate?.readerHost(self, didUpdateSwipeHint: hint)
-        case .changed:
-            let hint = customSwipeTracker.update(
-                translation: translation,
-                velocity: velocity,
-                configuration: config
-            )
-            delegate?.readerHost(self, didUpdateSwipeHint: hint)
-        case .ended:
-            delegate?.readerHost(self, didUpdateSwipeHint: nil)
-            guard let (direction, action) = customSwipeTracker.finish(
-                translation: translation,
-                velocity: velocity,
-                configuration: config
-            ) else { return }
-            delegate?.readerHost(self, didTriggerSwipeGesture: direction, action: action)
-        case .cancelled, .failed:
-            customSwipeTracker.reset()
-            delegate?.readerHost(self, didUpdateSwipeHint: nil)
-        default:
-            break
+        customSwipeController.onHintChange = { [weak self] hint in
+            guard let self else { return }
+            self.delegate?.readerHost(self, didUpdateSwipeHint: hint)
         }
+        customSwipeController.onTrigger = { [weak self] direction, action in
+            guard let self else { return }
+            self.delegate?.readerHost(self, didTriggerSwipeGesture: direction, action: action)
+        }
+        customSwipeController.attach(to: view)
     }
 
     @objc private func handleSwipeUpExit(_ gesture: UIPanGestureRecognizer) {
@@ -2240,19 +2215,10 @@ extension MTSKReaderEngineHostViewController: ReaderAutoReadEngine {
 
 extension MTSKReaderEngineHostViewController: UIGestureRecognizerDelegate {
     public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        if gestureRecognizer === customSwipeGesture {
-            guard allowsCustomSwipeGestures,
-                  !hasActiveTextSelection,
-                  !ReaderInlineMedia.isControlTouch(touch),
-                  activeCustomSwipeConfiguration().hasAnyAction else {
-                return false
-            }
-            return true
-        }
         guard gestureRecognizer === swipeUpExitGesture else { return true }
         swipeUpExitTouchInBand = false
         // 若用户为「上拉」配置了自定义手势，避免与底部上滑退出重复触发。
-        if allowsCustomSwipeGestures, activeCustomSwipeConfiguration().up != .none {
+        if allowsCustomSwipeGestures, customSwipeController.activeConfiguration().up != .none {
             return false
         }
         guard allowsSwipeUpExit, !ReaderInlineMedia.isControlTouch(touch) else { return false }
@@ -2265,27 +2231,11 @@ extension MTSKReaderEngineHostViewController: UIGestureRecognizerDelegate {
         return swipeUpExitTouchInBand
     }
 
-    /// 卷页和左右平移的内部 scroll pan 都可能先认领拖动。
-    /// - 底部带内的触摸让翻页 pan 等退出手势判方向；
-    /// - 已配置四向自定义拉动手势时，让翻页/滚动 pan 先等自定义拉动手势判定方向（未配置方向会立即失败并放行原翻页）。
+    /// 卷页和左右平移的内部 scroll pan 都可能先认领拖动；底部带内的触摸让翻页 pan 等退出手势判方向。
     public func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
         shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        if gestureRecognizer === customSwipeGesture {
-            guard allowsCustomSwipeGestures,
-                  activeCustomSwipeConfiguration().hasAnyAction,
-                  otherGestureRecognizer is UIPanGestureRecognizer,
-                  otherGestureRecognizer !== swipeUpExitGesture,
-                  let gestureView = otherGestureRecognizer.view else { return false }
-            if let pageView = pageContainer?.view, gestureView.isDescendant(of: pageView) {
-                return true
-            }
-            if let scrollView = scrollContainer?.view, gestureView.isDescendant(of: scrollView) {
-                return true
-            }
-            return false
-        }
         guard gestureRecognizer === swipeUpExitGesture,
               allowsSwipeUpExit, swipeUpExitTouchInBand,
               ReaderSwipeUpExitPolicy.supportsTurnPageType(turnPageType),
@@ -2296,17 +2246,6 @@ extension MTSKReaderEngineHostViewController: UIGestureRecognizerDelegate {
     }
 
     public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if gestureRecognizer === customSwipeGesture,
-           let pan = gestureRecognizer as? UIPanGestureRecognizer {
-            guard allowsCustomSwipeGestures, !hasActiveTextSelection else { return false }
-            let config = activeCustomSwipeConfiguration()
-            guard config.hasAnyAction,
-                  let direction = ReaderSwipeGesturePolicy.detectedDirection(
-                    translation: pan.translation(in: view),
-                    velocity: pan.velocity(in: view)
-                  ) else { return false }
-            return config.action(for: direction) != .none
-        }
         guard gestureRecognizer === swipeUpExitGesture,
               let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
         guard allowsSwipeUpExit,

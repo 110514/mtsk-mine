@@ -310,7 +310,7 @@ actor ComicOfflineManager {
                 guard let page = manifest.pages.first(where: { $0.pageIndex == pageIndex }) else { continue }
                 group.addTask {
                     do {
-                        _ = try await self.pipeline.load(ComicImageLoadRequest.make(
+                        _ = try await self.pipeline.prefetchToDisk(ComicImageLoadRequest.make(
                             page: page,
                             manifest: manifest,
                             bundle: bundle,

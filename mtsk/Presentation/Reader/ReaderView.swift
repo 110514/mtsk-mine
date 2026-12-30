@@ -2869,67 +2869,26 @@ private struct ReaderScreen: View {
     }
 
     private var readerCacheToolbarPanel: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                cacheToolbarButton(title: String(localized: "后 50 章"), identifier: "reader.cache.50") {
+        ReaderChapterCachePanel(
+            presets: [
+                .init(id: "50", title: String(localized: "后 50 章"), accessibilityIdentifier: "reader.cache.50") {
                     cacheUpcomingChapters(limit: 50)
-                }
-                ReaderSettingsVerticalDivider()
-                cacheToolbarButton(title: String(localized: "后 100 章"), identifier: "reader.cache.100") {
+                },
+                .init(id: "100", title: String(localized: "后 100 章"), accessibilityIdentifier: "reader.cache.100") {
                     cacheUpcomingChapters(limit: 100)
-                }
-                ReaderSettingsVerticalDivider()
-                cacheToolbarButton(title: String(localized: "剩余全部"), identifier: "reader.cache.remaining") {
+                },
+                .init(id: "remaining", title: String(localized: "剩余全部"), accessibilityIdentifier: "reader.cache.remaining") {
                     confirmsRemainingCache = true
                 }
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 14)
-            .padding(.bottom, AppSpacing.compact)
-
-            ReaderSettingsDivider()
-
-            VStack(alignment: .leading, spacing: AppSpacing.xSmall) {
-                if chapterCacheTask != nil {
-                    if let progress = chapterCacheProgress {
-                        ProgressView(value: Double(progress.completed), total: Double(max(progress.total, 1)))
-                            .accessibilityIdentifier("reader.cache.progress")
-                        Text("已处理 \(progress.completed) / \(progress.total) 章 · 已有 \(progress.alreadyCached) · 新增 \(progress.saved) · 失败 \(progress.failed)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ProgressView("正在读取目录…")
-                    }
-                    Button("停止缓存") { chapterCacheTask?.cancel() }
-                } else if let error = chapterCachePreparationError {
-                    Text(error).font(.caption).foregroundStyle(.secondary)
-                } else if let report = chapterCacheReport {
-                    Text(report.message).font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        if !report.failures.isEmpty {
-                            Button("查看失败章节") { showsCacheFailures = true }
-                        }
-                        if !report.retryRequests.isEmpty {
-                            Button(report.wasCancelled ? "继续缓存" : "重试失败章节") {
-                                startChapterCacheBatch(report.retryRequests)
-                            }
-                        }
-                    }
-                }
-            }
-            .buttonStyle(.borderless)
-            .font(.subheadline)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 22)
-            .padding(.vertical, AppSpacing.compact)
-        }
-        .frame(maxWidth: .infinity)
-        .background(ReaderSettingsStyle.panelBackground)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(ReadingChromeStyle.wellFill)
-                .frame(height: 1)
-        }
+            ],
+            isRunning: chapterCacheTask != nil,
+            progress: chapterCacheProgress,
+            preparationError: chapterCachePreparationError,
+            report: chapterCacheReport,
+            onStop: { chapterCacheTask?.cancel() },
+            onShowFailures: { showsCacheFailures = true },
+            onRetry: { startChapterCacheBatch($0) }
+        )
     }
 
     private var readerReviewsToolbarPanel: some View {
