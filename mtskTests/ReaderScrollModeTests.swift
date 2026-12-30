@@ -1159,3 +1159,36 @@ final class ReaderScrollModeTests: XCTestCase {
     }
 }
 #endif
+
+@MainActor
+final class ParagraphBubbleLayoutTests: XCTestCase {
+    // 窄边距单栏满行：气泡不覆盖末字、不越出栏右界
+    func testFullLineNarrowMarginDoesNotCoverGlyphOrOverflow() {
+        let glyph = CGRect(x: 360, y: 100, width: 20, height: 24)
+        let frame = MTSKTextReadTV.paragraphBubbleFrame(
+            glyphRect: glyph, columnWidth: 402,
+            bubbleSize: CGSize(width: 34, height: 18), leadingGap: 4)
+        XCTAssertGreaterThanOrEqual(frame.minX, glyph.maxX)
+        XCTAssertLessThanOrEqual(frame.maxX, 400)
+    }
+
+    // iPad 双栏左栏满行 99+：右界是本栏宽度，不伸入右栏
+    func testDualColumnLeftFullLineStaysInColumn() {
+        let glyph = CGRect(x: 430, y: 100, width: 20, height: 24)
+        let frame = MTSKTextReadTV.paragraphBubbleFrame(
+            glyphRect: glyph, columnWidth: 470,
+            bubbleSize: CGSize(width: 40, height: 18), leadingGap: 4)
+        XCTAssertGreaterThanOrEqual(frame.minX, glyph.maxX)
+        XCTAssertLessThanOrEqual(frame.maxX, 468)
+    }
+
+    // 双栏右栏与两位数：空间足够时完整显示
+    func testTwoDigitBubbleFitsWhenSpaceAllows() {
+        let glyph = CGRect(x: 300, y: 100, width: 20, height: 24)
+        let frame = MTSKTextReadTV.paragraphBubbleFrame(
+            glyphRect: glyph, columnWidth: 470,
+            bubbleSize: CGSize(width: 34, height: 18), leadingGap: 4)
+        XCTAssertEqual(frame.width, 34)
+        XCTAssertEqual(frame.minX, glyph.maxX + 7)
+    }
+}
