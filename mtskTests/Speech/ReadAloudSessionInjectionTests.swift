@@ -46,7 +46,7 @@ struct ReadAloudSessionInjectionTests {
             profile: TTSProviderProfile,
             provider: ControlledTTSProvider,
             scheduler: ManualTimerScheduler,
-            controller: RecordingPlaybackController = RecordingPlaybackController(),
+            controller: RecordingPlaybackController? = nil,
             ownership: PlaybackOwnership? = nil,
             wallClockProvider: @escaping () -> Date = { Date() },
             uptimeProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
@@ -61,15 +61,16 @@ struct ReadAloudSessionInjectionTests {
             let quota = TTSRefactorFixtures.makeQuotaStore(defaults: temp.defaults, secureStore: credentials)
             let gate = TTSRefactorFixtures.makePremiumGate(unlocked: true, defaults: temp.defaults)
             consentStore.grant(for: profile)
+            let resolvedController = controller ?? RecordingPlaybackController()
             let resolvedOwnership = ownership ?? PlaybackOwnership(notificationCenter: NotificationCenter())
 
             self.tempDefaults = temp
             self.cache = cache
-            self.controller = controller
+            self.controller = resolvedController
             self.ownership = resolvedOwnership
             self.source = ControlledChapterSource(chapters: TTSRefactorFixtures.BookA.chapters)
             self.session = ReadAloudSessionStore(
-                playbackController: controller,
+                playbackController: resolvedController,
                 playbackOwnership: resolvedOwnership,
                 roleStore: roleStore,
                 officialGateway: OfficialReaderSpeechGateway(
