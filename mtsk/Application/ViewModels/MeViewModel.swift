@@ -987,6 +987,7 @@ final class MeViewModel: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var isClearing = false
     @Published private(set) var isSyncingBackup = false
+    @Published private(set) var isUploadingWebDAVBackup = false
     @Published private(set) var isRefreshingWebDAV = false
     @Published private(set) var isCommittingWebDAVRestore = false
     @Published private(set) var webDAVRemoteFiles: [WebDAVBackupRemoteFile] = []
@@ -1245,6 +1246,16 @@ final class MeViewModel: ObservableObject {
         }
         isSyncingBackup = true
         defer { isSyncingBackup = false }
+        return try await buildBackupExportArtifact(
+            category: category,
+            localBooks: localBooks,
+            forICloud: forICloud
+        )
+    }
+
+    private func buildBackupExportArtifact(
+        category: BackupContentCategory? = nil, localBooks: [LocalBook] = [], forICloud: Bool = false
+    ) async throws -> BackupExportArtifact {
 
         let sources: [StoredSource] = category == nil || category == .sources
             ? try await sourceRepository.fetchAll()
@@ -1565,9 +1576,16 @@ final class MeViewModel: ObservableObject {
         onUploadSucceeded: (() -> Void)?
     ) async -> Bool {
         guard !isSyncingBackup else { return false }
+        isSyncingBackup = true
+        isUploadingWebDAVBackup = true
+        defer {
+            isUploadingWebDAVBackup = false
+            isSyncingBackup = false
+        }
 
         do {
-            let artifact = try await exportBackupData()
+            try await PremiumBackupAccess.requireExport(using: premiumGate)
+            let artifact = try await buildBackupExportArtifact()
             let result = try await webDAVOperations.upload(
                 artifact.data,
                 artifact.suggestedFilename,
@@ -1872,6 +1890,7 @@ final class MeViewModel: ObservableObject {
         configuration: WebDAVBackupConfiguration,
         initialStrategy: BackupRestoreMergeStrategy = .keepNewer
     ) async {
+        guard !isSyncingBackup else { return }
         webDAVPreviewGeneration &+= 1
         let generation = webDAVPreviewGeneration
         let scopeKey = Self.credentialScopeKey(for: configuration)
@@ -2074,14 +2093,17 @@ final class MeViewModel: ObservableObject {
     ) async -> Bool {
         switch item.kind {
         case .upload:
+            guard !isSyncingBackup else { return false }
             webDAVRetryQueue.removeAll { $0.id == item.id }
             persistWebDAVRetryQueue()
             return await uploadBackupToWebDAV(configuration: configuration)
         case .list:
+            guard !isSyncingBackup else { return false }
             webDAVRetryQueue.removeAll { $0.id == item.id }
             persistWebDAVRetryQueue()
             return await refreshWebDAVBackups(configuration: configuration)
         case .preview, .restore:
+            guard !isSyncingBackup else { return false }
             webDAVRetryQueue.removeAll { $0.id == item.id }
             persistWebDAVRetryQueue()
             guard let file = item.file else { return false }
@@ -2097,7 +2119,7 @@ final class MeViewModel: ObservableObject {
 
     @discardableResult
     func confirmRetryWebDAVDelete(_ item: WebDAVRetryItem, configuration: WebDAVBackupConfiguration) async -> Bool {
-        guard item.kind == .delete, let file = item.file else { return false }
+        guard !isSyncingBackup, item.kind == .delete, let file = item.file else { return false }
         webDAVRetryQueue.removeAll { $0.id == item.id }
         persistWebDAVRetryQueue()
         return await deleteWebDAVBackup(file, configuration: configuration)

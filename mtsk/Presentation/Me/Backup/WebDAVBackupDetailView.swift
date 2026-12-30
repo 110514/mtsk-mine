@@ -193,7 +193,7 @@ struct WebDAVBackupDetailView: View {
         }
         .overlay {
             if viewModel.isSyncingBackup && !showsPreviewSheet {
-                ProgressView("处理中…")
+                ProgressView(viewModel.isUploadingWebDAVBackup ? "正在上传到 WebDAV…" : "处理中…")
                     .padding(AppSpacing.standard)
                     .appBlurBackground(in: RoundedRectangle(cornerRadius: 14))
             }
@@ -249,6 +249,7 @@ struct WebDAVBackupDetailView: View {
                     runProAction { showsAccountEditor = true }
                 }
                 .foregroundStyle(XiangseStyle.accent)
+                .disabled(viewModel.isSyncingBackup)
             }
             .padding(.vertical, 2)
         } header: {
@@ -324,7 +325,7 @@ struct WebDAVBackupDetailView: View {
                     }
                 }
             }
-            .disabled(viewModel.isRefreshingWebDAV || !isConfigured)
+            .disabled(viewModel.isRefreshingWebDAV || viewModel.isSyncingBackup || !isConfigured)
             .accessibilityIdentifier("webdav.backup.refresh")
 
             if viewModel.webDAVRemoteFiles.isEmpty {
@@ -342,6 +343,7 @@ struct WebDAVBackupDetailView: View {
                             } label: {
                                 Label("删除", systemImage: "trash")
                             }
+                            .disabled(viewModel.isSyncingBackup)
                         }
                 }
             }

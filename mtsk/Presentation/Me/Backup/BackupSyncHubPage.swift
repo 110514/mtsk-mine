@@ -40,8 +40,12 @@ struct CloudBackupPage: View {
     @State private var isICloudExpanded = false
     @State private var isWebDAVExpanded = false
     @State private var isRunningInlineICloudBackup = false
-    @State private var isRunningInlineWebDAVBackup = false
+    @State private var isAuthorizingInlineWebDAVBackup = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isWebDAVUploadBusy: Bool {
+        isAuthorizingInlineWebDAVBackup || viewModel.isUploadingWebDAVBackup
+    }
 
     private struct ConfigImportSheetItem: Identifiable {
         let url: URL
@@ -338,12 +342,12 @@ struct CloudBackupPage: View {
                         runInlineWebDAVBackupNow(configuration: currentWebDAVConfig)
                     } label: {
                         HStack {
-                            Text(isRunningInlineWebDAVBackup ? "正在上传到 WebDAV…" : "立即备份到 WebDAV")
+                            Text(isWebDAVUploadBusy ? "正在上传到 WebDAV…" : "立即备份到 WebDAV")
                             Spacer()
-                            if isRunningInlineWebDAVBackup { ProgressView().scaleEffect(0.8) }
+                            if isWebDAVUploadBusy { ProgressView().scaleEffect(0.8) }
                         }
                     }
-                    .disabled(isRunningInlineWebDAVBackup || viewModel.isSyncingBackup)
+                    .disabled(isAuthorizingInlineWebDAVBackup || viewModel.isSyncingBackup)
                 }
 
                 Button {
@@ -478,14 +482,36 @@ struct CloudBackupPage: View {
     }
 
     private func runInlineWebDAVBackupNow(configuration: WebDAVBackupConfiguration) {
-        guard !isRunningInlineWebDAVBackup else { return }
-        runInlineWebDAVProAction {
-            isRunningInlineWebDAVBackup = true
-            defer { isRunningInlineWebDAVBackup = false }
-            let succeeded = await viewModel.uploadBackupToWebDAV(configuration: configuration)
-            if succeeded {
-                webDAVCredentialState.commitConfirmedPassword(for: configuration)
+        guard !isAuthorizingInlineWebDAVBackup, !viewModel.isSyncingBackup else { return }
+        isAuthorizingInlineWebDAVBackup = true
+        Task { @MainActor in
+            let authorized: Bool
+            do {
+                try await container.premiumGate.requireResolved(.webDAVAutoSync)
+                authorized = true
+            } catch is CancellationError {
+                authorized = false
+            } catch let required as PremiumRequiredError {
+                pendingPaywallAction = {
+                    await performInlineWebDAVUpload(configuration: configuration)
+                }
+                paywallFeature = required.feature
+                authorized = false
+            } catch {
+                hubNoticeMessage = error.localizedDescription
+                authorized = false
             }
+            isAuthorizingInlineWebDAVBackup = false
+            guard authorized else { return }
+            await performInlineWebDAVUpload(configuration: configuration)
+        }
+    }
+
+    private func performInlineWebDAVUpload(configuration: WebDAVBackupConfiguration) async {
+        guard !viewModel.isSyncingBackup else { return }
+        let succeeded = await viewModel.uploadBackupToWebDAV(configuration: configuration)
+        if succeeded {
+            webDAVCredentialState.commitConfirmedPassword(for: configuration)
         }
     }
 
