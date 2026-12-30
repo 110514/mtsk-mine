@@ -1,15 +1,45 @@
 import SwiftUI
 import ImageIO
 import UIKit
+import os
 
 /// 纯图片 EPUB（漫画）的识别与页面列表。只读本书目录内的章节文件，不解码图片。
 enum LocalComicPages {
+    struct Anchor: Hashable, Comparable, Sendable {
+        let chapter: Int
+        let image: Int
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            (lhs.chapter, lhs.image) < (rhs.chapter, rhs.image)
+        }
+    }
+
     struct Page: Identifiable, Hashable, Sendable {
+        /// 全书顺序，用于已确定页数的目录、进度条和 LAN 输出。
         let id: Int
         let chapterIndex: Int
         let url: URL
         var aspectRatio: CGFloat = 0.7
+        var positionInChapter: Int = 0
+        var anchor: Anchor { Anchor(chapter: chapterIndex, image: positionInChapter) }
     }
+
+    private final class CachedIndex: NSObject {
+        let chapterPaths: [String]
+        let pages: [Page]
+
+        init(chapterPaths: [String], pages: [Page]) {
+            self.chapterPaths = chapterPaths
+            self.pages = pages
+        }
+    }
+
+    private static let indexes: NSCache<NSString, CachedIndex> = {
+        let cache = NSCache<NSString, CachedIndex>()
+        cache.countLimit = 3
+        cache.totalCostLimit = 40_000
+        return cache
+    }()
 
     /// 旧判定只看卷首，插图较多的小说会被误认成漫画。
     private static let cacheKey = "local_comic_detection_v3"
@@ -36,8 +66,10 @@ enum LocalComicPages {
             if !images.isEmpty, text.count <= 30 { imageOnly += 1 }
         }
         let result = checked > 0 && Double(imageOnly) / Double(checked) >= 0.8
-        cache[book.id] = result
-        UserDefaults.standard.set(cache, forKey: cacheKey)
+        if checked == sampleCount {
+            cache[book.id] = result
+            UserDefaults.standard.set(cache, forKey: cacheKey)
+        }
         return result
     }
 
@@ -53,25 +85,75 @@ enum LocalComicPages {
         return first.id + Int((ratio * Double(inChapter.count - 1)).rounded())
     }
 
-    static func savedPosition(in pages: [Page], page index: Int) -> (chapter: Int, progression: Double) {
-        guard !pages.isEmpty else { return (0, 0) }
-        let page = pages[min(max(index, 0), pages.count - 1)]
-        let inChapter = pages.filter { $0.chapterIndex == page.chapterIndex }
-        let within = page.id - (inChapter.first?.id ?? page.id)
-        let progression = inChapter.count > 1 ? Double(within) / Double(inChapter.count - 1) : 0
-        return (page.chapterIndex, progression)
+    /// 每个章节扫描结果独立使用，补全全书清单时页的章内锚点保持不变。
+    struct OpeningIndex: Sendable {
+        let firstPages: [Page]
+        let scannedChapters: Set<Int>
     }
 
-    static func pages(_ book: LocalBook, root: URL? = nil) -> [Page] {
-        let root = root ?? contentRoot(book)
-        var result: [Page] = []
-        for (index, chapter) in book.chapters.enumerated() {
-            guard let (_, images) = scan(chapter.path, root: root) else { continue }
-            for url in images {
-                result.append(Page(id: result.count, chapterIndex: index, url: url, aspectRatio: imageAspectRatio(url)))
+    static func openingIndex(_ book: LocalBook, root: URL, chapter: Int) -> OpeningIndex {
+        let start = min(max(chapter, 0), book.chapters.count)
+        var scanned = Set<Int>()
+        // 同旧入口：章节无图时优先找之后的章节，再回到全书第一页。
+        for range in [start..<book.chapters.count, 0..<start] {
+            for index in range {
+                guard !Task.isCancelled else { break }
+                scanned.insert(index)
+                let pages = chapterPages(book, root: root, chapter: index)
+                if !pages.isEmpty { return OpeningIndex(firstPages: pages, scannedChapters: scanned) }
             }
         }
+        return OpeningIndex(firstPages: [], scannedChapters: scanned)
+    }
+
+    static func cachedPages(_ book: LocalBook, root: URL) -> [Page]? {
+        let key = indexKey(book, root: root)
+        guard let cached = indexes.object(forKey: key), cached.chapterPaths == book.chapters.map(\.path) else { return nil }
+        return cached.pages
+    }
+
+    static func pages(_ book: LocalBook, root: URL? = nil, opening: OpeningIndex? = nil) -> [Page] {
+        let root = root ?? contentRoot(book)
+        var result: [Page] = []
+        for index in book.chapters.indices {
+            guard !Task.isCancelled else { return [] }
+            let chapter: [Page]
+            if opening?.firstPages.first?.chapterIndex == index {
+                chapter = opening?.firstPages ?? []
+            } else if opening?.scannedChapters.contains(index) == true {
+                continue
+            } else {
+                chapter = chapterPages(book, root: root, chapter: index)
+            }
+            let first = result.count
+            result.append(contentsOf: chapter.enumerated().map { offset, page in
+                Page(id: first + offset, chapterIndex: index, url: page.url,
+                     aspectRatio: page.aspectRatio, positionInChapter: page.positionInChapter)
+            })
+        }
+        if opening != nil, !Task.isCancelled { cachePages(result, book: book, root: root) }
         return result
+    }
+
+    static func cachePages(_ pages: [Page], book: LocalBook, root: URL) {
+        guard !pages.isEmpty, pages.count <= indexes.totalCostLimit else { return }
+        indexes.setObject(CachedIndex(chapterPaths: book.chapters.map(\.path), pages: pages),
+                          forKey: indexKey(book, root: root), cost: pages.count)
+    }
+
+    private static func indexKey(_ book: LocalBook, root: URL) -> NSString {
+        "\(root.standardizedFileURL.path)|\(book.id)|\(book.epubCatalogVersion ?? 0)" as NSString
+    }
+
+    private static func chapterPages(_ book: LocalBook, root: URL, chapter: Int) -> [Page] {
+        guard let (_, images) = scan(book.chapters[chapter].path, root: root) else { return [] }
+        var pages: [Page] = []
+        for (offset, url) in images.enumerated() {
+            guard !Task.isCancelled else { return [] }
+            pages.append(Page(id: offset, chapterIndex: chapter, url: url, aspectRatio: imageAspectRatio(url),
+                              positionInChapter: offset))
+        }
+        return pages
     }
 
     /// Image metadata is read along with the page list off the main actor. Reserve the final
@@ -87,8 +169,22 @@ enum LocalComicPages {
         return (5...8).contains(orientation) ? 1 / ratio : ratio
     }
 
+    /// Fit a width-based display demand into a per-page bitmap budget before decoding.
+    static func displayPixelSize(width: CGFloat, scale: CGFloat, aspectRatio: CGFloat) -> CGSize {
+        let demandWidth = width * scale
+        guard demandWidth.isFinite, demandWidth > 0, aspectRatio.isFinite, aspectRatio > 0 else { return .zero }
+        let demandHeight = demandWidth / aspectRatio
+        guard demandHeight.isFinite, demandHeight > 0 else { return .zero }
+        let longestLimit: CGFloat = 4096
+        let pixelLimit: CGFloat = 4 * 1024 * 1024
+        let factor = min(1, longestLimit / max(demandWidth, demandHeight),
+                         sqrt(pixelLimit / (demandWidth * demandHeight)))
+        return CGSize(width: max(1, (demandWidth * factor).rounded(.down)),
+                      height: max(1, (demandHeight * factor).rounded(.down)))
+    }
+
     /// Ignore prefetched cells outside the viewport; choose the page at the reading line.
-    static func visiblePage(frames: [Int: CGRect], viewportHeight: CGFloat) -> Int? {
+    static func visiblePage<Position: Comparable & Hashable>(frames: [Position: CGRect], viewportHeight: CGFloat) -> Position? {
         guard viewportHeight > 0 else { return nil }
         let visible = frames.filter { $0.value.maxY > 0 && $0.value.minY < viewportHeight }
             .sorted { $0.value.minY == $1.value.minY ? $0.key < $1.key : $0.value.minY < $1.value.minY }
@@ -139,27 +235,30 @@ struct LocalComicReaderView: View {
     @Environment(\.colorScheme) private var inheritedColorScheme
     @Environment(\.readerSystemColorScheme) private var readerSystemColorScheme
     @Environment(\.appRootColorScheme) private var appRootColorScheme
+    @Environment(\.displayScale) private var displayScale
 
     @State private var pages: [LocalComicPages.Page] = []
+    @State private var pageOffsets: [LocalComicPages.Anchor: Int] = [:]
+    @State private var chapterGroups: [ChapterGroup] = []
+    @State private var chapterPageCounts: [Int: Int] = [:]
     @State private var isLoading = true
+    @State private var indexComplete = false
     @State private var chromeVisible = true
-    @State private var currentPage = 0
+    @State private var currentPage: LocalComicPages.Anchor?
     @State private var restored = false
-    @State private var pendingRestorePage: Int?
+    @State private var pendingRestorePage: LocalComicPages.Anchor?
     @State private var restoreAdjustment: CGFloat?
-    /// 目录 / 进度条跳转目标页；滚动视图内用 ScrollViewReader 消费后清空。
-    @State private var programmaticJumpPage: Int?
+    /// 目录与进度条共用章内锚点，索引补齐不会改变跳转目标。
+    @State private var programmaticJumpPage: LocalComicPages.Anchor?
     @State private var readingPosition = LocalComicReadingPosition()
     @State private var actualReadingGate = ActualReadingSessionGate()
-    @State private var awaitsInitialTargetConfirmation: Bool
-    @State private var displayedPageIDs: Set<Int> = []
+    @State private var displayedPageIDs: Set<LocalComicPages.Anchor> = []
     @State private var readingSession = ReadingSessionCoordinator(mediaType: .comic)
 
     init(book: LocalBook, library: LocalBookLibrary, initialChapter: Int? = nil) {
         self.book = book
         self.library = library
         self.initialChapter = initialChapter
-        _awaitsInitialTargetConfirmation = State(initialValue: initialChapter != nil)
     }
     @State private var isReaderVisible = false
     @State private var didRequestReaderExit = false
@@ -293,25 +392,16 @@ struct LocalComicReaderView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             readingSession.pause()
         }
-        .onChangeCompat(of: book.id) { _ in
-            actualReadingGate.reset(active: true)
-            awaitsInitialTargetConfirmation = false
-            displayedPageIDs.removeAll()
-            syncReadingSession()
-        }
-        .task {
-            let book = self.book
-            let loaded = await Task.detached(priority: .userInitiated) { LocalComicPages.pages(book) }.value
-            guard !Task.isCancelled else { return }
-            pages = loaded
-            isLoading = false
-            syncReadingSession()
+        .task(id: book.id, priority: .utility) { await loadPages() }
+        .task(id: isLoading) {
+            guard !isLoading, !pages.isEmpty else { return }
             // 首次打开先给 1.5 秒看清返回入口，再自动隐藏。
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard !Task.isCancelled, activePanel == nil, renderedPanel == nil else { return }
             withAnimation(readerChromeAnimation) { chromeVisible = false }
         }
         .onDisappear {
+            readingPosition.endOpenMeasurement(displayed: false)
             swipeGestureFeedback.updateHint(nil)
             isReaderVisible = false
             let updateSource = actualReadingGate.invalidateCapturingProgressSaveSource()
@@ -322,6 +412,64 @@ struct LocalComicReaderView: View {
     }
 
     // MARK: - 内容
+
+    @MainActor private func loadPages() async {
+        let root = library.rootURL.appendingPathComponent(book.id, isDirectory: true)
+            .appendingPathComponent("contents", isDirectory: true)
+        let book = self.book
+        let requestedChapter = initialChapter ?? book.chapterIndex
+        readingPosition.beginOpenMeasurement()
+        if let cached = LocalComicPages.cachedPages(book, root: root) {
+            installPages(cached, complete: true)
+            return
+        }
+        let first = Task.detached(priority: .userInitiated) {
+            LocalComicPages.openingIndex(book, root: root, chapter: requestedChapter)
+        }
+        let opening = await withTaskCancellationHandler {
+            await first.value
+        } onCancel: { first.cancel() }
+        guard !Task.isCancelled else { return }
+        let complete = opening.scannedChapters.count == book.chapters.count
+        installPages(opening.firstPages, complete: complete)
+        if complete {
+            LocalComicPages.cachePages(opening.firstPages, book: book, root: root)
+            return
+        }
+
+        let remaining = Task.detached(priority: .utility) {
+            LocalComicPages.pages(book, root: root, opening: opening)
+        }
+        let indexed = await withTaskCancellationHandler {
+            await remaining.value
+        } onCancel: { remaining.cancel() }
+        guard !Task.isCancelled, !indexed.isEmpty else { return }
+        // Prepending pages during a drag can move the page under the user's finger.
+        while !restored || pendingRestorePage != nil || programmaticJumpPage != nil || readingPosition.isScrolling {
+            do { try await Task.sleep(nanoseconds: 80_000_000) }
+            catch { return }
+        }
+        guard !Task.isCancelled else { return }
+        if let anchor = currentPage,
+           indexed.firstIndex(where: { $0.anchor == anchor }) != pageOffsets[anchor] {
+            pendingRestorePage = anchor
+            restoreAdjustment = nil
+            readingPosition.frames.removeAll()
+        }
+        installPages(indexed, complete: true)
+    }
+
+    private func installPages(_ loaded: [LocalComicPages.Page], complete: Bool) {
+        pageOffsets = Dictionary(uniqueKeysWithValues: loaded.enumerated().map { ($0.element.anchor, $0.offset) })
+        let groups = makeChapterGroups(loaded)
+        chapterGroups = groups
+        chapterPageCounts = Dictionary(uniqueKeysWithValues: groups.map { ($0.index, $0.pageCount) })
+        pages = loaded
+        indexComplete = complete
+        isLoading = false
+        if loaded.isEmpty { readingPosition.endOpenMeasurement(displayed: false) }
+        syncReadingSession()
+    }
 
     @ViewBuilder
     private var contentLayer: some View {
@@ -339,34 +487,35 @@ struct LocalComicReaderView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 0) {
-                            ForEach(pages) { page in
-                                LocalComicPageView(url: page.url, aspectRatio: page.aspectRatio) {
-                                    displayedPageIDs.insert(page.id)
-                                    confirmActualComicReadingIfCurrentDisplayed()
-                                }
-                                    .id(page.id)
-                                    .background(GeometryReader { geometry in
-                                        Color.clear.preference(key: LocalComicPageFrames.self,
-                                            value: [page.id: geometry.frame(in: .named("localComicViewport"))])
-                                    })
+                            ForEach(pages, id: \.anchor) { page in
+                                comicPage(page, width: viewport.size.width)
                             }
                         }
                         .background(LocalComicOffsetRestorer(
                             adjustment: restoreAdjustment,
                             allowsCustomSwipeGestures: allowsCustomSwipeGestures,
                             onSwipeHintChange: { swipeGestureFeedback.updateHint($0) },
-                            onCustomSwipeGesture: handleCustomSwipeGesture
-                        ) {
-                            pendingRestorePage = nil
-                            restoreAdjustment = nil
-                            confirmActualComicReadingIfCurrentDisplayed()
-                        })
+                            onCustomSwipeGesture: handleCustomSwipeGesture,
+                            onAttach: { readingPosition.scrollView = $0 }
+                        ) { completeRestore() })
                     }
                     .coordinateSpace(name: "localComicViewport")
                     .ignoresSafeArea(edges: .bottom)
                     .onPreferenceChange(LocalComicPageFrames.self) { frames in
+                        let widthChanged = readingPosition.viewportWidth > 0
+                            && abs(readingPosition.viewportWidth - viewport.size.width) > 0.5
                         readingPosition.frames = frames
+                        readingPosition.viewportWidth = viewport.size.width
                         readingPosition.viewportHeight = viewport.size.height
+                        if widthChanged, restored, pendingRestorePage == nil, !readingPosition.isScrolling,
+                           let anchor = currentPage {
+                            pendingRestorePage = anchor
+                            restoreAdjustment = nil
+                            if frames[anchor].map({ $0.maxY > 0 && $0.minY < viewport.size.height }) != true {
+                                proxy.scrollTo(anchor, anchor: .top)
+                                return
+                            }
+                        }
                         updateVisiblePosition(frames, viewportHeight: viewport.size.height)
                     }
                     .onChangeCompat(of: restored) { ready in
@@ -375,33 +524,44 @@ struct LocalComicReaderView: View {
                             confirmActualComicReadingIfCurrentDisplayed()
                         }
                     }
-                    .onChangeCompat(of: pendingRestorePage) { _ in
-                        confirmActualComicReadingIfCurrentDisplayed()
+                    .onChangeCompat(of: pendingRestorePage) { target in
+                        if target != nil, readingPosition.fraction == 0 {
+                            // A clamped jump can leave the target's visible frame unchanged.
+                            updateVisiblePosition(readingPosition.frames, viewportHeight: readingPosition.viewportHeight)
+                        } else {
+                            confirmActualComicReadingIfCurrentDisplayed()
+                        }
                     }
                     .onChangeCompat(of: currentPage) { _ in
                         confirmActualComicReadingIfCurrentDisplayed()
                     }
                     .onChangeCompat(of: programmaticJumpPage) { target in
-                        guard let target, pages.indices.contains(target) else { return }
+                        guard let target, pageOffsets[target] != nil else { return }
                         programmaticJumpPage = nil
-                        pendingRestorePage = nil
+                        if target == currentPage, readingPosition.fraction == 0 { return }
+                        pendingRestorePage = target
                         restoreAdjustment = nil
+                        readingPosition.fraction = 0
                         proxy.scrollTo(target, anchor: .top)
-                        currentPage = target
+                    }
+                    .onChangeCompat(of: indexComplete) { complete in
+                        guard complete, let target = pendingRestorePage else { return }
+                        proxy.scrollTo(target, anchor: .top)
                     }
                     .simultaneousGesture(DragGesture().onChanged { _ in
                         pendingRestorePage = nil
                         restoreAdjustment = nil
                     })
                     .task {
-                        guard !restored else { return }
-                        let target = LocalComicPages.restoredPage(in: pages, chapter: initialChapter ?? book.chapterIndex,
-                                                                  progression: initialChapter == nil ? book.progression : 0)
+                        guard !restored, !Task.isCancelled else { return }
+                        let index = LocalComicPages.restoredPage(in: pages, chapter: initialChapter ?? book.chapterIndex,
+                                                                 progression: initialChapter == nil ? book.progression : 0)
+                        guard pages.indices.contains(index) else { return }
+                        let target = pages[index].anchor
                         currentPage = target
                         readingPosition.fraction = initialChapter == nil ? (book.comicPageOffset ?? 0) : 0
                         pendingRestorePage = target
-                        guard !Task.isCancelled else { return }
-                        if target > 0 { proxy.scrollTo(target, anchor: .top) }
+                        if index > 0 { proxy.scrollTo(target, anchor: .top) }
                         restored = true
                     }
                 }
@@ -411,7 +571,21 @@ struct LocalComicReaderView: View {
         }
     }
 
-    private func updateVisiblePosition(_ frames: [Int: CGRect], viewportHeight: CGFloat) {
+    private func comicPage(_ page: LocalComicPages.Page, width: CGFloat) -> some View {
+        let pixels = LocalComicPages.displayPixelSize(width: width, scale: displayScale, aspectRatio: page.aspectRatio)
+        return LocalComicPageView(url: page.url, aspectRatio: page.aspectRatio, pixels: pixels) {
+            displayedPageIDs.insert(page.anchor)
+            confirmActualComicReadingIfCurrentDisplayed()
+        }
+        .id(page.anchor)
+        .onDisappear { displayedPageIDs.remove(page.anchor) }
+        .background(GeometryReader { geometry in
+            Color.clear.preference(key: LocalComicPageFrames.self,
+                value: [page.anchor: geometry.frame(in: .named("localComicViewport"))])
+        })
+    }
+
+    private func updateVisiblePosition(_ frames: [LocalComicPages.Anchor: CGRect], viewportHeight: CGFloat) {
         guard restored else { return }
         if let target = pendingRestorePage {
             guard let frame = frames[target], frame.maxY > 0,
@@ -419,16 +593,33 @@ struct LocalComicReaderView: View {
             let fraction = readingPosition.fraction.isFinite ? min(max(readingPosition.fraction, 0), 1) : 0
             if fraction > 0 {
                 if restoreAdjustment == nil { restoreAdjustment = frame.minY + CGFloat(fraction) * frame.height }
-                return
+            } else {
+                completeRestore()
             }
-            pendingRestorePage = nil
+            return
         }
         if let visible = LocalComicPages.visiblePage(frames: frames, viewportHeight: viewportHeight),
            let frame = frames[visible] {
             if visible != currentPage { currentPage = visible }
-            let fraction = frame.height > 0 ? Double(min(max(-frame.minY / frame.height, 0), 1)) : 0
-            readingPosition.fraction = fraction
+            readingPosition.fraction = pageFraction(frame)
+            confirmActualComicReadingIfCurrentDisplayed()
         }
+    }
+
+    private func completeRestore() {
+        if let target = pendingRestorePage {
+            currentPage = target
+            if let frame = readingPosition.frames[target] {
+                readingPosition.fraction = pageFraction(frame)
+            }
+        }
+        pendingRestorePage = nil
+        restoreAdjustment = nil
+        confirmActualComicReadingIfCurrentDisplayed()
+    }
+
+    private func pageFraction(_ frame: CGRect) -> Double {
+        frame.height > 0 ? Double(min(max(-frame.minY / frame.height, 0), 1)) : 0
     }
 
     // MARK: - 统一壳子：顶栏 / 底栏 / 面板
@@ -449,7 +640,9 @@ struct LocalComicReaderView: View {
     }
 
     private var pageCounterText: String {
-        pages.isEmpty ? "" : "\(min(currentPage + 1, pages.count))/\(pages.count)"
+        guard !pages.isEmpty else { return "" }
+        if !indexComplete { return "第 \(currentChapterIndex + 1) 章" }
+        return "\(currentPageIndex + 1)/\(pages.count)"
     }
 
     private var pageCounterAccessory: AnyView? {
@@ -539,7 +732,7 @@ struct LocalComicReaderView: View {
         )
     }
 
-    private var chapterGroups: [ChapterGroup] {
+    private func makeChapterGroups(_ pages: [LocalComicPages.Page]) -> [ChapterGroup] {
         var groups: [ChapterGroup] = []
         for (offset, page) in pages.enumerated() {
             if let last = groups.last, last.index == page.chapterIndex {
@@ -559,20 +752,19 @@ struct LocalComicReaderView: View {
         return groups
     }
 
-    private var currentChapterIndex: Int {
-        guard pages.indices.contains(currentPage) else { return pages.first?.chapterIndex ?? 0 }
-        return pages[currentPage].chapterIndex
-    }
+    private var currentPageIndex: Int { currentPage.flatMap { pageOffsets[$0] } ?? 0 }
+    private var currentChapterIndex: Int { currentPage?.chapter ?? pages.first?.chapterIndex ?? 0 }
 
     private var readerChapterStepper: ReaderBottomChapterStepper {
         let total = pages.count
+        let current = currentPageIndex
         let groups = chapterGroups
         let currentGroupIndex = groups.firstIndex { $0.index == currentChapterIndex } ?? 0
         return ReaderBottomChapterStepper(
             canGoPrevious: currentGroupIndex > 0,
             canGoNext: currentGroupIndex + 1 < groups.count,
-            progress: ReaderPaginationController.progress(currentPage: currentPage, totalPages: total),
-            currentPage: currentPage,
+            progress: ReaderPaginationController.progress(currentPage: current, totalPages: total),
+            currentPage: current,
             totalPages: total,
             onPrevious: {
                 guard currentGroupIndex > 0 else { return }
@@ -591,8 +783,7 @@ struct LocalComicReaderView: View {
 
     private func jump(toPage page: Int) {
         guard pages.indices.contains(page) else { return }
-        programmaticJumpPage = page
-        currentPage = page
+        programmaticJumpPage = pages[page].anchor
     }
 
     private func panelShell(for panel: LocalComicPanel) -> some View {
@@ -786,13 +977,14 @@ struct LocalComicReaderView: View {
     }
 
     private func confirmActualComicReadingIfCurrentDisplayed() {
-        guard isReaderVisible,
-              restored,
-              pendingRestorePage == nil,
-              displayedPageIDs.contains(currentPage) else {
-            return
-        }
-        awaitsInitialTargetConfirmation = false
+        guard isReaderVisible, restored, pendingRestorePage == nil,
+              let anchor = currentPage, displayedPageIDs.contains(anchor),
+              let frame = readingPosition.frames[anchor], frame.maxY > 0,
+              frame.minY < readingPosition.viewportHeight else { return }
+        let count = chapterPageCounts[anchor.chapter, default: 0]
+        let progression = count > 1 ? Double(anchor.image) / Double(count - 1) : 0
+        readingPosition.confirmed = .init(chapter: anchor.chapter, progression: progression, fraction: pageFraction(frame))
+        readingPosition.endOpenMeasurement(displayed: true)
         guard let confirmedAt = actualReadingGate.confirmActualReading(eventTime: Date()) else {
             return
         }
@@ -807,18 +999,17 @@ struct LocalComicReaderView: View {
     }
 
     private func save(readingUpdateSource: LastActualReadingUpdateSource? = nil) {
-        guard !pages.isEmpty, restored, pendingRestorePage == nil, !awaitsInitialTargetConfirmation else { return }
-        let (chapter, progression) = LocalComicPages.savedPosition(in: pages, page: currentPage)
+        guard let confirmed = readingPosition.confirmed else { return }
+        readingPosition.confirmed = nil
         let id = book.id
-        let offset = readingPosition.fraction
         let eventTime = Date()
         let updateSource = readingUpdateSource ?? actualReadingGate.progressSaveUpdateSource
         Task {
             await library.saveProgress(
                 id: id,
-                chapter: chapter,
-                progression: progression,
-                comicPageOffset: offset,
+                chapter: confirmed.chapter,
+                progression: confirmed.progression,
+                comicPageOffset: confirmed.fraction,
                 refreshShelf: true,
                 eventTime: eventTime,
                 readingUpdateSource: updateSource
@@ -831,6 +1022,7 @@ struct LocalComicReaderView: View {
 private struct LocalComicPageView: View {
     let url: URL
     let aspectRatio: CGFloat
+    let pixels: CGSize
     let onImageDisplayed: () -> Void
     @State private var image: UIImage?
 
@@ -844,32 +1036,23 @@ private struct LocalComicPageView: View {
                     ProgressView().tint(.white)
                 }
             }
-        .task(id: url) {
-            let url = self.url
-            let decoded = await Task.detached(priority: .userInitiated) { Self.decode(url) }.value
-            guard !Task.isCancelled else { return }
+        .task(id: pixels) {
+            guard pixels.width > 0, pixels.height > 0 else { return }
+            let measurement = ReaderPerformance.begin("LocalComicPageDecode")
+            defer { ReaderPerformance.end("LocalComicPageDecode", id: measurement) }
+            guard let decoded = await DisplayImageDecoder.shared.image(contentsOfFile: url.path,
+                identity: "local-comic", size: pixels, scale: 1, sizing: .fit), !Task.isCancelled else { return }
             image = decoded
-            if decoded != nil {
-                onImageDisplayed()
-            }
+            onImageDisplayed()
         }
+        .onDisappear { image = nil }
         .accessibilityLabel("漫画页")
-    }
-
-    private nonisolated static func decode(_ url: URL) -> UIImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceThumbnailMaxPixelSize: 2000,
-                kCGImageSourceCreateThumbnailWithTransform: true
-              ] as CFDictionary) else { return nil }
-        return UIImage(cgImage: cg)
     }
 }
 
 private struct LocalComicPageFrames: PreferenceKey {
-    static let defaultValue: [Int: CGRect] = [:]
-    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+    static let defaultValue: [LocalComicPages.Anchor: CGRect] = [:]
+    static func reduce(value: inout [LocalComicPages.Anchor: CGRect], nextValue: () -> [LocalComicPages.Anchor: CGRect]) {
         value.merge(nextValue(), uniquingKeysWith: { _, new in new })
     }
 }
@@ -882,10 +1065,12 @@ private struct LocalComicOffsetRestorer: UIViewRepresentable {
     let allowsCustomSwipeGestures: Bool
     let onSwipeHintChange: (ReaderSwipeGestureHintState?) -> Void
     let onCustomSwipeGesture: (ReaderSwipeDirection, ReaderSwipeGestureAction) -> Void
+    let onAttach: (UIScrollView) -> Void
     let completion: () -> Void
     func makeUIView(context: Context) -> Probe { Probe() }
     func updateUIView(_ view: Probe, context: Context) {
         view.adjustment = adjustment
+        view.onAttach = onAttach
         view.completion = completion
         view.updateCustomSwipe(
             isEnabled: allowsCustomSwipeGestures,
@@ -896,6 +1081,7 @@ private struct LocalComicOffsetRestorer: UIViewRepresentable {
     }
     final class Probe: UIView {
         var adjustment: CGFloat?
+        var onAttach: ((UIScrollView) -> Void)?
         var completion: (() -> Void)?
         private var applied = false
         private var displayLink: CADisplayLink?
@@ -945,6 +1131,7 @@ private struct LocalComicOffsetRestorer: UIViewRepresentable {
                 guard let self, self.window != nil, let scroll = self.enclosingScrollView() else { return }
                 guard self.gestureScrollView !== scroll else { return }
                 self.gestureScrollView = scroll
+                self.onAttach?(scroll)
                 self.customSwipeController.shouldReceiveTouch = { touch in
                     !ReaderCustomSwipeGestureController.isControlTouch(touch)
                 }
@@ -964,7 +1151,11 @@ private struct LocalComicOffsetRestorer: UIViewRepresentable {
         }
 
         func applyWhenAttached() {
-            if adjustment == nil { stop(); return }
+            if adjustment == nil {
+                applied = false
+                stop()
+                return
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.applied, self.displayLink == nil,
                       let delta = self.adjustment, self.window != nil else { return }
@@ -1005,7 +1196,34 @@ private struct LocalComicOffsetRestorer: UIViewRepresentable {
 
 /// The fraction is persistence-only: updating it while dragging must not invalidate SwiftUI body.
 private final class LocalComicReadingPosition {
+    struct Confirmed {
+        let chapter: Int
+        let progression: Double
+        let fraction: Double
+    }
+
+    var confirmed: Confirmed?
     var fraction: Double = 0
-    var frames: [Int: CGRect] = [:]
+    var frames: [LocalComicPages.Anchor: CGRect] = [:]
+    var viewportWidth: CGFloat = 0
     var viewportHeight: CGFloat = 0
+    weak var scrollView: UIScrollView?
+    private var openMeasurement: OSSignpostID?
+
+    @MainActor var isScrolling: Bool {
+        guard let scrollView else { return false }
+        return scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating
+    }
+
+    func beginOpenMeasurement() {
+        endOpenMeasurement(displayed: false)
+        openMeasurement = ReaderPerformance.begin("LocalComicOpen")
+    }
+
+    func endOpenMeasurement(displayed: Bool) {
+        guard let openMeasurement else { return }
+        self.openMeasurement = nil
+        if displayed { ReaderPerformance.event("LocalComicFirstVisibleImage") }
+        ReaderPerformance.end("LocalComicOpen", id: openMeasurement)
+    }
 }

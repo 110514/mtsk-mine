@@ -113,6 +113,7 @@ struct BookDetailView: View {
     private let pushDownloadBook: ((DownloadManagementBook) -> Void)?
     /// 本地书没有在线阅读器模型：点开始阅读或目录章节时交给书架层打开本地阅读器。
     private let onOpenLocalReader: ((LocalBook, ChapterItem?) -> Void)?
+    private let onOpenLocalPDFComic: ((LocalBook) -> Void)?
     /// 从已打开的阅读器里弹出详情页时：点「继续阅读」或章节直接回到原阅读器，避免叠开第二个阅读器。
     private let onResumeReading: ((ChapterItem?) -> Void)?
 
@@ -151,6 +152,7 @@ struct BookDetailView: View {
         presentsReadersFullScreen: Bool = false,
         pushDownloadBook: ((DownloadManagementBook) -> Void)? = nil,
         onOpenLocalReader: ((LocalBook, ChapterItem?) -> Void)? = nil,
+        onOpenLocalPDFComic: ((LocalBook) -> Void)? = nil,
         onResumeReading: ((ChapterItem?) -> Void)? = nil
     ) {
         _viewModel = StateObject(wrappedValue: viewModel)
@@ -161,6 +163,7 @@ struct BookDetailView: View {
         self.presentsReadersFullScreen = presentsReadersFullScreen
         self.pushDownloadBook = pushDownloadBook
         self.onOpenLocalReader = onOpenLocalReader
+        self.onOpenLocalPDFComic = onOpenLocalPDFComic
         self.onResumeReading = onResumeReading
     }
 
@@ -846,6 +849,14 @@ struct BookDetailView: View {
     private func detailMoreMenu(glassmorphic: Bool) -> some View {
         Menu {
             if isLocalBook {
+                if let book = viewModel.localBook, book.format == .pdf, let onOpenLocalPDFComic {
+                    Button {
+                        onOpenLocalPDFComic(book)
+                    } label: {
+                        Label("漫画阅读", systemImage: "book")
+                    }
+                    .accessibilityIdentifier("detail.local.pdfComic")
+                }
                 Button {
                     openLocalInfoEditor()
                 } label: {

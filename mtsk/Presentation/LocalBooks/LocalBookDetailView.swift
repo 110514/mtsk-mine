@@ -28,7 +28,10 @@ struct LocalBookDetailRoute: View {
             container: container,
             book: book,
             library: library,
-            authorSearchFactory: authorSearchFactory
+            authorSearchFactory: authorSearchFactory,
+            onOpenPDFComic: onOpenReader == nil ? { openedBook in
+                reader.open(openedBook, in: library, asPDFComic: true)
+            } : nil
         ) { openedBook, chapter in
             if let onOpenReader {
                 onOpenReader(openedBook, chapter)
@@ -46,6 +49,7 @@ private struct LocalBookDetailHost: View {
     @StateObject private var viewModel: BookDetailViewModel
     @ObservedObject var library: LocalBookLibrary
     let authorSearchFactory: ((String) -> AnyView)?
+    let onOpenPDFComic: ((LocalBook) -> Void)?
     let onOpenReader: (LocalBook, ChapterItem?) -> Void
 
     init(
@@ -53,10 +57,12 @@ private struct LocalBookDetailHost: View {
         book: LocalBook,
         library: LocalBookLibrary,
         authorSearchFactory: ((String) -> AnyView)? = nil,
+        onOpenPDFComic: ((LocalBook) -> Void)?,
         onOpenReader: @escaping (LocalBook, ChapterItem?) -> Void
     ) {
         self.library = library
         self.authorSearchFactory = authorSearchFactory
+        self.onOpenPDFComic = onOpenPDFComic
         self.onOpenReader = onOpenReader
         _viewModel = StateObject(wrappedValue: BookDetailViewModel(
             item: SearchBookItem.localBook(book),
@@ -82,7 +88,8 @@ private struct LocalBookDetailHost: View {
         BookDetailView(
             viewModel: viewModel,
             authorSearchFactory: authorSearchFactory,
-            onOpenLocalReader: onOpenReader
+            onOpenLocalReader: onOpenReader,
+            onOpenLocalPDFComic: onOpenPDFComic
         )
             .task {
                 guard let book = viewModel.localBook else { return }

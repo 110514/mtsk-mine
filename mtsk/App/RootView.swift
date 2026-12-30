@@ -393,6 +393,9 @@ struct RootView: View {
     @State private var lanReadingAccessTask: Task<Void, Never>?
     @State private var externalSourceFiles = ExternalFileImportQueue()
     @State private var externalSourceImportTask: Task<Void, Never>?
+    @State private var publicationImportTask: Task<Void, Error>?
+    @State private var publicationImportName = ""
+    @State private var publicationImportProgress: LocalBookImportProgress?
     /// 合并同一轮多次发布触发的外部队列续接任务。
     @State private var externalSourceResumeTask: Task<Void, Never>?
     /// 从「文件」App 打开 `.mtskconfig` 时，用它拉起配置管理页并预载文件。
@@ -912,6 +915,7 @@ struct RootView: View {
             pendingScannedSourceText = scannedText
         }
     }
+    .overlay(alignment: .bottom) { publicationImportBanner }
     .alert("本地书籍", isPresented: Binding(get: { localBookLibrary.errorMessage != nil }, set: { if !$0 { localBookLibrary.errorMessage = nil } })) {
         Button("确定", role: .cancel) { localBookLibrary.errorMessage = nil }
     } message: { Text(localBookLibrary.errorMessage ?? "") }
@@ -2929,15 +2933,16 @@ struct RootView: View {
                             }
                         } catch { appState.showToast(error.localizedDescription) }
                     case .publication:
-                        appState.showToast(String(localized: "正在导入 \(fileURL.lastPathComponent)…"))
                         do {
                             let count = localBookLibrary.books.count
-                            try await localBookLibrary.importFile(fileURL)
+                            try await importPublication(fileURL)
                             container.logger.log("local publication import completed format=\(fileURL.pathExtension.lowercased()) duplicate=\(localBookLibrary.books.count == count)", category: "storage")
                             homeMode = .bookshelf
                             selectedShelfRaw = BookshelfShelfSelection.primary.rawValue
                             navigationCoordinator.resetPath()
                             appState.showToast(localBookLibrary.books.count == count ? String(localized: "本地书架已存在这本书。") : String(localized: "已导入本地书架，可离线阅读。"))
+                        } catch is CancellationError {
+                            appState.showToast(String(localized: "已取消导入这本书。"))
                         } catch {
                             container.logger.log("local publication import failed: \(error.localizedDescription)", category: "storage", level: .error)
                             let message = "\(fileURL.lastPathComponent)：\(error.localizedDescription)"
@@ -2951,6 +2956,82 @@ struct RootView: View {
                     break
                 }
             }
+        }
+    }
+
+    @ViewBuilder private var publicationImportBanner: some View {
+        if let progress = publicationImportProgress {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(publicationImportName).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    if let fraction = progress.fraction {
+                        ProgressView(value: fraction) {
+                            Text(publicationImportStatus(progress.phase))
+                        } currentValueLabel: {
+                            Text(fraction, format: .percent.precision(.fractionLength(0)))
+                        }
+                    } else {
+                        ProgressView { Text(publicationImportStatus(progress.phase)) }
+                    }
+                }
+                Button("取消") {
+                    publicationImportProgress = .init(.cancelling)
+                    publicationImportTask?.cancel()
+                }
+                .buttonStyle(.bordered)
+                .disabled(progress.phase == .cancelling || progress.phase == .saving)
+            }
+            .padding(12)
+            .frame(maxWidth: 440)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+            .padding(.horizontal, 16)
+            .padding(.bottom, 28)
+        }
+    }
+
+    private func publicationImportStatus(_ phase: LocalBookImportProgress.Phase) -> LocalizedStringKey {
+        switch phase {
+        case .preparing: return "正在准备导入"
+        case .downloading: return "正在从 iCloud 下载"
+        case .copying: return "正在复制原文件"
+        case .checking: return "正在校验原文件"
+        case .checkingSpace: return "正在检查存储空间"
+        case .extracting: return "正在解包 EPUB"
+        case .readingCatalog: return "正在读取书籍目录"
+        case .saving: return "正在保存到本地书架"
+        case .cancelling: return "正在取消导入"
+        }
+    }
+
+    private func importPublication(_ url: URL) async throws {
+        let library = localBookLibrary
+        let (updates, continuation) = AsyncStream<LocalBookImportProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let measurement = ReaderPerformance.begin("LocalPublicationImport")
+        publicationImportName = url.lastPathComponent
+        publicationImportProgress = .init(.preparing)
+        let importer = Task {
+            defer { continuation.finish() }
+            try await library.importFile(url) { progress in
+                continuation.yield(progress)
+            }
+        }
+        publicationImportTask = importer
+        let observer = Task { @MainActor in
+            for await progress in updates {
+                guard !Task.isCancelled, publicationImportProgress?.phase != .cancelling else { return }
+                publicationImportProgress = progress
+            }
+        }
+        defer {
+            observer.cancel()
+            publicationImportTask = nil
+            publicationImportProgress = nil
+            ReaderPerformance.end("LocalPublicationImport", id: measurement)
+        }
+        try await withTaskCancellationHandler {
+            try await importer.value
+        } onCancel: {
+            importer.cancel()
         }
     }
 

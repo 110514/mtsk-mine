@@ -22,6 +22,7 @@ final class LocalBookReaderController: ObservableObject {
     @Published private(set) var preloadedPaging: (bookID: String, store: LocalBookPagingStore)?
     @Published private(set) var readerInitialChapter: Int?
     @Published private(set) var readerInitialChapterPath: String?
+    private(set) var opensPDFComic = false
     private(set) var lastOpenedID: String?
 
     /// 是否从本地书详情页打开：是则封面锚点取详情页封面（`detail:{detailBookID}`）。
@@ -36,9 +37,11 @@ final class LocalBookReaderController: ObservableObject {
         _ book: LocalBook,
         in library: LocalBookLibrary,
         initialChapter: Int? = nil,
-        initialChapterPath: String? = nil
+        initialChapterPath: String? = nil,
+        asPDFComic: Bool = false
     ) {
         guard openingBookID == nil, readingBook == nil, !BookOpenAnimator.shared.isAnimating else { return }
+        opensPDFComic = book.format == .pdf && asPDFComic
         readerInitialChapter = initialChapter
         readerInitialChapterPath = initialChapterPath
         guard book.format == .epub else { present(book, in: library); return }
@@ -156,7 +159,9 @@ struct LocalBookReaderCover: View {
 
     var body: some View {
         Group {
-            if controller.comicBookIDs.contains(book.id) {
+            if controller.opensPDFComic {
+                LocalPDFComicReaderView(book: book, library: library, initialChapter: controller.readerInitialChapter)
+            } else if controller.comicBookIDs.contains(book.id) {
                 LocalComicReaderView(book: book, library: library, initialChapter: controller.readerInitialChapter)
             } else {
                 LocalBookReaderView(
