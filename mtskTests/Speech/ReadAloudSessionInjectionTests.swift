@@ -210,7 +210,7 @@ struct ReadAloudSessionInjectionTests {
         startSession(harness, chapterIndex: 2, profile: profile)
         await waitUntil("音频进入播放") { harness.session.phase == .playing }
 
-        #expect(!scheduler.entries.isEmpty)
+        try #require(!scheduler.entries.isEmpty)
         let tickerIndex = scheduler.entries.count - 1
         let expectedInterval = ReadAloudSessionStore.progressTickerInterval(forPlaybackRate: harness.session.playbackRate)
         #expect(scheduler.entries[tickerIndex].interval == expectedInterval)
@@ -243,6 +243,7 @@ struct ReadAloudSessionInjectionTests {
 
         harness.session.setSleepTimer(.minutes15)
         #expect(harness.session.sleepTimerRemainingSeconds == 900)
+        try #require(!scheduler.entries.isEmpty)
         let firstIndex = scheduler.entries.count - 1
         #expect(scheduler.entries[firstIndex].interval == 1.0)
         #expect(!scheduler.entries[firstIndex].isCancelled)
@@ -261,6 +262,7 @@ struct ReadAloudSessionInjectionTests {
         #expect(harness.session.sleepTimerRemainingSeconds == 1800)
         let secondIndex = scheduler.entries.count - 1
         #expect(secondIndex == firstIndex + 1)
+        try #require(scheduler.entries.indices.contains(secondIndex))
         #expect(scheduler.entries[secondIndex].interval == 1.0)
         #expect(!scheduler.entries[secondIndex].isCancelled)
 
