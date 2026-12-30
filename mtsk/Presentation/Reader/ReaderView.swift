@@ -334,8 +334,11 @@ private struct ReaderScreen: View {
     /// 按章节保存的段评气泡层（键为页面模型的 chapterID）。
     /// 连续翻页只更新可见章、不更新 currentChapter，单层绑定首章会让后续章节永远没气泡。
     @State private var paragraphLayers: [String: ReaderParagraphLayer] = [:]
-    /// 每章已尝试的计数请求 key，避免窗口刷新时重复请求同一章。
+    /// 每章已成功计数的请求 key，避免窗口刷新时重复请求同一章。
+    /// 失败不写入：预查失败的章节翻入可见后、或点「刷新段评」时要能重试。
     @State private var paragraphLayerKeys: [String: String] = [:]
+    /// 手动刷新段评时递增，强制计数任务重跑（只重试未成功的章节）。
+    @State private var paragraphRetryNonce = 0
     /// 气泡层缓存的最近使用顺序（旧 → 新），超出上限的章节淘汰。
     @State private var paragraphLayerOrder: [String] = []
     @State private var titleReviewsByChapter: [String: ReaderParagraphSelection] = [:]
@@ -2672,6 +2675,8 @@ private struct ReaderScreen: View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 ReaderToolbarTextButton(title: "刷新段评", isSelected: false) {
+                    // 章评列表与段评计数是两条链路：计数失败的章节靠递增 nonce 重跑任务重试。
+                    paragraphRetryNonce += 1
                     viewModel.loadChapterReviews(chapterIndex: visibleChapterIndex)
                 }
                 ReaderSettingsVerticalDivider()
@@ -5214,7 +5219,7 @@ private struct ReaderScreen: View {
     private var paragraphRequestID: String? {
         let targets = paragraphReviewTargets
         guard !targets.isEmpty else { return nil }
-        return targets.map(\.key).joined(separator: "\n")
+        return targets.map(\.key).joined(separator: "\n") + "#\(paragraphRetryNonce)"
     }
 
     private func loadParagraphReviews() async {
@@ -5262,13 +5267,14 @@ private struct ReaderScreen: View {
                 url: entry.url, title: entry.title, index: target.chapterIndex,
                 book: viewModel.readerBookReviewMetadata, variables: entry.ruleVariables
             )
-            // 计数失败不阻塞正文；任务被窗口变化取消时不记已尝试，新任务会重试这一章。
+            // 计数失败不阻塞正文，也不记已成功：任务 id 只随目标章集合或手动刷新变化，
+            // 所以失败章翻入可见、或点「刷新段评」时会重试，但不会原地无界重试。
+            // 任务被窗口变化取消时同样不记，新任务会重试这一章。
             let counts: [ParagraphReviewChapter.Count]
             do {
                 counts = try await context.counts(for: chapter)
             } catch {
                 guard !Task.isCancelled else { return }
-                paragraphLayerKeys[target.layerChapterID] = target.key
                 paragraphLayers[target.layerChapterID] = nil
                 titleReviewsByChapter[target.layerChapterID] = nil
                 logReaderEvent("[paragraph] failed chapterIndex=\(target.chapterIndex) error=\(error.localizedDescription)")
