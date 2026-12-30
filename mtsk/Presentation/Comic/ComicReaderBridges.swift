@@ -163,6 +163,8 @@ import UIKit
     /// 反转翻页方向与卡片模式来自漫画设置，变更由上层 `.id` 重建引擎；背景色原地刷新。
     var isRightToLeft: Bool = false
     var isCardMode: Bool = false
+    var spreadMode: ComicSpreadMode = .single
+    var viewportInsets = EdgeInsets()
     var comicBackground: ComicBackgroundColor = .system
     var comicBackgroundSystemIsDark: Bool = false
     /// 底栏状态行所在高度（自屏幕底边起算，含安全区）：引擎据此判断浮层文字该用亮字还是暗字。
@@ -193,6 +195,8 @@ import UIKit
         engine.allowsCustomSwipeGestures = allowsCustomSwipeGestures
         engine.isRightToLeft = isRightToLeft
         engine.isCardMode = isCardMode
+        engine.spreadMode = spreadMode
+        engine.horizontalViewportInsets = UIEdgeInsets(top: 0, left: viewportInsets.leading, bottom: 0, right: viewportInsets.trailing)
         engine.comicBackground = comicBackground
         engine.comicBackgroundSystemIsDark = comicBackgroundSystemIsDark
         engine.statusProbeBottomInset = statusProbeBottomInset

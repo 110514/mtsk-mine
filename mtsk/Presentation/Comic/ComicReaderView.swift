@@ -355,6 +355,8 @@ struct ComicBatchCacheState {
                 isChromeVisible: $isChromeVisible,
                 isRightToLeft: reversesPageTurnDirection,
                 isCardMode: settings.pageTurn.isCard,
+                spreadMode: settings.spreadMode,
+                viewportInsets: viewportSafeAreaInsets,
                 comicBackground: settings.comicBackground,
                 comicBackgroundSystemIsDark: deviceColorScheme == .dark,
                 statusProbeBottomInset: statusProbeBottomInset,
@@ -675,6 +677,13 @@ struct ComicBatchCacheState {
             }
             ReaderSettingsDivider()
             ComicReversePageTurnRow(settings: settings)
+            if !settings.pageTurn.isScroll, UIDevice.current.userInterfaceIdiom == .pad {
+                ComicSpreadPicker(selection: $settings.spreadMode)
+            }
+            // 模型没打进包时不出现开关，避免打开后没有任何效果。
+            if !settings.pageTurn.isScroll, ComicUpscaleModel.isBundled() {
+                ComicUpscalePicker(selection: $settings.upscaleMode)
+            }
         }
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity)

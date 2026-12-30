@@ -35,6 +35,8 @@ import UIKit
         static let showScrollIndicator = "cr_showSI"
         static let prefetchingEnabled = "comic_prefetchingEnabled"
         static let pageTurn = "cr_pageType"
+        static let spreadMode = "comic.spreadMode"
+        static let upscaleMode = "comic.upscale.mode"
         static let reversePageTurnDirection = "comic.pageTurn.reverseDirection"
         static let comicBackground = "comic.background"
     }
@@ -81,6 +83,9 @@ import UIKit
 
     /// 翻页方式（参考漫画阅读页底栏「翻页」菜单）。
     @Published var pageTurn: ComicPageTurnMode { didSet { defaults.set(pageTurn.rawValue, forKey: Key.pageTurn) } }
+    @Published var spreadMode: ComicSpreadMode { didSet { defaults.set(spreadMode.rawValue, forKey: Key.spreadMode) } }
+    /// 快速超分：默认关闭。模型未打进包时阅读器不显示入口，读取到 fast 也按普通图处理。
+    @Published var upscaleMode: ComicUpscaleMode { didSet { defaults.set(upscaleMode.rawValue, forKey: Key.upscaleMode) } }
 
     /// 反转翻页方向：对平移与卡片生效，开启后下一页从左侧进入。
     @Published var reversePageTurnDirection: Bool {
@@ -127,8 +132,38 @@ import UIKit
             defaults.set(comicBackground.rawValue, forKey: Key.comicBackground)
         }
         self.pageTurn = pageTurnPreference.mode
+        self.spreadMode = defaults.string(forKey: Key.spreadMode).flatMap(ComicSpreadMode.init(rawValue:)) ?? .single
+        self.upscaleMode = defaults.string(forKey: Key.upscaleMode).flatMap(ComicUpscaleMode.init(rawValue:)) ?? .off
         self.reversePageTurnDirection = pageTurnPreference.reversesDirection
         self.comicBackground = comicBackground
+    }
+}
+
+struct ComicUpscalePicker: View {
+    @Binding var selection: ComicUpscaleMode
+
+    var body: some View {
+        AppSegmentedControl(
+            options: ComicUpscaleMode.allCases.map { (value: $0, title: $0.title) },
+            selection: $selection,
+            accessibilityIdentifier: "comic.upscale.mode"
+        )
+        .padding(.horizontal, AppSpacing.large)
+        .padding(.vertical, 8)
+    }
+}
+
+struct ComicSpreadPicker: View {
+    @Binding var selection: ComicSpreadMode
+
+    var body: some View {
+        AppSegmentedControl(
+            options: ComicSpreadMode.allCases.map { (value: $0, title: $0.title) },
+            selection: $selection,
+            accessibilityIdentifier: "comic.spreadMode"
+        )
+        .padding(.horizontal, AppSpacing.large)
+        .padding(.vertical, 8)
     }
 }
 

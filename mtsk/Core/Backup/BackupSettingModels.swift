@@ -106,6 +106,8 @@ enum AppSettingRegistry {
     private static let discoverModes: Set<String> = ["followTheme", "list", "curated"]
     private static let resumeCardModes: Set<String> = ["followTheme", "show", "hide"]
     private static let appearanceModes: Set<String> = ["system", "day", "night"]
+    private static let comicSpreadModes: Set<String> = ["single", "auto", "dual"]
+    private static let comicUpscaleModes: Set<String> = ["off", "fast"]
     private static let localBackupItemRawValues: Set<String> = Set(LocalBackupItemID.allCases.map(\.rawValue))
 
     static let all: [AppSettingDescriptor] = [
@@ -205,6 +207,8 @@ enum AppSettingRegistry {
         .init("app.appearance", .string, owner: .comicAndAppearanceSettings, rule: .allowedStrings(appearanceModes)),
         .init("app.haptics.enabled", .bool, owner: .comicAndAppearanceSettings),
         .init("cr_pageType", .string, owner: .comicAndAppearanceSettings),
+        .init("comic.spreadMode", .string, owner: .comicAndAppearanceSettings, rule: .allowedStrings(comicSpreadModes)),
+        .init("comic.upscale.mode", .string, owner: .comicAndAppearanceSettings, rule: .allowedStrings(comicUpscaleModes)),
         .init("comic.pageTurn.reverseDirection", .bool, owner: .comicAndAppearanceSettings),
         .init("comic.background", .string, owner: .comicAndAppearanceSettings),
         .init("comic_prefetchingEnabled", .bool, owner: .comicAndAppearanceSettings),

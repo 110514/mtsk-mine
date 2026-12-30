@@ -237,6 +237,8 @@ final class ComicReaderViewModel: ObservableObject {
     private var pendingNavigation: (id: UUID, chapterIndex: Int)?
     /// 已测量的页显示尺寸（pageID → size），滚动容器据此定行高。
     private var measuredSizes: [String: CGSize] = [:]
+    /// 分页模式最近一次真正出图的源页位置；程序化跳转在图片显示前不提交。
+    private var confirmedPageLocator: ComicReaderLocator?
     /// 显式刷新同章时的代次（即使正文 revision/页数未变，也能强制引擎重建并重拉图片）。
     private var chapterRefreshGenerations: [Int: Int] = [:]
     private var displayPreheatTask: (chapter: Int, page: Int, id: UUID, task: Task<Void, Never>)?
@@ -284,6 +286,7 @@ final class ComicReaderViewModel: ObservableObject {
             lastReadAt: confirmedTime,
             source: .actualReading
         )
+        confirmedPageLocator = makeLocator(chapterIndex: chapterIndex, pageIndex: pageIndex, progressInPage: 0)
         if !wasConfirmed {
             publishProgress()
         }
@@ -316,6 +319,8 @@ final class ComicReaderViewModel: ObservableObject {
     }
 
     var isPrefetchingEnabled: Bool { settings.prefetchingEnabled }
+    /// 快速超分开关的只读镜像；写入在 ComicReaderSettings，引擎按页决定是否增强。
+    var upscalingMode: ComicUpscaleMode { settings.upscaleMode }
 
     func refreshGeneration(for chapterIndex: Int) -> Int {
         chapterRefreshGenerations[chapterIndex] ?? 0
@@ -651,6 +656,11 @@ final class ComicReaderViewModel: ObservableObject {
         if pageChanged { currentPageIndex = visiblePage }
         let visibleProgress = min(max(progressInPage, 0), 1)
         if self.progressInPage != visibleProgress { self.progressInPage = visibleProgress }
+        // 分页引擎只在锚点图真正显示后上报；记下这一页，供 publishProgress 放行。
+        if mode != .scroll {
+            confirmedPageLocator = makeLocator(chapterIndex: chapterIndex, pageIndex: visiblePage,
+                                               progressInPage: visibleProgress)
+        }
         // 只有真正进入新章节内容区才推进章节（预加载不算进度，见 PR-4 交互）。
         if chapterChanged {
             updateScrollBuffer(around: chapterIndex, reset: mode != .scroll)
@@ -897,6 +907,8 @@ final class ComicReaderViewModel: ObservableObject {
     }
 
     /// 记录实测显示尺寸（容器图片加载完成后回调），供行高计算。
+    func measuredSize(forPageID pageID: String) -> CGSize? { measuredSizes[pageID] }
+
     func noteMeasuredSize(_ size: CGSize, forPageID pageID: String) {
         guard size.width > 0, size.height > 0 else { return }
         measuredSizes[pageID] = size
@@ -1054,21 +1066,37 @@ final class ComicReaderViewModel: ObservableObject {
     }
 
     private func publishProgress() {
+        // 分页模式：只有已确认出图的源页才能写入；目录跳转、换章和刷新在图片到达前不抢占位置。
+        if mode != .scroll {
+            guard let confirmed = confirmedPageLocator,
+                  confirmed.chapterIndex == currentChapterIndex,
+                  confirmed.pageIndex == currentPageIndex else { return }
+        }
         guard let locator = currentLocator() else { return }
         onProgressUpdate?(locator)
     }
 
     /// 当前阅读位置快照（清单未就绪时为 nil）。
     func currentLocator() -> ComicReaderLocator? {
-        guard let manifest = currentManifest else { return nil }
+        makeLocator(chapterIndex: currentChapterIndex, pageIndex: currentPageIndex, progressInPage: progressInPage)
+    }
+
+    /// 保存与加书架使用的位置：分页模式取最近真正出图的一页，避免未显示的跳转目标覆盖进度。
+    func locatorForSave() -> ComicReaderLocator? {
+        if mode != .scroll, let confirmedPageLocator { return confirmedPageLocator }
+        return currentLocator()
+    }
+
+    private func makeLocator(chapterIndex: Int, pageIndex: Int, progressInPage: Float) -> ComicReaderLocator? {
+        guard let manifest = manifests[chapterIndex] else { return nil }
         return ComicReaderLocator(
             bookID: manifest.bookID,
             sourceID: manifest.sourceID,
             chapterID: manifest.chapterID,
             chapterURL: manifest.chapterURL,
             chapterTitle: manifest.title,
-            chapterIndex: currentChapterIndex,
-            pageIndex: min(currentPageIndex, max(manifest.pages.count - 1, 0)),
+            chapterIndex: chapterIndex,
+            pageIndex: min(max(pageIndex, 0), max(manifest.pages.count - 1, 0)),
             pageCount: manifest.pages.count,
             progressInPage: progressInPage,
             mode: mode.rawValue,
