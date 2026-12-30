@@ -12,11 +12,12 @@ import os
 import UIKit
 
 /// 会话与协调器共用的 Provider 工厂槽：装配层启动时注入环境后，播放与预取分支读取同一份。
+/// 未注入时按 fail-closed 处理：直接暴露配置遗漏，不静默回落到默认环境。
 final class ReadAloudTTSProviderFactoryBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var factory: (TTSProviderProfile) -> any TTSProvider
+    private var factory: ((TTSProviderProfile) -> any TTSProvider)?
 
-    init(_ factory: @escaping (TTSProviderProfile) -> any TTSProvider) {
+    init(_ factory: ((TTSProviderProfile) -> any TTSProvider)? = nil) {
         self.factory = factory
     }
 
@@ -24,6 +25,9 @@ final class ReadAloudTTSProviderFactoryBox: @unchecked Sendable {
         lock.lock()
         let current = factory
         lock.unlock()
+        guard let current else {
+            preconditionFailure("ReadAloudTTSProviderFactoryBox 尚未注入环境：启动时须调用 configureReadAloudSession(_:)，测试须显式注入 providerFactory")
+        }
         return current(profile)
     }
 
@@ -956,7 +960,7 @@ final class ReadAloudSessionStore: ObservableObject {
         directorFeatureFlagProvider: @escaping @Sendable () -> SpeechDirectorFeatureFlag.Configuration = {
             SpeechDirectorFeatureFlag.current()
         },
-        providerFactory: @escaping (TTSProviderProfile) -> any TTSProvider = { TTSProviderFactory.makeProvider(for: $0) },
+        providerFactory: ((TTSProviderProfile) -> any TTSProvider)? = nil,
         officialServiceConfiguredProvider: (@Sendable () -> Bool)? = nil,
         profilesProvider: @escaping @MainActor () -> [TTSProviderProfile] = { TTSProfileStore.shared.profiles },
         secureStore: any SecureCredentialStoring = KeychainCredentialStore.shared,
