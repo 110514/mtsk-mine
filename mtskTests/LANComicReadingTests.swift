@@ -130,10 +130,11 @@ struct LANComicReadingTests {
         #expect(storedLocator?.chapterIndex == 3)
         #expect(storedLocator?.pageIndex == 1)
 
-        // 用最新版本提交：成功且两表协同更新。
+        // 用最新版本提交：成功且两表协同更新（既有文字 locator 字段保持不被漫画页码覆盖）。
+        let generalBefore = try await progress.fetch(bookID: bookID)
         let freshRevision = LANComicReading.revision(
             locator: try await comicProgress.fetch(bookID: bookID),
-            general: try await progress.fetch(bookID: bookID)
+            general: generalBefore
         )
         let webLocator = makeLocator(chapterIndex: 4, pageIndex: 6, fraction: 0.9, updatedAt: Date(), bookID: bookID)
         let outcome = try await LANComicReading.saveProgress(
@@ -145,7 +146,11 @@ struct LANComicReadingTests {
         let generalAfter = try await progress.fetch(bookID: bookID)
         #expect(generalAfter?.offset == 6)
         #expect(generalAfter?.chapterURL == webLocator.chapterURL)
-        #expect(generalAfter?.locator == nil)
+        #expect(generalAfter?.locator?.sourceID == generalBefore?.locator?.sourceID)
+        #expect(generalAfter?.locator?.chapterID == generalBefore?.locator?.chapterID)
+        #expect(generalAfter?.locator?.textOffset == generalBefore?.locator?.textOffset)
+        #expect(generalAfter?.locator?.scrollOffset == generalBefore?.locator?.scrollOffset)
+        #expect(generalAfter?.locator?.pageIndex == generalBefore?.locator?.pageIndex)
         #expect(outcome.revision == LANComicReading.revision(locator: after, general: generalAfter))
 
         // 重放旧版本：拒绝。
@@ -171,6 +176,71 @@ struct LANComicReadingTests {
         } catch let error as LANReadingError {
             #expect(error == .missing)
         }
+    }
+
+    /// 网页保存在线漫画进度时，若通用书架行已存在非默认文字定位，必须完整保留原有文字 locator 字段不被漫画页码覆盖。
+    @Test func comicConditionalSavePreservesExistingTextLocator() async throws {
+        let database = Database(filename: "lan-comic-text-locator-\(UUID().uuidString).sqlite")
+        let progress = SQLiteProgressRepository(database: database)
+        let comicProgress = SQLiteComicReadingProgressRepository(database: database)
+        let bookID = "https://example.com/comic/2"
+        let seededAt = Date(timeIntervalSince1970: 4_000)
+        let textLocator = ReaderLocator(
+            bookID: bookID,
+            sourceID: "text-src",
+            chapterID: "text-ch-2",
+            chapterURL: "https://example.com/ch1",
+            chapterTitle: "第一章",
+            chapterIndex: 2,
+            paragraphIndex: 7,
+            textOffset: 314,
+            scrollOffset: 128.5,
+            pageIndex: 4,
+            totalPages: 20,
+            progressPercent: 0.25,
+            fontSize: 18,
+            lineHeight: 28,
+            screenSize: ReaderScreenSize(width: 390, height: 844),
+            readingMode: .verticalScroll,
+            updatedAt: seededAt
+        )
+
+        try await progress.saveReplacingNewer(makeGeneral(
+            bookID: bookID, chapterURL: "https://example.com/ch1", chapterTitle: "第一章",
+            offset: 4, updatedAt: seededAt, locator: textLocator
+        ))
+        try await comicProgress.save(makeLocator(chapterIndex: 0, pageIndex: 2, fraction: 0.5, updatedAt: seededAt, bookID: bookID))
+
+        let expectedRevision = LANComicReading.revision(
+            locator: try await comicProgress.fetch(bookID: bookID),
+            general: try await progress.fetch(bookID: bookID)
+        )
+        let webLocator = makeLocator(chapterIndex: 4, pageIndex: 6, fraction: 0.9, updatedAt: Date(), bookID: bookID)
+        let outcome = try await LANComicReading.saveProgress(
+            using: comicProgress, locator: webLocator, expectedRevision: expectedRevision
+        )
+
+        let after = try await comicProgress.fetch(bookID: bookID)
+        #expect(after?.chapterIndex == 4)
+        #expect(after?.pageIndex == 6)
+        let generalAfter = try await progress.fetch(bookID: bookID)
+        #expect(generalAfter?.offset == 6)
+        #expect(generalAfter?.chapterURL == webLocator.chapterURL)
+        let preservedLocator = try #require(generalAfter?.locator)
+        #expect(preservedLocator.sourceID == textLocator.sourceID)
+        #expect(preservedLocator.chapterID == textLocator.chapterID)
+        #expect(preservedLocator.chapterIndex == textLocator.chapterIndex)
+        #expect(preservedLocator.paragraphIndex == textLocator.paragraphIndex)
+        #expect(preservedLocator.textOffset == textLocator.textOffset)
+        #expect(preservedLocator.scrollOffset == textLocator.scrollOffset)
+        #expect(preservedLocator.pageIndex == textLocator.pageIndex)
+        #expect(preservedLocator.totalPages == textLocator.totalPages)
+        #expect(preservedLocator.progressPercent == textLocator.progressPercent)
+        #expect(preservedLocator.fontSize == textLocator.fontSize)
+        #expect(preservedLocator.lineHeight == textLocator.lineHeight)
+        #expect(preservedLocator.screenSize == textLocator.screenSize)
+        #expect(preservedLocator.readingMode == textLocator.readingMode)
+        #expect(outcome.revision == LANComicReading.revision(locator: after, general: generalAfter))
     }
 
     /// 漫画路由的网络边界：图片走 GET 白名单，进度等 JSON 路由仍须同源 POST 校验。
@@ -215,7 +285,8 @@ private func makeGeneral(
     chapterURL: String,
     chapterTitle: String,
     offset: Double,
-    updatedAt: Date
+    updatedAt: Date,
+    locator: ReaderLocator? = nil
 ) -> ReadingProgressEntry {
     ReadingProgressEntry(
         bookID: bookID,
@@ -228,7 +299,7 @@ private func makeGeneral(
         offset: offset,
         createdAt: updatedAt,
         updatedAt: updatedAt,
-        locator: nil,
+        locator: locator,
         isInBookshelf: true
     )
 }
