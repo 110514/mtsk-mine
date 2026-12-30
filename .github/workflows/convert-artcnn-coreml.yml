@@ -4,9 +4,15 @@ name: Convert ArtCNN to Core ML
 # 产物：.mlpackage、ONNX 副本、metadata.json、checksums.sha256 和合成样例输出。
 # ArtCNN 为 MIT 许可；再分发时保留上游 URL、tag 和校验和。
 
-run-name: Convert ${{ inputs.model }} · ${{ inputs.tag }} · ${{ inputs.ref || github.ref_name }}
+run-name: Convert ${{ inputs.model || 'ArtCNN_C4F32' }} · ${{ inputs.tag || 'v1.6.2' }} · ${{ inputs.ref || github.ref_name }}
 
 on:
+  push:
+    branches:
+      - ci/artcnn-convert
+    paths:
+      - '.github/workflows/convert-artcnn-coreml.yml'
+      - 'tools/artcnn_to_coreml.py'
   workflow_dispatch:
     inputs:
       ref:
@@ -40,13 +46,18 @@ permissions:
   contents: read
 
 concurrency:
-  group: convert-artcnn-${{ inputs.model }}-${{ inputs.tag }}-${{ inputs.tile }}-${{ inputs.precision }}
+  group: convert-artcnn-${{ inputs.model || 'ArtCNN_C4F32' }}-${{ inputs.tag || 'v1.6.2' }}-${{ inputs.tile || '256' }}-${{ inputs.precision || 'fp16' }}
   cancel-in-progress: false
 
 jobs:
   convert:
     runs-on: macos-26
     timeout-minutes: 30
+    env:
+      MODEL: ${{ inputs.model || 'ArtCNN_C4F32' }}
+      TAG: ${{ inputs.tag || 'v1.6.2' }}
+      TILE: ${{ inputs.tile || '256' }}
+      PRECISION: ${{ inputs.precision || 'fp16' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -66,10 +77,6 @@ jobs:
           python-version: '3.11'
 
       - name: Validate inputs
-        env:
-          MODEL: ${{ inputs.model }}
-          TAG: ${{ inputs.tag }}
-          TILE: ${{ inputs.tile }}
         run: |
           set -euo pipefail
           case "$MODEL" in
@@ -91,9 +98,6 @@ jobs:
           python -c "import coremltools, onnx, onnxruntime, numpy, PIL; print('coremltools', coremltools.__version__)"
 
       - name: Download ArtCNN ONNX
-        env:
-          MODEL: ${{ inputs.model }}
-          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p artifacts/onnx
@@ -104,11 +108,6 @@ jobs:
           shasum -a 256 "artifacts/onnx/${MODEL}.onnx"
 
       - name: Convert to Core ML
-        env:
-          MODEL: ${{ inputs.model }}
-          TAG: ${{ inputs.tag }}
-          TILE: ${{ inputs.tile }}
-          PRECISION: ${{ inputs.precision }}
         run: |
           set -euo pipefail
           python tools/artcnn_to_coreml.py \
@@ -132,7 +131,7 @@ jobs:
       - name: Upload Core ML artifact
         uses: actions/upload-artifact@v6
         with:
-          name: artcnn-coreml-${{ inputs.model }}-tile${{ inputs.tile }}-${{ inputs.precision }}
+          name: artcnn-coreml-${{ env.MODEL }}-tile${{ env.TILE }}-${{ env.PRECISION }}
           path: artifacts/coreml/
           if-no-files-found: error
           retention-days: 30
