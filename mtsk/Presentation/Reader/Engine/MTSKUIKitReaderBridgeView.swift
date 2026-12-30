@@ -22,7 +22,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
     let mediaHTML: String
     let contentTitle: String
     let onInlineAction: ((String, String, String, String) -> Void)?
-    let paragraphLayer: ReaderParagraphLayer?
+    let paragraphLayers: [String: ReaderParagraphLayer]
     let inlineMediaViewFactory: ReaderInlineMediaViewFactory?
     let chapterWindow: ((Int) -> ReaderChapterWindow)?
     let adjacentCandidates: [ReaderAdjacentChapterPageCandidate]
@@ -151,7 +151,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         mediaHTML: String = "",
         contentTitle: String = "",
         onInlineAction: ((String, String, String, String) -> Void)? = nil,
-        paragraphLayer: ReaderParagraphLayer? = nil,
+        paragraphLayers: [String: ReaderParagraphLayer] = [:],
         inlineMediaViewFactory: ReaderInlineMediaViewFactory? = nil,
         backgroundTheme: ReaderThemeOption? = nil,
         viewportInsets: UIEdgeInsets? = nil,
@@ -182,7 +182,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         self.mediaHTML = mediaHTML
         self.contentTitle = contentTitle
         self.onInlineAction = onInlineAction
-        self.paragraphLayer = paragraphLayer
+        self.paragraphLayers = paragraphLayers
         self.inlineMediaViewFactory = inlineMediaViewFactory
         self.backgroundTheme = backgroundTheme
         self.chapterWindow = chapterWindow
@@ -507,7 +507,7 @@ struct MTSKUIKitReaderBridgeView: UIViewControllerRepresentable {
         host.defersAdjacentPagination = defersAdjacentPagination
         host.backgroundTheme = backgroundTheme
         host.onInlineAction = onInlineAction
-        host.paragraphLayer = paragraphLayer
+        host.paragraphLayers = paragraphLayers
         host.inlineMediaViewFactory = inlineMediaViewFactory
         host.turnPageType = turnPageType
         host.fontSize = fontSize

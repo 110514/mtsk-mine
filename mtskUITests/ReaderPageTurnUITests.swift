@@ -301,6 +301,27 @@ final class ReaderPageTurnUITests: XCTestCase {
         XCTAssertFalse(bubble.exists && bubble.isHittable)
     }
 
+    /// 回归：段评不能只在刚打开的那一章有。连续翻页进第二章后，
+    /// 气泡仍要出现，点开看到的摘录应是第二章正文。
+    func testXBSParagraphReviewAfterCrossingChapter() throws {
+        var last = try openReader(mode: 0, reduced: false, longChapters: false, paragraphs: true)
+        let bubble = app.buttons["reader.paragraph.0"].firstMatch
+        XCTAssertTrue(bubble.waitForExistence(timeout: 12))
+        for index in 1..<last.count {
+            try drag()
+            last = try waitForPage(chapter: 0, index: index)
+        }
+        try drag()
+        let second = try waitForPage(chapter: 1, index: 0, timeout: 15)
+        XCTAssertTrue(second.text.contains("第二章正文"))
+        XCTAssertTrue(bubble.waitForExistence(timeout: 12))
+        XCTAssertTrue(bubble.isHittable)
+        bubble.tap()
+        XCTAssertTrue(app.navigationBars["段评"].waitForExistence(timeout: 8))
+        let excerpt = app.descendants(matching: .any)["paragraph.excerpt"].firstMatch
+        XCTAssertTrue(excerpt.label.contains("第二章正文"))
+    }
+
     func testXBSParagraphReviewWhileScrolling() throws {
         try enterReader(mode: 3, reduced: false, follows: true, tapAnimation: true, longChapters: true, paragraphs: true)
         let bubble = app.buttons["reader.paragraph.0"].firstMatch

@@ -213,11 +213,11 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
         let sourceID: String
     }
 
-    var paragraphLayer: ReaderParagraphLayer? {
+    var paragraphLayers: [String: ReaderParagraphLayer] = [:] {
         didSet {
-            guard oldValue !== paragraphLayer else { return }
-            pageContainer?.paragraphLayer = paragraphLayer
-            scrollContainer?.paragraphLayer = paragraphLayer
+            guard oldValue != paragraphLayers else { return }
+            pageContainer?.paragraphLayers = paragraphLayers
+            scrollContainer?.paragraphLayers = paragraphLayers
         }
     }
 
@@ -988,7 +988,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
             scroll.titleStyle = titleStyle
             scroll.isChromeVisible = isChromeVisible
             scroll.pageInfoVisibility = pageInfoVisibility
-            scroll.paragraphLayer = paragraphLayer
+            scroll.paragraphLayers = paragraphLayers
             scroll.annotationProvider = { [weak self] chapter, slice in
                 self?.slicedAnnotations(
                     chapterID: chapter.chapterID,
@@ -1034,7 +1034,7 @@ public final class MTSKReaderEngineHostViewController: UIViewController, MTSKRea
             page.pageInfoSnapshot = pageInfoSnapshot
             page.totalChapterCount = totalChapterCount
             page.bookTitle = bookTitle
-            page.paragraphLayer = paragraphLayer
+            page.paragraphLayers = paragraphLayers
             page.annotationProvider = { [weak self] model in
                 guard let self else { return ([], []) }
                 let left = self.slicedAnnotations(
