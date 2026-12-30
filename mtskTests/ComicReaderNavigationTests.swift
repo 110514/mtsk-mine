@@ -466,7 +466,8 @@ final class ComicReaderNavigationTests: XCTestCase {
         XCTAssertEqual(finishController.statusText, finishReport.message)
         XCTAssertNil(finishController.state.detailText)
 
-        let lateFinishDetail = try XCTUnwrap(await finishBox.callback())
+        let lateFinishDetailCallback = await finishBox.callback()
+        let lateFinishDetail = try XCTUnwrap(lateFinishDetailCallback)
         lateFinishDetail("第 1 话", 2, 5)
         await Task.yield()
         try? await Task.sleep(nanoseconds: 40_000_000)
@@ -502,7 +503,8 @@ final class ComicReaderNavigationTests: XCTestCase {
         XCTAssertEqual(cancelController.statusText, cancelReport.message)
         XCTAssertNil(cancelController.state.detailText)
 
-        let lateCancelDetail = try XCTUnwrap(await cancelBox.callback())
+        let lateCancelDetailCallback = await cancelBox.callback()
+        let lateCancelDetail = try XCTUnwrap(lateCancelDetailCallback)
         lateCancelDetail("第 1 话", 1, 5)
         await Task.yield()
         try? await Task.sleep(nanoseconds: 40_000_000)
