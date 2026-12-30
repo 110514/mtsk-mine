@@ -2118,7 +2118,8 @@ final class ReaderGlobalAppearanceTests: XCTestCase {
         let bookID = ReaderBookAppearanceScope.onlineBookID("book-sync-open")
         let setupStore = ReaderPreferencesStore(defaults: defaults, premiumGate: nil)
         setupStore.bindBookAppearance(to: ReaderBookAppearanceScope(bookID: bookID, systemIsDark: false))
-        var draft = try XCTUnwrap(try await setupStore.editBookAppearance(using: library))
+        let initialDraft = try await setupStore.editBookAppearance(using: library)
+        var draft = try XCTUnwrap(initialDraft)
         draft.bookProfile.enabled = true
         draft.bookProfile.mode = .night
         try await setupStore.saveBookAppearance(draft)
