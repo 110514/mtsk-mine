@@ -140,10 +140,19 @@ final class ScriptWorkerAndVerificationCoordinatorTests: XCTestCase {
 
         // 同源并发：合并等待同一窗口，验证完成后共享结果。
         let coalescedTask = Task.detached(priority: .userInitiated) {
-            coordinator.verifySynchronously(sourceARequest2, timeout: 5, present: presenter)
+            // 首次取消检查在分配角色前。等同源请求进入会话等待后才允许弹窗结束。
+            var preflight = true
+            return coordinator.verifySynchronously(
+                sourceARequest2,
+                timeout: 5,
+                isCancelled: {
+                    if !preflight { releasePresenter.signal() }
+                    preflight = false
+                    return false
+                },
+                present: presenter
+            )
         }
-
-        releasePresenter.signal()
 
         let leaderResult = await leaderTask.value
         let coalescedResult = await coalescedTask.value
@@ -272,8 +281,7 @@ final class ScriptWorkerAndVerificationCoordinatorTests: XCTestCase {
         let coordinator = SourceBrowserVerificationCoordinator()
         let presenterEntered = DispatchSemaphore(value: 0)
         let allowDismissFinish = DispatchSemaphore(value: 0)
-        let cancelFlagLock = NSLock()
-        var leaderCancelled = false
+        let cancellation = ScriptExecutionCancellation()
 
         let presenter: @MainActor (SourceBrowserVerificationRequest) async -> SourceBrowserVerificationOutcome = { _ in
             presenterEntered.signal()
@@ -309,19 +317,13 @@ final class ScriptWorkerAndVerificationCoordinatorTests: XCTestCase {
             coordinator.verifySynchronously(
                 requestA,
                 timeout: 5,
-                isCancelled: {
-                    cancelFlagLock.lock()
-                    defer { cancelFlagLock.unlock() }
-                    return leaderCancelled
-                },
+                isCancelled: { cancellation.isCancelled },
                 present: presenter
             )
         }
 
         XCTAssertEqual(presenterEntered.wait(timeout: .now() + .seconds(2)), .success)
-        cancelFlagLock.lock()
-        leaderCancelled = true
-        cancelFlagLock.unlock()
+        cancellation.cancel()
 
         let leaderOutcome = await leaderTask.value
         XCTAssertEqual(leaderOutcome, .cancelled)
