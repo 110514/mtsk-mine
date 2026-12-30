@@ -262,6 +262,7 @@ final class ReaderCatalogReadableNavigationTests: XCTestCase {
 
     @MainActor
     func testCatalogReconciliationRetainsPrefetchedSlotsWhenBookURLChanges() async {
+        let bookURL = "https://example.com/book/123"
         let initialChapters = [
             ChapterItem(sourceID: "src-1", title: "第1章", url: "https://example.com/ch/0", detailUrl: bookURL, bookUrl: nil, index: 0),
             ChapterItem(sourceID: "src-1", title: "第2章", url: "https://example.com/ch/1", detailUrl: bookURL, bookUrl: nil, index: 1)
