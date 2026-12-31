@@ -452,6 +452,8 @@ final class ReadAloudSessionStore: ObservableObject {
     private let uptimeProvider: () -> TimeInterval
     private let wallClockProvider: () -> Date
     private let timerScheduler: (TimeInterval, @escaping @MainActor () -> Void) -> ReadAloudTimerHandle
+    /// 续播保存 debounce 的等待闭包（默认 `Task.sleep`；测试可注入手动放行的等待）。
+    private let resumeSaveSleep: @Sendable (TimeInterval) async -> Void
     private let providerFactoryBox: ReadAloudTTSProviderFactoryBox
     private var providerFactory: (TTSProviderProfile) -> any TTSProvider {
         { [providerFactoryBox] profile in providerFactoryBox.makeProvider(for: profile) }
@@ -733,7 +735,7 @@ final class ReadAloudSessionStore: ObservableObject {
         for flight in flights {
             await flight.task.value
         }
-        await resumeWriteChain?.value
+        await waitForResumeWrites()
         readAloudProgressRepository = nil
         promoteToBookshelfHandler = nil
         readAloudBookID = nil
@@ -757,6 +759,8 @@ final class ReadAloudSessionStore: ObservableObject {
     /// Read-only live position for the reader's start-position choice. No database write or playback change.
     var currentResumeProgress: ReadAloudProgressEntry? { makeResumeEntry() }
 
+    /// 1）快照：位置有效性的唯一判定入口。无书 / 已删（墓碑）/ 位置失效 / 无内容 → nil；
+    /// 所有写入路径都只能从本方法产出的有效快照出发，失效位置不会再生成快照。
     private func makeResumeEntry() -> ReadAloudProgressEntry? {
         assert(Thread.isMainThread, "ReadAloudSessionStore resume state must be accessed on the main thread")
         guard let bookID = readAloudBookID, !bookID.isEmpty else { return nil }
@@ -780,7 +784,7 @@ final class ReadAloudSessionStore: ObservableObject {
         )
     }
 
-    /// 串行链入队：按提交顺序执行写入。写入失败记录诊断（不静默吞错）。
+    /// 2）排队：串行链入队的唯一入口，按提交顺序执行写入。写入失败记录诊断（不静默吞错）。
     private func enqueueResumeWrite(_ work: @escaping @Sendable () async throws -> Void) {
         resumeWriteChain = chainedResumeWrite(after: resumeWriteChain, work: work)
     }
@@ -805,17 +809,10 @@ final class ReadAloudSessionStore: ObservableObject {
         resumeLogger.error("read-aloud progress save failed: \(error.localizedDescription, privacy: .public)")
     }
 
-    private func enqueueResumeSave(_ entry: ReadAloudProgressEntry) {
+    /// 排队保存一份已捕获的快照（纯入队：不等待、不回写状态）。
+    /// `reviving` 时在同一段写入里先清墓碑再存起点。
+    private func enqueueResumeSave(_ entry: ReadAloudProgressEntry, reviving: Bool = false) {
         guard let repository = readAloudProgressRepository else { return }
-        enqueueResumeWrite {
-            try await repository.save(entry)
-        }
-    }
-
-    /// 当前位置快照入队（调用时同步捕获，不等待链排空）。
-    private func enqueueCurrentResumeSave(reviving: Bool = false) {
-        guard let repository = readAloudProgressRepository,
-              let entry = makeResumeEntry() else { return }
         let bookID = entry.bookID
         enqueueResumeWrite {
             if reviving {
@@ -825,6 +822,19 @@ final class ReadAloudSessionStore: ObservableObject {
             }
             try await repository.save(entry)
         }
+    }
+
+    /// 一次事件只捕获一次快照：按事件条件排队听书保存，再按条件排队阅读进度同步
+    /// （同一条串行链，保存恒排在同步之前）。返回本次快照，供日志与诊断使用。
+    @discardableResult
+    private func recordResumeSnapshot(
+        syncingReadingProgress: Bool,
+        reviving: Bool = false
+    ) -> ReadAloudProgressEntry? {
+        guard let entry = makeResumeEntry() else { return nil }
+        enqueueResumeSave(entry, reviving: reviving)
+        if syncingReadingProgress { enqueueReadingProgressSync(entry) }
+        return entry
     }
 
     /// Cue 变化后 debounce 1.5s 落盘，且基于单调时钟最多间隔 `maxReadAloudSaveInterval`
@@ -853,7 +863,7 @@ final class ReadAloudSessionStore: ObservableObject {
         resumeSaveTask?.cancel()
         resumeSaveTask = Task { [weak self] in
             guard let self else { return }
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            await self.resumeSaveSleep(Self.resumeSaveDebounceInterval)
             guard !Task.isCancelled else { return }
             await self.flushReadAloudProgress()
         }
@@ -867,7 +877,7 @@ final class ReadAloudSessionStore: ObservableObject {
         if let entry = makeResumeEntry() {
             lastReadAloudSaveEnqueuedUptime = uptimeProvider()
             if let repository = readAloudProgressRepository {
-                resumeWriteChain = chainedResumeWrite(after: resumeWriteChain) { [weak self] in
+                enqueueResumeWrite { [weak self] in
                     try await repository.save(entry)
                     await MainActor.run {
                         self?.lastReadAloudSaveSuccessUptime = self?.uptimeProvider()
@@ -879,6 +889,11 @@ final class ReadAloudSessionStore: ObservableObject {
                 enqueueReadingProgressSync(entry)
             }
         }
+        await waitForResumeWrites()
+    }
+
+    /// 3）等待完成：等待调用时已入队的整条写入链排空。本身不捕获快照、不新增任何写入。
+    private func waitForResumeWrites() async {
         let tail = resumeWriteChain
         await tail?.value
     }
@@ -896,7 +911,7 @@ final class ReadAloudSessionStore: ObservableObject {
         retiredResumeBookIDs.remove(bookID)
         // 首存快照当下同步捕获并入队，不等待 promote（P1）：
         // 迟到的 promote 完成后不得再从可变 Session 取值覆盖正确位置。
-        enqueueCurrentResumeSave(reviving: true)
+        recordResumeSnapshot(syncingReadingProgress: false, reviving: true)
         guard let context = readAloudContext,
               let handler = promoteToBookshelfHandler else { return }
         // 入书架任务按书跟踪：删除时 abandon 等待在途任务完成后再删，删除恒胜出。
@@ -945,7 +960,7 @@ final class ReadAloudSessionStore: ObservableObject {
         for flight in flights {
             await flight.task.value
         }
-        await resumeWriteChain?.value
+        await waitForResumeWrites()
     }
 
     // MARK: - Async Generation Guard (PR-A)
@@ -980,6 +995,7 @@ final class ReadAloudSessionStore: ObservableObject {
         uptimeProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         wallClockProvider: @escaping () -> Date = { Date() },
         timerScheduler: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> ReadAloudTimerHandle = ReadAloudSessionStore.liveTimerScheduler,
+        resumeSaveSleep: @escaping @Sendable (TimeInterval) async -> Void = ReadAloudSessionStore.liveResumeSaveSleep,
         directorFeatureFlagProvider: @escaping @Sendable () -> SpeechDirectorFeatureFlag.Configuration = {
             SpeechDirectorFeatureFlag.current()
         },
@@ -998,6 +1014,7 @@ final class ReadAloudSessionStore: ObservableObject {
         self.uptimeProvider = uptimeProvider
         self.wallClockProvider = wallClockProvider
         self.timerScheduler = timerScheduler
+        self.resumeSaveSleep = resumeSaveSleep
         self.officialServiceConfiguredProvider = resolvedOfficialConfigured
         self.profilesProvider = profilesProvider
         self.secureStore = secureStore
@@ -2152,9 +2169,8 @@ final class ReadAloudSessionStore: ObservableObject {
         // 快照必须在下面改写 bookID/内容之前同步捕获。
         if let oldBookID = readAloudBookID,
            oldBookID != context.bookID,
-           !segments.isEmpty,
-           let oldEntry = makeResumeEntry() {
-            enqueueResumeSave(oldEntry)
+           !segments.isEmpty {
+            recordResumeSnapshot(syncingReadingProgress: false)
         }
         prepareForNewSession(voiceProfile: voiceProfile, singleVoiceOnly: singleVoiceOnly)
         self.bookTitle = context.bookTitle
@@ -2452,11 +2468,9 @@ final class ReadAloudSessionStore: ObservableObject {
         setPhase(.paused)
         stopProgressTicker()
         updateNowPlaying()
-        // 暂停是同步用户动作：当下捕获快照入队（完成顺序由串行链保证）。
+        // 暂停是同步用户动作：当下捕获一次快照入队（完成顺序由串行链保证）。
         // 需要 durability 的后台路径用 flushReadAloudProgress（真等待）。
-        enqueueCurrentResumeSave()
-        let entry = makeResumeEntry()
-        if let entry { enqueueReadingProgressSync(entry) }
+        let entry = recordResumeSnapshot(syncingReadingProgress: true)
         logDiagnostic(
             "pause",
             detail: "phase=\(pausedPhase) wasPlaying=\(wasPlaying) seg=\(pausedSegment) offset=\(pausedOffset) sync=\(entry != nil)"
@@ -2635,11 +2649,7 @@ final class ReadAloudSessionStore: ObservableObject {
         let stoppedPhase = phaseLabel(phase)
         let stoppedSegment = currentSegmentIndex
         let stoppedOffset = currentCue?.sourceUTF16Range.location ?? 0
-        let entry = makeResumeEntry()
-        if let entry {
-            enqueueResumeSave(entry)
-            if wasPlaying { enqueueReadingProgressSync(entry) }
-        }
+        let entry = recordResumeSnapshot(syncingReadingProgress: wasPlaying)
         logDiagnostic(
             "stop",
             detail: "phase=\(stoppedPhase) wasPlaying=\(wasPlaying) seg=\(stoppedSegment) offset=\(stoppedOffset) saved=\(entry != nil) sync=\(wasPlaying && entry != nil)"
@@ -2811,7 +2821,7 @@ final class ReadAloudSessionStore: ObservableObject {
     /// 跳到指定章节（目录点选）：经 source 独立加载，不碰阅读器状态。
     func jumpToChapter(index: Int) {
         guard let source = chapterSource, !isChapterTransitioning else { return }
-        if let oldEntry = makeResumeEntry() { enqueueResumeSave(oldEntry) }
+        recordResumeSnapshot(syncingReadingProgress: false)
         let requestID = beginChapterTransitionRequest()
         chapterTransitionTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -2879,7 +2889,7 @@ final class ReadAloudSessionStore: ObservableObject {
             }
         }
         guard !isChapterTransitioning else { return }
-        if let oldEntry = makeResumeEntry() { enqueueResumeSave(oldEntry) }
+        recordResumeSnapshot(syncingReadingProgress: false)
         let source = chapterSource
         let baseIndex = currentChapterIndex
         let hasPrefetch = (direction == .next && nextChapterPrefetch?.afterIndex == baseIndex)
@@ -3421,6 +3431,14 @@ final class ReadAloudSessionStore: ObservableObject {
 
     nonisolated static func progressTickerInterval(forPlaybackRate rate: Float) -> TimeInterval {
         min(0.5, max(0.15, 0.45 / Double(max(rate, 1.0))))
+    }
+
+    /// 续播保存 debounce 间隔：Cue 变化后最多等这么久落盘一次。
+    nonisolated static let resumeSaveDebounceInterval: TimeInterval = 1.5
+
+    /// 默认 debounce 等待：与既有 `Task.sleep` 语义逐字等价（可取消；取消后由调用方检查 `Task.isCancelled`）。
+    nonisolated static func liveResumeSaveSleep(_ seconds: TimeInterval) async {
+        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
     }
 
     /// 默认定时器实现：与既有 `Timer.scheduledTimer` 语义逐字等价（主 run loop、重复、主线程回调）。
