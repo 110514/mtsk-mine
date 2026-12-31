@@ -645,7 +645,6 @@ final class ReadAloudSessionStore: ObservableObject {
 
     private var progressTicker: ReadAloudTimerHandle?
     private var sleepTimer: ReadAloudTimerHandle?
-    private var initialChapterIndex: Int = 0
 
     // MARK: - Resume Persistence (speech-resume)
 
@@ -2323,7 +2322,6 @@ final class ReadAloudSessionStore: ObservableObject {
         currentCue = nil
         resetContentState()
         currentChapterIndex = startChapterIndex
-        initialChapterIndex = startChapterIndex
         loadInitialChapterFromSource(
             index: startChapterIndex, startUTF16Offset: startUTF16Offset,
             resumeAnchor: resumeAnchor, resumeAnchorPrefix: resumeAnchorPrefix, resumeChapterLength: resumeChapterLength
@@ -2354,9 +2352,6 @@ final class ReadAloudSessionStore: ObservableObject {
         self.currentChapterSourceID = sourceID
         self.currentChapterID = chapterID
         self.currentChapterURL = chapterURL
-        if isNewBook {
-            self.initialChapterIndex = index
-        }
         self.errorMessage = nil
         self.chapterUTF16Length = (text as NSString).length
         self.systemSpeechRangeInUtterance = nil
