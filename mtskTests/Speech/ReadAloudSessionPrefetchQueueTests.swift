@@ -58,13 +58,14 @@ struct ReadAloudSessionPrefetchQueueTests {
         let gate: PremiumGate
         let provider: ControlledTTSProvider
         let profile: TTSProviderProfile
+        let chapters: [ReadAloudChapter]
         let source: ControlledChapterSource
         let session: ReadAloudSessionStore
 
         init(
             profile: TTSProviderProfile,
             provider: ControlledTTSProvider,
-            chapters: [ReadAloudChapter] = TTSRefactorFixtures.BookA.chapters
+            chapters: [ReadAloudChapter]
         ) throws {
             guard let temp = TTSRefactorFixtures.TemporaryUserDefaults(prefix: "tts-pr20-prefetch") else {
                 throw FixtureFailure()
@@ -88,6 +89,7 @@ struct ReadAloudSessionPrefetchQueueTests {
             self.gate = gate
             self.provider = provider
             self.profile = profile
+            self.chapters = chapters
             self.source = ControlledChapterSource(chapters: chapters)
             self.session = ReadAloudSessionStore(
                 playbackController: controller,
@@ -116,6 +118,23 @@ struct ReadAloudSessionPrefetchQueueTests {
         }
     }
 
+    // MARK: - 固定样例（逐句唯一短句，一句 = 一段）
+
+    private func makeWindowSentences(count: Int) -> [String] {
+        (1...count).map { "夜风穿过第\($0)扇窗棂。" }
+    }
+
+    private func makeChapter(index: Int, sentences: [String]) -> ReadAloudChapter {
+        ReadAloudChapter(
+            index: index,
+            title: "PR-20 第 \(index + 1) 章",
+            text: sentences.joined(),
+            sourceID: "pr20-source",
+            chapterID: "pr20-ch\(index)",
+            chapterURL: "pr20://chapter/\(index)"
+        )
+    }
+
     private func makeAudioProfile(voice: String = "fixture-voice-a") -> TTSProviderProfile {
         var profile = TTSProviderProfile.defaultOpenAI
         profile.name = "PR-20 音频语音"
@@ -130,7 +149,7 @@ struct ReadAloudSessionPrefetchQueueTests {
         voiceProfile: TTSProviderProfile,
         startUTF16Offset: Int? = nil
     ) {
-        let chapter = TTSRefactorFixtures.BookA.chapters[chapterIndex]
+        let chapter = harness.chapters[chapterIndex]
         harness.session.startFromSource(
             context: TTSRefactorFixtures.BookA.context,
             source: harness.source,
@@ -200,7 +219,12 @@ struct ReadAloudSessionPrefetchQueueTests {
         TTSProfileStore.shared.enablePrefetch = true
         defer { TTSProfileStore.shared.enablePrefetch = previousPrefetch }
 
-        let heldMarker = "桌上的茶已经凉了"
+        let sentences = makeWindowSentences(count: 12)
+        let heldMarker = sentences[2]
+        let chapters = [
+            makeChapter(index: 0, sentences: sentences),
+            makeChapter(index: 1, sentences: ["第二章的门轻轻开了一道缝。", "脚步声停在旧书桌旁边。"])
+        ]
         let gate = SynthesisGate()
         let provider = ControlledTTSProvider(kind: .openAICompatible, responder: { request in
             if request.text.contains(heldMarker) {
@@ -209,14 +233,15 @@ struct ReadAloudSessionPrefetchQueueTests {
             return PR20Audio.output(request.format)
         })
         let profile = makeAudioProfile()
-        let harness = try Harness(profile: profile, provider: provider)
+        let harness = try Harness(profile: profile, provider: provider, chapters: chapters)
         defer { harness.cleanup() }
 
         startSession(harness, voiceProfile: profile)
         await waitUntil("第一章起播") { harness.session.phase == .playing }
         let ids = harness.session.segments.map(\.id)
+        #expect(ids.count == 12)
         let heldIndex = try #require(harness.session.segments.firstIndex(where: { $0.text.contains(heldMarker) }))
-        #expect(heldIndex > 1 && heldIndex <= 6)
+        #expect(heldIndex == 2)
 
         await waitUntil("被挂起的预取进入 Provider") {
             provider.requests.contains(where: { $0.text.contains(heldMarker) })
@@ -249,11 +274,16 @@ struct ReadAloudSessionPrefetchQueueTests {
         TTSProfileStore.shared.enablePrefetch = true
         defer { TTSProfileStore.shared.enablePrefetch = previousPrefetch }
 
+        let sentences = makeWindowSentences(count: 12)
+        let chapters = [
+            makeChapter(index: 0, sentences: sentences),
+            makeChapter(index: 1, sentences: ["第二章的门轻轻开了一道缝。", "脚步声停在旧书桌旁边。"])
+        ]
         let provider = ControlledTTSProvider(kind: .openAICompatible, responder: { request in
             PR20Audio.output(request.format)
         })
         let profile = makeAudioProfile()
-        let harness = try Harness(profile: profile, provider: provider)
+        let harness = try Harness(profile: profile, provider: provider, chapters: chapters)
         defer { harness.cleanup() }
 
         startSession(harness, voiceProfile: profile)
@@ -299,29 +329,31 @@ struct ReadAloudSessionPrefetchQueueTests {
         TTSProfileStore.shared.enablePrefetch = true
         defer { TTSProfileStore.shared.enablePrefetch = previousPrefetch }
 
-        let nextChapterMarkers = ["第二章开始得很突然", "回答她的是一阵脚步声"]
+        let chapterOneSentences = makeWindowSentences(count: 12)
+        let chapterTwoSentences = ["第二章的门轻轻开了一道缝。", "脚步声停在旧书桌旁边。"]
+        let chapters = [
+            makeChapter(index: 0, sentences: chapterOneSentences),
+            makeChapter(index: 1, sentences: chapterTwoSentences)
+        ]
         let gate = SynthesisGate()
         let provider = ControlledTTSProvider(kind: .openAICompatible, responder: { request in
-            if nextChapterMarkers.contains(where: { request.text.contains($0) }) {
+            if chapterTwoSentences.contains(where: { request.text.contains($0) }) {
                 await gate.wait()
             }
             return PR20Audio.output(request.format)
         })
         let profile = makeAudioProfile()
-        let harness = try Harness(profile: profile, provider: provider)
+        let harness = try Harness(profile: profile, provider: provider, chapters: chapters)
         defer { harness.cleanup() }
 
-        let chapter1Text = TTSRefactorFixtures.BookA.chapters[0].text
-        let offset = try #require(TTSRefactorFixtures.utf16Offset(
-            of: TTSRefactorFixtures.BookA.chapter1Paragraphs[5], in: chapter1Text
-        ))
+        let offset = try #require(TTSRefactorFixtures.utf16Offset(of: chapterOneSentences[6], in: chapters[0].text))
         startSession(harness, voiceProfile: profile, startUTF16Offset: offset)
-        await waitUntil("从第一章过半段起播") {
+        await waitUntil("从第一章后半段起播") {
             harness.session.phase == .playing && harness.session.currentChapterIndex == 0
-                && harness.session.currentSegmentIndex == 5
+                && harness.session.currentSegmentIndex == 6
         }
         await waitUntil("下一章两段预取进入 Provider") {
-            nextChapterMarkers.allSatisfy { marker in
+            chapterTwoSentences.allSatisfy { marker in
                 provider.requests.contains(where: { $0.text.contains(marker) })
             }
         }
@@ -335,10 +367,8 @@ struct ReadAloudSessionPrefetchQueueTests {
             await handle.waitForCompletion()
         }
         // 下一章两段的回调已按钉住键写入内存 ready 表（不是只落磁盘缓存）。
-        let chapter2 = TTSRefactorFixtures.BookA.chapters[1]
-        let expectedNewIDs = SpeechTextSegmenter.segment(text: chapter2.text, chapterID: "\(chapter2.index)").map(\.id)
-        #expect(expectedNewIDs.count == 2)
-        #expect(harness.session.debugReadySegmentIDs().isSuperset(of: Set(expectedNewIDs)))
+        let readyForNextChapter = Set(harness.session.debugReadySegmentIDs().filter { $0.hasPrefix("1_") })
+        #expect(readyForNextChapter.count == 2)
 
         // 阻断新章二次预取（enablePrefetch=false）：若 beginChapter 未按保留键留下 ready 条目，
         // 协调器的磁盘缓存命中分支无法再回调填表，第二段不会进入队列（去掉保留逻辑该用例必失败）。
@@ -349,7 +379,8 @@ struct ReadAloudSessionPrefetchQueueTests {
             harness.session.currentChapterIndex == 1 && harness.session.phase == .playing
         }
         let newIDs = harness.session.segments.map(\.id)
-        #expect(newIDs == expectedNewIDs)
+        #expect(newIDs.count == 2)
+        #expect(Set(newIDs) == readyForNextChapter)
         // 观察切章后的首次队列事件：直接就是新章第二段，而不是靠后续预取/缓存回填。
         await waitUntil("保留的第二段就绪音频在新章首次入队") {
             let queues = self.queuedSegmentLists(harness.controller)
@@ -359,7 +390,7 @@ struct ReadAloudSessionPrefetchQueueTests {
         // 切章后内存 ready 表仍保留新章两段（第二段只能来自跨章保留）。
         #expect(harness.session.debugReadySegmentIDs().isSuperset(of: Set(newIDs)))
         // 每个下一章分段仍只请求 1 次（保留预取被直接复用，不重新合成）。
-        #expect(nextChapterMarkers.allSatisfy { marker in
+        #expect(chapterTwoSentences.allSatisfy { marker in
             provider.requests.filter { $0.text.contains(marker) }.count == 1
         })
     }
