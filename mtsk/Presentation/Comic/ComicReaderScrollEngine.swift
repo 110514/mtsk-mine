@@ -380,9 +380,9 @@ final class ComicScrollImageCell: UITableViewCell {
     }
 
     /// 原位替换同一页的图片（增强结果）；页身份不符或正在加载新页时丢弃。
-    func show(image: UIImage, pageID: String) {
+    func show(image: UIImage, pageID: String, enhanced: Bool = false) {
         guard boundPageID == pageID, loadTask == nil, errorView.isHidden else { return }
-        pageImageView.display(image, renderAtNativeWidth: usesNativeRaster)
+        pageImageView.display(image, renderAtNativeWidth: usesNativeRaster, isEnhanced: enhanced)
         placeholderLabel.isHidden = !usesNativeRaster
         markImageLoaded(true, pageIndex: boundPage?.pageIndex)
         setNeedsLayout()
@@ -1520,14 +1520,14 @@ private extension ComicReaderScrollEngine {
         else { return }
         let pageID = page.pageID
         if let cached = ComicUpscaleCoordinator.shared.cachedImage(forPageID: pageID, image: image, tier: tier) {
-            cell.show(image: cached, pageID: pageID)
+            cell.show(image: cached, pageID: pageID, enhanced: true)
             return
         }
         ComicUpscaleCoordinator.shared.enhance(image: image, pageID: pageID, tier: tier) { [weak self, weak cell] enhanced in
             guard let cell, cell.window != nil,
                   // 中途关掉超分或换档：晚到的上一档结果不再上屏。
                   self?.session?.upscalingMode.tier == tier else { return }
-            cell.show(image: enhanced, pageID: pageID)
+            cell.show(image: enhanced, pageID: pageID, enhanced: true)
         }
     }
 

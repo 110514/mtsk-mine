@@ -2,7 +2,7 @@
 //  ComicUpscalePolicy.swift
 //  mtsk
 //
-//  超分的开关与判定：档位决定「哪些页值得增强」与分块重叠，模型本身仍是 2× 亮度增强。
+//  超分的开关与判定：档位决定「哪些页值得增强」与分块重叠，模型本身是 4× 三通道增强、画布按 2× 落。
 //  纯函数，供分页引擎、滚动引擎和单测共用。
 //
 
@@ -48,7 +48,7 @@ enum ComicUpscalePolicy {
     /// 整页增强的源像素上限，两档共用：增强画布是源的 4 倍像素，再高会挤占可见位图预算。
     static let maximumSourcePixels = 8_000_000
     /// 缓存键里的模型版本：换模型或换 tile 参数时必须让旧结果失效。
-    static let modelVersion = "artcnn-c4f32-fp16-tile256"
+    static let modelVersion = "realesrgan-animevideov3-fp16-tile256"
 
     /// source 是方向修正后的源像素尺寸，demand 是这次显示请求的像素档。
     static func shouldEnhance(source: CGSize, demand: CGFloat, isNativeUnavailable: Bool,

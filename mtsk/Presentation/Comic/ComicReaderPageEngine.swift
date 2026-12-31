@@ -31,12 +31,73 @@ final class ComicPageImageView: UIImageView {
     /// 纵向切成这么多条横带采样：跟得上页面明暗变化，又不至于每行现算。
     private static let toneBucketCount = 20
 
-    func display(_ decoded: UIImage?, renderAtNativeWidth: Bool) {
+    /// 增强替换前的那一版位图，供长按对比；None 表示当前显示的就是原图。
+    private var comparisonOriginal: UIImage?
+    /// 增强结果本身，松开长按后换回来。
+    private var comparisonEnhanced: UIImage?
+    private var isComparingOriginal = false
+    private var didInstallComparison = false
+    private let compareBadge = UILabel()
+
+    /// 增强结果走 `isEnhanced: true`，普通图与原图走默认值：
+    /// 前者留下替换前的位图，后者清掉对比状态，换页或重载时不会拿上一页的原图对比。
+    func display(_ decoded: UIImage?, renderAtNativeWidth: Bool, isEnhanced: Bool = false) {
+        if isEnhanced, let current = image, current !== decoded {
+            comparisonOriginal = current
+        } else if !isEnhanced {
+            comparisonOriginal = nil
+        }
+        comparisonEnhanced = isEnhanced ? decoded : nil
+        isComparingOriginal = false
+        compareBadge.isHidden = true
         nativeSourceImage = renderAtNativeWidth ? decoded : nil
         renderedWidth = 0
         toneBuckets.removeAll()
         image = decoded
         if nativeSourceImage != nil { setNeedsLayout() }
+    }
+
+    /// 长按对比：按住看增强前的原图，松开回到增强图。没有可对比的两份时什么也不做。
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil, !didInstallComparison else { return }
+        didInstallComparison = true
+        // UIImageView 默认不接收触摸；长按识别器挂在自己身上，必须先打开交互。
+        isUserInteractionEnabled = true
+        let press = UILongPressGestureRecognizer(target: self, action: #selector(handleComparisonPress(_:)))
+        press.minimumPressDuration = 0.35
+        // 与双击缩放、翻页手势并存：长按本身不吞掉其它识别器的触摸。
+        press.cancelsTouchesInView = false
+        press.delegate = self
+        addGestureRecognizer(press)
+
+        compareBadge.text = "原图"
+        compareBadge.font = .systemFont(ofSize: 12, weight: .semibold)
+        compareBadge.textColor = .white
+        compareBadge.textAlignment = .center
+        compareBadge.backgroundColor = UIColor.black.withAlphaComponent(0.62)
+        compareBadge.layer.cornerRadius = 9
+        compareBadge.layer.masksToBounds = true
+        compareBadge.isHidden = true
+        compareBadge.isUserInteractionEnabled = false
+        addSubview(compareBadge)
+    }
+
+    @objc private func handleComparisonPress(_ gesture: UILongPressGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            guard !isComparingOriginal, let original = comparisonOriginal else { return }
+            isComparingOriginal = true
+            image = original
+            compareBadge.isHidden = false
+        case .ended, .cancelled, .failed:
+            guard isComparingOriginal else { return }
+            isComparingOriginal = false
+            image = comparisonEnhanced
+            compareBadge.isHidden = true
+        default:
+            break
+        }
     }
 
     /// 图片第 `fraction` 条横带是否偏暗（0 顶边、1 底边）；取不到像素时 nil。
@@ -53,6 +114,9 @@ final class ComicPageImageView: UIImageView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        let badgeSize = CGSize(width: 44, height: 22)
+        compareBadge.frame = CGRect(x: (bounds.width - badgeSize.width) / 2, y: 12,
+                                    width: badgeSize.width, height: badgeSize.height)
         guard let source = nativeSourceImage else { return }
         let originalSize = ComicImageDecoder.sourceSize(of: source)
         guard originalSize.width > 0 else { return }
@@ -81,6 +145,12 @@ final class ComicPageImageView: UIImageView {
             displaySource.draw(in: CGRect(origin: .zero, size: size))
         }
     }
+}
+
+extension ComicPageImageView: UIGestureRecognizerDelegate {
+    /// 长按对比与双击缩放、滚动平移同时存在：谁先识别都不用让另一个失败。
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
 }
 
 protocol ComicZoomPageViewDelegate: AnyObject {
@@ -232,9 +302,9 @@ final class ComicZoomPageView: UIView {
         setNeedsLayout()
     }
 
-    func show(image: UIImage, pageID: String) {
+    func show(image: UIImage, pageID: String, enhanced: Bool = false) {
         guard boundPageID == pageID else { return }
-        imageView.display(image, renderAtNativeWidth: nativeUnavailable)
+        imageView.display(image, renderAtNativeWidth: nativeUnavailable, isEnhanced: enhanced)
         placeholderLabel.isHidden = !nativeUnavailable
         errorView.isHidden = true
         markImageLoaded(true, pageText: placeholderLabel.text)
@@ -952,7 +1022,7 @@ final class ComicReaderPageEngine: UIViewController {
         let page = slot.page
         if let cached = ComicUpscaleCoordinator.shared.cachedImage(forPageID: page.pageID, image: image,
                                                                    tier: tier) {
-            slot.view.show(image: cached, pageID: page.pageID)
+            slot.view.show(image: cached, pageID: page.pageID, enhanced: true)
             return
         }
         ComicUpscaleCoordinator.shared.enhance(image: image, pageID: page.pageID, tier: tier) { [weak self, weak slot] enhanced in
@@ -960,7 +1030,7 @@ final class ComicReaderPageEngine: UIViewController {
                   // 中途关掉超分或换档：晚到的上一档结果不再上屏。
                   self.session?.upscalingMode.tier == tier,
                   slot.view.boundPageID == page.pageID else { return }
-            slot.view.show(image: enhanced, pageID: page.pageID)
+            slot.view.show(image: enhanced, pageID: page.pageID, enhanced: true)
         }
     }
 

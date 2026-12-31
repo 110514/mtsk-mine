@@ -2,7 +2,7 @@
 //  ComicUpscaleModel.swift
 //  mtsk
 //
-//  P5 快速档的 Core ML 封装：固定 tile 的亮度增强。模型只认 tile 尺寸，
+//  P5 超分的 Core ML 封装：固定 tile 的三通道彩色增强。模型只认 tile 尺寸，
 //  与整页大小无关，因此一个实例服务所有页面；分块计划由调用方传入。
 //  模型缺失或输入边长与计划不符时 `make` 返回 nil，调用方保持普通图。
 //
@@ -17,7 +17,8 @@ enum ComicUpscaleError: Error {
 
 actor ComicUpscaleModel {
     /// 与转换工作流产物同名；Xcode 把 .mlpackage 编译成 .mlmodelc 放进包内。
-    static let resourceName = "ArtCNN_C4F32_fp16_tile256"
+    /// 来源是 Real-ESRGAN 的 realesr-animevideov3（SRVGGNetCompact，4×、三通道）。
+    static let resourceName = "RealESRGAN_animevideov3_fp16_tile256"
 
     private let model: MLModel
     private let inputName: String
@@ -88,17 +89,18 @@ actor ComicUpscaleModel {
                  isCancelled: @Sendable () -> Bool = { false }) throws -> [UInt8] {
         guard inputSide == 0 || inputSide == plan.tileSize,
               rgba.count == plan.sourceWidth * plan.sourceHeight * 4,
-              let planes = ComicUpscaleColor.planarYUV(rgba: rgba) else {
+              let planes = ComicUpscaleColor.planarRGB(rgba: rgba) else {
             throw ComicUpscaleError.invalidInput
         }
         prepareBuffers(plan)
-        var canvas = [Float](repeating: 0, count: plan.outputWidth * plan.outputHeight)
-        let inputCapacity = plan.tileSize * plan.tileSize
+        var canvas = [Float](repeating: 0, count: plan.outputWidth * plan.outputHeight
+                             * ComicUpscalePlan.channelCount)
+        let inputCapacity = plan.tileSize * plan.tileSize * ComicUpscalePlan.channelCount
         for tile in plan.tiles {
             if isCancelled() { throw CancellationError() }
             // 每块都要先清零：补边区域必须是 0，不能带上上一块的残留。
             for index in 0..<inputCapacity { inputBuffer[index] = 0 }
-            guard plan.fillTileInput(tile, luma: planes.y, into: &inputBuffer) else {
+            guard plan.fillTileInput(tile, planes: planes, into: &inputBuffer) else {
                 throw ComicUpscaleError.invalidInput
             }
             let input = try makeInput(plan)
@@ -107,16 +109,13 @@ actor ComicUpscaleModel {
                 .featureValue(for: outputName)?.multiArrayValue else {
                 throw ComicUpscaleError.predictionFailed
             }
-            try copy(value, into: &outputBuffer, capacity: plan.tileOutputSize * plan.tileOutputSize)
+            let capacity = plan.modelOutputSide * plan.modelOutputSide * ComicUpscalePlan.channelCount
+            try copy(value, into: &outputBuffer, capacity: capacity)
             guard plan.place(tile, modelOutput: outputBuffer, into: &canvas) else {
                 throw ComicUpscaleError.invalidInput
             }
         }
-        guard let cb = ComicUpscaleColor.resampleLinear(planes.cb, width: plan.sourceWidth,
-                                                        height: plan.sourceHeight, scale: plan.scale),
-              let cr = ComicUpscaleColor.resampleLinear(planes.cr, width: plan.sourceWidth,
-                                                        height: plan.sourceHeight, scale: plan.scale),
-              let result = ComicUpscaleColor.interleavedRGBA(y: canvas, cb: cb, cr: cr) else {
+        guard let result = ComicUpscaleColor.interleavedRGBA(planes: canvas) else {
             throw ComicUpscaleError.invalidInput
         }
         return result
@@ -125,18 +124,23 @@ actor ComicUpscaleModel {
     private func prepareBuffers(_ plan: ComicUpscalePlan) {
         guard bufferTileSize != plan.tileSize else { return }
         bufferTileSize = plan.tileSize
-        inputBuffer = [Float](repeating: 0, count: plan.tileSize * plan.tileSize)
-        outputBuffer = [Float](repeating: 0, count: plan.tileOutputSize * plan.tileOutputSize)
+        let inputCount = plan.tileSize * plan.tileSize * ComicUpscalePlan.channelCount
+        let outputCount = plan.modelOutputSide * plan.modelOutputSide * ComicUpscalePlan.channelCount
+        inputBuffer = [Float](repeating: 0, count: inputCount)
+        outputBuffer = [Float](repeating: 0, count: outputCount)
     }
 
     private func makeInput(_ plan: ComicUpscalePlan) throws -> MLMultiArray {
-        let shape: [NSNumber] = [1, 1, NSNumber(value: plan.tileSize), NSNumber(value: plan.tileSize)]
+        // 形状 [1, 3, side, side]，线性布局即 R、G、B 三个平面依次紧排。
+        let shape: [NSNumber] = [1, NSNumber(value: ComicUpscalePlan.channelCount),
+                                 NSNumber(value: plan.tileSize), NSNumber(value: plan.tileSize)]
         let array = try MLMultiArray(shape: shape, dataType: .float32)
         // dataPointer 从 iOS 11 起可用；带类型的缓冲指针接口要 iOS 15.4，最低系统是 15.0。
-        let destination = array.dataPointer.bindMemory(to: Float32.self, capacity: plan.tileSize * plan.tileSize)
+        let count = plan.tileSize * plan.tileSize * ComicUpscalePlan.channelCount
+        let destination = array.dataPointer.bindMemory(to: Float32.self, capacity: count)
         inputBuffer.withUnsafeBufferPointer { source in
             if let base = source.baseAddress {
-                destination.update(from: base, count: plan.tileSize * plan.tileSize)
+                destination.update(from: base, count: count)
             }
         }
         return array

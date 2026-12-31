@@ -9,7 +9,7 @@
 import UIKit
 
 enum ComicUpscaleImage {
-    /// 把显示用图片画进 8 位 RGBA（sRGB）缓冲，供亮度/色度拆分。
+    /// 把显示用图片画进 8 位 RGBA（sRGB）缓冲，供三通道平面拆分。
     static func rgba8(from image: UIImage) -> (bytes: [UInt8], width: Int, height: Int)? {
         guard let cgImage = image.cgImage else { return nil }
         let width = cgImage.width

@@ -2,7 +2,7 @@
 //  ComicUpscaleTier.swift
 //  mtsk
 //
-//  超分档位：同一个 2× 亮度模型，档位决定判定门槛、长条页放行范围与分块重叠。
+//  超分档位：同一个三通道模型，档位决定判定门槛、长条页放行范围与分块重叠。
 //  放在 Core 是因为分块计划（ComicUpscalePlan）与判定（ComicUpscalePolicy）都按档位取值，
 //  而 Core 不引用 Presentation；面向用户的标题与说明留在 ComicUpscaleMode。
 //
@@ -33,11 +33,11 @@ enum ComicUpscaleTier: String, Sendable {
         }
     }
 
-    /// 相邻块的重叠像素：模型 7 层 3×3 卷积约 ±7 px 感受野，8 px 够用，16 px 接缝更干净。
+    /// 相邻块的重叠像素：模型 16 层 3×3 卷积约 ±16 px 感受野，16 px 正好够用，24 px 接缝更干净。
     var tileMargin: Int {
         switch self {
-        case .fast: return 8
-        case .fine: return 16
+        case .fast: return 16
+        case .fine: return 24
         }
     }
 

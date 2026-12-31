@@ -3,7 +3,8 @@
 //  mtsk
 //
 //  P5 超分的分块规划：把源图切成固定尺寸的整块推理，记录每块的取样范围、
-//  补边宽度和 2× 回填位置。只做整数几何，不依赖 Core ML 或 UIKit，
+//  补边宽度和回填位置。模型原生 4×，画布只按 2× 落（模型输出的 2×2 块取均值），
+//  彩色页的 R、G、B 三个平面一起参与推理。只做整数几何，不依赖 Core ML 或 UIKit，
 //  由 ComicUpscaleTests 用合成平面校验覆盖与拼缝。
 //
 
@@ -28,13 +29,17 @@ struct ComicUpscaleTile: Equatable, Sendable {
 
 /// 整页增强的分块计划。同一计划同时服务取样、推理和回填。
 struct ComicUpscalePlan: Equatable, Sendable {
-    /// 首发模型 ArtCNN C4F32/C4F16 是 2× 亮度模型。
+    /// 模型的通道数：彩色页三个平面一起推理，不再拆亮度。
+    static let channelCount = ComicUpscaleColor.channelCount
+    /// 模型原生倍率——realesr-animevideov3 固定输出 4×。
+    static let modelScale = 4
+    /// 写入画布的倍率：模型 4× 输出按 2×2 均值降到 2×，对上显示需求又不撑爆位图预算。
     static let supportedScale = 2
     /// 固定输入边长；转换工作流按同一值生成 Core ML 模型。
     static let defaultTileSize = 256
-    /// 7 层 3×3 卷积的感受野约 ±7 px；快速档按此留 8 px，精细档在档位里给 16 px。
+    /// 16 层 3×3 卷积的感受野约 ±16 px；快速档按此留 16 px，精细档在档位里给 24 px。
     static let defaultMargin = ComicUpscaleTier.fast.tileMargin
-    /// 超出后回退普通图：按默认参数约 59 MP，大于现有单页解码预算。
+    /// 超出后回退普通图：按默认参数约 51 MP，大于现有单页解码预算。
     static let maximumTiles = 1024
 
     let sourceWidth: Int
@@ -46,7 +51,10 @@ struct ComicUpscalePlan: Equatable, Sendable {
 
     var outputWidth: Int { sourceWidth * scale }
     var outputHeight: Int { sourceHeight * scale }
-    var tileOutputSize: Int { tileSize * scale }
+    /// 模型返回的边长（原生倍率）。
+    var modelOutputSide: Int { tileSize * ComicUpscalePlan.modelScale }
+    /// 模型输出与画布的倍数比：回填时按这个边长取均值。
+    var pixelRatio: Int { ComicUpscalePlan.modelScale / scale }
     /// 模型输出中核心区域的起点：每块核心都从补边之后开始。
     var cropOrigin: Int { margin * scale }
 
@@ -62,7 +70,8 @@ struct ComicUpscalePlan: Equatable, Sendable {
     }
 
     init?(sourceWidth: Int, sourceHeight: Int, tileSize: Int, margin: Int, scale: Int) {
-        guard sourceWidth > 0, sourceHeight > 0, scale > 0,
+        guard sourceWidth > 0, sourceHeight > 0,
+              scale > 0, ComicUpscalePlan.modelScale % scale == 0,
               tileSize > margin * 2, margin >= 0 else { return nil }
         let coreSize = tileSize - margin * 2
         let columns = (sourceWidth + coreSize - 1) / coreSize
@@ -104,35 +113,59 @@ struct ComicUpscalePlan: Equatable, Sendable {
         self.tiles = tiles
     }
 
-    /// 把源亮度按补边规则拷进模型输入；未覆盖的格子应预先清零。
-    func fillTileInput(_ tile: ComicUpscaleTile, luma: [Float], into input: inout [Float]) -> Bool {
-        guard luma.count == sourceWidth * sourceHeight, input.count == tileSize * tileSize,
+    /// 把源图三个平面按补边规则拷进模型输入；未覆盖的格子应预先清零。
+    func fillTileInput(_ tile: ComicUpscaleTile, planes: [Float], into input: inout [Float]) -> Bool {
+        let sourcePlane = sourceWidth * sourceHeight
+        let inputPlane = tileSize * tileSize
+        guard planes.count == sourcePlane * ComicUpscalePlan.channelCount,
+              input.count == inputPlane * ComicUpscalePlan.channelCount,
               tile.padX >= 0, tile.padY >= 0,
               tile.padX + tile.copyWidth <= tileSize,
               tile.padY + tile.copyHeight <= tileSize,
               tile.copyX + tile.copyWidth <= sourceWidth,
               tile.copyY + tile.copyHeight <= sourceHeight else { return false }
-        for row in 0..<tile.copyHeight {
-            let source = (tile.copyY + row) * sourceWidth + tile.copyX
-            let destination = (tile.padY + row) * tileSize + tile.padX
-            for column in 0..<tile.copyWidth {
-                input[destination + column] = luma[source + column]
+        for channel in 0..<ComicUpscalePlan.channelCount {
+            let sourceBase = channel * sourcePlane
+            let inputBase = channel * inputPlane
+            for row in 0..<tile.copyHeight {
+                let source = sourceBase + (tile.copyY + row) * sourceWidth + tile.copyX
+                let destination = inputBase + (tile.padY + row) * tileSize + tile.padX
+                for column in 0..<tile.copyWidth {
+                    input[destination + column] = planes[source + column]
+                }
             }
         }
         return true
     }
 
-    /// 从一块模型输出中裁出核心区域，写到 2× 画布对应位置。
+    /// 从一块模型输出中裁出核心区域，按 pixelRatio×pixelRatio 取均值降到画布倍率，
+    /// 写到画布的对应位置。
     func place(_ tile: ComicUpscaleTile, modelOutput: [Float], into canvas: inout [Float]) -> Bool {
-        guard modelOutput.count == tileOutputSize * tileOutputSize,
-              canvas.count == outputWidth * outputHeight,
-              cropOrigin + tile.coreWidth * scale <= tileOutputSize,
-              cropOrigin + tile.coreHeight * scale <= tileOutputSize else { return false }
+        let side = modelOutputSide
+        let ratio = pixelRatio
+        let tilePlane = side * side
+        let canvasPlane = outputWidth * outputHeight
+        guard ratio > 0,
+              modelOutput.count == tilePlane * ComicUpscalePlan.channelCount,
+              canvas.count == canvasPlane * ComicUpscalePlan.channelCount,
+              (cropOrigin + tile.coreWidth * scale) * ratio <= side,
+              (cropOrigin + tile.coreHeight * scale) * ratio <= side else { return false }
+        let block = Float(ratio * ratio)
         for row in 0..<tile.coreHeight * scale {
-            let source = (cropOrigin + row) * tileOutputSize + cropOrigin
+            let modelRow = (cropOrigin + row) * ratio
             let destination = (tile.coreY * scale + row) * outputWidth + tile.coreX * scale
             for column in 0..<tile.coreWidth * scale {
-                canvas[destination + column] = modelOutput[source + column]
+                let modelColumn = (cropOrigin + column) * ratio
+                for channel in 0..<ComicUpscalePlan.channelCount {
+                    let base = channel * tilePlane + modelRow * side + modelColumn
+                    var sum: Float = 0
+                    for dy in 0..<ratio {
+                        for dx in 0..<ratio {
+                            sum += modelOutput[base + dy * side + dx]
+                        }
+                    }
+                    canvas[channel * canvasPlane + destination + column] = sum / block
+                }
             }
         }
         return true

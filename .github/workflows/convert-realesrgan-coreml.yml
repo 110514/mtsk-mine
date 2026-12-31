@@ -1,0 +1,132 @@
+name: Convert Real-ESRGAN to Core ML
+
+# 手动触发的模型转换，不编译 App，也不需要 secrets。
+# 入参只有要转换的 ref、tile 边长与精度；权重由脚本自己下载并用内置的
+# zip/pickle 读取器解析（macOS runner 上不装 torch）。
+# 产物：.mlpackage、metadata.json、checksums.sha256、权重副本和三张合成样例图。
+# Real-ESRGAN 为 BSD-3-Clause；再分发时保留上游 URL 与校验和。
+
+run-name: Convert realesr-animevideov3 · tile${{ inputs.tile || '256' }} · ${{ inputs.precision || 'fp16' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '要转换的分支或提交（留空使用当前运行分支）'
+        required: false
+        default: ''
+      tile:
+        description: '固定输入边长（16 的倍数）'
+        required: true
+        default: '256'
+      precision:
+        description: 'Core ML 精度'
+        type: choice
+        options:
+          - fp16
+          - fp32
+        default: fp16
+
+permissions:
+  contents: read
+
+concurrency:
+  group: convert-realesrgan-${{ inputs.tile || '256' }}-${{ inputs.precision || 'fp16' }}
+  cancel-in-progress: false
+
+jobs:
+  convert:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      TILE: ${{ inputs.tile || '256' }}
+      PRECISION: ${{ inputs.precision || 'fp16' }}
+      NAME: RealESRGAN_animevideov3
+      RELEASE: v0.2.5.0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - name: Show environment
+        run: |
+          sw_vers
+          python3 --version
+          git log --oneline -1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          [[ "$TILE" =~ ^(128|192|256|320|384|512)$ ]] || { echo "invalid tile: $TILE"; exit 1; }
+          [[ "$PRECISION" == fp16 || "$PRECISION" == fp32 ]] || { echo "invalid precision: $PRECISION"; exit 1; }
+          [[ "$NAME" =~ ^[A-Za-z0-9_]+-?$ ]] || { echo "invalid name: $NAME"; exit 1; }
+
+      - name: Install converter dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            "coremltools>=8.0,<9" \
+            "numpy>=1.23,<2" \
+            "Pillow>=10,<12"
+          python -c "import coremltools, numpy, PIL; print('coremltools', coremltools.__version__)"
+
+      - name: Download Real-ESRGAN checkpoint
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/weights
+          url="https://github.com/xinntao/Real-ESRGAN/releases/download/${RELEASE}/realesr-animevideov3.pth"
+          echo "downloading $url"
+          curl -fL --retry 3 --retry-delay 2 -o "artifacts/weights/realesr-animevideov3.pth" "$url"
+          test -s "artifacts/weights/realesr-animevideov3.pth"
+          shasum -a 256 "artifacts/weights/realesr-animevideov3.pth"
+
+      # 脚本自带 numpy 参考实现与 Core ML 输出的逐像素比对，超过 --max-abs-diff 直接失败。
+      - name: Convert to Core ML
+        run: |
+          set -euo pipefail
+          python tools/realesrgan_to_coreml.py \
+            --pth "artifacts/weights/realesr-animevideov3.pth" \
+            --output-dir artifacts/coreml \
+            --name "$NAME" \
+            --tile "$TILE" \
+            --precision "$PRECISION" \
+            --minimum-ios 15 \
+            --source-url "https://github.com/xinntao/Real-ESRGAN/releases/download/${RELEASE}/realesr-animevideov3.pth"
+
+      # 重新从磁盘加载 .mlpackage，确认序列化结果可用；coremlcompiler 的平台参数随 Xcode 版本变化，不在这里绑定。
+      - name: Verify saved package
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import glob
+          import coremltools as ct
+
+          paths = sorted(glob.glob("artifacts/coreml/*.mlpackage"))
+          if not paths:
+              raise SystemExit("no .mlpackage produced")
+          model = ct.models.MLModel(paths[0])
+          spec = model.get_spec()
+          print("package:", paths[0])
+          for item in spec.description.input:
+              print("input:", item.name, list(item.type.multiArrayType.shape))
+          for item in spec.description.output:
+              print("output:", item.name, list(item.type.multiArrayType.shape))
+          PY
+
+      - name: Show metadata
+        run: cat artifacts/coreml/metadata.json
+
+      - name: Upload Core ML artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: realesrgan-coreml-tile${{ env.TILE }}-${{ env.PRECISION }}
+          path: artifacts/coreml/
+          if-no-files-found: error
+          retention-days: 30
