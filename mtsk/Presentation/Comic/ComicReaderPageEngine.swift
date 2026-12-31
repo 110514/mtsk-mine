@@ -999,11 +999,12 @@ final class ComicReaderPageEngine: UIViewController {
                 slot.view.show(image: result.image, pageID: result.pageID)
                 if changedWidthClass, self.groupsArePaired { self.scheduleRegroup() }
                 if let tier = session.upscalingMode.tier,
+                   let model = session.upscalingModel,
                    ComicUpscalePolicy.shouldEnhance(source: size, demand: dimension,
                                                     isNativeUnavailable: page.resource.isNativeUnavailablePage,
                                                     tier: tier) {
                     self.enhanceInPlace(vc: vc, slot: slot, token: token, image: result.image,
-                                        tier: tier, model: session.upscalingModel)
+                                        tier: tier, model: model)
                 }
                 self.confirmVisibleImageIfCurrent(vc)
             } catch {

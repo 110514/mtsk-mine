@@ -846,7 +846,8 @@ struct ComicReaderCustomization {
             return settings.spreadAlignsChapterFirstPage ? "横屏并排两页 · 封面对齐" : "横屏并排两页，竖屏单页。"
         case .upscale:
             guard settings.upscaleMode != .off else { return settings.upscaleMode.explanation }
-            return "\(settings.resolvedUpscaleModel.title) · \(settings.upscaleMode.title)"
+            guard let model = settings.resolvedUpscaleModel else { return settings.upscaleMode.title }
+            return "\(model.title) · \(settings.upscaleMode.title)"
         case .landscape:
             return isLandscapeLocked ? "已锁定横屏；退出阅读器恢复竖屏。" : "锁定横屏，双页更容易并排显示。"
         case .download:

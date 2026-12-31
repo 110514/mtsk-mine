@@ -54,14 +54,9 @@ struct ComicUpscalePlan: Equatable, Sendable {
     /// 模型输出中核心区域的起点：每块核心都从补边之后开始。
     var cropOrigin: Int { margin * scale }
 
-    /// 回落模型快速档的默认计划：既有调用方与分块单测沿用这一入口。
-    static func standard(sourceWidth: Int, sourceHeight: Int) -> ComicUpscalePlan? {
-        plan(sourceWidth: sourceWidth, sourceHeight: sourceHeight, tier: .fast)
-    }
-
     /// 按档位与模型规格生成计划：规格给出 tile 边长与相邻块重叠，档位选重叠档。
     static func plan(sourceWidth: Int, sourceHeight: Int, tier: ComicUpscaleTier,
-                     spec: ComicUpscaleModelSpec = .fallback) -> ComicUpscalePlan? {
+                     spec: ComicUpscaleModelSpec) -> ComicUpscalePlan? {
         ComicUpscalePlan(sourceWidth: sourceWidth, sourceHeight: sourceHeight,
                          tileSize: spec.tileSize, margin: spec.margin(for: tier),
                          scale: supportedScale)

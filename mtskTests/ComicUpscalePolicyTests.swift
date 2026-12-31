@@ -4,6 +4,14 @@ import Testing
 
 @Suite("Comic upscale policy")
 struct ComicUpscalePolicyTests {
+    /// 目录当前为空，缓存键测试自备两条规格：id 与 tile 都不同，键必须能分开。
+    private static let spec = ComicUpscaleModelSpec(id: "test", title: "测试", summary: "",
+                                                    resourceName: "TestModel",
+                                                    tileSize: 256, fastMargin: 8, fineMargin: 16)
+    private static let otherSpec = ComicUpscaleModelSpec(id: "other", title: "另一条", summary: "",
+                                                         resourceName: "OtherModel",
+                                                         tileSize: 512, fastMargin: 24, fineMargin: 32)
+
     @Test func lowResolutionSourceIsEnhanced() {
         // 720 / 1284 ≈ 0.56，低于 0.85。
         #expect(ComicUpscalePolicy.shouldEnhance(source: CGSize(width: 720, height: 1080), demand: 1284,
@@ -67,30 +75,34 @@ struct ComicUpscalePolicyTests {
     }
 
     @Test func cacheKeySeparatesTiers() {
-        let fast = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080, tier: .fast)
-        let fine = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080, tier: .fine)
+        let fast = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080,
+                                              tier: .fast, model: Self.spec)
+        let fine = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080,
+                                               tier: .fine, model: Self.spec)
         #expect(fast != fine)
         #expect(fine.contains("fine"))
     }
 
     @Test func cacheKeySeparatesModels() {
-        let anime = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080,
-                                                tier: .fast, model: .anime)
-        let general = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080,
-                                                  tier: .fast, model: .general)
-        #expect(anime != general)
-        #expect(anime.contains("animevideov3"))
-        #expect(general.contains("general-x4v3"))
+        let first = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080,
+                                                tier: .fast, model: Self.spec)
+        let second = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080,
+                                                 tier: .fast, model: Self.otherSpec)
+        #expect(first != second)
+        #expect(first.contains(Self.spec.id))
+        #expect(second.contains(Self.otherSpec.id))
         // 换了模型但页与尺寸相同，缓存不得互串。
-        #expect(anime.hasPrefix(ComicUpscalePolicy.modelVersion(for: .anime)))
+        #expect(first.hasPrefix(ComicUpscalePolicy.modelVersion(for: Self.spec)))
     }
 
     @Test func cacheKeyCarriesModelVersionAndPixelSize() {
-        let key = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080)
-        #expect(key.contains(ComicUpscalePolicy.modelVersion(for: .fallback)))
+        let key = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080, model: Self.spec)
+        #expect(key.contains(ComicUpscalePolicy.modelVersion(for: Self.spec)))
         #expect(key.contains("p12"))
         #expect(key.contains("720x1080"))
-        #expect(key != ComicUpscalePolicy.cacheKey(pageID: "p12", width: 721, height: 1080))
-        #expect(key != ComicUpscalePolicy.cacheKey(pageID: "p13", width: 720, height: 1080))
+        #expect(key != ComicUpscalePolicy.cacheKey(pageID: "p12", width: 721, height: 1080,
+                                                  model: Self.spec))
+        #expect(key != ComicUpscalePolicy.cacheKey(pageID: "p13", width: 720, height: 1080,
+                                                  model: Self.spec))
     }
 }

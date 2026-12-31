@@ -50,8 +50,8 @@ enum ComicUpscalePolicy {
     static let maximumSourcePixels = 8_000_000
     /// 缓存指纹里的模型段落：换模型或换 tile 参数时必须让旧结果失效。
     /// 按规格的稳定 id 拼，目录里只换资源名不会漏改这里。
-    static func modelVersion(for model: ComicUpscaleModelSpec = .fallback) -> String {
-        "realesrgan-\(model.id)-fp16-tile\(model.tileSize)"
+    static func modelVersion(for model: ComicUpscaleModelSpec) -> String {
+        "upscale-\(model.id)-tile\(model.tileSize)"
     }
 
     /// source 是方向修正后的源像素尺寸，demand 是这次显示请求的像素档。
@@ -71,7 +71,7 @@ enum ComicUpscalePolicy {
 
     static func cacheKey(pageID: String, width: Int, height: Int,
                          tier: ComicUpscaleTier = .fast,
-                         model: ComicUpscaleModelSpec = .fallback) -> String {
+                         model: ComicUpscaleModelSpec) -> String {
         "\(modelVersion(for: model))|\(tier.cacheTag)|\(pageID)|\(width)x\(height)"
     }
 }

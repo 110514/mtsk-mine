@@ -337,8 +337,8 @@ final class ComicReaderViewModel: ObservableObject {
     /// 由 supportsUpscaling 决定：按目标像素现渲染的来源（PDF）不叠加超分。
     var upscalingMode: ComicUpscaleMode { supportsUpscaling ? settings.upscaleMode : .off }
     /// 当前生效的模型：与档位同一处判定，PDF 这类按目标像素现渲染的来源不叠加超分。
-    var upscalingModel: ComicUpscaleModelSpec {
-        supportsUpscaling ? settings.resolvedUpscaleModel : .fallback
+    var upscalingModel: ComicUpscaleModelSpec? {
+        supportsUpscaling ? settings.resolvedUpscaleModel : nil
     }
 
     func refreshGeneration(for chapterIndex: Int) -> Int {

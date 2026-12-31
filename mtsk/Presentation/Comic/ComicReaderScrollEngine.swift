@@ -1509,6 +1509,7 @@ private extension ComicReaderScrollEngine {
     /// 原生 XBS 行有自己的栅格显示规则，不参与增强。
     private func enhanceInPlace(_ cell: ComicScrollImageCell, chapterIndex: Int, page: ComicPage) {
         guard let session, let tier = session.upscalingMode.tier,
+              let model = session.upscalingModel,
               ComicUpscaleCoordinator.shared.isAvailable,
               cell.window != nil,
               let image = cell.displayedImage,
@@ -1518,7 +1519,6 @@ private extension ComicReaderScrollEngine {
                                                isNativeUnavailable: page.resource.isNativeUnavailablePage,
                                                tier: tier)
         else { return }
-        let model = session.upscalingModel
         let pageID = page.pageID
         if let cached = ComicUpscaleCoordinator.shared.cachedImage(forPageID: pageID, image: image,
                                                                    tier: tier, spec: model) {

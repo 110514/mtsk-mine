@@ -103,18 +103,19 @@ import UIKit
     /// 超分档位：默认关闭。模型未打进包时阅读器不显示入口，读取到档位也按普通图处理。
     @Published var upscaleMode: ComicUpscaleMode { didSet { defaults.set(upscaleMode.rawValue, forKey: Key.upscaleMode) } }
 
-    /// 超分模型：默认动画模型。包内没有这一条时按随包提供的模型回落，缓存指纹跟着模型走。
+    /// 超分模型：默认空。包内没有这一条时按随包提供的模型回落，缓存指纹跟着模型走。
     @Published var upscaleModelID: String {
         didSet { defaults.set(upscaleModelID, forKey: Key.upscaleModel) }
     }
 
-    /// 实际生效的模型：设置里选的那条不在包里时，回落到第一个随包提供的模型。
-    var resolvedUpscaleModel: ComicUpscaleModelSpec {
+    /// 实际生效的模型：设置里选的那条不在包里时，回落到第一个随包提供的模型；
+    /// 包内一条都没有时为空，超分入口也不显示。
+    var resolvedUpscaleModel: ComicUpscaleModelSpec? {
         let bundled = ComicUpscaleModelSpec.bundled()
         if let chosen = ComicUpscaleModelSpec.spec(id: upscaleModelID), bundled.contains(chosen) {
             return chosen
         }
-        return bundled.first ?? .fallback
+        return bundled.first
     }
 
     /// 面板里可选的模型：只列随包提供的那些。
@@ -168,10 +169,9 @@ import UIKit
         self.spreadMode = defaults.string(forKey: Key.spreadMode).flatMap(ComicSpreadMode.init(rawValue:)) ?? .single
         self.spreadAlignsChapterFirstPage = defaults.bool(forKey: Key.spreadAlignsChapterFirstPage)
         self.upscaleMode = defaults.string(forKey: Key.upscaleMode).flatMap(ComicUpscaleMode.init(rawValue:)) ?? .off
-        // 未知或已下架的模型 id 读入后落回默认值，避免面板停在一个没法用的选项上。
+        // 未知或已下架的模型 id 读入后落回空值，避免面板停在一个没法用的选项上。
         let storedUpscaleModel = defaults.string(forKey: Key.upscaleModel)
-        let upscaleModelID = storedUpscaleModel.flatMap(ComicUpscaleModelSpec.spec(id:))?.id
-            ?? ComicUpscaleModelSpec.fallback.id
+        let upscaleModelID = storedUpscaleModel.flatMap(ComicUpscaleModelSpec.spec(id:))?.id ?? ""
         if let storedUpscaleModel, storedUpscaleModel != upscaleModelID {
             defaults.set(upscaleModelID, forKey: Key.upscaleModel)
         }
@@ -188,7 +188,7 @@ struct ComicUpscalePicker: View {
     let models: [ComicUpscaleModelSpec]
 
     private var modelSummary: String {
-        (models.first { $0.id == modelID } ?? models.first ?? .fallback).summary
+        (models.first { $0.id == modelID } ?? models.first)?.summary ?? ""
     }
 
     var body: some View {

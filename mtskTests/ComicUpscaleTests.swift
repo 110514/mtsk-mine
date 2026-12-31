@@ -4,9 +4,18 @@ import Testing
 
 @Suite("Comic upscale tiling and color")
 struct ComicUpscaleTests {
+    /// 目录当前为空，分块测试自备一条规格：tile 256，快速档重叠 8、精细档 16。
+    private static let spec = ComicUpscaleModelSpec(id: "test", title: "测试", summary: "",
+                                                    resourceName: "TestModel",
+                                                    tileSize: 256, fastMargin: 8, fineMargin: 16)
+
+    private static func fastPlan(_ width: Int, _ height: Int) -> ComicUpscalePlan? {
+        ComicUpscalePlan.plan(sourceWidth: width, sourceHeight: height, tier: .fast, spec: spec)
+    }
+
     @Test func planCoversEverySourcePixelExactlyOnce() throws {
         for (width, height) in [(1, 1), (7, 5), (240, 240), (481, 239), (1000, 1)] {
-            let plan = try #require(ComicUpscalePlan.standard(sourceWidth: width, sourceHeight: height))
+            let plan = try #require(Self.fastPlan(width, height))
             var covered = Set<Int>()
             for tile in plan.tiles {
                 #expect(tile.coreWidth > 0 && tile.coreHeight > 0)
@@ -39,30 +48,25 @@ struct ComicUpscaleTests {
     }
 
     @Test func specDrivesTileSizeAndOverlap() throws {
-        // 目录里的每条规格都要能生成计划：更深模型的精细档重叠更大。
-        for spec in ComicUpscaleModelSpec.all {
-            let fast = try #require(ComicUpscalePlan.plan(sourceWidth: 1200, sourceHeight: 1600,
-                                                          tier: .fast, spec: spec))
-            let fine = try #require(ComicUpscalePlan.plan(sourceWidth: 1200, sourceHeight: 1600,
-                                                          tier: .fine, spec: spec))
-            #expect(fast.tileSize == spec.tileSize)
-            #expect(fast.margin == spec.fastMargin)
-            #expect(fine.margin == spec.fineMargin)
-            #expect(fine.margin > fast.margin)
-            #expect(fast.margin * 2 < fast.tileSize)
-            // 回退时用的就是目录里的回落项，不另存一份参数。
-            #expect(ComicUpscalePlan.standard(sourceWidth: 1200, sourceHeight: 1600)?.margin
-                    == ComicUpscaleModelSpec.fallback.fastMargin)
-        }
+        // 计划只看规格：tile 边长与两档重叠都来自 spec，不另存一份参数。
+        let spec = Self.spec
+        let fast = try #require(ComicUpscalePlan.plan(sourceWidth: 1200, sourceHeight: 1600,
+                                                      tier: .fast, spec: spec))
+        let fine = try #require(ComicUpscalePlan.plan(sourceWidth: 1200, sourceHeight: 1600,
+                                                     tier: .fine, spec: spec))
+        #expect(fast.tileSize == spec.tileSize)
+        #expect(fast.margin == spec.fastMargin)
+        #expect(fine.margin == spec.fineMargin)
+        #expect(fine.margin > fast.margin)
+        #expect(fast.margin * 2 < fast.tileSize)
     }
 
     @Test func specCatalogStaysSelfConsistent() {
         let ids = ComicUpscaleModelSpec.all.map(\.id)
         #expect(Set(ids).count == ids.count)
         #expect(ComicUpscaleModelSpec.identifiers == Set(ids))
-        #expect(ComicUpscaleModelSpec.all.contains(ComicUpscaleModelSpec.fallback))
         for spec in ComicUpscaleModelSpec.all {
-            // 三个权重都是 4× 三通道，画布按 2× 落；规格里改坏任何一处都该在这里暴露。
+            // 画布倍率 2× 要能整除模型原生 4×；规格里改坏任何一处都该在这里暴露。
             #expect(spec.tileSize > 0 && spec.tileSize % 16 == 0)
             #expect(spec.fastMargin >= 0 && spec.fineMargin >= 0)
             #expect(!spec.resourceName.isEmpty)
@@ -71,10 +75,10 @@ struct ComicUpscaleTests {
     }
 
     @Test func planRejectsInvalidOrOversizedInput() {
-        #expect(ComicUpscalePlan.standard(sourceWidth: 0, sourceHeight: 10) == nil)
+        #expect(Self.fastPlan(0, 10) == nil)
         #expect(ComicUpscalePlan(sourceWidth: 10, sourceHeight: 10, tileSize: 16, margin: 8, scale: 2) == nil)
-        #expect(ComicUpscalePlan.standard(sourceWidth: 100_000, sourceHeight: 100_000) == nil)
-        #expect(ComicUpscalePlan.standard(sourceWidth: 1, sourceHeight: 1) != nil)
+        #expect(Self.fastPlan(100_000, 100_000) == nil)
+        #expect(Self.fastPlan(1, 1) != nil)
         // 画布倍率必须整除模型原生 4×，否则回填时取均值取不出整数块。
         #expect(ComicUpscalePlan(sourceWidth: 10, sourceHeight: 10, tileSize: 32, margin: 8, scale: 3) == nil)
     }
@@ -109,7 +113,7 @@ struct ComicUpscaleTests {
         let width = 500
         let height = 320
         let channels = ComicUpscalePlan.channelCount
-        let plan = try #require(ComicUpscalePlan.standard(sourceWidth: width, sourceHeight: height))
+        let plan = try #require(Self.fastPlan(width, height))
         var planes = [Float](repeating: 0, count: width * height * channels)
         for y in 0..<height {
             for x in 0..<width {
