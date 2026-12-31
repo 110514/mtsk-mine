@@ -239,10 +239,11 @@ struct TTSConfigCommitObservationTests {
     }
 
     @MainActor
-    @Test func settingsSavePlusDirectorPolicyReloadDuplicatesSwitchAndPlayback() async throws {
+    @Test func settingsSaveWithDirectorPolicyChangeSwitchesTwiceButPlaysOnlyOnce() async throws {
         let harness = try Harness()
         defer { harness.cleanup() }
         await harness.startPlayingAudioA()
+        // 与真实 TTSConfigSettingsView.saveDraft() 同序：commitSettingsDraft 返回后无 await，立即调 commitPlaybackPreferences(forceSessionReloadIfPolicyChanged: true)。
         try harness.store.commitSettingsDraft(TTSProfileStore.SettingsDraft(
             kind: .openAICompatible,
             endpoint: harness.audioA.endpoint,
@@ -250,16 +251,19 @@ struct TTSConfigCommitObservationTests {
             voice: harness.audioA.voice,
             credentials: ["apiKey": "fixture-observed-key"]
         ), secureStore: harness.credentials)
-        await harness.waitUntil("设置提交触发一次重播") { harness.playCount == 1 && harness.session.phase == .playing }
-        #expect(harness.resetCount == 1)
-        #expect(harness.playCount == 1)
-        // 设置页 commitPlaybackPreferences(forceSessionReloadIfPolicyChanged:) 在导演策略变化、
-        // 会话有内容且非 idle 时会再显式强制切换一次：按同一条件重放该调用。
-        harness.session.switchProfile(harness.store.activeProfile, forceReconfigure: true)
-        await harness.waitUntil("导演策略刷新触发第二次重播") { harness.playCount == 2 && harness.session.phase == .playing }
-        // 观测结论：同一次“保存设置并修改导演策略”当前会强制切换 2 次、实际起播 2 次。
+        #expect(harness.resetCount == 1) // commitSettingsDraft 的 defer 已同步强制切换 1 次
+        #expect(harness.playCount == 0); #expect(harness.session.phase == .preparing)
+        // 导演策略变化 && 会话有内容 && phase != .idle：与视图层同一条件，立即再强制切换一次。
+        if !harness.session.segments.isEmpty, harness.session.phase != .idle {
+            harness.session.switchProfile(harness.store.activeProfile, forceReconfigure: true)
+        }
+        // 同步返回时：2 次强制切换 / 2 次重置，但尚无真实起播（第一次在途合成已被第二次切换取消）。
         #expect(harness.resetCount == 2)
-        #expect(harness.playCount == 2)
+        #expect(harness.playCount == 0); #expect(harness.session.phase == .preparing)
+        await harness.waitUntil("仅最终代际起播") { harness.playCount >= 1 && harness.session.phase == .playing }
+        #expect(harness.playCount == 1) // 实际只起播 1 次（旧代际被取消，迟到结果不补播）
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        #expect(harness.playCount == 1)
         #expect(harness.roleNotices.all.isEmpty)
         harness.session.stop()
     }
