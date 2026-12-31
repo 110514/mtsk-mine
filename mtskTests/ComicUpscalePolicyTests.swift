@@ -45,6 +45,34 @@ struct ComicUpscalePolicyTests {
                                                   isNativeUnavailable: false))
     }
 
+    @Test func fineTierCoversPagesTheFastTierSkips() {
+        // 源长边是显示需求的 92%：快速档按 85% 门槛跳过，精细档按 100% 门槛增强。
+        let slightlySoft = CGSize(width: 1000, height: 1200)
+        #expect(!ComicUpscalePolicy.shouldEnhance(source: slightlySoft, demand: 1300,
+                                                  isNativeUnavailable: false, tier: .fast))
+        #expect(ComicUpscalePolicy.shouldEnhance(source: slightlySoft, demand: 1300,
+                                                 isNativeUnavailable: false, tier: .fine))
+    }
+
+    @Test func fineTierTakesLongStripsButKeepsSharedBudget() {
+        // 3.9:1 的长条：快速档按 2.5 的比例上限跳过，精细档放到 4 倍仍整页增强。
+        let strip = CGSize(width: 400, height: 1560)
+        #expect(!ComicUpscalePolicy.shouldEnhance(source: strip, demand: 2000,
+                                                  isNativeUnavailable: false, tier: .fast))
+        #expect(ComicUpscalePolicy.shouldEnhance(source: strip, demand: 2000,
+                                                 isNativeUnavailable: false, tier: .fine))
+        // 像素上限两档共用：12 MP 的源图在精细档也回退普通图。
+        #expect(!ComicUpscalePolicy.shouldEnhance(source: CGSize(width: 3000, height: 4000), demand: 9000,
+                                                  isNativeUnavailable: false, tier: .fine))
+    }
+
+    @Test func cacheKeySeparatesTiers() {
+        let fast = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080, tier: .fast)
+        let fine = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080, tier: .fine)
+        #expect(fast != fine)
+        #expect(fine.contains("fine"))
+    }
+
     @Test func cacheKeyCarriesModelVersionAndPixelSize() {
         let key = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080)
         #expect(key.contains(ComicUpscalePolicy.modelVersion))

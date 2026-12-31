@@ -2,17 +2,18 @@
 //  ComicUpscalePolicy.swift
 //  mtsk
 //
-//  快速超分的开关与判定：源图分辨率明显不足时才整页增强，长条和超面积页保持普通图。
-//  纯函数，供分页引擎和单测共用。
+//  超分的开关与判定：档位决定「哪些页值得增强」与分块重叠，模型本身仍是 2× 亮度增强。
+//  纯函数，供分页引擎、滚动引擎和单测共用。
 //
 
 import CoreGraphics
 import Foundation
 
-/// 快速超分开关；默认关闭，独立于翻页方式。
+/// 超分开关与档位；默认关闭，独立于翻页方式。档位本身在 Core 的 `ComicUpscaleTier`。
 enum ComicUpscaleMode: String, CaseIterable, Identifiable {
     case off
     case fast
+    case fine
 
     var id: String { rawValue }
 
@@ -20,35 +21,52 @@ enum ComicUpscaleMode: String, CaseIterable, Identifiable {
         switch self {
         case .off: return "关闭"
         case .fast: return "快速"
+        case .fine: return "精细"
+        }
+    }
+
+    /// 关闭时没有档位；引擎只看 `tier`，不必再比较具体取值。
+    var tier: ComicUpscaleTier? {
+        switch self {
+        case .off: return nil
+        case .fast: return .fast
+        case .fine: return .fine
+        }
+    }
+
+    /// 面板里的一行说明：讲清这一档什么时候真的会增强，别让人以为打开就一定变清晰。
+    var explanation: String {
+        switch self {
+        case .off: return "显示原图，不占用额外算力。"
+        case .fast: return "源图明显不够清晰时才用 Core ML 补细节；接近原生尺寸、长条和超面积页保持原样。"
+        case .fine: return "只要会被放大就补细节，长条页也整页增强，分块重叠加倍以减少接缝。耗时与耗电更高。"
         }
     }
 }
 
 enum ComicUpscalePolicy {
-    /// 源长边低于显示需求的 85% 才增强；源图够清晰时直接显示。
-    static let minimumSourceRatio: CGFloat = 0.85
-    /// 整页增强的源像素上限，超过就保持普通图。
+    /// 整页增强的源像素上限，两档共用：增强画布是源的 4 倍像素，再高会挤占可见位图预算。
     static let maximumSourcePixels = 8_000_000
-    /// 与在线解码一致：高宽比超过 2.5 视为长条，首发不整页增强。
-    static let maximumAspectRatio: CGFloat = 2.5
     /// 缓存键里的模型版本：换模型或换 tile 参数时必须让旧结果失效。
     static let modelVersion = "artcnn-c4f32-fp16-tile256"
 
     /// source 是方向修正后的源像素尺寸，demand 是这次显示请求的像素档。
-    static func shouldEnhance(source: CGSize, demand: CGFloat, isNativeUnavailable: Bool) -> Bool {
+    static func shouldEnhance(source: CGSize, demand: CGFloat, isNativeUnavailable: Bool,
+                              tier: ComicUpscaleTier = .fast) -> Bool {
         guard !isNativeUnavailable,
               demand.isFinite, demand > 0,
               source.width.isFinite, source.height.isFinite,
               source.width > 0, source.height > 0 else { return false }
         let longest = max(source.width, source.height)
-        guard longest < demand * minimumSourceRatio else { return false }
-        guard source.height / source.width <= maximumAspectRatio,
-              source.width / source.height <= maximumAspectRatio else { return false }
+        guard longest < demand * tier.minimumSourceRatio else { return false }
+        guard source.height / source.width <= tier.maximumAspectRatio,
+              source.width / source.height <= tier.maximumAspectRatio else { return false }
         guard source.width * source.height <= CGFloat(maximumSourcePixels) else { return false }
         return true
     }
 
-    static func cacheKey(pageID: String, width: Int, height: Int) -> String {
-        "\(modelVersion)|\(pageID)|\(width)x\(height)"
+    static func cacheKey(pageID: String, width: Int, height: Int,
+                         tier: ComicUpscaleTier = .fast) -> String {
+        "\(modelVersion)|\(tier.cacheTag)|\(pageID)|\(width)x\(height)"
     }
 }

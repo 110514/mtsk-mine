@@ -127,7 +127,7 @@ actor LocalBookLibraryWorker {
         try Task.checkCancellation()
         var books = try load()
         guard let format = LocalBook.Format(rawValue: url.pathExtension.lowercased()) else {
-            throw LocalBookImportError.invalid("请选择 PDF、EPUB 或 TXT 文件。")
+            throw LocalBookImportError.invalid("请选择 PDF、EPUB、TXT、MOBI 或 AZW3 文件。")
         }
         let staging = rootURL.appendingPathComponent(".import-" + UUID().uuidString, isDirectory: true)
         try manager.createDirectory(at: staging, withIntermediateDirectories: true)
@@ -207,6 +207,30 @@ actor LocalBookLibraryWorker {
                              epubCatalogVersion: EPUBPublicationParser.currentCatalogVersion,
                              coverPath: publication.cover.map { "contents/" + $0 },
                              introduction: publication.introduction, tags: publication.tags, importedAt: Date())
+        case .mobi, .azw3:
+            // 图片型 MOBI / AZW3 不解包：记录表给出图片记录的偏移，阅读时按页读字节。
+            // 只认图片记录，所以纯文本 MOBI 在这里就会被挡回去。
+            onProgress?(.init(.readingCatalog))
+            let publication: MOBIPublicationInfo
+            do { publication = try MOBIPublication.read(at: original) }
+            catch { throw LocalBookImportError.invalid(error.localizedDescription) }
+            guard !publication.pages.isEmpty else { throw MOBIPublicationError.noImages }
+            try Task.checkCancellation()
+            // 第一页直接当封面：图片记录本来就是 JPEG / PNG / GIF 原始字节，不必重新编码。
+            var coverName: String?
+            if let first = publication.pages.first,
+               let data = try? MOBIPublication.imageData(at: original, page: first),
+               !data.isEmpty {
+                let name = "cover." + first.format.fileExtension
+                do {
+                    try data.write(to: staging.appendingPathComponent(name), options: .atomic)
+                    coverName = name
+                } catch {
+                    coverName = nil
+                }
+            }
+            book = LocalBook(id: id, title: publication.title ?? title, author: "", format: format,
+                             chapters: [], navigation: [], coverPath: coverName, importedAt: Date())
         case .txt:
             onProgress?(.init(.readingCatalog))
             if forBackupRestore {

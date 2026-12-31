@@ -4,7 +4,13 @@ import UniformTypeIdentifiers
 struct LocalBook: Codable, Identifiable, Equatable, Sendable {
     static let maximumImportBytes = 1_024 * 1_024 * 1_024
 
-    enum Format: String, Codable, Sendable { case pdf, epub, txt }
+    enum Format: String, Codable, Sendable {
+        case pdf, epub, txt
+        /// 图片型 MOBI / AZW3：只走漫画阅读器，没有正文排版路径。
+        case mobi, azw3
+
+        var isMOBIComic: Bool { self == .mobi || self == .azw3 }
+    }
     struct Chapter: Codable, Identifiable, Equatable, Sendable {
         struct TXTByteRange: Codable, Equatable, Sendable {
             let offset: UInt64
@@ -132,7 +138,13 @@ struct LocalBook: Codable, Identifiable, Equatable, Sendable {
     }
 
     static let epubType = UTType(importedAs: "org.idpf.epub-container", conformingTo: .data)
-    static var importTypes: [UTType] { [.pdf, epubType, .plainText, .json] }
+    /// MOBI / AZW3 没有系统类型，靠 Info.plist 的 `UTImportedTypeDeclarations` 声明。
+    static let mobiType = UTType(importedAs: "com.amazon.mobi-ebook", conformingTo: .data)
+    static let azw3Type = UTType(importedAs: "com.amazon.azw3-ebook", conformingTo: .data)
+    static var importTypes: [UTType] { [.pdf, epubType, mobiType, azw3Type, .plainText, .json] }
+
+    /// 图片型 MOBI / AZW3：整本只有一个图片章节，没有正文可读。
+    var isMOBIComic: Bool { format.isMOBIComic }
 
     var originalEPUBPreferenceKey: String { "local.epub.original.\(id)" }
     var pdfDisplayModePreferenceKey: String { "local.pdf.displayMode.\(id)" }

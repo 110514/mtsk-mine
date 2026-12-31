@@ -2,8 +2,8 @@
 //  ComicUpscaleCoordinator.swift
 //  mtsk
 //
-//  快速超分的显示侧调度：普通图先上屏，这里在后台补一张增强图，就绪后交给调用方
-//  原位替换。模型只加载一次，结果按「模型版本 + 页身份 + 源像素尺寸」缓存。
+//  超分的显示侧调度：普通图先上屏，这里在后台补一张增强图，就绪后交给调用方
+//  原位替换。模型只加载一次，结果按「模型版本 + 档位 + 页身份 + 源像素尺寸」缓存。
 //
 
 import UIKit
@@ -32,7 +32,7 @@ enum ComicUpscaleImage {
         return drawn ? (bytes, width, height) : nil
     }
 
-    /// 增强结果转回显示图片；scale 沿用原图，排版尺寸不变。
+    /// 增强结果转回显示图片；像素翻倍但点尺寸与原图一致，行高和排版不受影响。
     static func image(fromRGBA bytes: [UInt8], width: Int, height: Int, scale: CGFloat) -> UIImage? {
         guard width > 0, height > 0, bytes.count == width * height * 4,
               let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -52,7 +52,7 @@ final class ComicUpscaleCoordinator {
     static let shared = ComicUpscaleCoordinator()
 
     private var model: ComicUpscaleModel?
-    private var didLoadModel = false
+    private var loadingModel: Task<ComicUpscaleModel?, Never>?
     private let cache = NSCache<NSString, UIImage>()
     private var tasks: [String: Task<Void, Never>] = [:]
 
@@ -61,20 +61,24 @@ final class ComicUpscaleCoordinator {
         cache.totalCostLimit = 64 * 1024 * 1024
     }
 
-    var isAvailable: Bool { loadedModel() != nil }
+    /// 只判断包内有没有模型；真正加载（本地构包首次还要编译）推迟到第一次增强，在后台做。
+    var isAvailable: Bool { ComicUpscaleModel.isBundled() }
 
-    /// 已完成的增强图；命中时引擎直接替换，不必再等一轮推理。
-    func cachedImage(forPageID pageID: String, image: UIImage) -> UIImage? {
+    /// 已完成的增强图；命中时引擎直接替换，不必再等一轮推理。档位进入键，换档不串图。
+    func cachedImage(forPageID pageID: String, image: UIImage, tier: ComicUpscaleTier) -> UIImage? {
         guard let cgImage = image.cgImage else { return nil }
-        return cache.object(forKey: key(pageID: pageID, width: cgImage.width, height: cgImage.height) as NSString)
+        return cache.object(forKey: key(pageID: pageID, width: cgImage.width, height: cgImage.height,
+                                        tier: tier) as NSString)
     }
 
-    /// 后台增强同一张已显示的图；完成回调在主线程，调用方自行核对页身份与开关。
-    func enhance(image: UIImage, pageID: String, completion: @escaping (UIImage) -> Void) {
+    /// 后台按档位增强同一张已显示的图；完成回调在主线程，调用方自行核对页身份与开关。
+    func enhance(image: UIImage, pageID: String, tier: ComicUpscaleTier,
+                 completion: @escaping (UIImage) -> Void) {
         guard let cgImage = image.cgImage,
-              let plan = ComicUpscalePlan.standard(sourceWidth: cgImage.width, sourceHeight: cgImage.height),
-              let model = loadedModel() else { return }
-        let key = key(pageID: pageID, width: cgImage.width, height: cgImage.height)
+              let plan = ComicUpscalePlan.plan(sourceWidth: cgImage.width, sourceHeight: cgImage.height,
+                                               tier: tier),
+              ComicUpscaleModel.isBundled() else { return }
+        let key = key(pageID: pageID, width: cgImage.width, height: cgImage.height, tier: tier)
         if let cached = cache.object(forKey: key as NSString) {
             completion(cached)
             return
@@ -83,6 +87,7 @@ final class ComicUpscaleCoordinator {
         let scale = image.scale
         tasks[key] = Task { [weak self] in
             defer { self?.tasks[key] = nil }
+            guard let model = await self?.loadedModel(), !Task.isCancelled else { return }
             // 像素转换和推理都不占主线程；模型 actor 保证同一时刻只跑一块。
             let bytes = await Task.detached(priority: .utility) {
                 ComicUpscaleImage.rgba8(from: image)
@@ -91,8 +96,10 @@ final class ComicUpscaleCoordinator {
                   let output = try? await model.upscale(plan: plan, rgba: bytes.bytes,
                                                         isCancelled: { Task.isCancelled }),
                   !Task.isCancelled,
+                  // 像素翻倍、点尺寸不变：UIImage.scale 同步乘上倍率，行高与排版沿用原图。
                   let enhanced = ComicUpscaleImage.image(fromRGBA: output, width: plan.outputWidth,
-                                                         height: plan.outputHeight, scale: scale) else {
+                                                         height: plan.outputHeight,
+                                                         scale: scale * CGFloat(plan.scale)) else {
                 return
             }
             self?.store(enhanced, key: key)
@@ -110,15 +117,19 @@ final class ComicUpscaleCoordinator {
         cache.setObject(image, forKey: key as NSString, cost: Int(max(pixels, 1)) * 4)
     }
 
-    private func loadedModel() -> ComicUpscaleModel? {
-        if !didLoadModel {
-            didLoadModel = true
-            model = ComicUpscaleModel.make()
-        }
-        return model
+    /// 首次调用在后台编译并加载模型，之后复用实例；并发调用共享同一个加载任务。
+    private func loadedModel() async -> ComicUpscaleModel? {
+        if let model { return model }
+        if let loading = loadingModel { return await loading.value }
+        let loading = Task.detached(priority: .utility) { ComicUpscaleModel.make() }
+        loadingModel = loading
+        let loaded = await loading.value
+        loadingModel = nil
+        model = loaded
+        return loaded
     }
 
-    private func key(pageID: String, width: Int, height: Int) -> String {
-        ComicUpscalePolicy.cacheKey(pageID: pageID, width: width, height: height)
+    private func key(pageID: String, width: Int, height: Int, tier: ComicUpscaleTier) -> String {
+        ComicUpscalePolicy.cacheKey(pageID: pageID, width: width, height: height, tier: tier)
     }
 }

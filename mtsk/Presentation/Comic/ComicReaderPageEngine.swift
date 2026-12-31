@@ -499,6 +499,8 @@ final class ComicReaderPageContentViewController: UIViewController, UIScrollView
 @MainActor
 protocol ComicReaderPageEngineDelegate: AnyObject {
     func pageEngineDidTapCenter(_ engine: ComicReaderPageEngine)
+    /// 菜单显示时用户滑动翻页：先收起菜单，翻页照常由分页容器完成。
+    func pageEngineDidBeginSwipe(_ engine: ComicReaderPageEngine)
     func pageEngine(_ engine: ComicReaderPageEngine, didUpdateSwipeHint state: ReaderSwipeGestureHintState?)
     func pageEngine(
         _ engine: ComicReaderPageEngine,
@@ -559,6 +561,10 @@ final class ComicReaderPageEngine: UIViewController {
     var isCardMode = false
     var spreadMode: ComicSpreadMode = .single {
         didSet { if oldValue != spreadMode { scheduleRegroup() } }
+    }
+    /// 封面对齐：每章第一页单独占屏，并页从下一对开始；第一章封面本来就单独。
+    var spreadAlignsChapterFirstPage = false {
+        didSet { if oldValue != spreadAlignsChapterFirstPage { scheduleRegroup() } }
     }
     var horizontalViewportInsets: UIEdgeInsets = .zero {
         didSet { if oldValue != horizontalViewportInsets { viewIfLoaded?.setNeedsLayout() } }
@@ -680,7 +686,7 @@ final class ComicReaderPageEngine: UIViewController {
                 loadPageContent(current)
             }
         }
-        if groupsArePaired != spreadMode.usesSpreads(viewport: pager.view.bounds.size, isPad: traitCollection.userInterfaceIdiom == .pad) {
+        if groupsArePaired != spreadMode.usesSpreads(viewport: pager.view.bounds.size) {
             scheduleRegroup()
         }
         if isCardMode || observedCardScrollView != nil {
@@ -726,11 +732,12 @@ final class ComicReaderPageEngine: UIViewController {
         let previousGroups = grouping.groups
         let samePages = linearPages.elementsEqual(pages) { $0.chapterIndex == $1.chapterIndex && $0.page == $1.page }
         linearPages = pages
-        groupsArePaired = spreadMode.usesSpreads(viewport: pager.view.bounds.size, isPad: traitCollection.userInterfaceIdiom == .pad)
+        groupsArePaired = spreadMode.usesSpreads(viewport: pager.view.bounds.size)
+        let alignsChapterFirstPage = spreadAlignsChapterFirstPage
         grouping = ComicSpreadIndex(chapters: pages.map(\.chapterIndex), solo: { position in
             let entry = pages[position]
             return entry.page.resource.isNativeUnavailablePage
-                || (entry.chapterIndex == 0 && entry.page.pageIndex == 0)
+                || (entry.page.pageIndex == 0 && (entry.chapterIndex == 0 || alignsChapterFirstPage))
                 || isWide(session?.measuredSize(forPageID: entry.page.pageID))
         }, enabled: groupsArePaired)
         if !samePages || previousGroups != grouping.groups {
@@ -921,10 +928,11 @@ final class ComicReaderPageEngine: UIViewController {
                 session.noteMeasuredSize(size, forPageID: page.pageID)
                 slot.view.show(image: result.image, pageID: result.pageID)
                 if changedWidthClass, self.groupsArePaired { self.scheduleRegroup() }
-                if session.upscalingMode == .fast,
+                if let tier = session.upscalingMode.tier,
                    ComicUpscalePolicy.shouldEnhance(source: size, demand: dimension,
-                                                    isNativeUnavailable: page.resource.isNativeUnavailablePage) {
-                    self.enhanceInPlace(vc: vc, slot: slot, token: token, image: result.image)
+                                                    isNativeUnavailable: page.resource.isNativeUnavailablePage,
+                                                    tier: tier) {
+                    self.enhanceInPlace(vc: vc, slot: slot, token: token, image: result.image, tier: tier)
                 }
                 self.confirmVisibleImageIfCurrent(vc)
             } catch {
@@ -937,18 +945,20 @@ final class ComicReaderPageEngine: UIViewController {
     /// 普通图先上屏；增强图就绪后，只有同一页仍是当前绑定、开关未关时才原位替换。
     /// 缓存命中时直接换图，不再等一轮推理。失败与取消都保持普通图。
     private func enhanceInPlace(vc: ComicReaderPageContentViewController, slot: ComicPageSlot,
-                                token: UUID, image: UIImage) {
+                                token: UUID, image: UIImage, tier: ComicUpscaleTier) {
         // 只增强已经在窗口里的页；预加载的邻页不触发，避免把预读变成后台增强。
         guard session != nil, vc.viewIfLoaded?.window != nil,
               ComicUpscaleCoordinator.shared.isAvailable else { return }
         let page = slot.page
-        if let cached = ComicUpscaleCoordinator.shared.cachedImage(forPageID: page.pageID, image: image) {
+        if let cached = ComicUpscaleCoordinator.shared.cachedImage(forPageID: page.pageID, image: image,
+                                                                   tier: tier) {
             slot.view.show(image: cached, pageID: page.pageID)
             return
         }
-        ComicUpscaleCoordinator.shared.enhance(image: image, pageID: page.pageID) { [weak self, weak slot] enhanced in
+        ComicUpscaleCoordinator.shared.enhance(image: image, pageID: page.pageID, tier: tier) { [weak self, weak slot] enhanced in
             guard let self, let slot, slot.requestID == token,
-                  self.session?.upscalingMode == .fast,
+                  // 中途关掉超分或换档：晚到的上一档结果不再上屏。
+                  self.session?.upscalingMode.tier == tier,
                   slot.view.boundPageID == page.pageID else { return }
             slot.view.show(image: enhanced, pageID: page.pageID)
         }
@@ -1203,6 +1213,9 @@ extension ComicReaderPageEngine: UIPageViewControllerDelegate {
         willTransitionTo pendingViewControllers: [UIViewController]
     ) {
         guard programmaticTransitionID == nil else { return }
+        if isChromeVisible {
+            delegate?.pageEngineDidBeginSwipe(self)
+        }
         isGestureTransitioning = true
         armTransitionWatchdog()
     }

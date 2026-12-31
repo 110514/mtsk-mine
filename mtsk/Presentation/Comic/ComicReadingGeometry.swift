@@ -1,20 +1,17 @@
 import Foundation
 
 /// The preference does not change the turn mode or the persisted source-page number.
+///
+/// 界面上已经是「双页阅读」开关（`ComicReaderSettings.isSpreadEnabled`），取值保持兼容：
+/// `single` = 关，`auto` = 开；`dual` 是旧版「尽量并排」的取值，仍可解码，只是门槛更宽松。
 enum ComicSpreadMode: String, CaseIterable, Identifiable {
     case single, auto, dual
     var id: String { rawValue }
 
-    var title: String {
-        switch self {
-        case .single: return "单页"
-        case .auto: return "自动"
-        case .dual: return "双页"
-        }
-    }
-
-    func usesSpreads(viewport: CGSize, isPad: Bool) -> Bool {
-        guard self != .single, isPad, viewport.width > viewport.height else { return false }
+    /// 横屏窗口按宽度门槛决定是否并页；设备形态不再是门槛，iPhone 横屏同样可用。
+    /// 竖屏无论多宽都单页：并排两页后每页太窄，反而比单页小。
+    func usesSpreads(viewport: CGSize) -> Bool {
+        guard self != .single, viewport.width > viewport.height else { return false }
         return viewport.width >= (self == .auto ? 760 : 640)
     }
 }

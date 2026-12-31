@@ -53,6 +53,8 @@ struct LocalBookReaderView: View {
     @Environment(\.windowMetrics) private var windowMetrics
     let book: LocalBook
     @ObservedObject var library: LocalBookLibrary
+    /// 由呈现方（封面）提供：在阅读器内改阅读方式时就地换阅读器；为空时只记下模式，下次打开生效。
+    var onChangeReadingMode: ((LocalBookReadingMode) -> Void)? = nil
     private let epubSpineLayout: EPUBPublicationParser.SpineLayout
     @EnvironmentObject private var container: DependencyContainer
     @StateObject private var speech = LocalBookSpeechController()
@@ -262,10 +264,12 @@ struct LocalBookReaderView: View {
 
     init(book: LocalBook, library: LocalBookLibrary, epubSpineLayout: EPUBPublicationParser.SpineLayout,
          preloadedPaging: LocalBookPagingStore? = nil,
-         initialChapter: Int? = nil, initialChapterPath: String? = nil) {
+         initialChapter: Int? = nil, initialChapterPath: String? = nil,
+         onChangeReadingMode: ((LocalBookReadingMode) -> Void)? = nil) {
         self.book = book
         self.library = library
         self.epubSpineLayout = epubSpineLayout
+        self.onChangeReadingMode = onChangeReadingMode
         _prefersOriginalEPUB = AppStorage(book.originalEPUBPreferenceKey)
         _pdfDisplayModeRaw = AppStorage(wrappedValue: LocalPDFDisplayMode.original.rawValue, book.pdfDisplayModePreferenceKey)
         let initialAppearanceScope = Self.initialAppearanceBookID(for: book, epubSpineLayout: epubSpineLayout).map {
@@ -1005,17 +1009,30 @@ struct LocalBookReaderView: View {
             .preferredColorScheme(theme.isDark ? .dark : .light)
         }
         .sheet(isPresented: $showsLocalBookDetail) {
-            CompatibleNavigationRoot {
-                LocalBookDetailRoute(book: book, library: library) { _, chapter in
+            localBookDetailSheet
+        }
+    }
+
+    @ViewBuilder private var localBookDetailSheet: some View {
+        CompatibleNavigationRoot {
+            LocalBookDetailRoute(
+                book: book,
+                library: library,
+                onOpenReader: { _, chapter in
                     showsLocalBookDetail = false
                     if let chapter {
                         selectCatalogChapter(chapter)
                     }
+                },
+                onChooseReadingMode: { _, mode in
+                    showsLocalBookDetail = false
+                    // 让详情面板先收起，再换阅读器，避免在弹出层里替换呈现内容的视图。
+                    DispatchQueue.main.async { applyReadingMode(mode) }
                 }
-            }
-            .appContainerEnvironment(container)
-            .preferredColorScheme(theme.isDark ? .dark : .light)
+            )
         }
+        .appContainerEnvironment(container)
+        .preferredColorScheme(theme.isDark ? .dark : .light)
     }
 
     var body: some View {
@@ -2559,6 +2576,15 @@ struct LocalBookReaderView: View {
         webError = nil
         originalResourcePath = path
         originalPresented = true
+    }
+
+    /// 阅读器内改阅读方式：有呈现方回调就就地换阅读器，否则只记下模式，下次打开生效。
+    private func applyReadingMode(_ mode: LocalBookReadingMode) {
+        if let onChangeReadingMode {
+            onChangeReadingMode(mode)
+        } else {
+            LocalBookReadingMode.store(mode, bookID: book.id)
+        }
     }
 
     private func openOriginal() {

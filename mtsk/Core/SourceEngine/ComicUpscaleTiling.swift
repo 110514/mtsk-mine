@@ -2,7 +2,7 @@
 //  ComicUpscaleTiling.swift
 //  mtsk
 //
-//  P5 快速超分的分块规划：把源图切成固定尺寸的整块推理，记录每块的取样范围、
+//  P5 超分的分块规划：把源图切成固定尺寸的整块推理，记录每块的取样范围、
 //  补边宽度和 2× 回填位置。只做整数几何，不依赖 Core ML 或 UIKit，
 //  由 ComicUpscaleTests 用合成平面校验覆盖与拼缝。
 //
@@ -32,8 +32,8 @@ struct ComicUpscalePlan: Equatable, Sendable {
     static let supportedScale = 2
     /// 固定输入边长；转换工作流按同一值生成 Core ML 模型。
     static let defaultTileSize = 256
-    /// 7 层 3×3 卷积的感受野约 ±7 px，8 px 重叠足以让核心区不受零补边影响。
-    static let defaultMargin = 8
+    /// 7 层 3×3 卷积的感受野约 ±7 px；快速档按此留 8 px，精细档在档位里给 16 px。
+    static let defaultMargin = ComicUpscaleTier.fast.tileMargin
     /// 超出后回退普通图：按默认参数约 59 MP，大于现有单页解码预算。
     static let maximumTiles = 1024
 
@@ -50,9 +50,15 @@ struct ComicUpscalePlan: Equatable, Sendable {
     /// 模型输出中核心区域的起点：每块核心都从补边之后开始。
     var cropOrigin: Int { margin * scale }
 
+    /// 快速档的默认计划：既有调用方与分块单测沿用这一入口。
     static func standard(sourceWidth: Int, sourceHeight: Int) -> ComicUpscalePlan? {
+        plan(sourceWidth: sourceWidth, sourceHeight: sourceHeight, tier: .fast)
+    }
+
+    /// 按档位生成计划：档位只改相邻块的重叠，tile 边长与倍率由模型决定。
+    static func plan(sourceWidth: Int, sourceHeight: Int, tier: ComicUpscaleTier) -> ComicUpscalePlan? {
         ComicUpscalePlan(sourceWidth: sourceWidth, sourceHeight: sourceHeight,
-                         tileSize: defaultTileSize, margin: defaultMargin, scale: supportedScale)
+                         tileSize: defaultTileSize, margin: tier.tileMargin, scale: supportedScale)
     }
 
     init?(sourceWidth: Int, sourceHeight: Int, tileSize: Int, margin: Int, scale: Int) {

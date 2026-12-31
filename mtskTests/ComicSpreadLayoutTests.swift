@@ -40,15 +40,26 @@ struct ComicSpreadLayoutTests {
         #expect(layout.screensBySource.isEmpty)
     }
 
-    @Test func spreadModeNeedsPadLandscapeAndEnoughWidth() {
+    @Test func spreadModeNeedsLandscapeAndEnoughWidth() {
         let landscapePad = CGSize(width: 1024, height: 768)
-        #expect(!ComicSpreadMode.single.usesSpreads(viewport: landscapePad, isPad: true))
-        #expect(ComicSpreadMode.dual.usesSpreads(viewport: landscapePad, isPad: true))
-        #expect(!ComicSpreadMode.dual.usesSpreads(viewport: CGSize(width: 768, height: 1024), isPad: true))
-        #expect(!ComicSpreadMode.dual.usesSpreads(viewport: CGSize(width: 844, height: 390), isPad: true))
-        #expect(!ComicSpreadMode.dual.usesSpreads(viewport: landscapePad, isPad: false))
-        #expect(ComicSpreadMode.auto.usesSpreads(viewport: CGSize(width: 760, height: 500), isPad: true))
-        #expect(!ComicSpreadMode.auto.usesSpreads(viewport: CGSize(width: 759, height: 500), isPad: true))
+        #expect(!ComicSpreadMode.single.usesSpreads(viewport: landscapePad))
+        #expect(ComicSpreadMode.dual.usesSpreads(viewport: landscapePad))
+        #expect(!ComicSpreadMode.dual.usesSpreads(viewport: CGSize(width: 768, height: 1024)))
+        #expect(ComicSpreadMode.auto.usesSpreads(viewport: CGSize(width: 760, height: 500)))
+        #expect(!ComicSpreadMode.auto.usesSpreads(viewport: CGSize(width: 759, height: 500)))
+        // 竖屏再宽也单页：并排两页后每页反而更小。
+        #expect(!ComicSpreadMode.dual.usesSpreads(viewport: CGSize(width: 600, height: 1000)))
+    }
+
+    /// 横屏并页不再要求 iPad：iPhone 横屏按窗口宽度进门槛。
+    @Test func spreadModeWorksOnPhoneLandscape() {
+        let phoneLandscape = CGSize(width: 844, height: 390)
+        #expect(ComicSpreadMode.dual.usesSpreads(viewport: phoneLandscape))
+        #expect(ComicSpreadMode.auto.usesSpreads(viewport: phoneLandscape))
+        // 窄横屏（旧款小屏）仍不到双页门槛，显式选双页才并页。
+        let compactLandscape = CGSize(width: 568, height: 320)
+        #expect(!ComicSpreadMode.auto.usesSpreads(viewport: compactLandscape))
+        #expect(!ComicSpreadMode.dual.usesSpreads(viewport: compactLandscape))
     }
 
     @Test func aspectFitUsesTheShorterConstraint() throws {

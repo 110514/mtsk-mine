@@ -28,13 +28,43 @@ actor ComicUpscaleModel {
     private var outputBuffer: [Float] = []
     private var bufferTileSize = 0
 
-    /// 模型是否随包提供；用于可用性门控。
+    /// 模型是否随包提供；用于可用性门控。构建期产物缺失时也算可用，
+    /// 首次加载会编译包内的 .mlpackage。
     static func isBundled(_ bundle: Bundle = .main) -> Bool {
         bundle.url(forResource: resourceName, withExtension: "mlmodelc") != nil
+            || bundle.url(forResource: resourceName, withExtension: "mlpackage") != nil
+    }
+
+    /// 优先用构建期编译好的 .mlmodelc。Windows 的 xcross 构包只有 .mlpackage，
+    /// 首次加载时在设备上编译一次，把产物缓存到 Caches 供后续启动复用。
+    private static func modelURL(_ bundle: Bundle) -> URL? {
+        if let compiled = bundle.url(forResource: resourceName, withExtension: "mlmodelc") {
+            return compiled
+        }
+        guard let package = bundle.url(forResource: resourceName, withExtension: "mlpackage") else {
+            return nil
+        }
+        let cached = cachedModelURL()
+        if FileManager.default.fileExists(atPath: cached.path) { return cached }
+        guard let compiled = try? MLModel.compileModel(at: package) else { return nil }
+        // compileModel 返回的是临时目录，复制到固定位置才能跨启动复用。
+        try? FileManager.default.removeItem(at: cached)
+        do {
+            try FileManager.default.copyItem(at: compiled, to: cached)
+            return cached
+        } catch {
+            return compiled
+        }
+    }
+
+    private static func cachedModelURL() -> URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        return base.appendingPathComponent("\(resourceName).mlmodelc", isDirectory: true)
     }
 
     static func make(bundle: Bundle = .main) -> ComicUpscaleModel? {
-        guard let url = bundle.url(forResource: resourceName, withExtension: "mlmodelc") else { return nil }
+        guard let url = modelURL(bundle) else { return nil }
         let configuration = MLModelConfiguration()
         configuration.computeUnits = .all
         guard let model = try? MLModel(contentsOf: url, configuration: configuration) else { return nil }

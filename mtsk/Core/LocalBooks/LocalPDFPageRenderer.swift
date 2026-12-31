@@ -22,15 +22,8 @@ actor LocalPDFPageRenderer {
         private static let areaLimit: CGFloat = 4 * 1024 * 1024
 
         func output(for page: CGSize) -> CGSize? {
-            guard page.width.isFinite, page.height.isFinite, page.width > 0, page.height > 0 else { return nil }
-            let longEdge = max(page.width, page.height)
-            let widthRatio = page.width / longEdge
-            let heightRatio = page.height / longEdge
-            let fit = min(CGFloat(width) / widthRatio, CGFloat(height) / heightRatio)
-            let fitted = CGSize(width: widthRatio * fit, height: heightRatio * fit)
-            let budget = min(1, sqrt(Self.areaLimit / (fitted.width * fitted.height)))
-            return CGSize(width: max(1, (fitted.width * budget).rounded(.down)),
-                          height: max(1, (fitted.height * budget).rounded(.down)))
+            let fitted = LocalPDFPageBitmap.fit(page, into: CGSize(width: width, height: height), areaLimit: Self.areaLimit)
+            return fitted == .zero ? nil : fitted
         }
     }
 
@@ -75,19 +68,14 @@ actor LocalPDFPageRenderer {
         let bitmap: CGImage = try autoreleasepool {
             let document = try open()
             guard (0..<document.pageCount).contains(index), let page = document.page(at: index)?.pageRef,
-                  let pageSize = Self.pageSize(page) else {
+                  let pageSize = LocalPDFPageBitmap.pageSize(page) else {
                 throw LocalBookImportError.invalid("PDF 页面无法读取。")
             }
-            var crop = PDFPageMarginTrimmer.NormalizedCropRect.full
-            if trimMargins,
-               let probeViewport = Viewport(size: CGSize(width: 240, height: 320), scale: 1),
-               let probeSize = probeViewport.output(for: pageSize),
-               let probe = Self.draw(page, size: probeSize, crop: .full) {
-                crop = PDFPageMarginTrimmer.detectNormalizedCropRect(in: probe)
-            }
+            let crop = trimMargins ? LocalPDFPageBitmap.detectCrop(page: page) : PDFPageMarginTrimmer.NormalizedCropRect.full
             try Task.checkCancellation()
             let croppedSize = CGSize(width: pageSize.width * crop.width, height: pageSize.height * crop.height)
-            guard let size = viewport.output(for: croppedSize), let bitmap = Self.draw(page, size: size, crop: crop) else {
+            guard let size = viewport.output(for: croppedSize),
+                  let bitmap = LocalPDFPageBitmap.render(page: page, size: size, crop: crop) else {
                 throw LocalBookImportError.invalid("PDF 页面无法展示。")
             }
             return bitmap
@@ -127,31 +115,6 @@ actor LocalPDFPageRenderer {
     private func touch(_ key: Key) {
         recent.removeAll { $0 == key }
         recent.append(key)
-    }
-
-    private static func pageSize(_ page: CGPDFPage) -> CGSize? {
-        let bounds = page.getBoxRect(.cropBox).intersection(page.getBoxRect(.mediaBox))
-        guard !bounds.isEmpty, bounds.width.isFinite, bounds.height.isFinite else { return nil }
-        return page.rotationAngle % 180 == 0 ? bounds.size : CGSize(width: bounds.height, height: bounds.width)
-    }
-
-    private static func draw(_ page: CGPDFPage, size: CGSize, crop: PDFPageMarginTrimmer.NormalizedCropRect) -> CGImage? {
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: Int(size.width), height: Int(size.height),
-                                      bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
-                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
-        let output = CGRect(origin: .zero, size: size)
-        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-        context.fill(output)
-        context.clip(to: output)
-        // Crop detection uses top-left coordinates. Quartz draws into a lower-left coordinate space.
-        let fullWidth = size.width / crop.width
-        let fullHeight = size.height / crop.height
-        let fullPage = CGRect(x: -crop.minX * fullWidth, y: -(1 - crop.maxY) * fullHeight,
-                              width: fullWidth, height: fullHeight)
-        context.concatenate(page.getDrawingTransform(.cropBox, rect: fullPage, rotate: 0, preserveAspectRatio: true))
-        context.drawPDFPage(page)
-        return context.makeImage()
     }
 }
 
