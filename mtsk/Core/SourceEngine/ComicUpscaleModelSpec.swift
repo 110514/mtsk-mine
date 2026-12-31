@@ -51,7 +51,7 @@ struct ComicUpscaleModelSpec: Equatable, Sendable, Identifiable {
 }
 
 extension ComicUpscaleModelSpec {
-    /// 动画线稿：16 组卷积、621,360 参数，三者里最省。
+    /// 动画线稿：16 组卷积、621,424 参数，三者里最省。
     static let anime = ComicUpscaleModelSpec(
         id: "animevideov3",
         title: "动画",
@@ -62,7 +62,7 @@ extension ComicUpscaleModelSpec {
         fineMargin: 24
     )
 
-    /// 通用（弱降噪）：32 组卷积、1,213,232 参数，网点与写实线条更稳。
+    /// 通用（弱降噪）：32 组卷积、1,213,296 参数，网点与写实线条更稳。
     static let general = ComicUpscaleModelSpec(
         id: "general-x4v3",
         title: "通用",
