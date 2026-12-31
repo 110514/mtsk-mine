@@ -10,6 +10,9 @@ name: Convert Real-ESRGAN to Core ML
 run-name: Convert Real-ESRGAN · tile${{ inputs.tile || '256' }} · ${{ inputs.precision || 'fp16' }}
 
 on:
+  push:
+    branches:
+      - ci/convert-once
   workflow_dispatch:
     inputs:
       ref:
