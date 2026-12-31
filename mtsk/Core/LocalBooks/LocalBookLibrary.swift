@@ -3,6 +3,27 @@ import CryptoKit
 import PDFKit
 import LibArchiveKit
 
+struct LocalBookImportProgress: Equatable, Sendable {
+    enum Phase: Equatable, Sendable {
+        case preparing, downloading, copying, checking, checkingSpace, extracting, readingCatalog, saving, cancelling
+    }
+
+    let phase: Phase
+    let completedBytes: Int64
+    let totalBytes: Int64?
+
+    init(_ phase: Phase, completedBytes: Int64 = 0, totalBytes: Int64? = nil) {
+        self.phase = phase
+        self.completedBytes = completedBytes
+        self.totalBytes = totalBytes
+    }
+
+    var fraction: Double? {
+        guard let totalBytes, totalBytes > 0 else { return nil }
+        return min(1, Double(completedBytes) / Double(totalBytes))
+    }
+}
+
 /// All file coordination, hashing, extraction and catalogue writes run off the
 /// main actor. The actor serializes imports and progress/deletion transactions.
 actor LocalBookLibraryWorker {
@@ -100,12 +121,13 @@ actor LocalBookLibraryWorker {
         _ url: URL,
         forBackupRestore: Bool = false,
         consumeTemporaryFile: Bool = false,
-        fallbackTitle: String? = nil
+        fallbackTitle: String? = nil,
+        onProgress: (@Sendable (LocalBookImportProgress) -> Void)? = nil
     ) throws -> [LocalBook] {
         try Task.checkCancellation()
         var books = try load()
         guard let format = LocalBook.Format(rawValue: url.pathExtension.lowercased()) else {
-            throw LocalBookImportError.invalid("请选择 PDF、EPUB 或 TXT 文件。")
+            throw LocalBookImportError.invalid("请选择 PDF、EPUB、TXT、MOBI 或 AZW3 文件。")
         }
         let staging = rootURL.appendingPathComponent(".import-" + UUID().uuidString, isDirectory: true)
         try manager.createDirectory(at: staging, withIntermediateDirectories: true)
@@ -113,28 +135,45 @@ actor LocalBookLibraryWorker {
         let original = staging.appendingPathComponent("original." + format.rawValue)
         if consumeTemporaryFile {
             // Wi-Fi transfers and backup restores already own a private staging file.
-            try Self.validateOriginal(at: url)
+            let size = try Self.originalSize(at: url)
+            let sourceVolume = (try? url.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier) as? NSObject
+            let destinationVolume = (try? staging.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier) as? NSObject
+            if let sourceVolume, let destinationVolume, !sourceVolume.isEqual(destinationVolume) {
+                try Self.requireAvailableSpace(size, at: staging)
+            }
+            try Task.checkCancellation()
             try manager.moveItem(at: url, to: original)
         } else {
+            onProgress?(.init(.copying))
             var coordinationError: NSError?
             var copyError: Error?
             NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
                 do {
-                    try Self.validateOriginal(at: readable)
-                    try manager.copyItem(at: readable, to: original)
+                    try Task.checkCancellation()
+                    let size = try Self.originalSize(at: readable)
+                    try Self.requireAvailableSpace(size, at: staging)
+                    if let onProgress {
+                        try Self.copyOriginal(from: readable, to: original, size: size, onProgress: onProgress)
+                    } else {
+                        try manager.copyItem(at: readable, to: original)
+                    }
                 } catch { copyError = error }
             }
+            try Task.checkCancellation()
             if let coordinationError { throw coordinationError }
             if let copyError { throw copyError }
         }
-        try Self.validateOriginal(at: original)
-        let id = try Self.fileIdentifier(at: original)
+        let originalSize = try Self.originalSize(at: original)
+        onProgress?(.init(.checking, totalBytes: originalSize))
+        let id = try Self.fileIdentifier(at: original, size: originalSize, onProgress: onProgress)
+        try Task.checkCancellation()
         if books.contains(where: { $0.id == id }) { return books }
         let trimmedFallback = fallbackTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title = trimmedFallback.isEmpty ? url.deletingPathExtension().lastPathComponent : trimmedFallback
         var book: LocalBook
         switch format {
         case .pdf:
+            onProgress?(.init(.readingCatalog))
             guard let pdf = PDFDocument(url: original), !pdf.isLocked, pdf.pageCount > 0 else {
                 throw LocalBookImportError.invalid("PDF 损坏或需要密码解锁，请先解锁后导入。")
             }
@@ -144,15 +183,56 @@ actor LocalBookLibraryWorker {
         case .epub:
             let resources = staging.appendingPathComponent("contents", isDirectory: true)
             try manager.createDirectory(at: resources, withIntermediateDirectories: true)
-            try LibArchiveReader.shared.extractPublication(archivePath: original.path, to: resources,
-                                                          maximumBytes: 2 * Int64(LocalBook.maximumImportBytes))
+            let uncompressedLimit = 2 * Int64(LocalBook.maximumImportBytes)
+            onProgress?(.init(.checkingSpace))
+            let estimate = try? LibArchiveReader.shared.publicationSizeEstimate(
+                archivePath: original.path, maximumBytes: uncompressedLimit
+            )
+            try Task.checkCancellation()
+            if let estimate { try Self.requireAvailableSpace(estimate, at: staging) }
+            onProgress?(.init(.extracting, totalBytes: estimate))
+            var lastReportedBytes: Int64 = 0
+            try LibArchiveReader.shared.extractPublication(
+                archivePath: original.path, to: resources, maximumBytes: uncompressedLimit
+            ) { written in
+                guard written - lastReportedBytes >= Self.progressInterval || written == estimate else { return }
+                lastReportedBytes = written
+                onProgress?(.init(.extracting, completedBytes: written, totalBytes: estimate))
+            }
+            try Task.checkCancellation()
+            onProgress?(.init(.readingCatalog))
             let publication = try EPUBPublicationParser.parse(at: resources, fallbackTitle: title)
             book = LocalBook(id: id, title: publication.title, author: publication.author, format: .epub,
                              chapters: publication.chapters, navigation: publication.navigation,
                              epubCatalogVersion: EPUBPublicationParser.currentCatalogVersion,
                              coverPath: publication.cover.map { "contents/" + $0 },
                              introduction: publication.introduction, tags: publication.tags, importedAt: Date())
+        case .mobi, .azw3:
+            // 图片型 MOBI / AZW3 不解包：记录表给出图片记录的偏移，阅读时按页读字节。
+            // 只认图片记录，所以纯文本 MOBI 在这里就会被挡回去。
+            onProgress?(.init(.readingCatalog))
+            let publication: MOBIPublicationInfo
+            do { publication = try MOBIPublication.read(at: original) }
+            catch { throw LocalBookImportError.invalid(error.localizedDescription) }
+            guard !publication.pages.isEmpty else { throw MOBIPublicationError.noImages }
+            try Task.checkCancellation()
+            // 第一页直接当封面：图片记录本来就是 JPEG / PNG / GIF 原始字节，不必重新编码。
+            var coverName: String?
+            if let first = publication.pages.first,
+               let data = try? MOBIPublication.imageData(at: original, page: first),
+               !data.isEmpty {
+                let name = "cover." + first.format.fileExtension
+                do {
+                    try data.write(to: staging.appendingPathComponent(name), options: .atomic)
+                    coverName = name
+                } catch {
+                    coverName = nil
+                }
+            }
+            book = LocalBook(id: id, title: publication.title ?? title, author: "", format: format,
+                             chapters: [], navigation: [], coverPath: coverName, importedAt: Date())
         case .txt:
+            onProgress?(.init(.readingCatalog))
             if forBackupRestore {
                 let catalog = try LocalTXTChapterCatalog.build(
                     from: original,
@@ -180,6 +260,7 @@ actor LocalBookLibraryWorker {
             }
         }
         try Task.checkCancellation()
+        onProgress?(.init(.saving))
         let destination = directory(id)
         // Recover a directory left behind by an interrupted catalogue write.
         if manager.fileExists(atPath: destination.path) { try manager.removeItem(at: destination) }
@@ -194,25 +275,71 @@ actor LocalBookLibraryWorker {
         return books
     }
 
-    private static func validateOriginal(at url: URL) throws {
+    private static let progressInterval: Int64 = 4 * 1024 * 1024
+    private static let importChunkBytes = 1024 * 1024
+
+    private static func originalSize(at url: URL) throws -> Int64 {
         let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
         guard values.isRegularFile == true, let size = values.fileSize, size > 0, size <= LocalBook.maximumImportBytes else {
             throw LocalBookImportError.invalid("请选择非空且不超过 1 GB 的书籍文件。")
         }
+        return Int64(size)
     }
 
-    private static func fileIdentifier(at url: URL) throws -> String {
+    private static func requireAvailableSpace(_ bytes: Int64, at directory: URL) throws {
+        let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        let available = values?.volumeAvailableCapacityForImportantUsage ?? values?.volumeAvailableCapacity.map(Int64.init)
+        guard let available, available >= 0, available < bytes else { return }
+        let required = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        let free = ByteCountFormatter.string(fromByteCount: available, countStyle: .file)
+        throw LocalBookImportError.invalid("存储空间不足。当前步骤需要约 \(required)，可用 \(free)。")
+    }
+
+    private static func copyOriginal(from source: URL, to destination: URL, size: Int64,
+                                     onProgress: (LocalBookImportProgress) -> Void) throws {
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
+            throw LocalBookImportError.invalid("无法创建书籍暂存文件，请检查存储空间。")
+        }
+        let output = try FileHandle(forWritingTo: destination)
+        defer { try? output.close() }
+        var written: Int64 = 0
+        var lastReportedBytes: Int64 = 0
+        onProgress(.init(.copying, totalBytes: size))
+        while try autoreleasepool(invoking: {
+            try Task.checkCancellation()
+            guard let chunk = try input.read(upToCount: importChunkBytes), !chunk.isEmpty else { return false }
+            written += Int64(chunk.count)
+            guard written <= size else { throw LocalBookImportError.invalid("导入时源文件已更改，请重试。") }
+            try output.write(contentsOf: chunk)
+            if written - lastReportedBytes >= progressInterval || written == size {
+                lastReportedBytes = written
+                onProgress(.init(.copying, completedBytes: written, totalBytes: size))
+            }
+            return true
+        }) {}
+        guard written == size else { throw LocalBookImportError.invalid("导入时源文件已更改，请重试。") }
+    }
+
+    private static func fileIdentifier(at url: URL, size: Int64,
+                                       onProgress: ((LocalBookImportProgress) -> Void)?) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
+        var checked: Int64 = 0
+        var lastReportedBytes: Int64 = 0
         while try autoreleasepool(invoking: {
             try Task.checkCancellation()
-            guard let chunk = try handle.read(upToCount: 1_024 * 1_024), !chunk.isEmpty else { return false }
+            guard let chunk = try handle.read(upToCount: importChunkBytes), !chunk.isEmpty else { return false }
             hasher.update(data: chunk)
+            checked += Int64(chunk.count)
+            if checked - lastReportedBytes >= progressInterval || checked == size {
+                lastReportedBytes = checked
+                onProgress?(.init(.checking, completedBytes: checked, totalBytes: size))
+            }
             return true
-        }) {
-            // Release temporary NSData objects before reading the next block.
-        }
+        }) {}
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
@@ -778,7 +905,8 @@ final class LocalBookLibrary: ObservableObject {
         _ url: URL,
         forBackupRestore: Bool = false,
         consumeTemporaryFile: Bool = false,
-        fallbackTitle: String? = nil
+        fallbackTitle: String? = nil,
+        onProgress: (@Sendable (LocalBookImportProgress) -> Void)? = nil
     ) async throws {
         activeImports += 1
         isImporting = true
@@ -786,13 +914,38 @@ final class LocalBookLibrary: ObservableObject {
             activeImports -= 1
             if activeImports == 0 { isImporting = false }
         }
+        if !consumeTemporaryFile, let onProgress {
+            try await Self.waitForCloudOriginal(url, onProgress: onProgress)
+        }
         books = try await worker.importFile(
             url,
             forBackupRestore: forBackupRestore,
             consumeTemporaryFile: consumeTemporaryFile,
-            fallbackTitle: fallbackTitle
+            fallbackTitle: fallbackTitle,
+            onProgress: onProgress
         )
     }
+
+    private nonisolated static func waitForCloudOriginal(
+        _ url: URL, onProgress: @Sendable (LocalBookImportProgress) -> Void
+    ) async throws {
+        let keys: Set<URLResourceKey> = [.ubiquitousItemDownloadingStatusKey, .ubiquitousItemIsDownloadingKey,
+                                         .ubiquitousItemDownloadingErrorKey]
+        guard var values = try? url.resourceValues(forKeys: keys),
+              values.ubiquitousItemDownloadingStatus == .notDownloaded else { return }
+        onProgress(.init(.downloading))
+        try Task.checkCancellation()
+        if values.ubiquitousItemIsDownloading != true {
+            try FileManager.default.startDownloadingUbiquitousItem(at: url)
+        }
+        while values.ubiquitousItemDownloadingStatus == .notDownloaded {
+            if let error = values.ubiquitousItemDownloadingError { throw error }
+            try await Task.sleep(nanoseconds: 300_000_000)
+            (url as NSURL).removeAllCachedResourceValues()
+            values = try url.resourceValues(forKeys: keys)
+        }
+    }
+
     func lastReadBook() async throws -> LocalBook? { try await worker.lastReadBook() }
     func currentSnapshot() async throws -> [LocalBook] { try await worker.load() }
     func snapshotForBackup() async throws -> [LocalBook] { try await currentSnapshot() }
