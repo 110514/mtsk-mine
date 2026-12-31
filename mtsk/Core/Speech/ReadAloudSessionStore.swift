@@ -603,10 +603,16 @@ final class ReadAloudSessionStore: ObservableObject {
         return resolvedRuntimeProfile(resolved)
     }
 
-    var currentSpeechProfile: TTSProviderProfile {
+    /// 当前句实际使用的朗读配置：只有本句处于“合成失败后临时替读”范围时临时取系统语音，
+    /// 不改全局配置与本书选角；其余情况按角色解析（段缺失时返回 nil，由调用方兜底）。
+    private func resolvedSpeechProfile(for segment: SpeechSegment?) -> TTSProviderProfile? {
         if let systemFallbackCueID, systemFallbackCueID == currentCue?.id { return .defaultSystem }
-        guard segments.indices.contains(currentSegmentIndex) else { return activeProfile }
-        return roleProfile(for: segments[currentSegmentIndex]) ?? activeProfile
+        return segment.flatMap { roleProfile(for: $0) }
+    }
+
+    var currentSpeechProfile: TTSProviderProfile {
+        let segment = segments.indices.contains(currentSegmentIndex) ? segments[currentSegmentIndex] : nil
+        return resolvedSpeechProfile(for: segment) ?? activeProfile
     }
 
     var currentRoleName: String {
@@ -3036,8 +3042,7 @@ final class ReadAloudSessionStore: ObservableObject {
                     self.synthesisTask = nil
                 }
             }
-            var effectiveProfile = self.systemFallbackCueID != nil && self.systemFallbackCueID == self.currentCue?.id
-                ? TTSProviderProfile.defaultSystem : self.roleProfile(for: segment)
+            var effectiveProfile = self.resolvedSpeechProfile(for: segment)
             var stage = effectiveProfile == nil ? "configuration" : "synthesis"
             do {
                 if let candidate = effectiveProfile {
