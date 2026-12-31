@@ -1624,6 +1624,46 @@ final class ReadAloudSessionStore: ObservableObject {
         return ReadAloudCoordinator.synthesisPlan(for: segment, profile: cacheProfile, provider: segProvider).cacheKey
     }
 
+    /// 发起异步音频工作时的会话身份快照：回到主线程后核对代际、配置与音色是否仍是同一会话。
+    private struct AudioResultExpectation {
+        let generation: UInt64
+        let profileID: UUID
+        let voice: String
+    }
+
+    /// 就绪音频被拒绝的原因（与既有 prefetchReadyDropped 诊断日志的 reason 一一对应）。
+    private enum ReadyAudioRejection {
+        case stale
+        case keyMismatch
+        case notPinned
+    }
+
+    /// 预取与队列共用的唯一有效性判断（代际 + 段标识 + 预期缓存键）。
+    /// - 代际：`expectation` 非空时要求 generation / activeProfile.id / activeProfile.voice 都等于发起时快照；
+    ///   传 nil 表示状态驱动的同步队列重建（代际失效由 `invalidateInFlightWork` 的取消与保留键清表/过滤保证）。
+    /// - 段标识：`segment` 已由调用方给出时直接使用（队列遍历），否则按 `segmentID` 在当前章 `segments` 中查找。
+    /// - 预期缓存键：命中当前章分段时要求 `cacheKey == expectedCacheKey(for:)`（按当前配置/音色现算）；
+    ///   不在当前章时（下一章预取回调）只接受仍被 `nextChapterPinnedCacheKeys` 钉住的键。
+    /// 返回 nil 表示通过；否则返回拒绝原因，由调用方决定日志与丢弃。
+    private func readyAudioRejection(
+        segmentID: String,
+        segment: SpeechSegment? = nil,
+        cacheKey: String,
+        expectation: AudioResultExpectation? = nil
+    ) -> ReadyAudioRejection? {
+        if let expectation {
+            guard generation == expectation.generation,
+                  activeProfile.id == expectation.profileID,
+                  activeProfile.voice == expectation.voice else { return .stale }
+        }
+        if let resolved = segment ?? segments.first(where: { $0.id == segmentID }) {
+            guard expectedCacheKey(for: resolved) == cacheKey else { return .keyMismatch }
+            return nil
+        }
+        guard nextChapterPinnedCacheKeys.contains(cacheKey) else { return .notPinned }
+        return nil
+    }
+
     private func cacheKeys(for range: Range<Int>) -> Set<String> {
         var keys: Set<String> = []
         for idx in range where segments.indices.contains(idx) {
@@ -3364,27 +3404,24 @@ final class ReadAloudSessionStore: ObservableObject {
         expectedProfileID: UUID,
         expectedVoice: String
     ) {
-        let segmentIndex = segments.firstIndex(where: { $0.id == segmentID }) ?? -1
-        guard generation == expectedGeneration,
-              activeProfile.id == expectedProfileID,
-              activeProfile.voice == expectedVoice else {
-            logDiagnostic(
-                "prefetchReadyDropped",
-                detail: "reason=stale expectedGen=\(expectedGeneration) gen=\(generation) seg=\(segmentIndex)"
-            )
+        let expectation = AudioResultExpectation(
+            generation: expectedGeneration,
+            profileID: expectedProfileID,
+            voice: expectedVoice
+        )
+        if let rejection = readyAudioRejection(segmentID: segmentID, cacheKey: cacheKey, expectation: expectation) {
+            let segmentIndex = segments.firstIndex(where: { $0.id == segmentID }) ?? -1
+            let detail: String
+            switch rejection {
+            case .stale:
+                detail = "reason=stale expectedGen=\(expectedGeneration) gen=\(generation) seg=\(segmentIndex)"
+            case .keyMismatch:
+                detail = "reason=keyMismatch seg=\(segmentIndex)"
+            case .notPinned:
+                detail = "reason=notPinned seg=\(segmentIndex)"
+            }
+            logDiagnostic("prefetchReadyDropped", detail: detail)
             return
-        }
-        if let segment = segments.first(where: { $0.id == segmentID }) {
-            guard expectedCacheKey(for: segment) == cacheKey else {
-                logDiagnostic("prefetchReadyDropped", detail: "reason=keyMismatch seg=\(segmentIndex)")
-                return
-            }
-        } else {
-            // Next-chapter prefetch callback: must still belong to active next-chapter pinned keys.
-            guard nextChapterPinnedCacheKeys.contains(cacheKey) else {
-                logDiagnostic("prefetchReadyDropped", detail: "reason=notPinned seg=\(segmentIndex)")
-                return
-            }
         }
         readySegmentFiles[segmentID] = ReadySegmentAudio(cacheKey: cacheKey, fileURL: fileURL)
         syncPlaybackQueue()
@@ -3403,9 +3440,8 @@ final class ReadAloudSessionStore: ObservableObject {
         var upcoming: [QueuedAudioSegment] = []
         for idx in (currentSegmentIndex + 1)..<segments.count {
             let seg = segments[idx]
-            guard let expectedKey = expectedCacheKey(for: seg),
-                  let ready = readySegmentFiles[seg.id],
-                  ready.cacheKey == expectedKey else {
+            guard let ready = readySegmentFiles[seg.id],
+                  readyAudioRejection(segmentID: seg.id, segment: seg, cacheKey: ready.cacheKey) == nil else {
                 break
             }
             upcoming.append(QueuedAudioSegment(segmentID: seg.id, fileURL: ready.fileURL))
