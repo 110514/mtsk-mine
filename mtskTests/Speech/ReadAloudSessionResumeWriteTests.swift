@@ -250,22 +250,29 @@ struct ReadAloudSessionResumeWriteTests {
         let syncs = await recorder.count
 
         // 距上次成功落盘不足检查点间隔：只排 debounce，不立即写入。
+        let sleepsBeforeSchedule = await gate.sleepCount
         now = 101
         harness.session.scheduleReadAloudProgressSave()
-        await waitUntil("debounce 等待已挂起") { await gate.sleepCount >= 1 }
+        await waitUntil("debounce 等待已挂起") { await gate.sleepCount > sleepsBeforeSchedule }
         try? await Task.sleep(nanoseconds: 100_000_000)
         #expect(await saveEntries(repository).count == saves)
 
         // 放行注入的等待：到点按当下快照落盘一次，并同步阅读进度（播放中）。
+        // 保存与同步在同一串行链上先后执行，必须等两者都完成再断言，不能把“开始保存”当作“同步已完成”。
         clock = Date(timeIntervalSince1970: 1_800_000_999)
         let sleepsBeforeRelease = await gate.sleepCount
         await gate.open()
-        await waitUntil("debounce 到点落盘") { await saveEntries(repository).count == saves + 1 }
+        await waitUntil("debounce 到点落盘并同步") {
+            let savedCount = await saveEntries(repository).count
+            let syncedCount = await recorder.count
+            return savedCount == saves + 1 && syncedCount == syncs + 1
+        }
         let intervals = await gate.intervals
         #expect(!intervals.isEmpty && intervals.allSatisfy { $0 == ReadAloudSessionStore.resumeSaveDebounceInterval })
+        #expect(await saveEntries(repository).count == saves + 1)
+        #expect(await recorder.count == syncs + 1)
         let saved = try #require(await saveEntries(repository).last)
         #expect(saved.updatedAt == clock)
-        #expect(await recorder.count == syncs + 1)
 
         // 全量重置：挂起中的 debounce 被取消；重置后进后台也不新增任何保存或同步。
         now = 102
