@@ -252,9 +252,9 @@ struct ReadAloudSessionRecoveryTests {
         defaults.set(true, forKey: "com.mtsk.tts.legacy_speech_migrated.v1")
         let gate = TTSRefactorFixtures.makePremiumGate(unlocked: false, defaults: defaults)
         let session = ReadAloudSessionStore(
-            providerFactory: { _ in ControlledTTSProvider() },
-            premiumGateProvider: { gate }, officialServiceConfiguredProvider: { false },
-            profilesProvider: { seeded }, secureStore: credentials, consentStore: consent
+            premiumGateProvider: { gate }, providerFactory: { _ in ControlledTTSProvider() },
+            officialServiceConfiguredProvider: { false }, profilesProvider: { seeded },
+            secureStore: credentials, consentStore: consent
         )
         let store = TTSProfileStore(
             defaults: defaults, session: session, premiumGateProvider: { gate },
