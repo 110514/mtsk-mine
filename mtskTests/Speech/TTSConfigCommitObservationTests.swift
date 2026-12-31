@@ -74,10 +74,10 @@ struct TTSConfigCommitObservationTests {
             temp.defaults.set(true, forKey: "com.mtsk.tts.legacy_speech_migrated.v1")
 
             let audio = TTSAudioArtifact(audioData: TTSRefactorFixtures.silentWAVData(durationSeconds: 0.2), format: .mp3, duration: 0.2)
-            let audioProvider = ControlledTTSProvider(kind: .openAICompatible) { _ in .audio(audio) }
-            let systemProvider = ControlledTTSProvider(kind: .system) { request in
-                .system(text: request.text, voiceIdentifier: request.voice.isEmpty ? "zh-CN" : request.voice, speed: 1.0, pitch: 1.0)
-            }
+            let audioProvider = ControlledTTSProvider(kind: .openAICompatible, responder: { _ in .audio(audio) })
+            let systemProvider = ControlledTTSProvider(kind: .system, responder: { request in
+                .system(text: request.text, voiceIdentifier: request.voice ?? "zh-CN", speed: 1.0, pitch: 1.0)
+            })
             let providerLog = FactoryLog()
             let roleNotices = RoleNoticeLog()
             let storeBox = StoreBox()
