@@ -3616,12 +3616,13 @@ final class ReadAloudSessionStore: ObservableObject {
     /// 不持有定时器句柄与倒计时发布值（仍以会话的 @Published 属性为唯一来源）。
     private struct SleepTimerPolicy {
         let option: ReadAloudSleepTimerOption
+        /// “播完当前句”锚定 Cue：只来自设置定时当下保存的 `sleepStopCueID`，
+        /// 不能每刻从实时 `currentCue` 重新推导（否则比较的两端永远相同、切句不再停播）。
         let stopCueID: String?
 
-        init(option: ReadAloudSleepTimerOption, currentCueID: String?) {
+        init(option: ReadAloudSleepTimerOption, stopCueID: String?) {
             self.option = option
-            // “播完当前句”锚定设置时刻正在读的 Cue；其它选项清空锚点。
-            self.stopCueID = (option == .endOfSegment) ? currentCueID : nil
+            self.stopCueID = stopCueID
         }
 
         /// 固定时长选项（15/30/60 分钟）的倒计时总秒数；其余选项不倒数。
@@ -3663,13 +3664,14 @@ final class ReadAloudSessionStore: ObservableObject {
     }
 
     private var sleepTimerPolicy: SleepTimerPolicy {
-        SleepTimerPolicy(option: sleepTimerOption, currentCueID: currentCue?.id)
+        SleepTimerPolicy(option: sleepTimerOption, stopCueID: sleepStopCueID)
     }
 
     func setSleepTimer(_ option: ReadAloudSleepTimerOption) {
         self.sleepTimerOption = option
         invalidateSleepTimer()
-        let policy = SleepTimerPolicy(option: option, currentCueID: currentCue?.id)
+        // “播完当前句”锚定设置时刻正在读的 Cue；其它选项清空锚点。
+        let policy = SleepTimerPolicy(option: option, stopCueID: option == .endOfSegment ? currentCue?.id : nil)
         self.sleepStopCueID = policy.stopCueID
 
         if let totalSeconds = policy.countdownSeconds {
