@@ -7,10 +7,13 @@ torch._utils._rebuild_tensor_v2 calls that reference raw little-endian storage
 blobs under archive/data/. A restricted unpickler rebuilds those into numpy
 arrays (torch is used when it happens to be installed).
 
-The MIL graph is written by hand: 18 3x3 convolutions with per-channel PReLU
-plus a depth-to-space shuffle, all fixed to a square tile. Because the same
-weights and the same arithmetic are available in numpy, the converted model is
-diffed against a numpy reference before the package is written.
+The MIL graph is written by hand: a 3x3 input convolution, num_conv 3x3
+convolutions with per-channel PReLU, and a depth-to-space shuffle, all fixed to
+a square tile. The layer count is read from the checkpoint rather than assumed:
+the published checkpoints differ there (animevideov3 has 16, general-x4v3 and
+general-wdn-x4v3 have 32). Because the same weights and the same arithmetic are
+available in numpy, the converted model is diffed against a numpy reference
+before the package is written.
 
 Exporting an mlprogram needs the macOS Core ML runtime, so this script is meant
 for macOS or the convert-realesrgan-coreml workflow. --check-weights only needs
@@ -23,6 +26,7 @@ import argparse
 import collections
 import hashlib
 import json
+import math
 import pickle
 import platform
 import shutil
@@ -34,10 +38,9 @@ from pathlib import Path
 import numpy as np
 
 # SRVGGNetCompact 的形状来自上游推理代码：1 个输入卷积、num_conv 组「卷积 + PReLU」、
-# 1 个输出卷积，最后按 upscale 做 PixelShuffle。
-DEFAULT_NUM_FEAT = 64
-DEFAULT_NUM_CONV = 16
-DEFAULT_UPSCALE = 4
+# 1 个输出卷积，最后按 upscale 做 PixelShuffle。公开的几个权重只有 num_conv 不同
+# （animevideov3 16 组，general-x4v3 与 general-wdn-x4v3 32 组），所以结构由权重推断，
+# 命令行的 --num-feat / --num-conv / --upscale 只作显式覆盖。
 CHANNEL_COUNT = 3
 
 STORAGE_DTYPES = {
@@ -156,6 +159,38 @@ def load_checkpoint(path: Path) -> dict[str, np.ndarray]:
 # --------------------------------------------------------------------------
 # 网络结构
 # --------------------------------------------------------------------------
+
+
+def infer_structure(state: dict[str, np.ndarray]) -> tuple[int, int, int]:
+    """从 body 的键与形状推断 num_feat / num_conv / upscale。
+
+    上游权重的层数并不一致：animevideov3 是 16 组卷积，general-x4v3 与
+    general-wdn-x4v3 是 32 组。写死默认值会把后两者判成形状不符，所以按
+    「body 里有 2*num_conv+3 个带权层」这个恒定关系反推。
+    """
+    body = sorted(name for name in state
+                  if name.startswith("body.") and name.endswith(".weight"))
+    if not body:
+        raise SystemExit("no body.*.weight tensors in the checkpoint")
+    head = state["body.0.weight"]
+    if head.ndim != 4 or head.shape[1:] != (CHANNEL_COUNT, 3, 3):
+        raise SystemExit(
+            f"body.0.weight is {head.shape}, expected (N, {CHANNEL_COUNT}, 3, 3)")
+    num_feat = int(head.shape[0])
+    # 输入卷积 + 尾部卷积之外，每个 group 贡献一个 PReLU 与一个卷积的权重。
+    if (len(body) - 3) % 2:
+        raise SystemExit(f"unexpected body layout: {len(body)} weighted layers")
+    num_conv = (len(body) - 3) // 2
+    tail = state.get(f"body.{2 * num_conv + 2}.weight")
+    if tail is None or tail.ndim != 4 or tail.shape[1] != num_feat:
+        raise SystemExit(f"body.{2 * num_conv + 2}.weight is missing or malformed")
+    ratio = int(tail.shape[0]) // CHANNEL_COUNT
+    upscale = math.isqrt(ratio)
+    if upscale * upscale != ratio:
+        raise SystemExit(
+            f"body.{2 * num_conv + 2}.weight outputs {tail.shape[0]} channels, "
+            f"which is not {CHANNEL_COUNT} * square(scale)")
+    return num_feat, num_conv, upscale
 
 
 def collect_layers(state: dict[str, np.ndarray], num_feat: int, num_conv: int,
@@ -340,9 +375,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="fixed square input tile (default: 256)")
     parser.add_argument("--precision", choices=("fp16", "fp32"), default="fp16")
     parser.add_argument("--minimum-ios", type=int, default=15)
-    parser.add_argument("--num-feat", type=int, default=DEFAULT_NUM_FEAT)
-    parser.add_argument("--num-conv", type=int, default=DEFAULT_NUM_CONV)
-    parser.add_argument("--upscale", type=int, default=DEFAULT_UPSCALE)
+    parser.add_argument("--num-feat", type=int, default=0,
+                        help="override the inferred feature channels")
+    parser.add_argument("--num-conv", type=int, default=0,
+                        help="override the inferred convolution groups")
+    parser.add_argument("--upscale", type=int, default=0,
+                        help="override the inferred scale factor")
     parser.add_argument("--source-url", default="", help="upstream URL recorded in metadata")
     parser.add_argument("--max-abs-diff", type=float, default=0.05, help="self-test tolerance")
     parser.add_argument("--check-weights", action="store_true",
@@ -360,7 +398,11 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"checkpoint not found: {pth_path}")
 
     state = load_checkpoint(pth_path)
-    layers = collect_layers(state, args.num_feat, args.num_conv, args.upscale)
+    num_feat, num_conv, upscale = infer_structure(state)
+    num_feat = args.num_feat or num_feat
+    num_conv = args.num_conv or num_conv
+    upscale = args.upscale or upscale
+    layers = collect_layers(state, num_feat, num_conv, upscale)
     name = args.name or pth_path.stem
     convs = sum(1 for item in layers if item[0] == "conv")
     slopes = len(layers) - convs
@@ -373,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
         size = 32
         sample = make_sample(size, CHANNEL_COUNT)
         output = reference_forward(layers, sample)
-        shuffled = pixel_shuffle(output, args.upscale)
+        shuffled = pixel_shuffle(output, upscale)
         print(f"reference: {sample.shape} -> {output.shape} -> {shuffled.shape}")
         print(f"output range: {float(shuffled.min()):.6f} .. {float(shuffled.max()):.6f}")
         return 0
@@ -382,7 +424,7 @@ def main(argv: list[str] | None = None) -> int:
     from coremltools.converters.mil import Builder as mb
 
     program = build_program(layers, tile=args.tile, channels=CHANNEL_COUNT,
-                            upscale=args.upscale, ct=ct, mb=mb)
+                            upscale=upscale, ct=ct, mb=mb)
     main_function = program.functions["main"]
     print(f"MIL ops: {len(main_function.operations)}")
     for var in main_function.outputs:
@@ -420,7 +462,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sample = make_sample(args.tile, CHANNEL_COUNT)
     batch = sample[None, ...]
-    reference = pixel_shuffle(reference_forward(layers, sample), args.upscale)[None, ...]
+    reference = pixel_shuffle(reference_forward(layers, sample), upscale)[None, ...]
     coreml_result = run_coreml(mlmodel, coreml_input, coreml_output, batch)
     if coreml_result.size != reference.size:
         raise SystemExit(
@@ -458,12 +500,12 @@ def main(argv: list[str] | None = None) -> int:
         "model": {
             "name": name,
             "architecture": "SRVGGNetCompact",
-            "num_feat": args.num_feat,
-            "num_conv": args.num_conv,
+            "num_feat": num_feat,
+            "num_conv": num_conv,
             "channels": CHANNEL_COUNT,
-            "scale": args.upscale,
+            "scale": upscale,
             "input_shape": [1, CHANNEL_COUNT, args.tile, args.tile],
-            "output_shape": [1, CHANNEL_COUNT, args.tile * args.upscale, args.tile * args.upscale],
+            "output_shape": [1, CHANNEL_COUNT, args.tile * upscale, args.tile * upscale],
             "tile": args.tile,
             "bridge": "MIL program rebuilt from the checkpoint weights",
         },

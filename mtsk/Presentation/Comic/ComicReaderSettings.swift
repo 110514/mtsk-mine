@@ -15,6 +15,7 @@
 //  - cr_pageType：翻页方式（滚动/平移/卡片），default 滚动
 //  - comic.pageTurn.reverseDirection：反转翻页方向（平移/卡片），default false
 //  - comic.background：漫画背景颜色（跟随系统/纯白/灰白/深灰/黑色），default 跟随系统
+//  - comic.upscale.mode / comic.upscale.model：超分档位与模型，默认关闭、动画模型
 //  - comic.swipeGesture.{up,down,left,right}：漫画四向拉动手势，default 均保持默认翻页/滚动
 //
 
@@ -38,6 +39,7 @@ import UIKit
         static let spreadMode = "comic.spreadMode"
         static let spreadAlignsChapterFirstPage = "comic.spread.alignChapterFirstPage"
         static let upscaleMode = "comic.upscale.mode"
+        static let upscaleModel = "comic.upscale.model"
         static let reversePageTurnDirection = "comic.pageTurn.reverseDirection"
         static let comicBackground = "comic.background"
     }
@@ -101,6 +103,23 @@ import UIKit
     /// 超分档位：默认关闭。模型未打进包时阅读器不显示入口，读取到档位也按普通图处理。
     @Published var upscaleMode: ComicUpscaleMode { didSet { defaults.set(upscaleMode.rawValue, forKey: Key.upscaleMode) } }
 
+    /// 超分模型：默认动画模型。包内没有这一条时按随包提供的模型回落，缓存指纹跟着模型走。
+    @Published var upscaleModelID: String {
+        didSet { defaults.set(upscaleModelID, forKey: Key.upscaleModel) }
+    }
+
+    /// 实际生效的模型：设置里选的那条不在包里时，回落到第一个随包提供的模型。
+    var resolvedUpscaleModel: ComicUpscaleModelSpec {
+        let bundled = ComicUpscaleModelSpec.bundled()
+        if let chosen = ComicUpscaleModelSpec.spec(id: upscaleModelID), bundled.contains(chosen) {
+            return chosen
+        }
+        return bundled.first ?? .fallback
+    }
+
+    /// 面板里可选的模型：只列随包提供的那些。
+    var availableUpscaleModels: [ComicUpscaleModelSpec] { ComicUpscaleModelSpec.bundled() }
+
     /// 反转翻页方向：对平移与卡片生效，开启后下一页从左侧进入。
     @Published var reversePageTurnDirection: Bool {
         didSet { defaults.set(reversePageTurnDirection, forKey: Key.reversePageTurnDirection) }
@@ -149,6 +168,14 @@ import UIKit
         self.spreadMode = defaults.string(forKey: Key.spreadMode).flatMap(ComicSpreadMode.init(rawValue:)) ?? .single
         self.spreadAlignsChapterFirstPage = defaults.bool(forKey: Key.spreadAlignsChapterFirstPage)
         self.upscaleMode = defaults.string(forKey: Key.upscaleMode).flatMap(ComicUpscaleMode.init(rawValue:)) ?? .off
+        // 未知或已下架的模型 id 读入后落回默认值，避免面板停在一个没法用的选项上。
+        let storedUpscaleModel = defaults.string(forKey: Key.upscaleModel)
+        let upscaleModelID = storedUpscaleModel.flatMap(ComicUpscaleModelSpec.spec(id:))?.id
+            ?? ComicUpscaleModelSpec.fallback.id
+        if let storedUpscaleModel, storedUpscaleModel != upscaleModelID {
+            defaults.set(upscaleModelID, forKey: Key.upscaleModel)
+        }
+        self.upscaleModelID = upscaleModelID
         self.reversePageTurnDirection = pageTurnPreference.reversesDirection
         self.comicBackground = comicBackground
     }
@@ -156,6 +183,13 @@ import UIKit
 
 struct ComicUpscalePicker: View {
     @Binding var selection: ComicUpscaleMode
+    @Binding var modelID: String
+    /// 随包提供的模型；只有一条时只讲取向，不给选择。
+    let models: [ComicUpscaleModelSpec]
+
+    private var modelSummary: String {
+        (models.first { $0.id == modelID } ?? models.first ?? .fallback).summary
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -173,6 +207,17 @@ struct ComicUpscalePicker: View {
                 selection: $selection,
                 accessibilityIdentifier: "comic.upscale.mode"
             )
+            if models.count > 1 {
+                AppSegmentedControl(
+                    options: models.map { (value: $0.id, title: $0.title) },
+                    selection: $modelID,
+                    accessibilityIdentifier: "comic.upscale.model"
+                )
+                Text(modelSummary)
+                    .appChromeFont(size: 12)
+                    .foregroundStyle(ReadingChromeStyle.onChrome(0.4))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.horizontal, AppSpacing.large)
         .padding(.vertical, 10)

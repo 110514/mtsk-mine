@@ -1002,7 +1002,8 @@ final class ComicReaderPageEngine: UIViewController {
                    ComicUpscalePolicy.shouldEnhance(source: size, demand: dimension,
                                                     isNativeUnavailable: page.resource.isNativeUnavailablePage,
                                                     tier: tier) {
-                    self.enhanceInPlace(vc: vc, slot: slot, token: token, image: result.image, tier: tier)
+                    self.enhanceInPlace(vc: vc, slot: slot, token: token, image: result.image,
+                                        tier: tier, model: session.upscalingModel)
                 }
                 self.confirmVisibleImageIfCurrent(vc)
             } catch {
@@ -1015,20 +1016,23 @@ final class ComicReaderPageEngine: UIViewController {
     /// 普通图先上屏；增强图就绪后，只有同一页仍是当前绑定、开关未关时才原位替换。
     /// 缓存命中时直接换图，不再等一轮推理。失败与取消都保持普通图。
     private func enhanceInPlace(vc: ComicReaderPageContentViewController, slot: ComicPageSlot,
-                                token: UUID, image: UIImage, tier: ComicUpscaleTier) {
+                                token: UUID, image: UIImage, tier: ComicUpscaleTier,
+                                model: ComicUpscaleModelSpec) {
         // 只增强已经在窗口里的页；预加载的邻页不触发，避免把预读变成后台增强。
         guard session != nil, vc.viewIfLoaded?.window != nil,
               ComicUpscaleCoordinator.shared.isAvailable else { return }
         let page = slot.page
         if let cached = ComicUpscaleCoordinator.shared.cachedImage(forPageID: page.pageID, image: image,
-                                                                   tier: tier) {
+                                                                   tier: tier, spec: model) {
             slot.view.show(image: cached, pageID: page.pageID, enhanced: true)
             return
         }
-        ComicUpscaleCoordinator.shared.enhance(image: image, pageID: page.pageID, tier: tier) { [weak self, weak slot] enhanced in
+        ComicUpscaleCoordinator.shared.enhance(image: image, pageID: page.pageID, tier: tier,
+                                               spec: model) { [weak self, weak slot] enhanced in
             guard let self, let slot, slot.requestID == token,
-                  // 中途关掉超分或换档：晚到的上一档结果不再上屏。
+                  // 中途关掉超分、换档或换模型：晚到的上一轮结果不再上屏。
                   self.session?.upscalingMode.tier == tier,
+                  self.session?.upscalingModel == model,
                   slot.view.boundPageID == page.pageID else { return }
             slot.view.show(image: enhanced, pageID: page.pageID, enhanced: true)
         }

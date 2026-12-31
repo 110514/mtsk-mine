@@ -38,6 +38,38 @@ struct ComicUpscaleTests {
         }
     }
 
+    @Test func specDrivesTileSizeAndOverlap() throws {
+        // 目录里的每条规格都要能生成计划：更深模型的精细档重叠更大。
+        for spec in ComicUpscaleModelSpec.all {
+            let fast = try #require(ComicUpscalePlan.plan(sourceWidth: 1200, sourceHeight: 1600,
+                                                          tier: .fast, spec: spec))
+            let fine = try #require(ComicUpscalePlan.plan(sourceWidth: 1200, sourceHeight: 1600,
+                                                          tier: .fine, spec: spec))
+            #expect(fast.tileSize == spec.tileSize)
+            #expect(fast.margin == spec.fastMargin)
+            #expect(fine.margin == spec.fineMargin)
+            #expect(fine.margin > fast.margin)
+            #expect(fast.margin * 2 < fast.tileSize)
+            // 回退时用的就是目录里的回落项，不另存一份参数。
+            #expect(ComicUpscalePlan.standard(sourceWidth: 1200, sourceHeight: 1600)?.margin
+                    == ComicUpscaleModelSpec.fallback.fastMargin)
+        }
+    }
+
+    @Test func specCatalogStaysSelfConsistent() {
+        let ids = ComicUpscaleModelSpec.all.map(\.id)
+        #expect(Set(ids).count == ids.count)
+        #expect(ComicUpscaleModelSpec.identifiers == Set(ids))
+        #expect(ComicUpscaleModelSpec.all.contains(ComicUpscaleModelSpec.fallback))
+        for spec in ComicUpscaleModelSpec.all {
+            // 三个权重都是 4× 三通道，画布按 2× 落；规格里改坏任何一处都该在这里暴露。
+            #expect(spec.tileSize > 0 && spec.tileSize % 16 == 0)
+            #expect(spec.fastMargin >= 0 && spec.fineMargin >= 0)
+            #expect(!spec.resourceName.isEmpty)
+            #expect(ComicUpscaleModelSpec.spec(id: spec.id) == spec)
+        }
+    }
+
     @Test func planRejectsInvalidOrOversizedInput() {
         #expect(ComicUpscalePlan.standard(sourceWidth: 0, sourceHeight: 10) == nil)
         #expect(ComicUpscalePlan(sourceWidth: 10, sourceHeight: 10, tileSize: 16, margin: 8, scale: 2) == nil)

@@ -3,7 +3,7 @@
 //  mtsk
 //
 //  超分的显示侧调度：普通图先上屏，这里在后台补一张增强图，就绪后交给调用方
-//  原位替换。模型只加载一次，结果按「模型版本 + 档位 + 页身份 + 源像素尺寸」缓存。
+//  原位替换。每个模型只加载一次，结果按「模型版本 + 档位 + 页身份 + 源像素尺寸」缓存。
 //
 
 import UIKit
@@ -51,8 +51,9 @@ enum ComicUpscaleImage {
 final class ComicUpscaleCoordinator {
     static let shared = ComicUpscaleCoordinator()
 
-    private var model: ComicUpscaleModel?
-    private var loadingModel: Task<ComicUpscaleModel?, Never>?
+    /// 按模型 id 缓存实例：换模型不用重新加载上一次那个。
+    private var models: [String: ComicUpscaleModel] = [:]
+    private var loadingModels: [String: Task<ComicUpscaleModel?, Never>] = [:]
     private let cache = NSCache<NSString, UIImage>()
     private var tasks: [String: Task<Void, Never>] = [:]
 
@@ -61,24 +62,26 @@ final class ComicUpscaleCoordinator {
         cache.totalCostLimit = 64 * 1024 * 1024
     }
 
-    /// 只判断包内有没有模型；真正加载（本地构包首次还要编译）推迟到第一次增强，在后台做。
-    var isAvailable: Bool { ComicUpscaleModel.isBundled() }
+    /// 包内有没有任何一个可用模型；真正加载（本地构包首次还要编译）推迟到第一次增强，在后台做。
+    var isAvailable: Bool { !ComicUpscaleModelSpec.bundled().isEmpty }
 
-    /// 已完成的增强图；命中时引擎直接替换，不必再等一轮推理。档位进入键，换档不串图。
-    func cachedImage(forPageID pageID: String, image: UIImage, tier: ComicUpscaleTier) -> UIImage? {
+    /// 已完成的增强图；命中时引擎直接替换，不必再等一轮推理。档位与模型都进键，换哪个都不串图。
+    func cachedImage(forPageID pageID: String, image: UIImage, tier: ComicUpscaleTier,
+                     spec: ComicUpscaleModelSpec) -> UIImage? {
         guard let cgImage = image.cgImage else { return nil }
         return cache.object(forKey: key(pageID: pageID, width: cgImage.width, height: cgImage.height,
-                                        tier: tier) as NSString)
+                                        tier: tier, spec: spec) as NSString)
     }
 
-    /// 后台按档位增强同一张已显示的图；完成回调在主线程，调用方自行核对页身份与开关。
+    /// 后台按档位与模型增强同一张已显示的图；完成回调在主线程，调用方自行核对页身份与开关。
     func enhance(image: UIImage, pageID: String, tier: ComicUpscaleTier,
+                 spec: ComicUpscaleModelSpec,
                  completion: @escaping (UIImage) -> Void) {
         guard let cgImage = image.cgImage,
               let plan = ComicUpscalePlan.plan(sourceWidth: cgImage.width, sourceHeight: cgImage.height,
-                                               tier: tier),
-              ComicUpscaleModel.isBundled() else { return }
-        let key = key(pageID: pageID, width: cgImage.width, height: cgImage.height, tier: tier)
+                                               tier: tier, spec: spec),
+              spec.isBundled() else { return }
+        let key = key(pageID: pageID, width: cgImage.width, height: cgImage.height, tier: tier, spec: spec)
         if let cached = cache.object(forKey: key as NSString) {
             completion(cached)
             return
@@ -87,7 +90,7 @@ final class ComicUpscaleCoordinator {
         let scale = image.scale
         tasks[key] = Task { [weak self] in
             defer { self?.tasks[key] = nil }
-            guard let model = await self?.loadedModel(), !Task.isCancelled else { return }
+            guard let model = await self?.loadedModel(spec: spec), !Task.isCancelled else { return }
             // 像素转换和推理都不占主线程；模型 actor 保证同一时刻只跑一块。
             let bytes = await Task.detached(priority: .utility) {
                 ComicUpscaleImage.rgba8(from: image)
@@ -117,19 +120,21 @@ final class ComicUpscaleCoordinator {
         cache.setObject(image, forKey: key as NSString, cost: Int(max(pixels, 1)) * 4)
     }
 
-    /// 首次调用在后台编译并加载模型，之后复用实例；并发调用共享同一个加载任务。
-    private func loadedModel() async -> ComicUpscaleModel? {
-        if let model { return model }
-        if let loading = loadingModel { return await loading.value }
-        let loading = Task.detached(priority: .utility) { ComicUpscaleModel.make() }
-        loadingModel = loading
+    /// 每条规格首次调用在后台编译并加载模型，之后复用实例；并发调用共享同一个加载任务。
+    private func loadedModel(spec: ComicUpscaleModelSpec) async -> ComicUpscaleModel? {
+        if let model = models[spec.id] { return model }
+        if let loading = loadingModels[spec.id] { return await loading.value }
+        let loading = Task.detached(priority: .utility) { ComicUpscaleModel.make(spec: spec) }
+        loadingModels[spec.id] = loading
         let loaded = await loading.value
-        loadingModel = nil
-        model = loaded
+        loadingModels[spec.id] = nil
+        models[spec.id] = loaded
         return loaded
     }
 
-    private func key(pageID: String, width: Int, height: Int, tier: ComicUpscaleTier) -> String {
-        ComicUpscalePolicy.cacheKey(pageID: pageID, width: width, height: height, tier: tier)
+    private func key(pageID: String, width: Int, height: Int, tier: ComicUpscaleTier,
+                     spec: ComicUpscaleModelSpec) -> String {
+        ComicUpscalePolicy.cacheKey(pageID: pageID, width: width, height: height,
+                                     tier: tier, model: spec)
     }
 }

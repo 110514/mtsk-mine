@@ -2,9 +2,10 @@
 //  ComicUpscaleModel.swift
 //  mtsk
 //
-//  P5 超分的 Core ML 封装：固定 tile 的三通道彩色增强。模型只认 tile 尺寸，
-//  与整页大小无关，因此一个实例服务所有页面；分块计划由调用方传入。
-//  模型缺失或输入边长与计划不符时 `make` 返回 nil，调用方保持普通图。
+//  P5 超分的 Core ML 封装：固定 tile 的三通道彩色增强。一个实例对应一条
+//  ComicUpscaleModelSpec，只认 tile 尺寸，与整页大小无关，因此同规格的所有页面
+//  共用一个实例；分块计划由调用方传入。模型缺失或输入边长与计划不符时
+//  `make` 返回 nil，调用方保持普通图。
 //
 
 import CoreML
@@ -16,9 +17,8 @@ enum ComicUpscaleError: Error {
 }
 
 actor ComicUpscaleModel {
-    /// 与转换工作流产物同名；Xcode 把 .mlpackage 编译成 .mlmodelc 放进包内。
-    /// 来源是 Real-ESRGAN 的 realesr-animevideov3（SRVGGNetCompact，4×、三通道）。
-    static let resourceName = "RealESRGAN_animevideov3_fp16_tile256"
+    /// 这条实例对应的规格：资源名与 tile 边长都由它给出。
+    let spec: ComicUpscaleModelSpec
 
     private let model: MLModel
     private let inputName: String
@@ -29,23 +29,16 @@ actor ComicUpscaleModel {
     private var outputBuffer: [Float] = []
     private var bufferTileSize = 0
 
-    /// 模型是否随包提供；用于可用性门控。构建期产物缺失时也算可用，
-    /// 首次加载会编译包内的 .mlpackage。
-    static func isBundled(_ bundle: Bundle = .main) -> Bool {
-        bundle.url(forResource: resourceName, withExtension: "mlmodelc") != nil
-            || bundle.url(forResource: resourceName, withExtension: "mlpackage") != nil
-    }
-
     /// 优先用构建期编译好的 .mlmodelc。Windows 的 xcross 构包只有 .mlpackage，
     /// 首次加载时在设备上编译一次，把产物缓存到 Caches 供后续启动复用。
-    private static func modelURL(_ bundle: Bundle) -> URL? {
-        if let compiled = bundle.url(forResource: resourceName, withExtension: "mlmodelc") {
+    private static func modelURL(_ spec: ComicUpscaleModelSpec, _ bundle: Bundle) -> URL? {
+        if let compiled = bundle.url(forResource: spec.resourceName, withExtension: "mlmodelc") {
             return compiled
         }
-        guard let package = bundle.url(forResource: resourceName, withExtension: "mlpackage") else {
+        guard let package = bundle.url(forResource: spec.resourceName, withExtension: "mlpackage") else {
             return nil
         }
-        let cached = cachedModelURL()
+        let cached = cachedModelURL(spec)
         if FileManager.default.fileExists(atPath: cached.path) { return cached }
         guard let compiled = try? MLModel.compileModel(at: package) else { return nil }
         // compileModel 返回的是临时目录，复制到固定位置才能跨启动复用。
@@ -58,14 +51,14 @@ actor ComicUpscaleModel {
         }
     }
 
-    private static func cachedModelURL() -> URL {
+    private static func cachedModelURL(_ spec: ComicUpscaleModelSpec) -> URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-        return base.appendingPathComponent("\(resourceName).mlmodelc", isDirectory: true)
+        return base.appendingPathComponent("\(spec.resourceName).mlmodelc", isDirectory: true)
     }
 
-    static func make(bundle: Bundle = .main) -> ComicUpscaleModel? {
-        guard let url = modelURL(bundle) else { return nil }
+    static func make(spec: ComicUpscaleModelSpec, bundle: Bundle = .main) -> ComicUpscaleModel? {
+        guard let url = modelURL(spec, bundle) else { return nil }
         let configuration = MLModelConfiguration()
         configuration.computeUnits = .all
         guard let model = try? MLModel(contentsOf: url, configuration: configuration) else { return nil }
@@ -73,11 +66,14 @@ actor ComicUpscaleModel {
         guard let input = description.inputDescriptionsByName.first,
               let output = description.outputDescriptionsByName.first else { return nil }
         let side = input.value.multiArrayConstraint?.shape.last?.intValue ?? 0
-        return ComicUpscaleModel(model: model, inputName: input.key, outputName: output.key, inputSide: side)
+        return ComicUpscaleModel(model: model, spec: spec,
+                                 inputName: input.key, outputName: output.key, inputSide: side)
     }
 
-    private init(model: MLModel, inputName: String, outputName: String, inputSide: Int) {
+    private init(model: MLModel, spec: ComicUpscaleModelSpec,
+                 inputName: String, outputName: String, inputSide: Int) {
         self.model = model
+        self.spec = spec
         self.inputName = inputName
         self.outputName = outputName
         self.inputSide = inputSide

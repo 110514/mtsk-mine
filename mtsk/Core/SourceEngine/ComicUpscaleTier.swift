@@ -2,15 +2,16 @@
 //  ComicUpscaleTier.swift
 //  mtsk
 //
-//  超分档位：同一个三通道模型，档位决定判定门槛、长条页放行范围与分块重叠。
+//  超分档位：同一个三通道模型，档位决定判定门槛与长条页放行范围。
+//  分块重叠随模型深度不同，改由 ComicUpscaleModelSpec.margin(for:) 提供。
 //  放在 Core 是因为分块计划（ComicUpscalePlan）与判定（ComicUpscalePolicy）都按档位取值，
 //  而 Core 不引用 Presentation；面向用户的标题与说明留在 ComicUpscaleMode。
 //
 
 import CoreGraphics
 
-/// 超分档位。之后接入更重的模型时，加一档并补它的门槛与 tile 参数即可，
-/// 判定、调度与缓存指纹都按档位走，调用方不必再改。
+/// 超分档位。接入更重的模型时补一条 ComicUpscaleModelSpec 即可，
+/// 判定、调度与缓存指纹都按档位与规格走，调用方不必再改。
 enum ComicUpscaleTier: String, Sendable {
     /// 只补明显不足的页。
     case fast
@@ -30,14 +31,6 @@ enum ComicUpscaleTier: String, Sendable {
         switch self {
         case .fast: return 2.5
         case .fine: return 4
-        }
-    }
-
-    /// 相邻块的重叠像素：模型 16 层 3×3 卷积约 ±16 px 感受野，16 px 正好够用，24 px 接缝更干净。
-    var tileMargin: Int {
-        switch self {
-        case .fast: return 16
-        case .fine: return 24
         }
     }
 

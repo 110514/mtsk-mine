@@ -73,9 +73,21 @@ struct ComicUpscalePolicyTests {
         #expect(fine.contains("fine"))
     }
 
+    @Test func cacheKeySeparatesModels() {
+        let anime = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080,
+                                                tier: .fast, model: .anime)
+        let general = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080,
+                                                  tier: .fast, model: .general)
+        #expect(anime != general)
+        #expect(anime.contains("animevideov3"))
+        #expect(general.contains("general-x4v3"))
+        // 换了模型但页与尺寸相同，缓存不得互串。
+        #expect(anime.hasPrefix(ComicUpscalePolicy.modelVersion(for: .anime)))
+    }
+
     @Test func cacheKeyCarriesModelVersionAndPixelSize() {
         let key = ComicUpscalePolicy.cacheKey(pageID: "p12", width: 720, height: 1080)
-        #expect(key.contains(ComicUpscalePolicy.modelVersion))
+        #expect(key.contains(ComicUpscalePolicy.modelVersion(for: .fallback)))
         #expect(key.contains("p12"))
         #expect(key.contains("720x1080"))
         #expect(key != ComicUpscalePolicy.cacheKey(pageID: "p12", width: 721, height: 1080))

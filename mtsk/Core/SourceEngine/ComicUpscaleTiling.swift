@@ -35,10 +35,6 @@ struct ComicUpscalePlan: Equatable, Sendable {
     static let modelScale = 4
     /// 写入画布的倍率：模型 4× 输出按 2×2 均值降到 2×，对上显示需求又不撑爆位图预算。
     static let supportedScale = 2
-    /// 固定输入边长；转换工作流按同一值生成 Core ML 模型。
-    static let defaultTileSize = 256
-    /// 16 层 3×3 卷积的感受野约 ±16 px；快速档按此留 16 px，精细档在档位里给 24 px。
-    static let defaultMargin = ComicUpscaleTier.fast.tileMargin
     /// 超出后回退普通图：按默认参数约 51 MP，大于现有单页解码预算。
     static let maximumTiles = 1024
 
@@ -58,15 +54,17 @@ struct ComicUpscalePlan: Equatable, Sendable {
     /// 模型输出中核心区域的起点：每块核心都从补边之后开始。
     var cropOrigin: Int { margin * scale }
 
-    /// 快速档的默认计划：既有调用方与分块单测沿用这一入口。
+    /// 回落模型快速档的默认计划：既有调用方与分块单测沿用这一入口。
     static func standard(sourceWidth: Int, sourceHeight: Int) -> ComicUpscalePlan? {
         plan(sourceWidth: sourceWidth, sourceHeight: sourceHeight, tier: .fast)
     }
 
-    /// 按档位生成计划：档位只改相邻块的重叠，tile 边长与倍率由模型决定。
-    static func plan(sourceWidth: Int, sourceHeight: Int, tier: ComicUpscaleTier) -> ComicUpscalePlan? {
+    /// 按档位与模型规格生成计划：规格给出 tile 边长与相邻块重叠，档位选重叠档。
+    static func plan(sourceWidth: Int, sourceHeight: Int, tier: ComicUpscaleTier,
+                     spec: ComicUpscaleModelSpec = .fallback) -> ComicUpscalePlan? {
         ComicUpscalePlan(sourceWidth: sourceWidth, sourceHeight: sourceHeight,
-                         tileSize: defaultTileSize, margin: tier.tileMargin, scale: supportedScale)
+                         tileSize: spec.tileSize, margin: spec.margin(for: tier),
+                         scale: supportedScale)
     }
 
     init?(sourceWidth: Int, sourceHeight: Int, tileSize: Int, margin: Int, scale: Int) {

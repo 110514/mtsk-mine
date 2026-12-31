@@ -1518,15 +1518,19 @@ private extension ComicReaderScrollEngine {
                                                isNativeUnavailable: page.resource.isNativeUnavailablePage,
                                                tier: tier)
         else { return }
+        let model = session.upscalingModel
         let pageID = page.pageID
-        if let cached = ComicUpscaleCoordinator.shared.cachedImage(forPageID: pageID, image: image, tier: tier) {
+        if let cached = ComicUpscaleCoordinator.shared.cachedImage(forPageID: pageID, image: image,
+                                                                   tier: tier, spec: model) {
             cell.show(image: cached, pageID: pageID, enhanced: true)
             return
         }
-        ComicUpscaleCoordinator.shared.enhance(image: image, pageID: pageID, tier: tier) { [weak self, weak cell] enhanced in
+        ComicUpscaleCoordinator.shared.enhance(image: image, pageID: pageID, tier: tier,
+                                               spec: model) { [weak self, weak cell] enhanced in
             guard let cell, cell.window != nil,
-                  // 中途关掉超分或换档：晚到的上一档结果不再上屏。
-                  self?.session?.upscalingMode.tier == tier else { return }
+                  // 中途关掉超分、换档或换模型：晚到的上一轮结果不再上屏。
+                  self?.session?.upscalingMode.tier == tier,
+                  self?.session?.upscalingModel == model else { return }
             cell.show(image: enhanced, pageID: pageID, enhanced: true)
         }
     }

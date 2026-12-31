@@ -181,7 +181,7 @@ struct ComicReaderCustomization {
             showsSourceSwitch: capabilities.showsSourceSwitch,
             showsDownload: capabilities.showsChapterCache,
             showsSpreads: !settings.pageTurn.isScroll,
-            showsUpscale: customization.allowsUpscaleOption && ComicUpscaleModel.isBundled(),
+            showsUpscale: customization.allowsUpscaleOption && !ComicUpscaleModelSpec.bundled().isEmpty,
             showsBookshelf: onAddToBookshelf != nil && !isInBookshelf,
             showsRefresh: customization.allowsChapterRefresh,
             showsBatchCache: capabilities.showsChapterCache
@@ -779,7 +779,9 @@ struct ComicReaderCustomization {
 
     /// 超分：「更多」里的独立入口；模型没打进包时该条目根本不进场，不会打开空面板。
     private var upscalePanelContent: some View {
-        ComicUpscalePicker(selection: $settings.upscaleMode)
+        ComicUpscalePicker(selection: $settings.upscaleMode,
+                           modelID: $settings.upscaleModelID,
+                           models: settings.availableUpscaleModels)
             .padding(.vertical, 4)
             .frame(maxWidth: .infinity)
             .background(ReaderSettingsStyle.panelBackground)
@@ -843,7 +845,8 @@ struct ComicReaderCustomization {
             guard settings.isSpreadEnabled else { return "一次显示一页。" }
             return settings.spreadAlignsChapterFirstPage ? "横屏并排两页 · 封面对齐" : "横屏并排两页，竖屏单页。"
         case .upscale:
-            return settings.upscaleMode.explanation
+            guard settings.upscaleMode != .off else { return settings.upscaleMode.explanation }
+            return "\(settings.resolvedUpscaleModel.title) · \(settings.upscaleMode.title)"
         case .landscape:
             return isLandscapeLocked ? "已锁定横屏；退出阅读器恢复竖屏。" : "锁定横屏，双页更容易并排显示。"
         case .download:

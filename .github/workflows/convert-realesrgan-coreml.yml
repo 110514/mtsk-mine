@@ -1,12 +1,13 @@
 name: Convert Real-ESRGAN to Core ML
 
 # 手动触发的模型转换，不编译 App，也不需要 secrets。
-# 入参只有要转换的 ref、tile 边长与精度；权重由脚本自己下载并用内置的
-# zip/pickle 读取器解析（macOS runner 上不装 torch）。
-# 产物：.mlpackage、metadata.json、checksums.sha256、权重副本和三张合成样例图。
+# 一次转三个公开权重（animevideov3 / general-x4v3 / general-wdn-x4v3），每个权重一个 job，
+# 最后合并成一个 artifact。入参只有要转换的 ref、tile 边长与精度；权重由脚本自己下载并用
+# 内置的 zip/pickle 读取器解析（macOS runner 上不装 torch），层数由权重推断，不写死。
+# 产物：三个 .mlpackage、各自的 metadata.json 与 checksums.sha256、权重副本和三张合成样例图。
 # Real-ESRGAN 为 BSD-3-Clause；再分发时保留上游 URL 与校验和。
 
-run-name: Convert realesr-animevideov3 · tile${{ inputs.tile || '256' }} · ${{ inputs.precision || 'fp16' }}
+run-name: Convert Real-ESRGAN · tile${{ inputs.tile || '256' }} · ${{ inputs.precision || 'fp16' }}
 
 on:
   workflow_dispatch:
@@ -37,11 +38,27 @@ concurrency:
 jobs:
   convert:
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 45
+    # 三个权重互不依赖，逐个转换；任何一个失败仍保留其余产物。
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - short: animevideov3
+            checkpoint: realesr-animevideov3.pth
+            name: RealESRGAN_animevideov3
+          - short: general-x4v3
+            checkpoint: realesr-general-x4v3.pth
+            name: RealESRGAN_general_x4v3
+          - short: general-wdn-x4v3
+            checkpoint: realesr-general-wdn-x4v3.pth
+            name: RealESRGAN_general_wdn_x4v3
     env:
       TILE: ${{ inputs.tile || '256' }}
       PRECISION: ${{ inputs.precision || 'fp16' }}
-      NAME: RealESRGAN_animevideov3
+      CHECKPOINT: ${{ matrix.checkpoint }}
+      SHORT: ${{ matrix.short }}
+      NAME: ${{ matrix.name }}
       RELEASE: v0.2.5.0
     steps:
       - name: Checkout
@@ -66,7 +83,8 @@ jobs:
           set -euo pipefail
           [[ "$TILE" =~ ^(128|192|256|320|384|512)$ ]] || { echo "invalid tile: $TILE"; exit 1; }
           [[ "$PRECISION" == fp16 || "$PRECISION" == fp32 ]] || { echo "invalid precision: $PRECISION"; exit 1; }
-          [[ "$NAME" =~ ^[A-Za-z0-9_]+-?$ ]] || { echo "invalid name: $NAME"; exit 1; }
+          [[ "$NAME" =~ ^[A-Za-z0-9_]+$ ]] || { echo "invalid name: $NAME"; exit 1; }
+          [[ "$CHECKPOINT" =~ ^realesr-[A-Za-z0-9-]+\.pth$ ]] || { echo "invalid checkpoint: $CHECKPOINT"; exit 1; }
 
       - name: Install converter dependencies
         run: |
@@ -77,28 +95,30 @@ jobs:
             "Pillow>=10,<12"
           python -c "import coremltools, numpy, PIL; print('coremltools', coremltools.__version__)"
 
-      - name: Download Real-ESRGAN checkpoint
+      # 先只校验权重：读结构、跑 numpy 参考实现，不碰 Core ML，转换失败时原因更清楚。
+      - name: Download and check checkpoint
         run: |
           set -euo pipefail
           mkdir -p artifacts/weights
-          url="https://github.com/xinntao/Real-ESRGAN/releases/download/${RELEASE}/realesr-animevideov3.pth"
+          url="https://github.com/xinntao/Real-ESRGAN/releases/download/${RELEASE}/${CHECKPOINT}"
           echo "downloading $url"
-          curl -fL --retry 3 --retry-delay 2 -o "artifacts/weights/realesr-animevideov3.pth" "$url"
-          test -s "artifacts/weights/realesr-animevideov3.pth"
-          shasum -a 256 "artifacts/weights/realesr-animevideov3.pth"
+          curl -fL --retry 3 --retry-delay 2 -o "artifacts/weights/${CHECKPOINT}" "$url"
+          test -s "artifacts/weights/${CHECKPOINT}"
+          shasum -a 256 "artifacts/weights/${CHECKPOINT}"
+          python tools/realesrgan_to_coreml.py --pth "artifacts/weights/${CHECKPOINT}" --check-weights
 
       # 脚本自带 numpy 参考实现与 Core ML 输出的逐像素比对，超过 --max-abs-diff 直接失败。
       - name: Convert to Core ML
         run: |
           set -euo pipefail
           python tools/realesrgan_to_coreml.py \
-            --pth "artifacts/weights/realesr-animevideov3.pth" \
-            --output-dir artifacts/coreml \
+            --pth "artifacts/weights/${CHECKPOINT}" \
+            --output-dir "artifacts/coreml/${SHORT}" \
             --name "$NAME" \
             --tile "$TILE" \
             --precision "$PRECISION" \
             --minimum-ios 15 \
-            --source-url "https://github.com/xinntao/Real-ESRGAN/releases/download/${RELEASE}/realesr-animevideov3.pth"
+            --source-url "https://github.com/xinntao/Real-ESRGAN/releases/download/${RELEASE}/${CHECKPOINT}"
 
       # 重新从磁盘加载 .mlpackage，确认序列化结果可用；coremlcompiler 的平台参数随 Xcode 版本变化，不在这里绑定。
       - name: Verify saved package
@@ -108,7 +128,7 @@ jobs:
           import glob
           import coremltools as ct
 
-          paths = sorted(glob.glob("artifacts/coreml/*.mlpackage"))
+          paths = sorted(glob.glob("artifacts/coreml/*/*.mlpackage"))
           if not paths:
               raise SystemExit("no .mlpackage produced")
           model = ct.models.MLModel(paths[0])
@@ -121,12 +141,41 @@ jobs:
           PY
 
       - name: Show metadata
-        run: cat artifacts/coreml/metadata.json
+        run: cat artifacts/coreml/${SHORT}/metadata.json
 
-      - name: Upload Core ML artifact
+      - name: Upload per-model artifact
         uses: actions/upload-artifact@v6
         with:
-          name: realesrgan-coreml-tile${{ env.TILE }}-${{ env.PRECISION }}
-          path: artifacts/coreml/
+          name: realesrgan-coreml-${{ matrix.short }}-tile${{ env.TILE }}-${{ env.PRECISION }}
+          path: artifacts/coreml/${{ matrix.short }}/
+          if-no-files-found: error
+          retention-days: 30
+
+  # 三个 .mlpackage 要一起放进 mtsk/Resources；合成一个 artifact 少一次手工拼装。
+  bundle:
+    needs: convert
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: always() && needs.convert.result == 'success'
+    steps:
+      - name: Download all per-model artifacts
+        uses: actions/download-artifact@v5
+        with:
+          pattern: realesrgan-coreml-*
+          path: coreml
+          merge-multiple: true
+
+      - name: List packages
+        run: |
+          set -euo pipefail
+          found=$(find coreml -maxdepth 2 -name '*.mlpackage' -type d | sort)
+          echo "$found"
+          test -n "$found"
+
+      - name: Upload combined artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: realesrgan-coreml-tile${{ inputs.tile || '256' }}-${{ inputs.precision || 'fp16' }}
+          path: coreml/
           if-no-files-found: error
           retention-days: 30

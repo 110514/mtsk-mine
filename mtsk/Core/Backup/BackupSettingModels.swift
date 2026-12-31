@@ -108,6 +108,8 @@ enum AppSettingRegistry {
     private static let appearanceModes: Set<String> = ["system", "day", "night"]
     private static let comicSpreadModes: Set<String> = ["single", "auto", "dual"]
     private static let comicUpscaleModes: Set<String> = ["off", "fast", "fine"]
+    // 模型目录是唯一来源：加一个模型只需在 ComicUpscaleModelSpec 里加一条。
+    private static let comicUpscaleModels = ComicUpscaleModelSpec.identifiers
     private static let localBackupItemRawValues: Set<String> = Set(LocalBackupItemID.allCases.map(\.rawValue))
 
     static let all: [AppSettingDescriptor] = [
@@ -211,6 +213,7 @@ enum AppSettingRegistry {
         .init("comic.spreadMode", .string, owner: .comicAndAppearanceSettings, rule: .allowedStrings(comicSpreadModes)),
         .init("comic.spread.alignChapterFirstPage", .bool, owner: .comicAndAppearanceSettings),
         .init("comic.upscale.mode", .string, owner: .comicAndAppearanceSettings, rule: .allowedStrings(comicUpscaleModes)),
+        .init("comic.upscale.model", .string, owner: .comicAndAppearanceSettings, rule: .allowedStrings(comicUpscaleModels)),
         .init("comic.pageTurn.reverseDirection", .bool, owner: .comicAndAppearanceSettings),
         .init("comic.background", .string, owner: .comicAndAppearanceSettings),
         .init("comic_prefetchingEnabled", .bool, owner: .comicAndAppearanceSettings),
