@@ -379,8 +379,6 @@ final class ReadAloudSessionStore: ObservableObject {
 
     /// 已落盘的本地音频文件（按 segment.id 索引，同时绑定合成计划 cacheKey，供 AVQueuePlayer 连续入队前校验）。
     private var readySegmentFiles: [String: ReadySegmentAudio] = [:]
-    /// 预取中的下一章分段（用于缓存 LRU 钉住，避免后台被清）。
-    private var nextChapterPrefetchedSegments: [SpeechSegment] = []
     /// 下一章预取音频的 canonical cache keys，用于跨段/跨章升代保留，避免误杀预取。
     private var nextChapterPinnedCacheKeys: Set<String> = []
 
@@ -1578,7 +1576,6 @@ final class ReadAloudSessionStore: ObservableObject {
                         pinnedKeys.insert(plan.cacheKey)
                     }
                 }
-                self.nextChapterPrefetchedSegments = upcomingHead
                 self.nextChapterPinnedCacheKeys = pinnedKeys
                 self.refreshPinnedCacheKeys()
                 return (self.generation, resolvedProviders)
@@ -1623,7 +1620,6 @@ final class ReadAloudSessionStore: ObservableObject {
         nextChapterPrefetch?.chapterTask.cancel()
         nextChapterPrefetch?.audioTask?.cancel()
         nextChapterPrefetch = nil
-        nextChapterPrefetchedSegments.removeAll()
         nextChapterPinnedCacheKeys.removeAll()
         if refreshingPins {
             refreshPinnedCacheKeys()
