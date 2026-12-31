@@ -410,7 +410,9 @@ final class ReadAloudSessionStore: ObservableObject {
     @Published var isFullPlayerPresented: Bool = false
     @Published private(set) var miniPillActivationSequence: UInt64 = 0
 
-    var isMiniPillActivelyPlaying: Bool {
+    /// 会话是否处于“播放活跃”态：正在出声、段间合成间隙或换章间隙。
+    /// 展示（悬浮丸）与让路/外部打断判断统一用它，不把 `phase == .playing` 当唯一条件。
+    private var isActivelyPlaying: Bool {
         switch phase {
         case .playing, .preparing, .transitioningChapter:
             return true
@@ -418,6 +420,8 @@ final class ReadAloudSessionStore: ObservableObject {
             return false
         }
     }
+
+    var isMiniPillActivelyPlaying: Bool { isActivelyPlaying }
 
     // Sleep Timer
     @Published private(set) var sleepTimerOption: ReadAloudSleepTimerOption = .off
@@ -467,7 +471,7 @@ final class ReadAloudSessionStore: ObservableObject {
     private var roleSubscription: AnyCancellable?
     private var roleAccessSubscription: AnyCancellable?
     private var customTTSAccessSubscription: AnyCancellable?
-    private var lastOfficialBillingUptime: TimeInterval?
+    private var officialQuotaBilling = OfficialQuotaBilling()
     private var roleConfiguration = SpeechRoleConfiguration()
     private var officialSpeechConfig: OfficialReaderSpeechConfig?
     private var singleVoiceOnly = false
@@ -1112,26 +1116,55 @@ final class ReadAloudSessionStore: ObservableObject {
         refreshBackgroundGapSustain()
     }
 
-    private func refreshBackgroundGapSustain() {
-        guard backgroundKeepAlive.isInBackground else {
-            backgroundKeepAlive.end()
-            return
+    /// 后台保活决策（同文件私有协作者）：只判断「此刻该申请/保持后台任务，还是交还」，
+    /// 不持有后台任务句柄；实际 begin/end 仍由 `BackgroundPlaybackKeepAlive` 执行。
+    private enum BackgroundGapSustainPolicy {
+        static let taskName = "mtsk.readaloud.gap"
+
+        enum Decision: Equatable {
+            case begin
+            case end
         }
-        switch phase {
-        case .preparing, .transitioningChapter:
-            backgroundKeepAlive.beginIfNeeded(name: "mtsk.readaloud.gap")
-        case .playing:
-            if BackgroundPlaybackKeepAlive.shouldSustainDuringPlayback(
-                currentTime: playbackController.currentTime,
-                duration: playbackController.duration,
-                playbackRate: playbackRate
-            ) {
-                backgroundKeepAlive.beginIfNeeded(name: "mtsk.readaloud.gap")
-            } else {
-                // 出声本身就能续命。提前结束任务，把额度留给下一次真正的静音间隙。
-                backgroundKeepAlive.end()
+
+        /// 唯一判断入口：
+        /// - 已不在后台：交还残留任务；
+        /// - 段间合成/换章间隙（没有声音撑着）：立即申请，不把 `phase == .playing` 当唯一条件；
+        /// - 出声中：只在段尾提前量内申请，其余时间交还，把后台额度留给真正的静音间隙；
+        /// - 其余阶段（空闲/暂停/完结/失败）：交还。
+        static func decision(
+            isInBackground: Bool,
+            phase: ReadAloudPhase,
+            currentTime: TimeInterval,
+            duration: TimeInterval,
+            playbackRate: Float
+        ) -> Decision {
+            guard isInBackground else { return .end }
+            switch phase {
+            case .preparing, .transitioningChapter:
+                return .begin
+            case .playing:
+                return BackgroundPlaybackKeepAlive.shouldSustainDuringPlayback(
+                    currentTime: currentTime,
+                    duration: duration,
+                    playbackRate: playbackRate
+                ) ? .begin : .end
+            case .idle, .paused, .ended, .failed:
+                return .end
             }
-        case .idle, .paused, .ended, .failed:
+        }
+    }
+
+    private func refreshBackgroundGapSustain() {
+        switch BackgroundGapSustainPolicy.decision(
+            isInBackground: backgroundKeepAlive.isInBackground,
+            phase: phase,
+            currentTime: playbackController.currentTime,
+            duration: playbackController.duration,
+            playbackRate: playbackRate
+        ) {
+        case .begin:
+            backgroundKeepAlive.beginIfNeeded(name: BackgroundGapSustainPolicy.taskName)
+        case .end:
             backgroundKeepAlive.end()
         }
     }
@@ -1164,7 +1197,7 @@ final class ReadAloudSessionStore: ObservableObject {
         playbackController.onPlaybackPausedExternally = { [weak self] in
             guard let self else { return }
             // 缓冲/切章期间拔出耳机也必须留下暂停意图，不能在加载完成后自动外放。
-            if self.phase == .playing || self.phase == .preparing || self.phase == .transitioningChapter {
+            if self.isActivelyPlaying {
                 self.pauseAfterLoad = true
                 self.setPhase(.paused)
                 self.stopProgressTicker()
@@ -1288,7 +1321,7 @@ final class ReadAloudSessionStore: ObservableObject {
         }
         if wasPlaying && newPhase != .playing {
             settleOfficialQuotaBilling(persistImmediately: true)
-            lastOfficialBillingUptime = nil
+            officialQuotaBilling.reset()
         }
         self.phase = newPhase
         if !newPhase.isFailed {
@@ -1313,12 +1346,10 @@ final class ReadAloudSessionStore: ObservableObject {
                     )
                 }
             }
-            if currentSpeechProfile.isOfficial && !SpeechAccessPolicy.hasUnlimitedOfficialListening(gate: premiumGateProvider()) {
-                if lastOfficialBillingUptime == nil {
-                    lastOfficialBillingUptime = uptimeProvider()
-                }
+            if isOfficialQuotaBilled {
+                officialQuotaBilling.start(at: uptimeProvider())
             } else {
-                lastOfficialBillingUptime = nil
+                officialQuotaBilling.reset()
             }
         case .failed(let message):
             self.isPlaying = false
@@ -1367,31 +1398,63 @@ final class ReadAloudSessionStore: ObservableObject {
 
     // MARK: - Official Quota Billing
 
+    /// 官方模型听书计费节拍（同文件私有协作者）：只保存「上次结算起点」并给出有上限的增量，
+    /// 是否计费、落盘与耗尽处理仍由会话按当前配置/权益决定。
+    private struct OfficialQuotaBilling {
+        /// 单次结算最多计入的秒数：停顿或漏 tick 后不补记大段时长（停顿不计费）。
+        static let maximumSettlementInterval: TimeInterval = 5.0
+
+        private var lastUptime: TimeInterval?
+
+        var isRunning: Bool { lastUptime != nil }
+
+        /// 进入计费态：已起算时保持原起点，不抹掉尚未结算的间隔。
+        mutating func start(at uptime: TimeInterval) {
+            guard lastUptime == nil else { return }
+            lastUptime = uptime
+        }
+
+        /// 结算自起点以来的可计费增量并推进起点；尚未起算时返回 nil。
+        mutating func settle(at uptime: TimeInterval) -> TimeInterval? {
+            guard let last = lastUptime else { return nil }
+            lastUptime = uptime
+            return min(max(uptime - last, 0), Self.maximumSettlementInterval)
+        }
+
+        /// 离开计费态：清空起点。
+        mutating func reset() {
+            lastUptime = nil
+        }
+    }
+
+    /// 当前朗读是否消耗官方每日试听额度：当前句用官方模型且权益非不限时长。
+    private var isOfficialQuotaBilled: Bool {
+        currentSpeechProfile.isOfficial
+            && !SpeechAccessPolicy.hasUnlimitedOfficialListening(gate: premiumGateProvider())
+    }
+
     /// 结算当前已累计的官方模型听书时长。返回 true 表示今日试听额度已耗尽。
     @discardableResult
     private func settleOfficialQuotaBilling(persistImmediately: Bool = false) -> Bool {
-        guard let last = lastOfficialBillingUptime else { return false }
+        guard officialQuotaBilling.isRunning else { return false }
         let nowUptime = uptimeProvider()
-        lastOfficialBillingUptime = nowUptime
-        guard currentSpeechProfile.isOfficial,
-              !SpeechAccessPolicy.hasUnlimitedOfficialListening(gate: premiumGateProvider()) else {
-            lastOfficialBillingUptime = nil
+        guard isOfficialQuotaBilled else {
+            officialQuotaBilling.reset()
             return false
         }
-        let delta = min(max(nowUptime - last, 0), 5.0)
+        guard let delta = officialQuotaBilling.settle(at: nowUptime) else { return false }
         return quotaStore.recordListening(seconds: delta, persistImmediately: persistImmediately)
     }
 
     /// 播放中 tick 检查：若官方模型今日 30 分钟试听耗尽，立即停播并提示。
     func tickOfficialQuotaIfNeeded() {
         guard phase == .playing else { return }
-        guard currentSpeechProfile.isOfficial,
-              !SpeechAccessPolicy.hasUnlimitedOfficialListening(gate: premiumGateProvider()) else {
-            lastOfficialBillingUptime = nil
+        guard isOfficialQuotaBilled else {
+            officialQuotaBilling.reset()
             return
         }
-        if lastOfficialBillingUptime == nil {
-            lastOfficialBillingUptime = uptimeProvider()
+        if !officialQuotaBilling.isRunning {
+            officialQuotaBilling.start(at: uptimeProvider())
             if quotaStore.isExhausted() {
                 handleOfficialQuotaExhausted()
             }
@@ -1403,7 +1466,7 @@ final class ReadAloudSessionStore: ObservableObject {
     }
 
     private func handleOfficialQuotaExhausted() {
-        lastOfficialBillingUptime = nil
+        officialQuotaBilling.reset()
         quotaStore.flush()
         playbackController.resetPlayback()
         invalidateInFlightWork()
@@ -1781,10 +1844,7 @@ final class ReadAloudSessionStore: ObservableObject {
 
     /// “播完当前句”定时：锚定 Cue 一旦离开即停（审计 P1，真句级而非段级）。
     private func checkSleepEndOfCurrentCue() {
-        guard sleepTimerOption == .endOfSegment,
-              let anchor = sleepStopCueID,
-              let current = currentCue?.id,
-              current != anchor else { return }
+        guard sleepTimerPolicy.stopsOnCueChange(to: currentCue?.id) else { return }
         sleepStopCueID = nil
         stop()
     }
@@ -2495,11 +2555,8 @@ final class ReadAloudSessionStore: ObservableObject {
 
     /// 有声书或视频开始出声：正在读（或正在准备起读）就暂停，保留会话以便用户回来继续。
     private func yieldToOtherPlayback() {
-        switch phase {
-        case .playing, .preparing, .transitioningChapter:
+        if isActivelyPlaying {
             pause()
-        case .idle, .paused, .ended, .failed:
-            break
         }
     }
 
@@ -2914,7 +2971,7 @@ final class ReadAloudSessionStore: ObservableObject {
 
     /// 自动和手动切章共用请求身份，返回时同时校验取消状态与当前会话。
     private func performChapterTransition(direction: ChapterTransitionDirection, triggeredByPlaybackEnd: Bool) {
-        if direction == .next, triggeredByPlaybackEnd, sleepTimerOption == .endOfChapter {
+        if direction == .next, sleepTimerPolicy.stopsBeforeAutoAdvance(triggeredByPlaybackEnd: triggeredByPlaybackEnd) {
             stop()
             return
         }
@@ -3022,7 +3079,7 @@ final class ReadAloudSessionStore: ObservableObject {
 
     private func finishBookIfNeeded(triggeredByPlaybackEnd: Bool) {
         _ = triggeredByPlaybackEnd
-        if sleepTimerOption == .endOfChapter, phase == .playing || phase == .transitioningChapter {
+        if sleepTimerPolicy.stopsAtBookEnd(phase: phase) {
             stop()
             return
         }
@@ -3251,7 +3308,7 @@ final class ReadAloudSessionStore: ObservableObject {
 
     private func handleSegmentPlaybackFinished() {
         guard phase == .playing, segments.indices.contains(currentSegmentIndex) else { return }
-        if sleepTimerOption == .endOfSegment {
+        if sleepTimerPolicy.stopsAtSegmentEnd {
             stop()
             return
         }
@@ -3436,7 +3493,7 @@ final class ReadAloudSessionStore: ObservableObject {
         guard !hasPendingTranscriptRoles,
               currentSpeechProfile.kind != .system,
               phase == .playing,
-              sleepTimerOption != .endOfSegment,
+              sleepTimerPolicy.allowsQueueAhead,
               currentSegmentIndex >= 0,
               currentSegmentIndex + 1 < segments.count else {
             playbackController.syncQueuedAudioFiles([])
@@ -3555,27 +3612,78 @@ final class ReadAloudSessionStore: ObservableObject {
 
     // MARK: - Sleep Timer
 
+    /// 睡眠定时规则（同文件私有协作者）：只回答「此刻是否该停播」「固定时长如何倒数」；
+    /// 不持有定时器句柄与倒计时发布值（仍以会话的 @Published 属性为唯一来源）。
+    private struct SleepTimerPolicy {
+        let option: ReadAloudSleepTimerOption
+        let stopCueID: String?
+
+        init(option: ReadAloudSleepTimerOption, currentCueID: String?) {
+            self.option = option
+            // “播完当前句”锚定设置时刻正在读的 Cue；其它选项清空锚点。
+            self.stopCueID = (option == .endOfSegment) ? currentCueID : nil
+        }
+
+        /// 固定时长选项（15/30/60 分钟）的倒计时总秒数；其余选项不倒数。
+        var countdownSeconds: Int? {
+            switch option {
+            case .minutes15, .minutes30, .minutes60:
+                return option.rawValue * 60
+            case .off, .endOfSegment, .endOfChapter:
+                return nil
+            }
+        }
+
+        /// 倒计时每跳一秒后的剩余秒数；返回 nil 表示到点应停播。
+        static func nextRemaining(after remaining: Int) -> Int? {
+            remaining <= 1 ? nil : remaining - 1
+        }
+
+        /// “播完当前句”：锚定 Cue 一旦离开（系统语音字级回调 / 云音频 ticker）即停。
+        func stopsOnCueChange(to currentCueID: String?) -> Bool {
+            guard option == .endOfSegment, let stopCueID, let currentCueID else { return false }
+            return currentCueID != stopCueID
+        }
+
+        /// 当前段播完时停播（“播完当前句”在段尾的兜底）。
+        var stopsAtSegmentEnd: Bool { option == .endOfSegment }
+
+        /// 章末由播放结束触发自动续章前停播（“播完当前章”）；手动切章不受影响。
+        func stopsBeforeAutoAdvance(triggeredByPlaybackEnd: Bool) -> Bool {
+            option == .endOfChapter && triggeredByPlaybackEnd
+        }
+
+        /// 全书播完/仍在播或换章时转停播而不是展示“已播完”（“播完当前章”）。
+        func stopsAtBookEnd(phase: ReadAloudPhase) -> Bool {
+            option == .endOfChapter && (phase == .playing || phase == .transitioningChapter)
+        }
+
+        /// 按句停播时暂不启用原生队列直通（队列推进无法在句边界停下）。
+        var allowsQueueAhead: Bool { option != .endOfSegment }
+    }
+
+    private var sleepTimerPolicy: SleepTimerPolicy {
+        SleepTimerPolicy(option: sleepTimerOption, currentCueID: currentCue?.id)
+    }
+
     func setSleepTimer(_ option: ReadAloudSleepTimerOption) {
         self.sleepTimerOption = option
         invalidateSleepTimer()
-        // “播完当前句”锚定设置时刻正在读的 Cue；其它选项清空锚点
-        self.sleepStopCueID = (option == .endOfSegment) ? currentCue?.id : nil
+        let policy = SleepTimerPolicy(option: option, currentCueID: currentCue?.id)
+        self.sleepStopCueID = policy.stopCueID
 
-        switch option {
-        case .off, .endOfSegment, .endOfChapter:
-            sleepTimerRemainingSeconds = nil
-        case .minutes15, .minutes30, .minutes60:
-            let totalSeconds = option.rawValue * 60
+        if let totalSeconds = policy.countdownSeconds {
             sleepTimerRemainingSeconds = totalSeconds
             sleepTimer = timerScheduler(1.0) { [weak self] in
-                guard let self else { return }
-                guard let remaining = self.sleepTimerRemainingSeconds else { return }
-                if remaining <= 1 {
-                    self.stop()
+                guard let self, let remaining = self.sleepTimerRemainingSeconds else { return }
+                if let next = SleepTimerPolicy.nextRemaining(after: remaining) {
+                    self.sleepTimerRemainingSeconds = next
                 } else {
-                    self.sleepTimerRemainingSeconds = remaining - 1
+                    self.stop()
                 }
             }
+        } else {
+            sleepTimerRemainingSeconds = nil
         }
         syncPlaybackQueue()
     }
