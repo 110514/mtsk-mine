@@ -446,7 +446,8 @@ final class ReadAloudSessionStore: ObservableObject {
         // 换了来源（换源、测试替换）后，旧来源预取的下一章不能再用。
         didSet { discardNextChapterPrefetch() }
     }
-    @Published private(set) var isChapterTransitioning: Bool = false
+    /// 是否有在途的切章/跳章请求（首章异步加载不算切章）：由 `chapterRequest` 派生的只读视图。
+    var isChapterTransitioning: Bool { chapterRequest?.isTransition == true }
 
     // MARK: - Core Components
 
@@ -976,8 +977,14 @@ final class ReadAloudSessionStore: ObservableObject {
     private var synthesisTask: Task<Void, Never>?
     private var synthesisRequestID: UUID?
     private var chapterTransitionTask: Task<Void, Never>?
-    /// 章节请求独立于合成代际；旧请求的结果和 defer 都不能修改新会话。
-    private var chapterRequestID: UUID?
+    /// 章节请求（首章加载 / 切章 / 跳章）的唯一在途状态：`id` 供异步回调校验，`isTransition`
+    /// 区分是否为切章请求；不再另存 `chapterRequestID` 与 `isChapterTransitioning` 两份副本。
+    private struct ChapterRequest {
+        let id: UUID
+        let isTransition: Bool
+    }
+    private var chapterRequest: ChapterRequest?
+    private var chapterRequestID: UUID? { chapterRequest?.id }
     /// 下一章的预取：chapterTask 只负责拉取下一章正文（切章时不被音频预取阻塞），
     /// audioTask 在拿到正文后异步分析角色并预合成前几段音频。
     private var nextChapterPrefetch: (
@@ -1773,12 +1780,11 @@ final class ReadAloudSessionStore: ObservableObject {
             }
         }
         voicesUsingFallbackOnFailure.removeAll()
-        chapterRequestID = nil
+        chapterRequest = nil
         chapterLoadTask?.cancel()
         chapterLoadTask = nil
         chapterTransitionTask?.cancel()
         chapterTransitionTask = nil
-        isChapterTransitioning = false
         endStatsSessionIfNeeded()
         playbackController.resetPlayback()
         stopProgressTicker()
@@ -2668,7 +2674,7 @@ final class ReadAloudSessionStore: ObservableObject {
         isMiniPillVisible = true
         setPhase(.preparing)
         let requestID = UUID()
-        chapterRequestID = requestID
+        chapterRequest = ChapterRequest(id: requestID, isTransition: false)
         chapterLoadTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.finishChapterRequest(requestID) }
@@ -2760,8 +2766,7 @@ final class ReadAloudSessionStore: ObservableObject {
     /// 仅删除已删书籍时清空内容（clearingContent），stop 保留 segments 历史契约。
     private func haltPlayback(clearingContent: Bool = false) {
         voicesUsingFallbackOnFailure.removeAll()
-        chapterRequestID = nil
-        isChapterTransitioning = false
+        chapterRequest = nil
         resumeSaveTask?.cancel()
         resumeSaveTask = nil
         lastReadAloudSaveEnqueuedUptime = nil
@@ -2905,10 +2910,9 @@ final class ReadAloudSessionStore: ObservableObject {
     /// 请求完成只能释放自己的占用；取消的旧请求不得清除新请求的切章标记。
     private func finishChapterRequest(_ requestID: UUID) {
         guard chapterRequestID == requestID else { return }
-        chapterRequestID = nil
+        chapterRequest = nil
         chapterLoadTask = nil
         chapterTransitionTask = nil
-        isChapterTransitioning = false
     }
 
     /// 跳到指定章节（目录点选）：经 source 独立加载，不碰阅读器状态。
@@ -2955,8 +2959,7 @@ final class ReadAloudSessionStore: ObservableObject {
         chapterLoadTask = nil
         chapterTransitionTask?.cancel()
         let requestID = UUID()
-        chapterRequestID = requestID
-        isChapterTransitioning = true
+        chapterRequest = ChapterRequest(id: requestID, isTransition: true)
         return requestID
     }
 
