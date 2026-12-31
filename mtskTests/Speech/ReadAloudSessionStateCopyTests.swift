@@ -191,25 +191,31 @@ struct ReadAloudSessionStateCopyTests {
         let harness = try Harness(profile: .defaultSystem, provider: makeProvider(), chapters: chapters)
         defer { harness.cleanup() }
 
-        // 首章异步加载：phase=preparing，但不是切章请求。
+        // 下一章正文预取不受音频预取开关控制：短章起播就会拉下一章正文，hold 必须在请求发出前设置。
         harness.source.hold(0)
+        harness.source.hold(1)
+
+        // 首章异步加载：phase=preparing，但不是切章请求。
         start(harness, profile: .defaultSystem, initialText: nil)
         await waitUntil("停在首章加载") {
             harness.session.phase == .preparing && harness.source.requests.contains(.chapter(index: 0))
         }
         #expect(!harness.session.isChapterTransitioning)
         harness.source.release(0)
-        await waitUntil("首章起播") { harness.session.phase == .playing && harness.session.currentChapterIndex == 0 }
-        #expect(!harness.session.isChapterTransitioning)
-
-        // 切章请求在途：标记为 true；期间重复的切章/跳章请求被忽略。
-        harness.source.hold(1)
-        harness.session.nextChapter()
-        await waitUntil("切章请求已发出并在途") {
-            harness.session.phase == .transitioningChapter
-                && harness.session.isChapterTransitioning
+        // 起播后第 2 章正文预取已发出并挂起在 hold(1) 上；等它真正发出后再进入切章。
+        await waitUntil("首章起播且下一章预取已挂起") {
+            harness.session.phase == .playing
+                && harness.session.currentChapterIndex == 0
                 && harness.source.requests.contains(.next(after: 0))
         }
+        #expect(!harness.session.isChapterTransitioning)
+
+        // 切章请求在途：标记为 true；挂起期间保持切章态，重复的切章/跳章请求被忽略。
+        harness.session.nextChapter()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(harness.session.phase == .transitioningChapter)
+        #expect(harness.session.isChapterTransitioning)
+        #expect(harness.session.currentChapterIndex == 0)
         let requestsDuringTransition = harness.source.requests
         harness.session.nextChapter()
         harness.session.previousChapter()
@@ -228,19 +234,26 @@ struct ReadAloudSessionStateCopyTests {
         harness.session.jumpToChapter(index: 0)
         await waitUntil("跳章失败") { harness.session.phase.isFailed }
         #expect(!harness.session.isChapterTransitioning)
+
+        // 重新跳回第 1 章前先 hold(1)：跳章成功起播后会立刻预取第 2 章正文。
         harness.source.clearFailure(0)
+        harness.source.hold(1)
         harness.session.jumpToChapter(index: 0)
-        await waitUntil("重新跳章成功") { harness.session.currentChapterIndex == 0 && harness.session.phase == .playing }
+        await waitUntil("重新跳章成功且下一章预取已挂起") {
+            harness.session.currentChapterIndex == 0 && harness.session.phase == .playing
+                && harness.source.requests.filter { $0 == .next(after: 0) }.count >= 2
+        }
         #expect(!harness.session.isChapterTransitioning)
 
         // 切章在途时停止：标记清除，迟到的章节结果不得改变新状态。
-        harness.source.hold(1)
         harness.session.nextChapter()
-        await waitUntil("再次进入切章中") {
-            harness.session.phase == .transitioningChapter
-                && harness.session.isChapterTransitioning
-                && harness.source.requests.filter { $0 == .next(after: 0) }.count >= 2
-        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(harness.session.phase == .transitioningChapter)
+        #expect(harness.session.isChapterTransitioning)
+        let requestsBeforeStop = harness.source.requests
+        harness.session.nextChapter()
+        harness.session.jumpToChapter(index: 1)
+        #expect(harness.source.requests == requestsBeforeStop)
         harness.session.stop()
         #expect(!harness.session.isChapterTransitioning)
         #expect(harness.session.phase == .idle)
