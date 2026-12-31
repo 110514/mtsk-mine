@@ -7,8 +7,7 @@ struct ReadAloudSessionRecoveryTests {
     private struct FixtureFailure: Error {}
     private final class ProviderScript: @unchecked Sendable {
         enum Mode: Sendable { case audio, synthesisFailure, premiumRequired }
-        private let lock = NSLock()
-        private var stored: Mode
+        private let lock = NSLock(); private var stored: Mode
         init(_ mode: Mode) { stored = mode }
         var mode: Mode {
             get { lock.withLock { stored } }
@@ -117,6 +116,7 @@ struct ReadAloudSessionRecoveryTests {
         }
         Issue.record("等待超时：\(description)")
     }
+    @MainActor
     private func lastPlayedSource(_ controller: RecordingPlaybackController) -> RecordingPlaybackController.PlayedSource? {
         for event in controller.events.reversed() {
             if case .play(let source, _, _) = event { return source }
