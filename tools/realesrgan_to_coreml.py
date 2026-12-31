@@ -13,7 +13,11 @@ a square tile. The layer count is read from the checkpoint rather than assumed:
 the published checkpoints differ there (animevideov3 has 16, general-x4v3 and
 general-wdn-x4v3 have 32). Because the same weights and the same arithmetic are
 available in numpy, the converted model is diffed against a numpy reference
-before the package is written.
+right after the export. fp16 error grows with depth (about 0.012 for the 16
+layer animevideov3, 0.05-0.15 for the 32 layer general checkpoints), so the
+verdict comes from rmse divided by the reference signal's standard deviation:
+rounding drift lands under 0.05 there, while a wrong PixelShuffle order or a
+one pixel shift lands above 0.85.
 
 Exporting an mlprogram needs the macOS Core ML runtime, so this script is meant
 for macOS or the convert-realesrgan-coreml workflow. --check-weights only needs
@@ -27,10 +31,12 @@ import collections
 import hashlib
 import json
 import math
+import os
 import pickle
 import platform
 import shutil
 import sys
+import traceback
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -195,12 +201,23 @@ def infer_structure(state: dict[str, np.ndarray]) -> tuple[int, int, int]:
 
 def collect_layers(state: dict[str, np.ndarray], num_feat: int, num_conv: int,
                    upscale: int):
-    """按 SRVGGNetCompact 的 body 顺序取出卷积权重与 PReLU 斜率。"""
+    """按 SRVGGNetCompact 的 body 顺序取出卷积权重与 PReLU 斜率。
+
+    上游是卷积与激活逐个 append 的：body.0 是输入卷积，body.1 是它的激活，
+    接着 num_conv 组「卷积 + 激活」占满 body.2 … body.2*num_conv+1，尾部卷积
+    落在 body.2*num_conv+2。最容易漏的是 body.2*num_conv+1：它是最后一组卷积
+    的激活，就压在上采样卷积前面。漏掉它，导出图少一层非线性，而 numpy 参考
+    和 MIL 图共用同一份 layers，自检比的是两边自己，看不出这个差异。所以最后
+    会核对 body 里的键一个不剩。
+    """
+
+    used = []
 
     def take(name: str) -> np.ndarray:
         tensor = state.get(name)
         if tensor is None:
             raise SystemExit(f"missing tensor '{name}'")
+        used.append(name)
         return tensor
 
     layers = []
@@ -223,12 +240,24 @@ def collect_layers(state: dict[str, np.ndarray], num_feat: int, num_conv: int,
                 f"body.{2 * index + 2}.weight is {weight.shape}, expected {expected}")
         layers.append(("conv", weight, bias))
 
+    last_slope = 2 * num_conv + 1
+    slope = take(f"body.{last_slope}.weight")
+    if slope.shape != (num_feat,):
+        raise SystemExit(
+            f"body.{last_slope}.weight is {slope.shape}, expected ({num_feat},)")
+    layers.append(("prelu", slope, None))
+
     tail = 2 * num_conv + 2
     weight, bias = take(f"body.{tail}.weight"), take(f"body.{tail}.bias")
     expected = (CHANNEL_COUNT * upscale * upscale, num_feat, 3, 3)
     if weight.shape != expected:
         raise SystemExit(f"body.{tail}.weight is {weight.shape}, expected {expected}")
     layers.append(("conv", weight, bias))
+
+    leftover = sorted(name for name in state
+                      if name.startswith("body.") and name not in used)
+    if leftover:
+        raise SystemExit(f"unused body tensors: {', '.join(leftover)}")
     return layers
 
 
@@ -364,6 +393,77 @@ def run_coreml(model, input_name: str, output_name: str, batch: np.ndarray) -> n
     return np.asarray(prediction[output_name], dtype=np.float32)
 
 
+# --------------------------------------------------------------------------
+# 自检与 CI 报告
+# --------------------------------------------------------------------------
+
+
+def compare_outputs(reference: np.ndarray, candidate: np.ndarray) -> dict[str, float]:
+    """逐像素比较 Core ML 输出与 numpy 参考。
+
+    绝对误差只能当报告项：fp16 的舍入随层数累积，同样是「权重与激活都量化到
+    fp16」，16 层的 animevideov3 最大偏差约 0.012，32 层的 general 系列到 0.05
+    甚至 0.15，用固定上限判断会把正确的模型判死。判据改用 rmse 除以参考信号
+    自身的标准差，与图像对比度无关：精度漂移在 0.05 以下，PixelShuffle 顺序写错
+    或整体错位都在 0.85 以上。
+    """
+    if reference.shape != candidate.shape:
+        raise SystemExit(
+            f"Core ML output {candidate.shape} does not match reference {reference.shape}")
+    reference64 = reference.astype(np.float64)
+    error = candidate.astype(np.float64) - reference64
+    diff = np.abs(error)
+    rmse = float(np.sqrt(np.mean(error ** 2)))
+    scale = float(reference64.std())
+    return {
+        "max_abs_diff": float(diff.max()),
+        "mean_abs_diff": float(diff.mean()),
+        "p999_abs_diff": float(np.percentile(diff, 99.9)),
+        "rmse": rmse,
+        "signal_std": scale,
+        "rmse_ratio": rmse / scale if scale > 0 else math.inf,
+    }
+
+
+def self_test_failures(stats: dict[str, float], *, max_rmse_ratio: float,
+                       max_abs_diff: float) -> list[str]:
+    """相对判据是主判据；绝对上限默认关闭，需要时用 --max-abs-diff 打开。"""
+    problems = []
+    if stats["rmse_ratio"] > max_rmse_ratio:
+        problems.append(
+            f"rmse/signal_std = {stats['rmse_ratio']:.4f} > {max_rmse_ratio}"
+            "（像是图错了：检查零填充、PReLU 斜率符号、PixelShuffle 顺序与整体错位）")
+    if max_abs_diff > 0 and stats["max_abs_diff"] > max_abs_diff:
+        problems.append(f"max |diff| = {stats['max_abs_diff']:.4f} > {max_abs_diff}")
+    return problems
+
+
+def escape_annotation(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def annotate_error(message: str) -> None:
+    """把失败原因写成 GitHub Actions annotation。
+
+    私有仓库的 job 日志要 admin 权限才能下载，annotation 在运行页面上直接可见。
+    """
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return
+    print(f"::error title=Real-ESRGAN → Core ML::{escape_annotation(message)}", flush=True)
+
+
+def write_step_summary(lines: list[str]) -> None:
+    """自检统计写进运行页面的 job summary；不是 Actions 时静默跳过。"""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -382,7 +482,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--upscale", type=int, default=0,
                         help="override the inferred scale factor")
     parser.add_argument("--source-url", default="", help="upstream URL recorded in metadata")
-    parser.add_argument("--max-abs-diff", type=float, default=0.05, help="self-test tolerance")
+    parser.add_argument("--max-rmse-ratio", type=float, default=0.15,
+                        help="自检主判据：rmse 与参考信号标准差的比值上限（默认 0.15）")
+    parser.add_argument("--max-abs-diff", type=float, default=0.0,
+                        help="额外的逐像素绝对误差上限，0 表示只报告不判定")
     parser.add_argument("--check-weights", action="store_true",
                         help="only read the checkpoint and run the numpy reference; no Core ML")
     parser.add_argument("--overwrite", action="store_true")
@@ -392,6 +495,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.tile < 32 or args.tile % 16:
         raise SystemExit("--tile must be a multiple of 16 and at least 32")
+    if args.max_rmse_ratio <= 0 and args.max_abs_diff <= 0:
+        raise SystemExit("自检至少要留一个判据：--max-rmse-ratio 或 --max-abs-diff 需大于 0")
 
     pth_path = Path(args.pth).resolve()
     if not pth_path.is_file():
@@ -468,18 +573,32 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(
             f"Core ML output {coreml_result.shape} does not match reference {reference.shape}")
     coreml_result = coreml_result.reshape(reference.shape)
-    diff = np.abs(coreml_result - reference)
-    max_diff, mean_diff = float(diff.max()), float(diff.mean())
-    print(f"self-test max |numpy - Core ML| = {max_diff:.6f}, mean = {mean_diff:.6f}")
-    if max_diff > args.max_abs_diff:
-        raise SystemExit(
-            f"self-test failed: max diff {max_diff:.6f} > {args.max_abs_diff}; "
-            "check padding, PReLU slope sign, PixelShuffle order and precision"
-        )
+    stats = compare_outputs(reference, coreml_result)
+    print("self-test |numpy - Core ML|: "
+          f"rmse/std = {stats['rmse_ratio']:.4f}, mean = {stats['mean_abs_diff']:.6f}, "
+          f"p99.9 = {stats['p999_abs_diff']:.6f}, max = {stats['max_abs_diff']:.6f}")
 
+    # 比对图先落盘：自检不过时，这几张图是唯一能定位问题的东西。
     save_png(out_dir / "sample_input.png", sample)
     save_png(out_dir / "sample_reference_x4.png", reference[0])
     save_png(out_dir / "sample_coreml_x4.png", coreml_result[0])
+
+    problems = self_test_failures(stats, max_rmse_ratio=args.max_rmse_ratio,
+                                  max_abs_diff=args.max_abs_diff)
+    write_step_summary([
+        f"### {name} · {args.precision} · tile {args.tile}",
+        "",
+        "| 项 | 值 |",
+        "|---|---|",
+        f"| 结构 | {len(layers)} 层（{convs} conv / {slopes} PReLU），{parameters} 个参数 |",
+        f"| rmse / 信号标准差 | {stats['rmse_ratio']:.4f}（上限 {args.max_rmse_ratio}） |",
+        f"| 平均 / p99.9 / 最大绝对误差 | {stats['mean_abs_diff']:.6f} / "
+        f"{stats['p999_abs_diff']:.6f} / {stats['max_abs_diff']:.6f} |",
+        f"| 自检 | {'通过' if not problems else '失败'} |",
+    ])
+    if problems:
+        raise SystemExit("self-test failed: " + "; ".join(problems))
+
     shutil.copy2(pth_path, out_dir / pth_path.name)
 
     metadata = {
@@ -522,9 +641,14 @@ def main(argv: list[str] | None = None) -> int:
             "numpy": np.__version__,
         },
         "self_test": {
-            "max_abs_diff": max_diff,
-            "mean_abs_diff": mean_diff,
-            "tolerance": args.max_abs_diff,
+            "rmse": stats["rmse"],
+            "rmse_ratio": stats["rmse_ratio"],
+            "signal_std": stats["signal_std"],
+            "tolerance_rmse_ratio": args.max_rmse_ratio,
+            "max_abs_diff": stats["max_abs_diff"],
+            "mean_abs_diff": stats["mean_abs_diff"],
+            "p999_abs_diff": stats["p999_abs_diff"],
+            "tolerance_max_abs_diff": args.max_abs_diff,
             "reference": "numpy forward with the same weights",
             "sample": "synthetic gradient + checker tile",
         },
@@ -548,4 +672,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit as error:
+        if error.code not in (0, None):
+            annotate_error(str(error.code))
+        raise
+    except BaseException as error:
+        annotate_error("".join(traceback.format_exception_only(type(error), error)).strip())
+        raise

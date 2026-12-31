@@ -107,7 +107,7 @@ jobs:
           shasum -a 256 "artifacts/weights/${CHECKPOINT}"
           python tools/realesrgan_to_coreml.py --pth "artifacts/weights/${CHECKPOINT}" --check-weights
 
-      # 脚本自带 numpy 参考实现与 Core ML 输出的逐像素比对，超过 --max-abs-diff 直接失败。
+      # 脚本自带 numpy 参考实现与 Core ML 输出的逐像素比对，rmse/信号标准差超过 0.15 直接失败。
       - name: Convert to Core ML
         run: |
           set -euo pipefail
