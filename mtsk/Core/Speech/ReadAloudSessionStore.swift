@@ -1844,6 +1844,11 @@ final class ReadAloudSessionStore: ObservableObject {
 #if DEBUG
     // MARK: - 测试观测点（仅 Debug 编译，不参与生产逻辑）
 
+    /// 测试用只读观测：当前内存中就绪音频的段标识集合（不暴露缓存键与文件路径）。
+    func debugReadySegmentIDs() -> Set<String> {
+        Set(readySegmentFiles.keys)
+    }
+
     /// 测试用：当前在途合成任务的完成句柄（会话层任务在主线程隔离域内创建，
     /// 等待其完成即保证迟到结果的处理已全部执行完），无需反射私有存储。
     func debugCurrentSynthesisTask() -> Task<Void, Never>? {

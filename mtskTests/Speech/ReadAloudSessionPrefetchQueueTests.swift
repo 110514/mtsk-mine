@@ -284,9 +284,12 @@ struct ReadAloudSessionPrefetchQueueTests {
         // 正确回执（等于下一段标识）：原生推进，不重新播放。
         let playsBeforeValidAck = playEventCount(harness.controller)
         harness.controller.emitQueuedAdvance(segmentID: ids[2], time: 0.2)
-        await Task.yield()
-        #expect(harness.session.currentSegmentIndex == 2)
-        #expect(harness.session.phase == .playing)
+        // 推进后的队列重建以 ids[3] 开头；若误走回退重播，play 必在 syncPlaybackQueue 之前发生，
+        // 因此等到新队列首段再断言播放次数，可避免异步重播落在断言之后造成假阴性。
+        await waitUntil("正确回执后按新当前段重建队列") {
+            harness.session.currentSegmentIndex == 2 && harness.session.phase == .playing
+                && self.lastQueuedSegmentIDs(harness.controller).first == ids[3]
+        }
         #expect(playEventCount(harness.controller) == playsBeforeValidAck)
     }
 
@@ -331,16 +334,31 @@ struct ReadAloudSessionPrefetchQueueTests {
         for handle in pendingHandles {
             await handle.waitForCompletion()
         }
+        // 下一章两段的回调已按钉住键写入内存 ready 表（不是只落磁盘缓存）。
+        let chapter2 = TTSRefactorFixtures.BookA.chapters[1]
+        let expectedNewIDs = SpeechTextSegmenter.segment(text: chapter2.text, chapterID: "\(chapter2.index)").map(\.id)
+        #expect(expectedNewIDs.count == 2)
+        #expect(harness.session.debugReadySegmentIDs().isSuperset(of: Set(expectedNewIDs)))
+
+        // 阻断新章二次预取（enablePrefetch=false）：若 beginChapter 未按保留键留下 ready 条目，
+        // 协调器的磁盘缓存命中分支无法再回调填表，第二段不会进入队列（去掉保留逻辑该用例必失败）。
+        let queueEventCountBeforeTransition = queuedSegmentLists(harness.controller).count
+        TTSProfileStore.shared.enablePrefetch = false
         harness.session.nextChapter()
         await waitUntil("第二章起播") {
             harness.session.currentChapterIndex == 1 && harness.session.phase == .playing
         }
         let newIDs = harness.session.segments.map(\.id)
-        #expect(newIDs.count == 2)
-        // 保留的下一章预取被起播与队列直接复用，不重新合成（每个下一章分段仍只有 1 次请求）。
-        await waitUntil("保留的第二段就绪音频在新章入队") {
-            self.lastQueuedSegmentIDs(harness.controller) == [newIDs[1]]
+        #expect(newIDs == expectedNewIDs)
+        // 观察切章后的首次队列事件：直接就是新章第二段，而不是靠后续预取/缓存回填。
+        await waitUntil("保留的第二段就绪音频在新章首次入队") {
+            let queues = self.queuedSegmentLists(harness.controller)
+            return queues.count > queueEventCountBeforeTransition
+                && queues[queueEventCountBeforeTransition].map(\.segmentID) == [newIDs[1]]
         }
+        // 切章后内存 ready 表仍保留新章两段（第二段只能来自跨章保留）。
+        #expect(harness.session.debugReadySegmentIDs().isSuperset(of: Set(newIDs)))
+        // 每个下一章分段仍只请求 1 次（保留预取被直接复用，不重新合成）。
         #expect(nextChapterMarkers.allSatisfy { marker in
             provider.requests.filter { $0.text.contains(marker) }.count == 1
         })
