@@ -127,7 +127,11 @@ final class ReadAloudSessionStore: ObservableObject {
     // MARK: - Published State
 
     @Published private(set) var isPlaying: Bool = false
-    @Published private(set) var currentSegment: SpeechSegment?
+    /// 当前正在朗读的段：唯一事实来源是 `segments[currentSegmentIndex]`，这里只是只读投影，
+    /// 随 `segments` / `currentSegmentIndex` 的发布自动刷新，不再单独存副本。
+    var currentSegment: SpeechSegment? {
+        segments.indices.contains(currentSegmentIndex) ? segments[currentSegmentIndex] : nil
+    }
     @Published private(set) var currentSegmentIndex: Int = 0
     @Published private(set) var segments: [SpeechSegment] = []
     @Published private(set) var currentChapterTitle: String = ""
@@ -1819,7 +1823,6 @@ final class ReadAloudSessionStore: ObservableObject {
         var cues = segments[currentSegmentIndex].cues
         SpeechCueTiming.assignTimings(cues: &cues, totalDuration: max(totalDuration, 0.5))
         segments[currentSegmentIndex].cues = cues
-        currentSegment = segments[currentSegmentIndex]
     }
 
     /// 系统语音 delegate 位置（整章绝对 UTF-16）→ 当前 Cue，精确到句。
@@ -1980,7 +1983,6 @@ final class ReadAloudSessionStore: ObservableObject {
         pendingCueSeekID = nil
         needsResynthesisOnResume = false
         currentSegmentIndex = segmentIndex
-        currentSegment = segment
         errorMessage = nil
         systemSpeechRangeInUtterance = nil
         currentCue = cue
@@ -2182,7 +2184,6 @@ final class ReadAloudSessionStore: ObservableObject {
             )
             if let index = locateSegmentIndex(forUTF16Offset: offset) {
                 currentSegmentIndex = index
-                currentSegment = segments[index]
                 currentCue = segments[index].cues.first { NSLocationInRange(offset, $0.sourceUTF16Range) } ?? segments[index].cues.first
             }
         }
@@ -2714,7 +2715,6 @@ final class ReadAloudSessionStore: ObservableObject {
         currentChapterDigest = ""
         roleConfiguration = SpeechRoleConfiguration()
         segments = []
-        currentSegment = nil
         currentSegmentIndex = 0
         currentCue = nil
         currentTime = 0
@@ -3105,7 +3105,6 @@ final class ReadAloudSessionStore: ObservableObject {
         let cue = segment.cues.first(where: { $0.id == pendingCueSeekID }) ?? segment.cues.first
         if let cue, applyPendingTranscriptRoles(at: cue, autoPlay: !pauseAfterLoad) { return }
         submittedSystemCueID = nil
-        self.currentSegment = segment
         self.errorMessage = nil
         self.systemSpeechRangeInUtterance = nil
         // Keep the requested position while synthesis is pending. The first
@@ -3374,7 +3373,6 @@ final class ReadAloudSessionStore: ObservableObject {
         currentSegmentIndex = nextIndex
         let segment = segments[nextIndex]
         segments[nextIndex].state = .playing
-        currentSegment = segment
         currentTime = 0
 
         let normalizedDuration = max(realDuration, 0.5)
